@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "isolatedModules": true,
+    "skipLibCheck": false,
+    "newLine": "lf",
+    "removeComments": false,
+    "sourceMap": false,
+    "declaration": false,
+    "rootDir": "src",
+    "rootDirs": ["src", "types"],
+    "outDir": "."
+  }
+}

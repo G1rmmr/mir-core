@@ -3,3 +3,8 @@ crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt text eol=lf
 # Schema fixtures are compared byte for byte and must never change.
 crates/mir-project/tests/fixtures/schema-v*/** -text
 crates/mir-engine/tests/fixtures/schema-v*.json -text
+# The web shell's JS is emitted from TypeScript and embedded by mir export; CI compares it
+# to a fresh compile byte for byte.
+apps/mir-web-runtime/web/preview.js text eol=lf linguist-generated
+apps/mir-web-runtime/web/runtime-worker.js text eol=lf linguist-generated
+apps/mir-web-runtime/web/types/wasm/mir_web_runtime.d.ts text eol=lf linguist-generated

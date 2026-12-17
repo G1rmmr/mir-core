@@ -1,27 +1,31 @@
-// node --experimental-vm-modules --test web/input.test.mjs
-// Drive the shipped modules without WebGPU, gamepad hardware or a real window.
+// node --experimental-vm-modules --test input.test.ts (npm test)
+// Drive the emitted preview.js and runtime-worker.js without WebGPU, gamepad hardware or a real window.
 // Rust tests cover the frame produced from the calls captured at the wasm boundary.
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {test} from "node:test";
 import vm from "node:vm";
 
+// The stubs stand in for browser objects, so their fields are loosely typed on purpose.
+type Listener = (event: any) => void;
+type Call = [string, ...any[]];
 class Surface {
-  listeners = {};
-  addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); }
-  fire(type, event = {}) {
+  [field: string]: any;
+  listeners: Record<string, Listener[]> = {};
+  addEventListener(type: string, listener: Listener) { (this.listeners[type] ??= []).push(listener); }
+  fire(type: string, event: object = {}) {
     for (const listener of this.listeners[type] ?? []) {
       listener({type, target: this, preventDefault() {}, ...event});
     }
   }
-  contains(node) { return node === this; }
+  contains(node: unknown) { return node === this; }
 }
 
-async function load(name, globals, wasm) {
+async function load(name: string, globals: object, wasm: Record<string, unknown>): Promise<any> {
   const context = vm.createContext(globals);
   const source = await readFile(new URL(name, import.meta.url), "utf8");
   const mod = new vm.SourceTextModule(source, {context});
-  await mod.link(specifier => {
+  await mod.link((specifier: string) => {
     assert.equal(specifier, "./wasm/mir_web_runtime.js");
     return new vm.SyntheticModule(["default", ...Object.keys(wasm)], function() {
       this.setExport("default", async () => {});
@@ -33,9 +37,10 @@ async function load(name, globals, wasm) {
 }
 
 async function browser(legacy = false) {
-  let now = 0, tick, draw, ready;
-  const calls = [], pads = [];
+  let now = 0, tick!: () => void, draw!: () => void, ready: unknown;
+  const calls: Call[] = [], pads: any[] = [];
   class PlaySession {
+    [method: string]: any;
     record_presentation() {}
     sound_cues() { return "[0,[]]"; }
     frame_json() { return "{}"; }
@@ -43,28 +48,28 @@ async function browser(legacy = false) {
     presentation_options() { return "{}"; }
     listener_echo() {}
     diagnostics() { return "[]"; }
-    advance(_, input) { calls.push(["legacy", JSON.parse(input)]); }
+    advance(_: number, input: string) { calls.push(["legacy", JSON.parse(input)]); }
   }
   if (!legacy) {
     for (const name of ["advance_frame", "key", "mouse_buttons", "touch", "pointer", "clear_pointer",
                         "wheel", "commit_text", "arrows", "pad", "disconnect_pad", "clear_input", "click"]) {
-      PlaySession.prototype[name] = (...args) => calls.push([name, ...args]);
+      PlaySession.prototype[name] = (...args: unknown[]) => calls.push([name, ...args]);
     }
   }
   const performance = {now: () => now};
-  const self = {};
+  const self: { onmessage?: (event: { data: unknown }) => void } = {};
   await load("./runtime-worker.js", {
-    self, performance, clearInterval() {}, setInterval(fn) { tick = fn; },
-    postMessage(data) {
+    self, performance, clearInterval() {}, setInterval(fn: () => void) { tick = fn; },
+    postMessage(data: { type: string; message?: string }) {
       if (data.type === "ready") ready = data;
       if (data.type === "error") assert.fail(data.message);
     },
   }, {PlaySession});
 
-  const elements = new Map();
-  const find = id => {
+  const elements = new Map<string, Surface>();
+  const find = (id: string) => {
     if (!elements.has(id)) elements.set(id, new Surface());
-    return elements.get(id);
+    return elements.get(id)!;
   };
   const canvas = find("game");
   const document = Object.assign(new Surface(), {
@@ -78,16 +83,17 @@ async function browser(legacy = false) {
   });
   const window = new Surface();
   window.parent = window;
-  const worker = { postMessage: data => self.onmessage({data}) };
+  const worker: { postMessage(data: unknown): void; onmessage?: (event: { data: unknown }) => void } =
+    { postMessage: data => self.onmessage!({data}) };
   const preview = await load("./preview.js", {
     window, document, console, performance, URLSearchParams, location: {search: ""},
     addEventListener: window.addEventListener.bind(window),
     navigator: {getGamepads: () => pads},
     ResizeObserver: class { observe() {} }, Worker: class { constructor() { return worker; } },
-    setInterval() {}, requestAnimationFrame(fn) { draw = fn; }, devicePixelRatio: 2,
+    setInterval() {}, requestAnimationFrame(fn: () => void) { draw = fn; }, devicePixelRatio: 2,
     fetch: async () => ({ok: true, json: async () => ({scene: {entities: []}})}),
   }, {create_viewport: async () => ({resize() {}, retain_textures() {}, render() {}, pick: () => null})});
-  worker.onmessage({data: ready});
+  worker.onmessage!({data: ready});
   return {canvas, window, document, calls, pads, preview, draw: () => draw(), step() { now += 17; tick(); }};
 }
 
@@ -122,11 +128,11 @@ test("browser samples reach the fixed-step worker with canvas coordinates and co
 
 test("slot holes do not move a player; rumble is opt-in and stops on blur", async () => {
   const {window, calls, pads, preview, draw} = await browser();
-  const effects = [];
-  const pad = index => ({
+  const effects: unknown[][] = [];
+  const pad = (index: number) => ({
     index, connected: true, id: "pad-" + index, mapping: "standard", axes: [.1, -.5, -.2, .4],
     buttons: [{pressed:true}], vibrationActuator: {
-      async playEffect(kind, params) { effects.push([index, kind, params.strongMagnitude]); return "complete"; },
+      async playEffect(kind: string, params: { strongMagnitude: number }) { effects.push([index, kind, params.strongMagnitude]); return "complete"; },
       async reset() { effects.push([index, "reset"]); },
     },
   });

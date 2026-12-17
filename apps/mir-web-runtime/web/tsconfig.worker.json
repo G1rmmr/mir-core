@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "lib": ["es2023", "esnext.disposable", "webworker"], "types": [] },
+  "files": ["src/runtime-worker.ts", "src/worker-globals.d.ts"]
+}
