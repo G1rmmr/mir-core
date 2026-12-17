@@ -292,9 +292,9 @@ impl Runtime {
                 velocity[0] += self.gravity_factor[0] * body.gravity * dt;
             }
             velocity[1] += (lift + self.gravity_factor[1] * body.gravity) * dt;
-            let decay = (-(body.linear_damping + drag) * dt).exp();
+            let decay = libm::expf(-(body.linear_damping + drag) * dt);
             if drag > 0. {
-                let damping = (-drag * dt).exp();
+                let damping = libm::expf(-drag * dt);
                 for v in &mut drive {
                     *v *= damping;
                 }

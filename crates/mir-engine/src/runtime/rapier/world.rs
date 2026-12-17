@@ -21,7 +21,7 @@ pub(super) mod one_way;
 mod platform;
 pub(in crate::runtime) mod queries;
 
-use super::{Preparation, coordinates};
+use super::{Preparation, angle_of, coordinates};
 use crate::runtime::{EntityId, Runtime, events::ContactInfo, physics::parent_matrix};
 use crate::{BodyKind, PhysicsVersion, collider::{Collider2D, ColliderShape}};
 #[cfg(feature = "zero-alloc")]
@@ -1314,7 +1314,7 @@ impl Runtime {
                 let mut velocity = body.linvel();
                 velocity.y += lift * dt;
                 if drag > 0. {
-                    velocity *= (-drag * dt).exp();
+                    velocity *= libm::expf(-drag * dt);
                 }
                 world.bodies[handle].set_linvel(velocity, true);
             }
@@ -1404,12 +1404,12 @@ impl Runtime {
                 && ancestor.x_axis.x == ancestor.y_axis.y
                 && ancestor.x_axis.y == -ancestor.y_axis.x
             {
-                body.rotation().angle() - ancestor.x_axis.y.atan2(ancestor.x_axis.x)
+                body.rotation().angle() - angle_of(ancestor.x_axis.y, ancestor.x_axis.x)
             } else {
                 let x = body.rotation().transform_vector(Vector::X);
                 let local = inverse.transform_vector3(glam::Vec3::new(x.x, x.y, 0.))
                     * transform.scale[0].signum();
-                local.y.atan2(local.x)
+                angle_of(local.y, local.x)
             };
             // Checkpoints hash both this visible pose and the Rapier body.
             // Platform sin_cos can round the same angle to adjacent f32 values.

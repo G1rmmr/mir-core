@@ -1308,6 +1308,7 @@ dependencies = [
  "glam 0.30.10",
  "hecs",
  "hex",
+ "libm",
  "naga",
  "png",
  "pollster",

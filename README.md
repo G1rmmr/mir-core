@@ -78,13 +78,12 @@ and prints the same state hash as `mir replay`.
 
 | Folder | Shows |
 | --- | --- |
-| [`pressure-plate-room`](examples/pressure-plate-room) | A plate, a door and an input recording |
-| [`pressure-plate-room-network`](examples/pressure-plate-room-network) | The same room for two players |
-| [`ashwater-spillway`](examples/ashwater-spillway) | A full platformer level with physics props and water |
-| [`nightwatch-harbour`](examples/nightwatch-harbour) | Textures, sound and lighting |
-| [`top-down-shooter`](examples/top-down-shooter) | Prefabs spawned at runtime with their own scripts |
-| [`twin-orbit`](examples/twin-orbit) | Local co-op with mouse and gamepad aiming |
-| [`headless-runner`](examples/headless-runner) | Using `mir-engine` from Rust |
+| [`ashwater-spillway`](examples/ashwater-spillway) | Platformer: physics props, joints, water, plates, animation, lights, replay |
+| [`nightwatch-harbour`](examples/nightwatch-harbour) | Textures, sound, particles, lighting and post effects |
+| [`twin-orbit`](examples/twin-orbit) | Scripts, local co-op, mouse and gamepad |
+| [`top-down-shooter`](examples/top-down-shooter) | Prefabs spawned at runtime |
+| [`pressure-plate-room-network`](examples/pressure-plate-room-network) | Two players over the network |
+| [`headless-runner`](examples/headless-runner) | `mir-engine` from Rust |
 
 ## Platforms
 
