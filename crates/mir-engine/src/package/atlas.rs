@@ -59,14 +59,19 @@ pub struct AtlasPlacement {
 
 /// An image to pack: its logical id, the hash of its PNG and its decoded pixels.
 pub struct AtlasInput<'a> {
+    /// Texture id the sprite or tile refers to.
     pub id: Uuid,
+    /// Lowercase hex SHA-256 of the source PNG.
     pub sha256: &'a str,
+    /// Decoded RGBA pixels of the source PNG.
     pub image: &'a DecodedTexture,
 }
 
 /// A page laid out but not yet encoded.
 pub struct PackedPage {
+    /// Page pixels with every member image copied in.
     pub image: DecodedTexture,
+    /// Ids of the images placed on this page.
     pub members: Vec<Uuid>,
 }
 
