@@ -55,6 +55,28 @@ python3 scripts/third-party-licenses.py --check
 python3 scripts/check-public-files.py
 ```
 
+The browser shell of the web player is TypeScript in `apps/mir-web-runtime/web/src`. The
+emitted `preview.js` and `runtime-worker.js` are committed, so Rust builds need no Node.
+After changing the TypeScript, rebuild them with Node 26 and commit the result:
+
+```sh
+cd apps/mir-web-runtime/web
+npm ci
+npm run check   # strict type check of the page, the worker and the tests
+npm run build   # rewrites preview.js and runtime-worker.js
+npm test
+```
+
+If you change the `#[wasm_bindgen]` exports of `mir-web-runtime`, regenerate the
+declarations the shell is checked against:
+
+```sh
+cargo build --locked -p mir-web-runtime --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir /tmp/bindings \
+  target/wasm32-unknown-unknown/debug/mir_web_runtime.wasm
+python3 scripts/web-bindings.py /tmp/bindings/mir_web_runtime.d.ts
+```
+
 If you change a dependency, run `python3 scripts/third-party-licenses.py` to rewrite
 `THIRD_PARTY_LICENSES.md` and the notices that `mir export` puts next to every game, and
 commit the result. The same package and input recording must give the same state hash
