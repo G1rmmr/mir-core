@@ -1,0 +1,227 @@
+scene_graph = true
+schema_version = 2
+id = "7e092161-ed90-5208-8be5-db61e6903cff"
+name = "Nightwatch Harbour"
+scene = "scenes/main.mirscene"
+scripts = []
+systems = []
+animation_assets = ["2f6978ef-66d0-58e7-960b-425c1a22e8ef"]
+
+[settings]
+game_title = ""
+max_components = 64
+max_entities = 4096
+max_systems = 64
+two_dimensional = true
+
+[components]
+
+[textures.0020833a-b10c-5956-92ab-3f3baba81120]
+name = "Keeper run 11.png"
+sha256 = "666e7806bd54872945d7fe4b1e1b5294b717f81890682a5f086a4a06268b683e"
+width = 72
+height = 98
+
+[textures.05cface3-95af-58e9-9434-33878e6525be]
+name = "Keeper idle 01.png"
+sha256 = "b5124e4d68667b1aefc012bf774eff519c5d4d337287ccd1f2a305a6f00d6bd1"
+width = 72
+height = 98
+
+[textures.07b0c197-bacc-564e-b717-71370c777548]
+name = "Moonlit estuary.png"
+sha256 = "84269d37d5ceffca2001274cf7b057ec48bc49d5faeb25195af311653b75736a"
+width = 640
+height = 216
+
+[textures.1ce9fec3-b68c-566e-9389-a17407ebc299]
+name = "Keeper run 05.png"
+sha256 = "1b076a5fe3f3f6db203d22cf250562cced2c2da9044c47f273ced61ff1f8d76b"
+width = 72
+height = 98
+
+[textures.23564370-a354-5493-956a-8ce1857bbcf7]
+name = "Keeper run 04.png"
+sha256 = "8a542be9bf283328f9825e42f5ea90e778101b51fd0da10a289d5830e06bb953"
+width = 72
+height = 98
+
+[textures.27d5ed48-7c63-51e2-8799-4c7f883c3563]
+name = "Keeper run 08.png"
+sha256 = "d3258a577aa6ddbe9bb4a23135bc1970e9f0a73eb9594c0ace34c2518afa7d00"
+width = 72
+height = 98
+
+[textures.2e7e51f7-3838-59cd-8da5-f432c12e2081]
+name = "Harbour bed.png"
+sha256 = "c29018e7398502fc4f908870c26c22c0543fa972c5c9a5006f4d63e39bf12daf"
+width = 360
+height = 102
+
+[textures.2fdfdfb7-dec1-57da-8c22-18fba79f61b5]
+name = "Keeper idle 03.png"
+sha256 = "cf6fcfa7cee1b473fcb2c10fea87030ca63828fbd592652b8e7df98389b33a51"
+width = 72
+height = 98
+
+[textures.30b20abd-373e-5528-ad6a-f6a1e37b6570]
+name = "Keeper run 16.png"
+sha256 = "2aaef0ad34f76f769a6a85bf230ec0c261db20f2064cd5e300723cad2daf2c52"
+width = 72
+height = 98
+
+[textures.3fa0f4fd-7f3d-5a40-9593-9abd5332a2b0]
+name = "Keeper run 03.png"
+sha256 = "e027cd4bd74fe30e362ba8a8b0ab031597c5d5d38deda5bc00e499aee0449b4c"
+width = 72
+height = 98
+
+[textures.42c9b813-398c-5ef2-9eee-b6b4718fc0bb]
+name = "Keeper idle 04.png"
+sha256 = "791ae06037015f04db6ff66aa885566a03a984c3755dd706540de9f47fc4c4bb"
+width = 72
+height = 98
+
+[textures.430c59f5-0694-5047-8abe-0a5724a53e0d]
+name = "Keeper run 13.png"
+sha256 = "a154b7315412d93084fcad5ec774d9ea15bbc7e3d6fa7e58f580b277ef695cad"
+width = 72
+height = 98
+
+[textures.4b5fb911-5e6b-5587-b8de-177d05b012fd]
+name = "Keeper jump 05.png"
+sha256 = "d1558615c3e23d1f1afac7c8f3c0353c18ec912e04ae08424c8409a53405262c"
+width = 72
+height = 98
+
+[textures.4cd90d57-1ac7-571c-a789-e6fe8dd43ccc]
+name = "Keeper jump 02.png"
+sha256 = "279c73f11c1e3bbe74007e8793959579078f7ffe799e8c4e2e62a4251309b7a5"
+width = 72
+height = 98
+
+[textures.54d74fa7-a2bb-5d2c-9623-9bb5bf149b1d]
+name = "Keeper run 15.png"
+sha256 = "9427f7bf86d87dbe008e6eee1d8ce8db83d94e66e67b09e545f4466ee5329227"
+width = 72
+height = 98
+
+[textures.5901e2f3-cec2-58f5-a1b3-6df939b69172]
+name = "Keeper run 02.png"
+sha256 = "6190ceb22b9ee4eaefb89e1b0b9d7d18ada362f43344e54c90fd2c87ea78c3ec"
+width = 72
+height = 98
+
+[textures.5b3fcc17-65f9-5366-b4f8-3d512b6a4f48]
+name = "Keeper run 14.png"
+sha256 = "cb7039457306e7b1e237c7cfdd4e0ce66434ac2fa1c9f2169b19e342dfb7fd42"
+width = 72
+height = 98
+
+[textures.5f7a3aff-4dce-5294-a3d8-231f7be7a112]
+name = "Keeper run 09.png"
+sha256 = "4ed8d86474f830a8361543794148e0fc7f29b5474839b3f33d62e6f8b3d1da17"
+width = 72
+height = 98
+
+[textures.668b1750-6f50-530b-b4ec-9deb4ae68fa6]
+name = "Keeper run 10.png"
+sha256 = "b3e2ae26aca7fdaba0091e6b63327fa13c7fa49919975f5ba32e8102c3293359"
+width = 72
+height = 98
+
+[textures.6947566e-979d-5b5f-9dca-e1e909f48931]
+name = "Keeper run 12.png"
+sha256 = "898e75501a359d047543f41779f126db5061e49dccb438201fedbcbeacd52ec3"
+width = 72
+height = 98
+
+[textures.7d6479c7-d835-52fe-a689-cccebd4bafc1]
+name = "Keeper dash 02.png"
+sha256 = "2a3cbe7fbbc078c68a7abb0385f2ec6175015b23c41b8d87eeb1c69bf41958f1"
+width = 72
+height = 98
+
+[textures.876c40d3-0b54-5c9d-936f-2292f3ce1602]
+name = "Keeper idle 02.png"
+sha256 = "0070c990892257ed8c06831972518298e720af0aa0e8513eeb9cc2d5065cce2c"
+width = 72
+height = 98
+
+[textures.8a8108b4-4078-5a5b-8535-426c142b648a]
+name = "Keeper jump 01.png"
+sha256 = "7b7427d54b740a9800255b770406957431681fd1fb0f1179e73027305fde1858"
+width = 72
+height = 98
+
+[textures.b69ff649-1f22-5ff0-b45a-c3c8d47bce04]
+name = "Keeper dash 04.png"
+sha256 = "af126af7abeb0651b67e66ac0e1424456e8006a07db150c9bb131bf023e16f68"
+width = 72
+height = 98
+
+[textures.b793588e-022a-5b43-be4b-5c785c102eae]
+name = "White stick runner.png"
+sha256 = "0072b69991d450b972e96374d153b52b5e7fc40786b11f42a409e3767989c6cf"
+width = 57
+height = 96
+
+[textures.c5a2a3ba-094d-535d-8ab2-de47b1dce37f]
+name = "Keeper run 01.png"
+sha256 = "da07a7181f6eed46eb65a3a79509f16380e53fbc1cb6b760397ff2ab6683afa3"
+width = 72
+height = 98
+
+[textures.cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15]
+name = "Submerged basalt.png"
+sha256 = "58c2536064408dff38a1b82d53247dc876e7614d422e8d9843c1b4310f86f5b2"
+width = 48
+height = 28
+
+[textures.cce1d01d-7066-53ac-a53d-b5f78d1873c4]
+name = "Keeper run 07.png"
+sha256 = "033514b7715820ace4c7e4258318265aa34fab2b1e755e86b97b3c2d47db0ce8"
+width = 72
+height = 98
+
+[textures.da73050a-2af4-5ade-8249-b2a67f2563f0]
+name = "Keeper jump 03.png"
+sha256 = "e79ad2f1fa4077e0bd7af0e7d7784b8dc31532404a57536e36e0835dc4b23aa5"
+width = 72
+height = 98
+
+[textures.dd9fbf70-f17f-5b57-b9bf-b2fa9b3a6c4d]
+name = "Keeper dash 05.png"
+sha256 = "6e3e3f2a9e098499f1c80d231477eed98eae14682eb02ffad4ee1a43bac8e967"
+width = 72
+height = 98
+
+[textures.de68fcbe-ceb5-556c-87f6-fefa711aff31]
+name = "Keeper jump 04.png"
+sha256 = "8033708fc5e0e4f5d5239462caa6861bc8db77914557384d46500e16bde09670"
+width = 72
+height = 98
+
+[textures.df14e64b-d904-5f0d-b4cd-66d5e14b3aed]
+name = "Keeper dash 03.png"
+sha256 = "e23dad6dedb39ec183419739e255d8e4b018e8f30248e5d0afb6cd7acf273da7"
+width = 72
+height = 98
+
+[textures.e96d5fad-a0f9-5777-8b99-2b3f5d20e9be]
+name = "Eelgrass.png"
+sha256 = "f5b7328c561fab93e89e7df2775eb235de0565f4b4f04ef942f6d0343d9a801b"
+width = 40
+height = 54
+
+[textures.ee3c74c6-207e-5596-863b-4565c5d33bbc]
+name = "Keeper dash 01.png"
+sha256 = "2e5e4815a8637436edd4a56d3f8adafbf27c33f5f48e7f058d3e3d11004c7475"
+width = 72
+height = 98
+
+[textures.f4319eee-1535-5163-b54d-82d6717b1f9e]
+name = "Keeper run 06.png"
+sha256 = "63c1ec2e766f3049a4d1d3a99f5baa82f818e91c70acb33bc87c18cffab9b869"
+width = 72
+height = 98

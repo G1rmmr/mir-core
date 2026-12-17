@@ -1,0 +1,311 @@
+//! Native payload: contiguous raw PNGs in UUID order, a JSON manifest, and a fixed footer.
+//! The manifest checksum detects copy damage. Each PNG is checked against its asset SHA-256.
+use super::{GamePackage, MAX_PACKAGE_BYTES, MAX_PACKAGED_TEXTURE_BYTES, checksum};
+use crate::texture::MAX_TEXTURE_BYTES;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use uuid::Uuid;
+
+pub(super) const MAGIC: &[u8; 16] = b"MIR_TILE_DATA_1\0";
+const FOOTER: u64 = 40;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    game: GamePackage,
+    lengths: BTreeMap<Uuid, u32>,
+}
+
+#[derive(Debug)]
+pub(super) struct Index {
+    pub(super) ranges: BTreeMap<Uuid, Range<usize>>,
+    start: u64,
+}
+
+impl Index {
+    pub(super) fn read(&self, input: &mut (impl Read + Seek), id: Uuid) -> Result<Vec<u8>, String> {
+        let range = self
+            .ranges
+            .get(&id)
+            .ok_or("Missing archived tile texture")?;
+        input
+            .seek(SeekFrom::Start(self.start + range.start as u64))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = vec![0; range.len()];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("Cannot read tile texture {id}: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TileArchive(Arc<Disk>);
+
+#[derive(Debug)]
+struct Disk {
+    input: Mutex<File>,
+    index: Index,
+    reads: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl TileArchive {
+    pub(super) fn new(file: File, index: Index) -> Self {
+        Self(Arc::new(Disk {
+            input: Mutex::new(file),
+            index,
+            reads: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        }))
+    }
+
+    pub(super) fn index(&self) -> &Index {
+        &self.0.index
+    }
+
+    pub(crate) fn read(&self, id: Uuid) -> Result<Vec<u8>, String> {
+        let bytes = {
+            let mut input = self
+                .0
+                .input
+                .lock()
+                .map_err(|_| "Tile archive lock is poisoned")?;
+            self.index().read(&mut *input, id)?
+        };
+        self.0.reads.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    pub(super) fn reads(&self) -> (u64, u64) {
+        (
+            self.0.reads.load(Ordering::Relaxed),
+            self.0.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(super) fn encode(game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
+    if !game.project.settings.two_dimensional {
+        return Ok(None);
+    }
+    let (_, mut tiles) = game.project.render_texture_sets();
+    // Packed tiles stay on their atlas pages, which load with the game.
+    tiles.retain(|id| !game.atlas.placements.contains_key(id));
+    if tiles.is_empty() {
+        return Ok(None);
+    }
+    game.validate()?;
+    let mut manifest = Manifest {
+        game: game.clone(),
+        lengths: BTreeMap::new(),
+    };
+    let mut output = Vec::new();
+    for id in tiles {
+        let bytes = game.texture_bytes(id)?;
+        manifest.game.textures.remove(&id);
+        manifest.lengths.insert(id, bytes.len() as u32);
+        output.extend_from_slice(&bytes);
+    }
+    let data_len = output.len();
+    let json = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    if data_len + json.len() > MAX_PACKAGE_BYTES {
+        return Err("Native game payload exceeds 64 MiB".into());
+    }
+    output.extend_from_slice(&json);
+    output.extend_from_slice(&(data_len as u64).to_le_bytes());
+    output.extend_from_slice(&(json.len() as u64).to_le_bytes());
+    output.extend_from_slice(&checksum(&json).to_le_bytes());
+    output.extend_from_slice(MAGIC);
+    Ok(Some(output))
+}
+
+pub(super) fn read_manifest(
+    input: &mut (impl Read + Seek),
+    size: u64,
+) -> Result<Option<(GamePackage, Index)>, String> {
+    if size < FOOTER {
+        return Ok(None);
+    }
+    input
+        .seek(SeekFrom::Start(size - FOOTER))
+        .map_err(|e| e.to_string())?;
+    let mut footer = [0; FOOTER as usize];
+    input.read_exact(&mut footer).map_err(|e| e.to_string())?;
+    if &footer[24..] != MAGIC {
+        return Ok(None);
+    }
+    let data_len = u64::from_le_bytes(footer[..8].try_into().unwrap());
+    let manifest_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let expected = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+    if data_len == 0
+        || data_len > MAX_PACKAGED_TEXTURE_BYTES as u64
+        || manifest_len == 0
+        || manifest_len > MAX_PACKAGE_BYTES as u64
+        || data_len + manifest_len > (size - FOOTER).min(MAX_PACKAGE_BYTES as u64)
+    {
+        return Err("Invalid native tile payload size".into());
+    }
+    let start = size - FOOTER - manifest_len - data_len;
+    input
+        .seek(SeekFrom::Start(start + data_len))
+        .map_err(|e| e.to_string())?;
+    let mut json = vec![0; manifest_len as usize];
+    input.read_exact(&mut json).map_err(|e| e.to_string())?;
+    if checksum(&json) != expected {
+        return Err("Native tile manifest checksum mismatch".into());
+    }
+    let Manifest { game, lengths } = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+    let (_, eligible) = game.project.render_texture_sets();
+    if !game.project.settings.two_dimensional || lengths.is_empty() {
+        return Err("Native tile payload has no 2D tile resources".into());
+    }
+    let mut end = 0;
+    let mut ranges = BTreeMap::new();
+    for (id, len) in lengths {
+        let len = len as usize;
+        if len == 0
+            || len > MAX_TEXTURE_BYTES
+            || len > data_len as usize - end
+            || !eligible.contains(&id)
+            || !game.project.textures.contains_key(&id)
+            || game.textures.contains_key(&id)
+            || game.atlas.placements.contains_key(&id)
+        {
+            return Err("Invalid native tile texture entry".into());
+        }
+        ranges.insert(id, end..end + len);
+        end += len;
+    }
+    if end != data_len as usize {
+        return Err("Native tile texture lengths do not cover the data".into());
+    }
+    Ok(Some((game, Index { ranges, start })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Entity, Project,
+        package::{PLAYER_TILE_ARCHIVE, read_game, read_native_game},
+        texture::TextureAsset,
+        tilemap::{Layer, Tile},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::Cursor;
+
+    fn fixture() -> (GamePackage, Uuid, Uuid) {
+        let mut project = Project::new("Disk chunks".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let (tile_id, shared_id) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut sprite = Entity::sprite("Shared", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().texture = Some(shared_id);
+        let mut other = Project::new("Sprite scene".into(), "empty").unwrap().scene;
+        other.entities.push(sprite);
+        project.flow.scenes.push(other);
+        let mut combined = BTreeMap::new();
+        for (i, id) in [tile_id, shared_id].into_iter().enumerate() {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[i as u8, 2, 3, 255])
+                    .unwrap();
+            }
+            project.textures.insert(
+                id,
+                TextureAsset::from_png(format!("tile-{i}.png"), &bytes).unwrap(),
+            );
+            project.scene.tiles.push(Tile {
+                cell: [i as i16 * 16, 0],
+                layer: Layer::Ground,
+                texture: Some(id),
+                region: None,
+            });
+            combined.insert(id, STANDARD.encode(bytes));
+        }
+        let mut game = GamePackage::new(project);
+        game.textures = combined;
+        (game, tile_id, shared_id)
+    }
+
+    #[test]
+    fn native_open_reads_no_tile_bytes_until_requested_and_detects_disk_damage() {
+        let (game, tile_id, shared_id) = fixture();
+        let archive = crate::package::native_tile_data(PLAYER_TILE_ARCHIVE.as_bytes(), &game)
+            .unwrap()
+            .unwrap();
+        let expected = game.to_json().unwrap();
+        assert_eq!(
+            read_game(&mut Cursor::new(&archive))
+                .unwrap()
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            expected
+        );
+        assert!(
+            crate::package::native_tile_data(b"old player", &game)
+                .unwrap()
+                .is_none()
+        );
+
+        let path = std::env::temp_dir().join(format!("mir-tile-{}.mir", Uuid::new_v4()));
+        let result = (|| {
+            std::fs::write(&path, &archive)?;
+            let lazy = read_native_game(&mut File::open(&path)?).unwrap().unwrap();
+            assert_eq!(lazy.archived_texture_reads(), Some((0, 0)));
+            assert!(!lazy.textures.contains_key(&tile_id));
+            assert_eq!(
+                lazy.texture_bytes(shared_id).unwrap(),
+                game.texture_bytes(shared_id).unwrap()
+            );
+            assert_eq!(lazy.archived_texture_reads(), Some((0, 0)));
+            let expected_bytes = game.texture_bytes(tile_id).unwrap();
+            assert_eq!(lazy.texture_bytes(tile_id).unwrap(), expected_bytes);
+            assert_eq!(
+                lazy.archived_texture_reads(),
+                Some((1, expected_bytes.len() as u64))
+            );
+            assert_eq!(lazy.to_json().unwrap(), expected);
+            drop(lazy);
+
+            let mut damaged = archive;
+            damaged[0] ^= 1;
+            std::fs::write(&path, &damaged)?;
+            let lazy = read_native_game(&mut File::open(&path)?).unwrap().unwrap();
+            assert_eq!(lazy.archived_texture_reads(), Some((0, 0)));
+            assert!(lazy.texture_bytes(tile_id).unwrap_err().contains("damaged"));
+            assert!(read_game(&mut Cursor::new(&damaged)).is_err());
+            drop(lazy);
+
+            let footer = damaged.len() - FOOTER as usize;
+            damaged[footer..footer + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(
+                read_game(&mut Cursor::new(damaged))
+                    .unwrap_err()
+                    .contains("size")
+            );
+            Ok::<_, std::io::Error>(())
+        })();
+        let cleanup = std::fs::remove_file(&path);
+        result.unwrap();
+        cleanup.unwrap();
+    }
+}

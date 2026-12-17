@@ -1,0 +1,8 @@
+[
+  {"ticks": 20, "move_x": 0, "move_y": 0, "jump": false},
+  {"ticks": 40, "move_x": 1, "move_y": 0, "jump": true},
+  {"ticks": 30, "move_x": 0, "move_y": 1, "jump": true},
+  {"ticks": 30, "move_x": 0, "move_y": -1, "jump": false},
+  {"ticks": 60, "move_x": 0, "move_y": 0, "jump": true},
+  {"ticks": 60, "move_x": -1, "move_y": 0, "jump": false}
+]

@@ -1,0 +1,20 @@
+# A program outside the MIR workspace that depends only on mir-engine.
+# It builds against the crates.io releases of wgpu, rapier2d and parry2d,
+# because the workspace's [patch.crates-io] does not reach it.
+[package]
+name = "mir-headless-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Example: open a MIR game package and run it headless"
+publish = false
+
+[dependencies]
+mir-engine = { path = "../../crates/mir-engine", default-features = false }
+
+[features]
+# Also compile the engine renderer against the crates.io wgpu (the runner draws nothing).
+render = ["mir-engine/render"]
+
+[workspace]

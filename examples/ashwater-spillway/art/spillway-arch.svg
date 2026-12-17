@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="272" height="380" viewBox="0 0 272 380">
+<polygon points="0.00,380.00 0.00,108.00 30.00,54.00 107.00,16.00 230.00,16.00 272.00,46.00 272.00,380.00 240.00,380.00 240.00,145.00 207.00,88.00 82.00,88.00 44.00,140.00 44.00,380.00" fill="#262626"/>
+<polyline points="14.00,378.00 14.00,110.00 35.00,62.00 108.00,25.00 228.00,25.00 260.00,51.00 260.00,377.00" fill="none" stroke="#646464" stroke-width="3" stroke-linejoin="round"/>
+<polyline points="44.00,141.00 82.00,88.00 207.00,88.00 240.00,145.00" fill="none" stroke="#9e9e9e" stroke-width="3" stroke-linejoin="round"/>
+<ellipse cx="22" cy="152" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="152" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="184" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="184" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="216" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="216" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="248" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="248" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="280" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="280" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="312" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="312" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="344" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="344" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="22" cy="376" rx="2.3" ry="2.3" fill="#858585"/>
+<ellipse cx="255" cy="376" rx="2.3" ry="2.3" fill="#858585"/>
+</svg>

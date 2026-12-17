@@ -1,0 +1,326 @@
+{
+  "id": "93640000-0000-4000-8000-000000000014",
+  "name": "Pressure Plate Room Co-op",
+  "entities": [
+    {
+      "id": "93630000-0000-4000-8000-000000000001",
+      "name": "Runner",
+      "parent": null,
+      "transform": {
+        "position": [
+          -3.0,
+          0.0,
+          0.3
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.27,
+          0.85,
+          0.7,
+          1.0
+        ],
+        "size": [
+          0.5,
+          0.5,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {
+        "mir.goal_rule": {
+          "target": "93630000-0000-4000-8000-000000000004",
+          "victory_label": "93630000-0000-4000-8000-000000000005"
+        },
+        "mir.player_controller": {
+          "speed": 4.0
+        }
+      }
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000002",
+      "name": "Floor switch",
+      "parent": null,
+      "transform": {
+        "position": [
+          -0.6,
+          -0.35,
+          0.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.95,
+          0.66,
+          0.2,
+          1.0
+        ],
+        "size": [
+          2.0,
+          0.4,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.pressure_plate": {
+          "actor": "93630000-0000-4000-8000-000000000001",
+          "door": "93630000-0000-4000-8000-000000000003"
+        }
+      }
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000003",
+      "name": "Gate",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.28,
+          0.21,
+          1.0
+        ],
+        "size": [
+          0.4,
+          3.6,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000004",
+      "name": "Exit",
+      "parent": null,
+      "transform": {
+        "position": [
+          2.5,
+          0.0,
+          0.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.25,
+          0.66,
+          0.92,
+          1.0
+        ],
+        "size": [
+          0.5,
+          1.0,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000005",
+      "name": "Victory label",
+      "parent": null,
+      "ui": {
+        "kind": "label",
+        "caption": "RUNNER REACHED EXIT"
+      },
+      "transform": {
+        "position": [
+          0.0,
+          2.2,
+          0.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          7.0,
+          0.65,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000006",
+      "name": "Room floor",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          -0.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.1,
+          0.15,
+          0.19,
+          1.0
+        ],
+        "size": [
+          8.0,
+          4.0,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "93640000-0000-4000-8000-000000000007",
+      "name": "Partner",
+      "parent": null,
+      "transform": {
+        "position": [
+          -3.0,
+          0.35,
+          0.3
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.43,
+          0.57,
+          0.92,
+          1.0
+        ],
+        "size": [
+          0.5,
+          0.5,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {
+        "mir.goal_rule": {
+          "target": "93630000-0000-4000-8000-000000000004"
+        },
+        "mir.player_controller": {
+          "speed": 4.0
+        }
+      }
+    }
+  ]
+}

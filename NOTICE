@@ -1,0 +1,52 @@
+MIR Engine
+Copyright (c) 2026 The MIR Engine Authors
+
+The open-source core of MIR Engine is dual-licensed under the MIT License
+(LICENSE-MIT) or the Apache License, Version 2.0 (LICENSE-APACHE), at your
+option. "The open-source core" means the crates mir-script, mir-engine,
+mir-editor-core, mir-compiler, mir-project, mir-mcp-core, mir-cli, mir-player,
+mir-server and mir-web-runtime, and the other files of this repository that
+provenance.toml records with the license "MIT OR Apache-2.0", including the
+example program in examples/headless-runner. It does not include the example
+game content in examples/ or vendor/, which carry the licenses described below.
+
+The MIR Editor user interface (mir-local, mir-gpui and mir-desktop), its
+installers and its brand icons are not covered by these licenses.
+
+Example game content under examples/ (scenes, replays, artwork, audio), and the
+test fixtures built from it, are licensed separately under Creative Commons
+Attribution 4.0 International, as recorded per file in provenance.toml. See
+examples/LICENSE.md.
+
+The names "MIR" and "MIR Engine" and their logos are not licensed under the
+code or content licenses. See TRADEMARKS.md.
+
+This product includes modified copies of third-party software:
+
+- wgpu 24.0.5, wgpu-core 24.0.5 and wgpu-hal 24.0.4
+  Copyright (c) 2021 The gfx-rs developers, https://github.com/gfx-rs/wgpu
+  Licensed under MIT OR Apache-2.0
+  Location: vendor/wgpu, changes described in vendor/wgpu/UPSTREAM.md
+
+- rapier2d 0.36.1
+  Author: Sébastien Crozet (crate manifest), https://github.com/dimforge/rapier
+  Licensed under Apache-2.0
+  Location: vendor/rapier2d, changes described in vendor/rapier2d/UPSTREAM.md
+
+- parry2d 0.31.1
+  Author: Sébastien Crozet (crate manifest), https://github.com/dimforge/parry
+  Licensed under Apache-2.0
+  Location: vendor/parry2d, changes described in vendor/parry2d/UPSTREAM.md
+
+- rayon-core 1.13.0
+  Copyright (c) 2010 The Rust Project Developers (license file), https://github.com/rayon-rs/rayon
+  Licensed under MIT OR Apache-2.0
+  Location: vendor/rayon-core, changes described in vendor/rayon-core/UPSTREAM.md
+
+- cpal 0.15.3
+  The CPAL developers, https://github.com/RustAudio/cpal
+  Licensed under Apache-2.0
+  Location: vendor/cpal, changes described in vendor/cpal/UPSTREAM.md
+
+Other third-party crates used by the open-source core, with their licenses,
+are listed in THIRD_PARTY_LICENSES.md.

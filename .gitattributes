@@ -1,0 +1,5 @@
+# Keep the generated notices byte-identical on every checkout: mir export embeds them.
+crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt text eol=lf
+# Schema fixtures are compared byte for byte and must never change.
+crates/mir-project/tests/fixtures/schema-v*/** -text
+crates/mir-engine/tests/fixtures/schema-v*.json -text

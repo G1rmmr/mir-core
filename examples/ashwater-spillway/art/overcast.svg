@@ -1,0 +1,3 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="288" viewBox="0 0 512 288">
+<defs><linearGradient id="sky" x2="0" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#313131"/><stop offset="1" stop-color="#d7d7d7"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#sky)"/>
+</svg>

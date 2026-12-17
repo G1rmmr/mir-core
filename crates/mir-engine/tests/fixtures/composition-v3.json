@@ -1,0 +1,81 @@
+{
+  "version": 3,
+  "id": "00000000-0000-0000-0000-000000003333",
+  "name": "Plates",
+  "max_instances": 4,
+  "entities": [
+    {
+      "id": "00000000-0000-0000-0000-000000001111",
+      "name": "Room",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000002222",
+      "name": "Plate",
+      "parent": "00000000-0000-0000-0000-000000001111",
+      "transform": {
+        "position": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {},
+        "mir.pressure_plate": {
+          "latch": true
+        }
+      }
+    }
+  ]
+}

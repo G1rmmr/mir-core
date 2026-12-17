@@ -1,0 +1,214 @@
+{
+  "id": "93630000-0000-4000-8000-000000000032",
+  "name": "Arena",
+  "entities": [
+    {
+      "id": "93630000-0000-4000-8000-000000000301",
+      "name": "Ship",
+      "parent": null,
+      "transform": {
+        "position": [
+          -6.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.3,
+          0.75,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.8,
+          0.6,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": "scripts/ship.rs",
+      "components": {}
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000401",
+      "name": "Rock",
+      "parent": null,
+      "transform": {
+        "position": [
+          3.0,
+          2.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.45,
+          0.4,
+          0.38,
+          1.0
+        ],
+        "size": [
+          1.4,
+          1.4,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {},
+      "prefab": {
+        "prefab": "93630000-0000-4000-8000-000000000200",
+        "node": "93630000-0000-4000-8000-000000000201"
+      }
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000402",
+      "name": "Rock",
+      "parent": null,
+      "transform": {
+        "position": [
+          5.0,
+          -1.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.45,
+          0.4,
+          0.38,
+          1.0
+        ],
+        "size": [
+          1.4,
+          1.4,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {},
+      "prefab": {
+        "prefab": "93630000-0000-4000-8000-000000000200",
+        "node": "93630000-0000-4000-8000-000000000201"
+      }
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000403",
+      "name": "Rock",
+      "parent": null,
+      "transform": {
+        "position": [
+          1.0,
+          -3.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.45,
+          0.4,
+          0.38,
+          1.0
+        ],
+        "size": [
+          1.4,
+          1.4,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {},
+      "prefab": {
+        "prefab": "93630000-0000-4000-8000-000000000200",
+        "node": "93630000-0000-4000-8000-000000000201"
+      }
+    },
+    {
+      "id": "93630000-0000-4000-8000-000000000601",
+      "name": "Waves",
+      "parent": null,
+      "transform": {
+        "position": [
+          8.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": "scripts/waves.rs",
+      "components": {}
+    }
+  ]
+}

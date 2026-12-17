@@ -1,0 +1,6023 @@
+{
+  "sequences": [
+    {
+      "id": "75cf6f70-d14a-51d9-8437-1126c0dcb71a",
+      "name": "Lake reveal",
+      "trigger": {
+        "kind": "plate_entered",
+        "entity": "abeb804e-0132-5128-bf24-ff74e707f775"
+      },
+      "cues": [
+        {
+          "id": "bd7049fa-1237-52f0-810e-16c750258a04",
+          "tick": 0,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.1,
+              0.81
+            ],
+            "zoom": 5.35
+          }
+        },
+        {
+          "id": "e9f43a11-0640-5096-94b0-e39ba0dcb85e",
+          "tick": 1,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.11233,
+              0.81183
+            ],
+            "zoom": 5.36065
+          }
+        },
+        {
+          "id": "8ac2a800-bfc2-5066-9be2-b6ed98fbcd9c",
+          "tick": 2,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.1481,
+              0.81714
+            ],
+            "zoom": 5.39155
+          }
+        },
+        {
+          "id": "16fc52d3-469a-518e-be89-98e38531b44e",
+          "tick": 3,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.20553,
+              0.82567
+            ],
+            "zoom": 5.44114
+          }
+        },
+        {
+          "id": "cb92b7aa-f63f-58ca-b764-22060ab7356d",
+          "tick": 4,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.2828,
+              0.83714
+            ],
+            "zoom": 5.50787
+          }
+        },
+        {
+          "id": "4f6e93b6-8ba5-50c6-9547-5e3669d1e3fa",
+          "tick": 5,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.37811,
+              0.85129
+            ],
+            "zoom": 5.59018
+          }
+        },
+        {
+          "id": "0012afd8-7a4e-56b8-965b-2931c84b83b1",
+          "tick": 6,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.48965,
+              0.86786
+            ],
+            "zoom": 5.68652
+          }
+        },
+        {
+          "id": "d59b6e1f-d80a-5b39-ab15-f5d447c881f7",
+          "tick": 7,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.61563,
+              0.88656
+            ],
+            "zoom": 5.79531
+          }
+        },
+        {
+          "id": "31e69911-be62-5d63-95fd-20c702e9f1f0",
+          "tick": 8,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.75423,
+              0.90714
+            ],
+            "zoom": 5.91501
+          }
+        },
+        {
+          "id": "052f81de-9263-5829-9d8e-365a9949ab9f",
+          "tick": 9,
+          "action": {
+            "kind": "camera",
+            "center": [
+              23.90365,
+              0.92933
+            ],
+            "zoom": 6.04406
+          }
+        },
+        {
+          "id": "c1b50e6d-caa9-5f4c-9b5e-2f66106fbccf",
+          "tick": 10,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.0621,
+              0.95286
+            ],
+            "zoom": 6.1809
+          }
+        },
+        {
+          "id": "0ae4cbbb-f78d-530e-9f0c-f484460cc399",
+          "tick": 11,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.22776,
+              0.97746
+            ],
+            "zoom": 6.32398
+          }
+        },
+        {
+          "id": "d0b7b04d-f18f-56bd-a2a7-a41cdfcb122a",
+          "tick": 12,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.39883,
+              1.00286
+            ],
+            "zoom": 6.47172
+          }
+        },
+        {
+          "id": "690bb80c-e89f-5327-be71-41908f01b9a3",
+          "tick": 13,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.57351,
+              1.02879
+            ],
+            "zoom": 6.62258
+          }
+        },
+        {
+          "id": "670fff66-49d3-5628-b458-fe6be243894e",
+          "tick": 14,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.75,
+              1.055
+            ],
+            "zoom": 6.775
+          }
+        },
+        {
+          "id": "a7cdd0fd-4159-5e01-93a3-bbde074f2885",
+          "tick": 15,
+          "action": {
+            "kind": "camera",
+            "center": [
+              24.92649,
+              1.08121
+            ],
+            "zoom": 6.92742
+          }
+        },
+        {
+          "id": "7cd471b9-eeec-5d02-ad72-3c0808371cee",
+          "tick": 16,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.10117,
+              1.10714
+            ],
+            "zoom": 7.07828
+          }
+        },
+        {
+          "id": "a6115e4a-6019-5cf9-9e7e-2a707ea6abfb",
+          "tick": 17,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.27224,
+              1.13254
+            ],
+            "zoom": 7.22602
+          }
+        },
+        {
+          "id": "02087b8d-7287-5c44-ae9f-5ea1496a6b5a",
+          "tick": 18,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.4379,
+              1.15714
+            ],
+            "zoom": 7.3691
+          }
+        },
+        {
+          "id": "a987191e-e184-5762-af5a-0ce5cc521232",
+          "tick": 19,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.59635,
+              1.18067
+            ],
+            "zoom": 7.50594
+          }
+        },
+        {
+          "id": "8097e3fe-ee81-5a79-8ac1-7bd7ae98d0a8",
+          "tick": 20,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.74577,
+              1.20286
+            ],
+            "zoom": 7.63499
+          }
+        },
+        {
+          "id": "1148e3e7-e261-58ba-bc37-e9d05dc5c50b",
+          "tick": 21,
+          "action": {
+            "kind": "camera",
+            "center": [
+              25.88437,
+              1.22344
+            ],
+            "zoom": 7.75469
+          }
+        },
+        {
+          "id": "7d314868-5d6e-586a-93c0-3755a0c186d5",
+          "tick": 22,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.01035,
+              1.24214
+            ],
+            "zoom": 7.86348
+          }
+        },
+        {
+          "id": "71825634-6252-573f-8504-962473f3be7e",
+          "tick": 23,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.12189,
+              1.25871
+            ],
+            "zoom": 7.95982
+          }
+        },
+        {
+          "id": "828a09fc-b068-5ca5-9a27-0ca72ae77c8a",
+          "tick": 24,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.2172,
+              1.27286
+            ],
+            "zoom": 8.04213
+          }
+        },
+        {
+          "id": "1d56198e-c87d-5db4-a35f-6b05411dc73e",
+          "tick": 25,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.29447,
+              1.28433
+            ],
+            "zoom": 8.10886
+          }
+        },
+        {
+          "id": "fd4895dd-6a33-5a84-bbdb-7ec783cfa2e3",
+          "tick": 26,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.3519,
+              1.29286
+            ],
+            "zoom": 8.15845
+          }
+        },
+        {
+          "id": "230aa9e2-078e-5683-8ea3-32f045dc4900",
+          "tick": 27,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.38767,
+              1.29817
+            ],
+            "zoom": 8.18935
+          }
+        },
+        {
+          "id": "dae3f85f-5823-5636-9403-11d899d2a5dd",
+          "tick": 28,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.4,
+              1.3
+            ],
+            "zoom": 8.2
+          }
+        },
+        {
+          "id": "f0416441-0e79-59cc-af16-a484059f5982",
+          "tick": 29,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.41783,
+              1.29822
+            ],
+            "zoom": 8.19822
+          }
+        },
+        {
+          "id": "079d7adf-0a5d-51fb-aff0-bf1f500d560f",
+          "tick": 30,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.46859,
+              1.29314
+            ],
+            "zoom": 8.19314
+          }
+        },
+        {
+          "id": "9563d444-6dae-5a0e-bc8a-186db4890a64",
+          "tick": 31,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.54815,
+              1.28519
+            ],
+            "zoom": 8.18519
+          }
+        },
+        {
+          "id": "2214a9ab-d450-5626-9cb6-1941cdea005b",
+          "tick": 32,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.6524,
+              1.27476
+            ],
+            "zoom": 8.17476
+          }
+        },
+        {
+          "id": "8eceea35-1794-5a5f-9b00-966c14451910",
+          "tick": 33,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.77723,
+              1.26228
+            ],
+            "zoom": 8.16228
+          }
+        },
+        {
+          "id": "e7f2a93a-6ed0-5e9c-8a01-9d7e0197ef03",
+          "tick": 34,
+          "action": {
+            "kind": "camera",
+            "center": [
+              26.91852,
+              1.24815
+            ],
+            "zoom": 8.14815
+          }
+        },
+        {
+          "id": "c10fa0f9-9299-5542-b28b-08a90d71b439",
+          "tick": 35,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.07215,
+              1.23278
+            ],
+            "zoom": 8.13278
+          }
+        },
+        {
+          "id": "ad48ed59-6dbc-56cf-80e8-b58899fd1621",
+          "tick": 36,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.23402,
+              1.2166
+            ],
+            "zoom": 8.1166
+          }
+        },
+        {
+          "id": "bee696b0-d875-55bc-a289-d00666cf666c",
+          "tick": 37,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.4,
+              1.2
+            ],
+            "zoom": 8.1
+          }
+        },
+        {
+          "id": "909d7c67-a9b4-5101-954d-609371ad5242",
+          "tick": 38,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.56598,
+              1.1834
+            ],
+            "zoom": 8.0834
+          }
+        },
+        {
+          "id": "15565b9d-7b76-5a83-ab62-3973e31d7ed5",
+          "tick": 39,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.72785,
+              1.16722
+            ],
+            "zoom": 8.06722
+          }
+        },
+        {
+          "id": "71b3d2db-a364-52bb-ba9c-8889f74b4f8a",
+          "tick": 40,
+          "action": {
+            "kind": "camera",
+            "center": [
+              27.88148,
+              1.15185
+            ],
+            "zoom": 8.05185
+          }
+        },
+        {
+          "id": "7d559ed8-7b40-57c4-9790-f2c61ee54ed3",
+          "tick": 41,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.02277,
+              1.13772
+            ],
+            "zoom": 8.03772
+          }
+        },
+        {
+          "id": "52134634-b5cb-5927-a831-76148c3a3408",
+          "tick": 42,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.1476,
+              1.12524
+            ],
+            "zoom": 8.02524
+          }
+        },
+        {
+          "id": "76fa85e5-d62c-5105-81db-98a0814b0aca",
+          "tick": 43,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.25185,
+              1.11481
+            ],
+            "zoom": 8.01481
+          }
+        },
+        {
+          "id": "5678a9cd-cb03-542e-ba67-b3167be7d138",
+          "tick": 44,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.33141,
+              1.10686
+            ],
+            "zoom": 8.00686
+          }
+        },
+        {
+          "id": "621ea288-a084-5aeb-941b-158ab8671961",
+          "tick": 45,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.38217,
+              1.10178
+            ],
+            "zoom": 8.00178
+          }
+        },
+        {
+          "id": "1dd2f602-a5f4-5e9d-870a-58ccba795097",
+          "tick": 46,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.4,
+              1.1
+            ],
+            "zoom": 8.0
+          }
+        },
+        {
+          "id": "c56744ad-737d-516d-a8fc-964fc873f7b5",
+          "tick": 47,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.40411,
+              1.09922
+            ],
+            "zoom": 7.98854
+          }
+        },
+        {
+          "id": "10f5b1b4-6eb0-5c47-a4b2-53b62ecf2942",
+          "tick": 48,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.416,
+              1.09697
+            ],
+            "zoom": 7.95537
+          }
+        },
+        {
+          "id": "efb9893b-358b-5a06-bf7f-40207d383d85",
+          "tick": 49,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.43503,
+              1.09336
+            ],
+            "zoom": 7.9023
+          }
+        },
+        {
+          "id": "ffe5de10-25ad-5637-ac7c-e22275ee0c31",
+          "tick": 50,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.46054,
+              1.08853
+            ],
+            "zoom": 7.83113
+          }
+        },
+        {
+          "id": "a729a7ca-c45a-54d4-ab8d-13f160f4c990",
+          "tick": 51,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.49189,
+              1.08259
+            ],
+            "zoom": 7.74368
+          }
+        },
+        {
+          "id": "f7477db6-61fe-5c32-aecb-867cff187b33",
+          "tick": 52,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.52843,
+              1.07567
+            ],
+            "zoom": 7.64176
+          }
+        },
+        {
+          "id": "ce2e2a2b-77aa-515a-b114-49a2a7828f41",
+          "tick": 53,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.5695,
+              1.06788
+            ],
+            "zoom": 7.52717
+          }
+        },
+        {
+          "id": "62f3dcb2-43cf-58c4-8416-86eef71eca56",
+          "tick": 54,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.61447,
+              1.05936
+            ],
+            "zoom": 7.40173
+          }
+        },
+        {
+          "id": "e9680e81-3110-59a9-b1b4-b1457c3c9935",
+          "tick": 55,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.66269,
+              1.05023
+            ],
+            "zoom": 7.26724
+          }
+        },
+        {
+          "id": "e7e1b15c-b81a-5a7f-8b63-3765c51973ba",
+          "tick": 56,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.7135,
+              1.0406
+            ],
+            "zoom": 7.12551
+          }
+        },
+        {
+          "id": "802d19c6-3b86-50c6-bccd-e1b2370bf253",
+          "tick": 57,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.76625,
+              1.03061
+            ],
+            "zoom": 6.97836
+          }
+        },
+        {
+          "id": "2565c4a1-3c99-57ff-af25-70c1bb71a81c",
+          "tick": 58,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.8203,
+              1.02036
+            ],
+            "zoom": 6.82758
+          }
+        },
+        {
+          "id": "b75e7ca8-c0f3-5a70-b7df-0c62f6fb4f70",
+          "tick": 59,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.875,
+              1.01
+            ],
+            "zoom": 6.675
+          }
+        },
+        {
+          "id": "e87ec761-85f4-570f-aac5-4638e37ecbab",
+          "tick": 60,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.9297,
+              0.99964
+            ],
+            "zoom": 6.52242
+          }
+        },
+        {
+          "id": "3a4d7cf9-81fd-591c-aa1c-6f54e7b9e535",
+          "tick": 61,
+          "action": {
+            "kind": "camera",
+            "center": [
+              28.98375,
+              0.98939
+            ],
+            "zoom": 6.37164
+          }
+        },
+        {
+          "id": "2daeb764-ffaf-509a-a98c-9b1b9a552655",
+          "tick": 62,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.0365,
+              0.9794
+            ],
+            "zoom": 6.22449
+          }
+        },
+        {
+          "id": "33945e48-56bd-54de-b753-1d49c170fe4e",
+          "tick": 63,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.08731,
+              0.96977
+            ],
+            "zoom": 6.08276
+          }
+        },
+        {
+          "id": "db3a7c1b-a32a-5bd8-85af-2edc11e9ba11",
+          "tick": 64,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.13553,
+              0.96064
+            ],
+            "zoom": 5.94827
+          }
+        },
+        {
+          "id": "b24eb880-fd37-5444-a782-442b2e07a9a0",
+          "tick": 65,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.1805,
+              0.95212
+            ],
+            "zoom": 5.82283
+          }
+        },
+        {
+          "id": "4f3c1b27-9509-503e-b036-ab7fc79ec22b",
+          "tick": 66,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.22157,
+              0.94433
+            ],
+            "zoom": 5.70824
+          }
+        },
+        {
+          "id": "1dcd7e78-fc7c-59ae-853c-ad93f433a3c3",
+          "tick": 67,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.25811,
+              0.93741
+            ],
+            "zoom": 5.60632
+          }
+        },
+        {
+          "id": "8761ebcf-bf97-5483-aa52-d85ed1441db2",
+          "tick": 68,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.28946,
+              0.93147
+            ],
+            "zoom": 5.51887
+          }
+        },
+        {
+          "id": "1cd2f549-e503-5749-a196-02ff71f66bca",
+          "tick": 69,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.31497,
+              0.92664
+            ],
+            "zoom": 5.4477
+          }
+        },
+        {
+          "id": "3718f394-7441-5313-8586-ae99df9eefe0",
+          "tick": 70,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.334,
+              0.92303
+            ],
+            "zoom": 5.39463
+          }
+        },
+        {
+          "id": "e5c70266-d847-53e4-8b34-b654e530bd7b",
+          "tick": 71,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.34589,
+              0.92078
+            ],
+            "zoom": 5.36146
+          }
+        },
+        {
+          "id": "550bf14b-96dd-554d-b2cb-c0dd7864e75d",
+          "tick": 72,
+          "action": {
+            "kind": "camera",
+            "center": [
+              29.35,
+              0.92
+            ],
+            "zoom": 5.35
+          }
+        },
+        {
+          "id": "70c210d3-9ac3-52c8-a7b6-1047675c113d",
+          "tick": 73,
+          "action": {
+            "kind": "release_camera"
+          }
+        }
+      ]
+    },
+    {
+      "id": "3da8a529-4e01-5a44-b535-7c342a1a11eb",
+      "name": "Spillway compression",
+      "trigger": {
+        "kind": "plate_entered",
+        "entity": "a382e043-a560-521d-8d22-5962dc6fc4b3"
+      },
+      "cues": [
+        {
+          "id": "149ec086-1efe-5dae-b95d-201888363330",
+          "tick": 0,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.6,
+              1.95
+            ],
+            "zoom": 5.35
+          }
+        },
+        {
+          "id": "fdafd873-0c69-5110-a67d-aaf77cea0580",
+          "tick": 1,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.61165,
+              1.95025
+            ],
+            "zoom": 5.34443
+          }
+        },
+        {
+          "id": "cfe3bb35-a8c4-5ce0-b48d-de329a5475b1",
+          "tick": 2,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.64525,
+              1.95098
+            ],
+            "zoom": 5.32836
+          }
+        },
+        {
+          "id": "ef443122-dc21-5435-9dd4-40c8b3203e2c",
+          "tick": 3,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.69883,
+              1.95215
+            ],
+            "zoom": 5.30273
+          }
+        },
+        {
+          "id": "5ebc9d42-2445-5efa-b231-2be97df55367",
+          "tick": 4,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.77037,
+              1.9537
+            ],
+            "zoom": 5.26852
+          }
+        },
+        {
+          "id": "b543a8fa-a83b-53d9-b2fa-509f44cb2d07",
+          "tick": 5,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.85788,
+              1.95561
+            ],
+            "zoom": 5.22666
+          }
+        },
+        {
+          "id": "47a4044f-bdb8-5e7b-b9d0-6bfa8e7a6e4e",
+          "tick": 6,
+          "action": {
+            "kind": "camera",
+            "center": [
+              70.95937,
+              1.95781
+            ],
+            "zoom": 5.17812
+          }
+        },
+        {
+          "id": "dfd1ca4f-ce15-559f-8360-39351bce17ef",
+          "tick": 7,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.07284,
+              1.96028
+            ],
+            "zoom": 5.12386
+          }
+        },
+        {
+          "id": "7ff8c27b-fc3c-5613-9d53-b42e44d97979",
+          "tick": 8,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.1963,
+              1.96296
+            ],
+            "zoom": 5.06481
+          }
+        },
+        {
+          "id": "486b3081-7ff8-5699-af84-6fd5ec4085e7",
+          "tick": 9,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.32773,
+              1.96582
+            ],
+            "zoom": 5.00195
+          }
+        },
+        {
+          "id": "0bc1cb22-f68a-5a0c-860d-965e7dbc2b45",
+          "tick": 10,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.46516,
+              1.96881
+            ],
+            "zoom": 4.93623
+          }
+        },
+        {
+          "id": "ef144759-31da-5954-827e-793ccc015c36",
+          "tick": 11,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.60658,
+              1.97188
+            ],
+            "zoom": 4.86859
+          }
+        },
+        {
+          "id": "438e9a29-ad22-504f-9bbb-f19e87346066",
+          "tick": 12,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.75,
+              1.975
+            ],
+            "zoom": 4.8
+          }
+        },
+        {
+          "id": "e93f4e51-74a7-5594-89ad-790fa23ef3af",
+          "tick": 13,
+          "action": {
+            "kind": "camera",
+            "center": [
+              71.89342,
+              1.97812
+            ],
+            "zoom": 4.73141
+          }
+        },
+        {
+          "id": "89bf3bea-08d9-5673-9618-607aedcb5041",
+          "tick": 14,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.03484,
+              1.98119
+            ],
+            "zoom": 4.66377
+          }
+        },
+        {
+          "id": "5e125b8b-86d7-5fdd-ba52-60aeec4d3bf0",
+          "tick": 15,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.17227,
+              1.98418
+            ],
+            "zoom": 4.59805
+          }
+        },
+        {
+          "id": "029c9777-5e97-52bb-a98b-9d1c8344978a",
+          "tick": 16,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.3037,
+              1.98704
+            ],
+            "zoom": 4.53519
+          }
+        },
+        {
+          "id": "e7f2c18a-7fd6-5a2c-a0a8-787006268713",
+          "tick": 17,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.42716,
+              1.98972
+            ],
+            "zoom": 4.47614
+          }
+        },
+        {
+          "id": "13a35ffb-a853-580d-8ed0-2edb69f897ad",
+          "tick": 18,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.54063,
+              1.99219
+            ],
+            "zoom": 4.42188
+          }
+        },
+        {
+          "id": "59659647-8dc7-5cab-84f7-43c3e05bbc95",
+          "tick": 19,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.64212,
+              1.99439
+            ],
+            "zoom": 4.37334
+          }
+        },
+        {
+          "id": "1c863c0b-2e8b-5133-9466-70284ccbefaf",
+          "tick": 20,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.72963,
+              1.9963
+            ],
+            "zoom": 4.33148
+          }
+        },
+        {
+          "id": "c4256bfd-d7e3-52fb-b1e8-1a6f08ea42f0",
+          "tick": 21,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.80117,
+              1.99785
+            ],
+            "zoom": 4.29727
+          }
+        },
+        {
+          "id": "1c2a1e43-f95c-552e-b7e3-a3b714950d78",
+          "tick": 22,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.85475,
+              1.99902
+            ],
+            "zoom": 4.27164
+          }
+        },
+        {
+          "id": "8eeb2dc6-bbb7-58e3-b4c9-7b6f25884406",
+          "tick": 23,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.88835,
+              1.99975
+            ],
+            "zoom": 4.25557
+          }
+        },
+        {
+          "id": "ac2c9483-8f15-53b9-8997-1af522335076",
+          "tick": 24,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.9,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "24baf34c-45d3-5e83-a29e-8692721b8591",
+          "tick": 25,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.91383,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "f56622ae-c456-520b-b071-96610f39bd10",
+          "tick": 26,
+          "action": {
+            "kind": "camera",
+            "center": [
+              72.95351,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "bd395879-bf9f-54d5-84c0-25690ca595c4",
+          "tick": 27,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.01633,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "db9b9174-59b4-5a15-83d3-b56ddff064cc",
+          "tick": 28,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.09955,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "3f96c52b-d0cd-5537-ac5d-7a0c00a0a58e",
+          "tick": 29,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.20045,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "38eedab2-6967-5cb9-9e6f-58be8e0bb062",
+          "tick": 30,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.31633,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "28876707-7e28-56f9-b3f7-27c21a321e78",
+          "tick": 31,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.44444,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "d0e7f949-5fc1-56f5-9b13-fa45c4125449",
+          "tick": 32,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.58209,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "a3798ff6-2546-5818-91e1-a5cccc61924a",
+          "tick": 33,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.72653,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "b1924dd3-f6c0-53cd-ae8d-cb3c7183c3c4",
+          "tick": 34,
+          "action": {
+            "kind": "camera",
+            "center": [
+              73.87506,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "cef6d867-fd74-5055-8878-c9602c4c7e66",
+          "tick": 35,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.02494,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "76d4519c-dab8-52cc-a772-fb9f41fc59f5",
+          "tick": 36,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.17347,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "eae93e9a-ae34-5de2-8d4c-ccafa8046a52",
+          "tick": 37,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.31791,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "bef76ccc-0dc0-57ee-8eb5-2aa897f36ffb",
+          "tick": 38,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.45556,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "7a7d7b8c-8263-5ca7-957b-1535d474a853",
+          "tick": 39,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.58367,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "6d296b95-d7d8-557e-8a8f-61b020ea7c15",
+          "tick": 40,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.69955,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "dffff8bd-3c8a-5f3f-a6ca-f7c465ea9bfa",
+          "tick": 41,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.80045,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "df814d03-5696-573f-a9b1-4b919876ea9e",
+          "tick": 42,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.88367,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "4b33fe48-d304-53a7-8588-026e34c55eb2",
+          "tick": 43,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.94649,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "44988f51-481a-52f3-b395-8116f6ddf763",
+          "tick": 44,
+          "action": {
+            "kind": "camera",
+            "center": [
+              74.98617,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "3ce1ca8e-2d77-513e-ba58-38ee1e08192e",
+          "tick": 45,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.0,
+              2.0
+            ],
+            "zoom": 4.25
+          }
+        },
+        {
+          "id": "d33373ff-ae3f-5abe-b2b6-660287da0dd1",
+          "tick": 46,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.0145,
+              2.00022
+            ],
+            "zoom": 4.25798
+          }
+        },
+        {
+          "id": "9a45deed-47ec-567d-825a-fa70f5dd13d2",
+          "tick": 47,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.056,
+              2.00084
+            ],
+            "zoom": 4.2808
+          }
+        },
+        {
+          "id": "9abc3aa3-ee9b-500b-a534-8f402452c872",
+          "tick": 48,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.1215,
+              2.00182
+            ],
+            "zoom": 4.31682
+          }
+        },
+        {
+          "id": "7982be9e-1de7-5d73-bc99-36e546c01df3",
+          "tick": 49,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.208,
+              2.00312
+            ],
+            "zoom": 4.3644
+          }
+        },
+        {
+          "id": "3c3154f4-5dac-5758-b8ee-33120a3026b1",
+          "tick": 50,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.3125,
+              2.00469
+            ],
+            "zoom": 4.42188
+          }
+        },
+        {
+          "id": "6d5985b2-bcac-57ce-bedf-a9a443066740",
+          "tick": 51,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.432,
+              2.00648
+            ],
+            "zoom": 4.4876
+          }
+        },
+        {
+          "id": "e17b53f3-a0bd-5156-a4ce-8df6726ecda6",
+          "tick": 52,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.5635,
+              2.00845
+            ],
+            "zoom": 4.55992
+          }
+        },
+        {
+          "id": "82b39044-88b5-5ea3-baa5-2e7e3144fceb",
+          "tick": 53,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.704,
+              2.01056
+            ],
+            "zoom": 4.6372
+          }
+        },
+        {
+          "id": "82a0aebe-9698-5bee-aa31-9533ba2d0db9",
+          "tick": 54,
+          "action": {
+            "kind": "camera",
+            "center": [
+              75.8505,
+              2.01276
+            ],
+            "zoom": 4.71777
+          }
+        },
+        {
+          "id": "51e24b33-f733-594c-9464-4ebb3ab157f7",
+          "tick": 55,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.0,
+              2.015
+            ],
+            "zoom": 4.8
+          }
+        },
+        {
+          "id": "fb488f3f-0c97-5698-8e8b-e40c4f069a23",
+          "tick": 56,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.1495,
+              2.01724
+            ],
+            "zoom": 4.88223
+          }
+        },
+        {
+          "id": "f95124f5-42de-5ca1-85c5-a5afe1737890",
+          "tick": 57,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.296,
+              2.01944
+            ],
+            "zoom": 4.9628
+          }
+        },
+        {
+          "id": "063512e8-c20d-515a-bed1-c7307f367c28",
+          "tick": 58,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.4365,
+              2.02155
+            ],
+            "zoom": 5.04007
+          }
+        },
+        {
+          "id": "b411ccab-7450-5188-b913-8ae04d5cef7d",
+          "tick": 59,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.568,
+              2.02352
+            ],
+            "zoom": 5.1124
+          }
+        },
+        {
+          "id": "efaf1b13-0be2-50e6-8f14-4973006698ff",
+          "tick": 60,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.6875,
+              2.02531
+            ],
+            "zoom": 5.17812
+          }
+        },
+        {
+          "id": "b0f0b677-b0c8-5e1b-b1ae-eeafc08ddc00",
+          "tick": 61,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.792,
+              2.02688
+            ],
+            "zoom": 5.2356
+          }
+        },
+        {
+          "id": "6c1b93e9-0bfb-541c-880c-eefb34dea09f",
+          "tick": 62,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.8785,
+              2.02818
+            ],
+            "zoom": 5.28317
+          }
+        },
+        {
+          "id": "f51b1659-20dd-5849-9917-0e1a297eeac2",
+          "tick": 63,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.944,
+              2.02916
+            ],
+            "zoom": 5.3192
+          }
+        },
+        {
+          "id": "ed7e0e47-08b4-5e27-9ccd-e9dfeb8a17fd",
+          "tick": 64,
+          "action": {
+            "kind": "camera",
+            "center": [
+              76.9855,
+              2.02978
+            ],
+            "zoom": 5.34202
+          }
+        },
+        {
+          "id": "20961fc7-8391-5f2a-9807-c16a33f19a75",
+          "tick": 65,
+          "action": {
+            "kind": "camera",
+            "center": [
+              77.0,
+              2.03
+            ],
+            "zoom": 5.35
+          }
+        },
+        {
+          "id": "4ebed397-8187-502d-8c6b-dd71068a8066",
+          "tick": 66,
+          "action": {
+            "kind": "release_camera"
+          }
+        }
+      ]
+    },
+    {
+      "id": "663fa268-2855-55f0-8840-2aed2e08c257",
+      "name": "Release ballast shelf",
+      "trigger": {
+        "kind": "plate_entered",
+        "entity": "6adf9b0d-ac5c-50d7-b61b-8c0ad66a27e1"
+      },
+      "cues": [
+        {
+          "id": "8ef73e42-db50-5f36-af6f-16f7dd5e9b9f",
+          "tick": 0,
+          "action": {
+            "kind": "animation",
+            "entity": "c922d671-e834-5131-a0c1-71a92e1e2dea",
+            "state": "95581679-eef2-5f29-be5c-a553339c5ad5"
+          }
+        }
+      ]
+    }
+  ],
+  "rapier_props": true,
+  "rapier_player_push": true,
+  "monochrome_materials": true,
+  "smooth_sprites": true,
+  "graphics": {
+    "gi": true,
+    "ao": true,
+    "bloom": true,
+    "aa": true
+  },
+  "id": "ad496cd4-5a35-5357-87a0-4ae9fb87f40a",
+  "name": "Ashwater Spillway",
+  "entities": [
+    {
+      "parallax": [
+        0.0,
+        0.0
+      ],
+      "id": "861cc87d-7330-5e41-ae4d-00eb3d0c9729",
+      "name": "Fog • fixed sky",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          -12.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          84.0,
+          48.0,
+          1.0
+        ],
+        "texture": "58ef396a-0e00-5708-847b-fa5013e186ba"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.12,
+        0.12
+      ],
+      "id": "752f5546-e4c8-5512-bff4-ee78f2eebcb8",
+      "name": "White disc through fog",
+      "parent": null,
+      "transform": {
+        "position": [
+          13.0,
+          5.2,
+          -11.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          9.6,
+          9.6,
+          1.0
+        ],
+        "texture": "9c0bd197-2ac4-5df4-8973-d813d437bac9"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.36,
+        0.18
+      ],
+      "id": "f63bf698-3f25-515d-b403-de99944b08d4",
+      "name": "Northern ridge • far parallax",
+      "parent": null,
+      "transform": {
+        "position": [
+          31.0,
+          0.9,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          97.0,
+          22.0,
+          1.0
+        ],
+        "texture": "308a8c8e-fbac-5267-9398-d3b240a14985"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.69,
+        0.3
+      ],
+      "id": "6e4993b8-e95e-5b0e-ae7f-8e6d9ade20f3",
+      "name": "Scrub ridge • middle parallax",
+      "parent": null,
+      "transform": {
+        "position": [
+          42.0,
+          -3.5,
+          -8.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          121.0,
+          23.0,
+          1.0
+        ],
+        "texture": "fddcb55f-aeaa-5d83-b262-24af9562e2d9"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.85,
+        0.65
+      ],
+      "id": "3e6b2761-282f-53be-9890-417d507b8fb8",
+      "name": "Flooded embankment",
+      "parent": null,
+      "transform": {
+        "position": [
+          53.0,
+          -6.8,
+          -6.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          96.0,
+          11.0,
+          1.0
+        ],
+        "texture": "308a8c8e-fbac-5267-9398-d3b240a14985"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "b20ee79b-84a1-5016-8355-9f21fe7d63fd",
+      "name": "01 · Reed bank",
+      "parent": null,
+      "transform": {
+        "position": [
+          6.5,
+          -2.3,
+          -0.02
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          45.0,
+          4.6,
+          1.0
+        ],
+        "texture": "ea89d121-aec7-52ca-a60d-b604317b6166"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "e3233be4-1eb4-5bb0-9f67-6e06389324e2",
+      "name": "02 · Lake bed",
+      "parent": null,
+      "transform": {
+        "position": [
+          49.4,
+          -5.55,
+          -0.12
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          40.8,
+          2.2,
+          1.0
+        ],
+        "texture": "ea89d121-aec7-52ca-a60d-b604317b6166"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "d78c41c0-b897-5ba9-ae44-3ba392d3e2f6",
+      "name": "03 · Spillway ledge",
+      "parent": null,
+      "transform": {
+        "position": [
+          82.95,
+          -1.9,
+          -0.02
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          26.5,
+          6.2,
+          1.0
+        ],
+        "texture": "ea89d121-aec7-52ca-a60d-b604317b6166"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "5a2772e3-aa40-5026-984e-e11820bd897a",
+      "name": "04 · Beacon terrace",
+      "parent": null,
+      "transform": {
+        "position": [
+          107.6,
+          -1.45,
+          -0.02
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          22.8,
+          8.2,
+          1.0
+        ],
+        "texture": "ea89d121-aec7-52ca-a60d-b604317b6166"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "0306da6e-b7dc-5c30-be31-bf78af94a229",
+      "name": "Boundary · reed embankment",
+      "parent": null,
+      "transform": {
+        "position": [
+          -15.0,
+          4.5,
+          0.09
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          0.025,
+          0.025,
+          0.025,
+          1.0
+        ],
+        "size": [
+          2.0,
+          9.0,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4c8b396d-c651-5114-8aad-ad90319a6e52",
+      "name": "Boundary · machine house",
+      "parent": null,
+      "transform": {
+        "position": [
+          118.0,
+          6.825,
+          0.09
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          0.025,
+          0.025,
+          0.025,
+          1.0
+        ],
+        "size": [
+          2.0,
+          8.35,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4cbbfbd9-90f9-5915-a366-a56583568259",
+      "name": "Lake · broken deck 1",
+      "parent": null,
+      "transform": {
+        "position": [
+          35.5,
+          0.085,
+          0.01
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          5.0,
+          0.53,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "55c05009-ff9f-5c42-8f5d-6658d4d9b5ad",
+      "name": "Lake · lattice support 1",
+      "parent": null,
+      "transform": {
+        "position": [
+          35.5,
+          -1.95,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.65,
+          4.0,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "e57f019c-ae93-566c-a773-0951a7c7dd83",
+      "name": "Lake · broken deck 2",
+      "parent": null,
+      "transform": {
+        "position": [
+          44.6,
+          0.385,
+          0.01
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          5.0,
+          0.53,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "0db37af4-ffcc-590b-9cad-85aa79d4f546",
+      "name": "Lake · lattice support 2",
+      "parent": null,
+      "transform": {
+        "position": [
+          44.6,
+          -1.65,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.65,
+          4.0,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "5c558eb1-f097-5cdb-9db4-b3f488e8a1db",
+      "name": "Lake · broken deck 3",
+      "parent": null,
+      "transform": {
+        "position": [
+          53.6,
+          0.185,
+          0.01
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          5.0,
+          0.53,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "934f3944-9234-5a93-aa55-b529bc42b84b",
+      "name": "Lake · lattice support 3",
+      "parent": null,
+      "transform": {
+        "position": [
+          53.6,
+          -1.85,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.65,
+          4.0,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "f1fbc44c-cf39-5abc-8d8c-d38224f348bc",
+      "name": "Lake · broken deck 4",
+      "parent": null,
+      "transform": {
+        "position": [
+          63.025,
+          0.585,
+          0.01
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          5.75,
+          0.53,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "38e57331-7f31-5a8b-b3f0-e3d749859d9f",
+      "name": "Lake · lattice support 4",
+      "parent": null,
+      "transform": {
+        "position": [
+          63.025,
+          -1.45,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.65,
+          4.0,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "0f23d3f6-8717-5920-927f-17911b94ea99",
+      "name": "Spillway · stair block",
+      "parent": null,
+      "transform": {
+        "position": [
+          94.875,
+          1.61,
+          0.04
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.65,
+          0.82,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "22993310-3216-59e4-b052-d6dea1077965",
+      "name": "Lake · reflective water",
+      "parent": null,
+      "transform": {
+        "position": [
+          49.35,
+          -2.94,
+          0.26
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.092,
+          0.092,
+          0.092,
+          1.0
+        ],
+        "size": [
+          40.7,
+          4.68,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.water": {
+          "phase": 0.0
+        }
+      }
+    },
+    {
+      "id": "21b70c09-678c-5301-8e26-182d962154d5",
+      "name": "Lake · buoyancy and drag",
+      "parent": null,
+      "transform": {
+        "position": [
+          49.35,
+          -2.84,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.physics_field": {
+          "size": [
+            40.7,
+            4.68
+          ],
+          "buoyancy": 19.9,
+          "drag": 1.62,
+          "water_jump_speed": 7.8,
+          "echo": 0.48
+        }
+      }
+    },
+    {
+      "id": "46461e89-98d2-53ce-9cd0-d881769bfe1b",
+      "name": "Reeds · silhouette 1",
+      "parent": null,
+      "transform": {
+        "position": [
+          -8.0,
+          0.15995963,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          3.2030587,
+          0.8418928,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "7e90cc7d-410a-572d-92c9-7701fe423918",
+      "name": "Reeds · foreground 1",
+      "parent": null,
+      "transform": {
+        "position": [
+          -7.57,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.936717,
+          0.926082,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "ea6108a8-0be1-535a-8995-3f0c3e689020",
+      "name": "Reeds · silhouette 2",
+      "parent": null,
+      "transform": {
+        "position": [
+          -4.0,
+          0.11843383,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          1.9724071,
+          0.62333596,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "ad2e1e4d-4885-5ca7-9270-978badccd1a4",
+      "name": "Reeds · silhouette 3",
+      "parent": null,
+      "transform": {
+        "position": [
+          -1.0,
+          0.16483214,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          3.084595,
+          0.8675376,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "39f71458-a923-52d8-9fa7-1a68d5369398",
+      "name": "Reeds · foreground 3",
+      "parent": null,
+      "transform": {
+        "position": [
+          -0.57,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.208844,
+          0.9542914,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "8eff718a-2a87-5501-8ff7-2329fdb72f52",
+      "name": "Reeds · silhouette 4",
+      "parent": null,
+      "transform": {
+        "position": [
+          2.3,
+          0.12778838,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          1.6175429,
+          0.6725704,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "de2d7cdc-efd9-5d52-abdc-2c205a8e4bb3",
+      "name": "Reeds · foreground 4",
+      "parent": null,
+      "transform": {
+        "position": [
+          2.73,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.6543748,
+          0.73982745,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4dedd35f-6984-5db9-9097-74d9272851fc",
+      "name": "Reeds · silhouette 5",
+      "parent": null,
+      "transform": {
+        "position": [
+          5.1,
+          0.22791818,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.1609583,
+          1.1995693,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "d039cd34-3f9a-5e0b-9338-d6b0152d2c89",
+      "name": "Reeds · silhouette 6",
+      "parent": null,
+      "transform": {
+        "position": [
+          8.8,
+          0.17577569,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          1.7904091,
+          0.9251352,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "9c62c8d4-fefe-59a7-b6d7-7bd27300a4b4",
+      "name": "Reeds · foreground 6",
+      "parent": null,
+      "transform": {
+        "position": [
+          9.23,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          4.0538507,
+          1.0176487,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4aab38dc-e0f7-5293-bd52-1719736bf3cd",
+      "name": "Reeds · silhouette 7",
+      "parent": null,
+      "transform": {
+        "position": [
+          11.6,
+          0.24974659,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.3941722,
+          1.3144557,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "075b6aad-02b3-5c97-b6a9-594d420955b3",
+      "name": "Reeds · foreground 7",
+      "parent": null,
+      "transform": {
+        "position": [
+          12.03,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.6250362,
+          1.4459013,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "36615391-191a-593e-8982-504d14fa80ed",
+      "name": "Reeds · silhouette 8",
+      "parent": null,
+      "transform": {
+        "position": [
+          15.2,
+          0.2551597,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.2130373,
+          1.3429458,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "70383f8f-a441-589d-932c-e6f40b311cc6",
+      "name": "Reeds · silhouette 9",
+      "parent": null,
+      "transform": {
+        "position": [
+          18.8,
+          0.17446393,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.491172,
+          0.9182312,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "53186fc3-8b38-5bc1-a3c0-cbbe0171050c",
+      "name": "Reeds · foreground 9",
+      "parent": null,
+      "transform": {
+        "position": [
+          19.23,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.3815618,
+          1.0100543,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "dc39ead0-bda6-598f-be61-abd7f100b630",
+      "name": "Reeds · silhouette 10",
+      "parent": null,
+      "transform": {
+        "position": [
+          22.5,
+          0.19662629,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.1174612,
+          1.0348753,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "12c31136-a1b2-5ef0-b663-fb70c797f387",
+      "name": "Reeds · foreground 10",
+      "parent": null,
+      "transform": {
+        "position": [
+          22.93,
+          -0.43,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.9388394,
+          1.1383628,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "79c802b2-9c33-5326-8f94-ca1994228f3c",
+      "name": "Reeds · silhouette 11",
+      "parent": null,
+      "transform": {
+        "position": [
+          26.5,
+          0.18727058,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.9295611,
+          0.9856346,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "c97eaf35-fffd-5db2-959b-88f628a26719",
+      "name": "Reeds · silhouette 12",
+      "parent": null,
+      "transform": {
+        "position": [
+          70.9,
+          1.341917,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          1.9571426,
+          0.7469321,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "7cdec614-19cc-53e9-98c7-3ced1e0c37a6",
+      "name": "Reeds · foreground 12",
+      "parent": null,
+      "transform": {
+        "position": [
+          71.33,
+          0.77,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          2.7934515,
+          0.8216253,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "c8f78080-ea7b-50df-9d9f-6d153fbaa770",
+      "name": "Reeds · silhouette 13",
+      "parent": null,
+      "transform": {
+        "position": [
+          80.1,
+          1.4276146,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.1318867,
+          1.1979715,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "5981fb65-85e4-5fa9-ab9c-832c83da6a02",
+      "name": "Reeds · foreground 13",
+      "parent": null,
+      "transform": {
+        "position": [
+          80.53,
+          0.77,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.4897754,
+          1.3177686,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "86a42c54-6eae-54e3-a4a8-b43ceb1285dc",
+      "name": "Reeds · silhouette 14",
+      "parent": null,
+      "transform": {
+        "position": [
+          86.3,
+          1.442789,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          3.208709,
+          1.2778364,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "21cfb289-854a-5955-ac1b-2a8bc1833ff6",
+      "name": "Reeds · silhouette 15",
+      "parent": null,
+      "transform": {
+        "position": [
+          90.3,
+          1.4234515,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          1.931679,
+          1.176061,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "71a15ec2-0570-54ec-9bcf-1716ae2319d9",
+      "name": "Reeds · foreground 15",
+      "parent": null,
+      "transform": {
+        "position": [
+          90.73,
+          0.77,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.1742437,
+          1.2936672,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "9f0125a4-45f6-524b-ac03-c27cbb87d43f",
+      "name": "Reeds · silhouette 16",
+      "parent": null,
+      "transform": {
+        "position": [
+          99.2,
+          2.8960133,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.1729116,
+          1.2948071,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "ef08355d-ae8e-5cd2-b78c-2e9e34240f1c",
+      "name": "Reeds · foreground 16",
+      "parent": null,
+      "transform": {
+        "position": [
+          99.63,
+          2.22,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.2315717,
+          1.4242878,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "1ff6ae51-4ed5-576f-9021-9fa54112b31e",
+      "name": "Reeds · silhouette 17",
+      "parent": null,
+      "transform": {
+        "position": [
+          106.5,
+          2.8813858,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.7692895,
+          1.2178198,
+          1.0
+        ],
+        "texture": "755064e7-9bcb-5795-9e16-60ea831aac5b"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "881e0628-2c3a-51d2-9679-2bc2df78700f",
+      "name": "Reeds · silhouette 18",
+      "parent": null,
+      "transform": {
+        "position": [
+          115.8,
+          2.8735073,
+          -0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.82,
+          0.82,
+          0.82,
+          1.0
+        ],
+        "size": [
+          2.078822,
+          1.1763535,
+          1.0
+        ],
+        "texture": "61e259c2-9e2f-5b05-99b7-149bff5ac6b7"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "b731ad79-6a0b-5073-b42a-8c3517a2b836",
+      "name": "Reeds · foreground 18",
+      "parent": null,
+      "transform": {
+        "position": [
+          116.23,
+          2.22,
+          0.93
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.49,
+          0.49,
+          0.49,
+          1.0
+        ],
+        "size": [
+          3.7914677,
+          1.2939888,
+          1.0
+        ],
+        "texture": "f289adee-9dfc-50f2-ab87-0eeafb344b1a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "2c7cad10-05a0-5eca-b564-dd5b0a55573a",
+      "name": "Ballast · gantry",
+      "parent": null,
+      "transform": {
+        "position": [
+          16.3,
+          2.6,
+          -0.84
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          6.8,
+          5.2,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "5d4079dc-95c9-5e50-8d6b-10af506c6f4b",
+      "name": "Ballast · shelf release collider",
+      "parent": null,
+      "transform": {
+        "position": [
+          16.425,
+          3.68,
+          0.19
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          0.0
+        ],
+        "size": [
+          4.35,
+          0.24,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "3635eeee-9d9a-5b0e-8ae4-2c617f7575de",
+      "name": "Ballast · Rapier crate 1",
+      "parent": null,
+      "transform": {
+        "position": [
+          15.31,
+          4.39,
+          0.31
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.017452406,
+          0.9998477
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.28,
+          0.28,
+          0.28
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.12,
+          1.12,
+          1.0
+        ],
+        "texture": "f1ec4ed2-77ac-5f4a-8c8e-7263893e3f94"
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 18.0,
+        "linear_damping": 0.14,
+        "restitution": 0.17,
+        "friction": 0.62
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "2bf56886-86ae-53bb-ba15-18bc85324ea3",
+      "name": "Ballast · Rapier crate 2",
+      "parent": null,
+      "transform": {
+        "position": [
+          16.49,
+          4.41,
+          0.31
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          -0.043619387,
+          0.99904823
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.28,
+          0.28,
+          0.28
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.12,
+          1.12,
+          1.0
+        ],
+        "texture": "f1ec4ed2-77ac-5f4a-8c8e-7263893e3f94"
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 18.0,
+        "linear_damping": 0.14,
+        "restitution": 0.17,
+        "friction": 0.62
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "8952307a-d721-5655-ae00-d2d9e8ae18b6",
+      "name": "Ballast · Rapier crate 3",
+      "parent": null,
+      "transform": {
+        "position": [
+          16.16,
+          5.58,
+          0.31
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0784591,
+          0.9969173
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.28,
+          0.28,
+          0.28
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.12,
+          1.12,
+          1.0
+        ],
+        "texture": "f1ec4ed2-77ac-5f4a-8c8e-7263893e3f94"
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 18.0,
+        "linear_damping": 0.14,
+        "restitution": 0.17,
+        "friction": 0.62
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "8b9683e9-fb7d-53c3-989b-3794d19170aa",
+      "name": "Lake · signal flap",
+      "parent": null,
+      "transform": {
+        "position": [
+          25.7,
+          3.76,
+          -0.08
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.58,
+          0.2,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "bb5fbf2b-5699-5cdb-9273-836a9141833a",
+      "name": "Spillway · pressure shutter",
+      "parent": null,
+      "transform": {
+        "position": [
+          76.45,
+          3.5,
+          0.38
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.7,
+          4.6,
+          1.0
+        ],
+        "texture": "0266d62e-49ba-5ba5-b0de-cffa4b83dc4b"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "3f45c9c5-931c-552c-8029-86d5efcdd582",
+      "name": "Spillway · riveted arch",
+      "parent": null,
+      "transform": {
+        "position": [
+          76.35,
+          3.35,
+          -0.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          7.8,
+          5.85,
+          1.0
+        ],
+        "texture": "e79a05c1-f47b-5f4b-b78f-d0f77273c33a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "e086215d-3124-5ebf-9565-40ee1ea5a50f",
+      "name": "Beacon · resonator tower",
+      "parent": null,
+      "transform": {
+        "position": [
+          108.75,
+          5.18,
+          -0.24
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          6.45,
+          6.55,
+          1.0
+        ],
+        "texture": "e79a05c1-f47b-5f4b-b78f-d0f77273c33a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "e40d1144-9784-59af-acf4-967ace5e7ffb",
+      "name": "South shore · intake ribs",
+      "parent": null,
+      "transform": {
+        "position": [
+          67.55,
+          1.2,
+          -1.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          3.2,
+          7.0,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.88,
+        0.8
+      ],
+      "id": "86f23019-d1cc-5a9a-8726-64fd1c3bda18",
+      "name": "Reservoir · abandoned intake",
+      "parent": null,
+      "transform": {
+        "position": [
+          57.45,
+          1.5,
+          -3.85
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.59,
+          0.59,
+          0.59,
+          1.0
+        ],
+        "size": [
+          7.7,
+          9.9,
+          1.0
+        ],
+        "texture": "e79a05c1-f47b-5f4b-b78f-d0f77273c33a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.9,
+        0.82
+      ],
+      "id": "5c3881dc-dea7-56d2-a1f2-fc1d6918ed67",
+      "name": "Reservoir · distant viaduct A",
+      "parent": null,
+      "transform": {
+        "position": [
+          36.8,
+          2.75,
+          -3.1
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.67,
+          0.67,
+          0.67,
+          1.0
+        ],
+        "size": [
+          4.1,
+          8.5,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.9,
+        0.82
+      ],
+      "id": "27288472-2bf0-549a-9a21-eeaabf77aaca",
+      "name": "Reservoir · distant viaduct B",
+      "parent": null,
+      "transform": {
+        "position": [
+          45.8,
+          2.75,
+          -3.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.66,
+          0.66,
+          0.66,
+          1.0
+        ],
+        "size": [
+          4.1,
+          8.5,
+          1.0
+        ],
+        "texture": "5efb1195-da8c-5a3e-b4b2-fce5960f9b8a"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.9,
+        0.82
+      ],
+      "id": "8e1564cb-7e20-58ec-939b-ee5f37ac5b5f",
+      "name": "Reservoir · distant viaduct span",
+      "parent": null,
+      "transform": {
+        "position": [
+          41.8,
+          5.75,
+          -3.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.63,
+          0.63,
+          0.63,
+          1.0
+        ],
+        "size": [
+          14.7,
+          0.44,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "6adf9b0d-ac5c-50d7-b61b-8c0ad66a27e1",
+      "name": "Ballast · trip rail",
+      "parent": null,
+      "transform": {
+        "position": [
+          12.9,
+          0.028,
+          0.46
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          3.1,
+          0.25,
+          1.0
+        ],
+        "texture": "218d34d2-4553-5e4d-b507-e7b6bff547bc"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.pressure_plate": {
+          "actor": "0af5d378-28a4-5eec-9866-9730a20ee2db",
+          "door": "5d4079dc-95c9-5e50-8d6b-10af506c6f4b",
+          "latch": true
+        }
+      }
+    },
+    {
+      "id": "abeb804e-0132-5128-bf24-ff74e707f775",
+      "name": "Lake · observation tread",
+      "parent": null,
+      "transform": {
+        "position": [
+          25.7,
+          0.03,
+          0.46
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          1.18,
+          0.25,
+          1.0
+        ],
+        "texture": "218d34d2-4553-5e4d-b507-e7b6bff547bc"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.pressure_plate": {
+          "actor": "0af5d378-28a4-5eec-9866-9730a20ee2db",
+          "door": "8b9683e9-fb7d-53c3-989b-3794d19170aa"
+        }
+      }
+    },
+    {
+      "id": "a382e043-a560-521d-8d22-5962dc6fc4b3",
+      "name": "Spillway · continuous pressure rail",
+      "parent": null,
+      "transform": {
+        "position": [
+          75.56,
+          1.23,
+          0.46
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          7.45,
+          0.25,
+          1.0
+        ],
+        "texture": "218d34d2-4553-5e4d-b507-e7b6bff547bc"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.pressure_plate": {
+          "actor": "0af5d378-28a4-5eec-9866-9730a20ee2db",
+          "door": "bb5fbf2b-5699-5cdb-9273-836a9141833a"
+        }
+      }
+    },
+    {
+      "id": "c5e443cd-2da9-50a6-a80f-bcc7d38e6c84",
+      "name": "Light 1 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.74,
+          1.6,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "light": {
+        "beam_angle": 102.0,
+        "radius": 7.8,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          0.67
+        ]
+      },
+      "id": "760caf13-2372-53e8-922d-0353ee8351d1",
+      "name": "Light 1 · beam",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.5,
+          3.2,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "3c0aee73-6e72-5338-b63c-8d929c187e1f",
+      "name": "Light 2 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          15.94,
+          4.05,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "light": {
+        "beam_angle": 102.0,
+        "radius": 9.05,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          0.84
+        ]
+      },
+      "id": "4426ed28-f3c8-5ef1-a382-7977a3aba5d0",
+      "name": "Light 2 · beam",
+      "parent": null,
+      "transform": {
+        "position": [
+          15.7,
+          5.65,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          -0.06104854,
+          0.9981348
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "4b2390a3-1758-5bff-83d4-f51362f37c24",
+      "name": "Light 3 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          27.04,
+          1.4,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "b500c8f8-30ed-5e03-ad33-cb5c9e218d3b",
+      "name": "Light 3 · fixture",
+      "parent": null,
+      "transform": {
+        "position": [
+          26.8,
+          3.0,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.12186934,
+          0.99254614
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "c558e99f-a4d1-5509-be9f-3a5ebf92ed49",
+      "name": "Light 4 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          39.94,
+          1.6,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "light": {
+        "beam_angle": 102.0,
+        "radius": 9.4,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          0.69
+        ]
+      },
+      "id": "76a41175-3c81-545a-83cb-3badb28741eb",
+      "name": "Light 4 · beam",
+      "parent": null,
+      "transform": {
+        "position": [
+          39.7,
+          3.2,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.104528464,
+          0.9945219
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "18cbee45-4c00-5d2e-a40d-d653063cf26e",
+      "name": "Light 5 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          57.04,
+          1.95,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4aaad0c3-f8ca-5916-a58a-c9b87d6272c8",
+      "name": "Light 5 · fixture",
+      "parent": null,
+      "transform": {
+        "position": [
+          56.8,
+          3.55,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          -0.12186934,
+          0.99254614
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "2ba61ee8-c77f-5280-b354-661881ee4fd5",
+      "name": "Light 6 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          75.44,
+          3.63,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "afdb41d5-b7f9-521e-a32d-eac5a5a7ed38",
+      "name": "Light 6 · fixture",
+      "parent": null,
+      "transform": {
+        "position": [
+          75.2,
+          5.23,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0784591,
+          0.9969173
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "28a1ec4c-5ee9-5222-a525-e3e1c6fe8fd9",
+      "name": "Light 7 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          95.44,
+          3.66,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "24d8a103-9ac8-553a-90ae-739ffd263e75",
+      "name": "Light 7 · fixture",
+      "parent": null,
+      "transform": {
+        "position": [
+          95.2,
+          5.26,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          -0.043619387,
+          0.99904823
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "b78b5d32-ab95-55fe-8242-e07686bfff26",
+      "name": "Light 8 · iron upright",
+      "parent": null,
+      "transform": {
+        "position": [
+          108.94,
+          5.65,
+          -0.155
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.041,
+          0.041,
+          0.041,
+          1.0
+        ],
+        "size": [
+          0.095,
+          3.5,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "light": {
+        "beam_angle": 102.0,
+        "radius": 11.4,
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          0.91
+        ]
+      },
+      "id": "760b7583-78f9-5a12-855f-fee874cd55a5",
+      "name": "Light 8 · beam",
+      "parent": null,
+      "transform": {
+        "position": [
+          108.7,
+          7.25,
+          0.33
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.53,
+          0.59,
+          1.0
+        ],
+        "texture": "c230dd87-0ae4-550d-a5a3-9a51aacdf948"
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "831c2c80-b40d-50f0-96cb-0fc30489c374",
+      "name": "Beacon · exit aperture",
+      "parent": null,
+      "transform": {
+        "position": [
+          111.1,
+          3.6,
+          0.13
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.95,
+          0.95,
+          0.95,
+          1.0
+        ],
+        "size": [
+          0.58,
+          1.84,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "0bed5796-ecbc-5067-ae26-5da167c083a8",
+      "name": "Signal restored · completion",
+      "parent": null,
+      "ui": {
+        "kind": "label",
+        "caption": "SIGNAL RESTORED   /   SPACE TO RESTART"
+      },
+      "transform": {
+        "position": [
+          0.0,
+          2.75,
+          0.95
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.96,
+          0.96,
+          0.96,
+          1.0
+        ],
+        "size": [
+          7.5,
+          0.82,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "0af5d378-28a4-5eec-9866-9730a20ee2db",
+      "name": "Ashwater stick figure",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.2,
+          0.81,
+          0.61
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.25,
+          0.25,
+          0.25
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.94,
+          1.62,
+          1.0
+        ],
+        "texture": "413fd150-cec5-57d6-b39f-f32e3c6add31"
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 18.0
+      },
+      "script": null,
+      "components": {
+        "mir.goal_rule": {
+          "target": "831c2c80-b40d-50f0-96cb-0fc30489c374",
+          "victory_label": "0bed5796-ecbc-5067-ae26-5da167c083a8"
+        },
+        "mir.player_controller": {
+          "platformer": {
+            "animation": {
+              "idle": [
+                "413fd150-cec5-57d6-b39f-f32e3c6add31"
+              ],
+              "run": [
+                "9a20b815-c2a9-58ec-ba24-85f268e7447f",
+                "f2441bab-91cb-5e5d-8b0f-0ecb878aa02f",
+                "afb7b803-d007-5ed2-85bf-e125cac639fd",
+                "a81cfa6e-ccb4-50b3-adc2-4b55ecf74ce2",
+                "177a329a-1c13-5ad2-914e-431c771b8d7d",
+                "7a935fee-71f7-5ef3-9cec-59eeaaeb0eed"
+              ],
+              "jump": [
+                "58211d75-b900-5199-b734-6cf592a4c062",
+                "effaed0b-a3e4-5bd8-a5c4-34f67edcec82"
+              ],
+              "dash": [
+                "58211d75-b900-5199-b734-6cf592a4c062",
+                "effaed0b-a3e4-5bd8-a5c4-34f67edcec82"
+              ],
+              "push": [
+                "33dcc31e-c7a9-5ca0-8601-349c0465de12",
+                "b6f13f25-b99b-585a-9d80-81f3ac5bffd5",
+                "d1adb80d-3354-5851-86e6-90268fd5e4dd",
+                "11ab82ae-29d2-5da1-8846-52902000dd91"
+              ],
+              "idle_seconds": 1.4,
+              "stride_length": 1.38,
+              "trail_anchor": [
+                0.0,
+                0.0
+              ],
+              "follow_to_landing": true
+            },
+            "jump_speed": 9.3,
+            "fall_limit": -7.5
+          },
+          "speed": 5.9
+        }
+      }
+    },
+    {
+      "camera": {
+        "target": "0af5d378-28a4-5eec-9866-9730a20ee2db",
+        "follow_speed": 0.68,
+        "zoom": 5.35,
+        "primary": true
+      },
+      "id": "754c08b4-cfe8-58f9-a134-2f16a0c63232",
+      "name": "Harbour spring · surveyor follow",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "ad125e66-ed46-5036-9182-9f1794c135f7",
+      "name": "Lake · low swim-out step",
+      "parent": null,
+      "transform": {
+        "position": [
+          67.74,
+          -0.445,
+          0.02
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.22,
+          0.22,
+          0.22
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          2.92,
+          0.45,
+          1.0
+        ],
+        "texture": "2eeeee09-28ce-537b-bb2e-37cc1115bc4f"
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0,
+        "friction": 0.58
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "ec813466-642e-5ec0-a6fd-c245b77c065a",
+      "name": "West · deep shale wall",
+      "parent": null,
+      "transform": {
+        "position": [
+          6.5,
+          -8.5,
+          -0.23
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.009,
+          0.009,
+          0.009,
+          1.0
+        ],
+        "size": [
+          45.0,
+          8.0,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "3a44d185-063e-5a46-8510-779bccac9f78",
+      "name": "Reservoir · deep lake bed",
+      "parent": null,
+      "transform": {
+        "position": [
+          49.4,
+          -10.0,
+          -0.23
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.009,
+          0.009,
+          0.009,
+          1.0
+        ],
+        "size": [
+          40.8,
+          8.25,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "fc5417b6-8c39-553b-a00a-81e794ae6e37",
+      "name": "East · deep shale wall",
+      "parent": null,
+      "transform": {
+        "position": [
+          94.35,
+          -8.97,
+          -0.23
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.009,
+          0.009,
+          0.009,
+          1.0
+        ],
+        "size": [
+          49.3,
+          8.3,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "animation_set": {
+        "states": [
+          {
+            "id": "99cd68e1-0d48-5845-8200-587e4efb9715",
+            "name": "Latched",
+            "clip": {
+              "frames": [
+                "fdad7b48-a432-5928-babe-f84fcae35e51"
+              ],
+              "fps": 1.0,
+              "looping": false
+            },
+            "transitions": []
+          },
+          {
+            "id": "95581679-eef2-5f29-be5c-a553339c5ad5",
+            "name": "Fall and settle",
+            "clip": {
+              "frames": [
+                "fdad7b48-a432-5928-babe-f84fcae35e51",
+                "73413976-0089-50bb-a9fb-01b148ebc2c9",
+                "7ce9a607-7762-5a92-9e05-15e62b9baa37",
+                "2338ba0d-cc5a-5d39-a7d1-808afd576288",
+                "a6042f19-05ec-5ac9-a93e-e9db62a38343",
+                "c4049241-c250-5be2-92ca-6df465e4b960",
+                "2dacb85c-677c-5f8b-8924-de21b1f22db1",
+                "62de922f-4ac4-55ba-a4a4-e9b982071fdf",
+                "33cb54c4-40c6-54ac-a2eb-f0fc9645feb3",
+                "6eceb612-f4f2-5dfc-870e-0f1bfa597b96",
+                "f85c8a0f-4e14-517a-81d5-e7c0b9c5cd36",
+                "eba9e474-8b8e-5eb7-9727-06c6c8803da0",
+                "04086b17-e8b0-51ba-8ce9-a4eacc0b9990",
+                "f7f3ac0d-dc85-5b9f-9d08-0e82748b8be0",
+                "ecbe22c5-584e-59c8-a767-481ecc4a20be",
+                "4e555d96-cd81-5223-a453-33538bf0b98f",
+                "aafb8272-9d6d-5ac6-977a-ec935ee29424"
+              ],
+              "fps": 30.0,
+              "looping": false
+            },
+            "transitions": []
+          }
+        ],
+        "entry": "99cd68e1-0d48-5845-8200-587e4efb9715",
+        "start_png": "fdad7b48-a432-5928-babe-f84fcae35e51",
+        "joints": []
+      },
+      "id": "c922d671-e834-5131-a0c1-71a92e1e2dea",
+      "name": "Ballast · falling shelf",
+      "parent": null,
+      "transform": {
+        "position": [
+          16.425,
+          2.0,
+          -0.11
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          4.8,
+          4.0,
+          1.0
+        ],
+        "texture": "fdad7b48-a432-5928-babe-f84fcae35e51"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    }
+  ]
+}

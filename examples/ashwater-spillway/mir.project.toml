@@ -1,0 +1,285 @@
+schema_version = 2
+id = "62cb8577-26cb-5d48-9d57-8cb76f3d9b91"
+name = "Ashwater Spillway"
+scene = "scenes/main.mirscene"
+scripts = []
+systems = []
+
+[settings]
+game_title = "Ashwater Spillway"
+max_components = 64
+max_entities = 4096
+max_systems = 64
+two_dimensional = true
+
+[components]
+
+[textures.0266d62e-49ba-5ba5-b0de-cffa4b83dc4b]
+name = "spillway-shutter.png"
+sha256 = "7bd3006d754cf8c1ef40d73167d960a406ce47af64f9e0850447ca4c2978e57f"
+width = 236
+height = 440
+
+[textures.04086b17-e8b0-51ba-8ce9-a4eacc0b9990]
+name = "shelf-drop-12.png"
+sha256 = "b71551897ec087f0b28974ffd45cd1ea3b09bcee6c74ff3d8b1d6d1ae987bfc6"
+width = 480
+height = 400
+
+[textures.11ab82ae-29d2-5da1-8846-52902000dd91]
+name = "stick-push-3.png"
+sha256 = "20a79daa34e5da105ea1a23605515883e4120b383f179cd7d65ea7afd9f92c16"
+width = 216
+height = 378
+
+[textures.177a329a-1c13-5ad2-914e-431c771b8d7d]
+name = "surveyor-5.png"
+sha256 = "ffb93cfd68f3bf9f759c26336bb49faa15d46eeb80b2fb7b2a7b5e43f8c8ba2b"
+width = 216
+height = 378
+
+[textures.218d34d2-4553-5e4d-b507-e7b6bff547bc]
+name = "conductive-rail.png"
+sha256 = "032a22280eafe49cdf8f0a1ac8b7fc1c7fe92e61b0c8542e433de1bba6a9659e"
+width = 672
+height = 72
+
+[textures.2338ba0d-cc5a-5d39-a7d1-808afd576288]
+name = "shelf-drop-03.png"
+sha256 = "b433091ab42be8c4717926d44022c87be5eaf74037d2f4a3f7d6fa1da8e0e2e6"
+width = 480
+height = 400
+
+[textures.2dacb85c-677c-5f8b-8924-de21b1f22db1]
+name = "shelf-drop-06.png"
+sha256 = "710180fc7026733474d555fdb428308db7734076c15fb255f18bc32ae666822b"
+width = 480
+height = 400
+
+[textures.2eeeee09-28ce-537b-bb2e-37cc1115bc4f]
+name = "riveted-walkway.png"
+sha256 = "a60e1382633b8e9d2d2ec775d2d512839a28a65b69134abde0b30af01e9a8f59"
+width = 768
+height = 156
+
+[textures.308a8c8e-fbac-5267-9398-d3b240a14985]
+name = "far-ridge.png"
+sha256 = "63901ca99583e9141c19a3d152e072e05c638cfdfd2ac986345a00e841511530"
+width = 2048
+height = 460
+
+[textures.33cb54c4-40c6-54ac-a2eb-f0fc9645feb3]
+name = "shelf-drop-08.png"
+sha256 = "980f455b17738e3a037c4792fbdc4ae58a4ac851e59afecb9dcf405218acd79e"
+width = 480
+height = 400
+
+[textures.33dcc31e-c7a9-5ca0-8601-349c0465de12]
+name = "stick-push-0.png"
+sha256 = "5223bb7c6990ef361aa26f5c7bce5426a2a53281637afb58820e55a5fb06474a"
+width = 216
+height = 378
+
+[textures.413fd150-cec5-57d6-b39f-f32e3c6add31]
+name = "surveyor-0.png"
+sha256 = "c11dc59dab4dcee279c892588db3fc6710a38a12cab587504c3b31913c193134"
+width = 216
+height = 378
+
+[textures.4e555d96-cd81-5223-a453-33538bf0b98f]
+name = "shelf-drop-15.png"
+sha256 = "4476cc63ad4eed3235ae94261290ab250523e91a0e208b6cff7ca3806d3a2676"
+width = 480
+height = 400
+
+[textures.58211d75-b900-5199-b734-6cf592a4c062]
+name = "surveyor-7.png"
+sha256 = "3914fdc2c61e9baf4b19a0232f46c9f7ff27972c6f040d8a050ad3876882b851"
+width = 216
+height = 378
+
+[textures.58ef396a-0e00-5708-847b-fa5013e186ba]
+name = "overcast.png"
+sha256 = "0732ddd4b79b9d0bca3e520b4ffa9d29495b23973d4049c214bc277feb274497"
+width = 1024
+height = 576
+
+[textures.5efb1195-da8c-5a3e-b4b2-fce5960f9b8a]
+name = "trestle.png"
+sha256 = "8fd1d8efe068d5e745bc14357f27601ff7c248bc24265fdf7f7d10a771cb4d54"
+width = 576
+height = 992
+
+[textures.61e259c2-9e2f-5b05-99b7-149bff5ac6b7]
+name = "reedbank-3.png"
+sha256 = "751a0c4804695c7d2451061bfe52da472c1f49f6563b052fa014e5a9a0c4cc70"
+width = 480
+height = 300
+
+[textures.62de922f-4ac4-55ba-a4a4-e9b982071fdf]
+name = "shelf-drop-07.png"
+sha256 = "55a6ff6c865bff8f3d719c8441f828c741890c5c101ef4cfbd8fa66501598fef"
+width = 480
+height = 400
+
+[textures.6eceb612-f4f2-5dfc-870e-0f1bfa597b96]
+name = "shelf-drop-09.png"
+sha256 = "b6c4d8191ee8b544dbf08556ba653973c00b3e325bc863f3a563394f7756d847"
+width = 480
+height = 400
+
+[textures.73413976-0089-50bb-a9fb-01b148ebc2c9]
+name = "shelf-drop-01.png"
+sha256 = "2da00fbead7f1742e54901eb3a493106ffcff7c2f72523f9d05d2ad0fba9bb7c"
+width = 480
+height = 400
+
+[textures.755064e7-9bcb-5795-9e16-60ea831aac5b]
+name = "reedbank-2.png"
+sha256 = "46bcb4a5df39af01abf2a1f2be9b8d0e1366c8dbbb04d701c3964ec837fc12f6"
+width = 480
+height = 300
+
+[textures.7a935fee-71f7-5ef3-9cec-59eeaaeb0eed]
+name = "surveyor-6.png"
+sha256 = "d42af74d5963f55d60f2048b77430137840a9939f41cfa3b99a371b10cc65b8a"
+width = 216
+height = 378
+
+[textures.7ce9a607-7762-5a92-9e05-15e62b9baa37]
+name = "shelf-drop-02.png"
+sha256 = "d2d0efb0f873a3c7a5d0106c968dc3c56e25394986ff57cfbcbd18e557339909"
+width = 480
+height = 400
+
+[textures.9a20b815-c2a9-58ec-ba24-85f268e7447f]
+name = "surveyor-1.png"
+sha256 = "3a88fe2e0baa7ee2ee08c5c33166ad8892421e855466b86d901ab96a55547e8d"
+width = 216
+height = 378
+
+[textures.9c0bd197-2ac4-5df4-8973-d813d437bac9]
+name = "waning-disc.png"
+sha256 = "ad4e727d2f1f75e1cf06b69739084af789a00a746d762b25a2e35682e95d2dd4"
+width = 768
+height = 768
+
+[textures.a6042f19-05ec-5ac9-a93e-e9db62a38343]
+name = "shelf-drop-04.png"
+sha256 = "4881c4eb2b606cbb28b7c1bf7a1cf41c9f17099db03bbef7d9a509ba047fc1c2"
+width = 480
+height = 400
+
+[textures.a81cfa6e-ccb4-50b3-adc2-4b55ecf74ce2]
+name = "surveyor-4.png"
+sha256 = "63306ff1add98510607bd08e07b3c83f55987886bec4f36ffd5bc8f61f66d0f4"
+width = 216
+height = 378
+
+[textures.aafb8272-9d6d-5ac6-977a-ec935ee29424]
+name = "shelf-drop-16.png"
+sha256 = "65e06a4b6dedfa45e72535828850b37cdf8051621a5e7bab534570c1745c7929"
+width = 480
+height = 400
+
+[textures.afb7b803-d007-5ed2-85bf-e125cac639fd]
+name = "surveyor-3.png"
+sha256 = "4eec77930e102bccfa21eb1e395eacb08bbb4b29f80bce3c325f0f9ce2f904e0"
+width = 216
+height = 378
+
+[textures.b6f13f25-b99b-585a-9d80-81f3ac5bffd5]
+name = "stick-push-1.png"
+sha256 = "18b1fd74cc6cfe1404dc2736825b65c877089ca352b610432e96afdc76b74b3d"
+width = 216
+height = 378
+
+[textures.c230dd87-0ae4-550d-a5a3-9a51aacdf948]
+name = "work-lamp.png"
+sha256 = "61237df4c55a191f08de998307809e5c06571509e55ef73da5755993aa47e947"
+width = 288
+height = 330
+
+[textures.c4049241-c250-5be2-92ca-6df465e4b960]
+name = "shelf-drop-05.png"
+sha256 = "3027f4d7f068390f6988649b5ecbdf22f73a2a9cd508fb32e29b64eff2af854d"
+width = 480
+height = 400
+
+[textures.d1adb80d-3354-5851-86e6-90268fd5e4dd]
+name = "stick-push-2.png"
+sha256 = "5223bb7c6990ef361aa26f5c7bce5426a2a53281637afb58820e55a5fb06474a"
+width = 216
+height = 378
+
+[textures.e79a05c1-f47b-5f4b-b78f-d0f77273c33a]
+name = "spillway-arch.png"
+sha256 = "d05b980a0ac53fa843ff1068de493cd5e2b4a8c7373d780852af6fde2ecc2146"
+width = 816
+height = 1140
+
+[textures.ea89d121-aec7-52ca-a60d-b604317b6166]
+name = "shale-face.png"
+sha256 = "18f1b1dd70a930528347b11de2ea3d479e59b306d53fdebd6a0be6ff14081c22"
+width = 1024
+height = 320
+
+[textures.eba9e474-8b8e-5eb7-9727-06c6c8803da0]
+name = "shelf-drop-11.png"
+sha256 = "8c4c0ff7045e02996c327ad41eda821694323f3dc00546b657714927703809d8"
+width = 480
+height = 400
+
+[textures.ecbe22c5-584e-59c8-a767-481ecc4a20be]
+name = "shelf-drop-14.png"
+sha256 = "65e06a4b6dedfa45e72535828850b37cdf8051621a5e7bab534570c1745c7929"
+width = 480
+height = 400
+
+[textures.effaed0b-a3e4-5bd8-a5c4-34f67edcec82]
+name = "surveyor-8.png"
+sha256 = "92710931f2d9da1e323e80148f629f684085145cc8b235ebce3b798331889787"
+width = 216
+height = 378
+
+[textures.f1ec4ed2-77ac-5f4a-8c8e-7263893e3f94]
+name = "ballast-box.png"
+sha256 = "710596832f56247892af5bf492fb93ba7dedb549162025dd997889a7d236445d"
+width = 224
+height = 224
+
+[textures.f2441bab-91cb-5e5d-8b0f-0ecb878aa02f]
+name = "surveyor-2.png"
+sha256 = "79c4c76ea1bc382ae09802fe0bbe990952364f8252a453c623c38cc4f456a73a"
+width = 216
+height = 378
+
+[textures.f289adee-9dfc-50f2-ab87-0eeafb344b1a]
+name = "reedbank-1.png"
+sha256 = "ee6e79f1cf1a1248cdd678adc932f63b4ce261cfa41bce18ed5ca49bef2226b3"
+width = 480
+height = 300
+
+[textures.f7f3ac0d-dc85-5b9f-9d08-0e82748b8be0]
+name = "shelf-drop-13.png"
+sha256 = "c25b624b884e07004354c42b057ebb3ad86034fd3f0e8931abd41412936ec82a"
+width = 480
+height = 400
+
+[textures.f85c8a0f-4e14-517a-81d5-e7c0b9c5cd36]
+name = "shelf-drop-10.png"
+sha256 = "7281e25d72b7084dbfdcd702710b7bcd6293202bf7046443a8c863c6cfef2e5f"
+width = 480
+height = 400
+
+[textures.fdad7b48-a432-5928-babe-f84fcae35e51]
+name = "shelf-drop-00.png"
+sha256 = "bb4b88604bb40fc407e798fe4e414585f264633aa72fa6c934ed00296b9865ac"
+width = 480
+height = 400
+
+[textures.fddcb55f-aeaa-5d83-b262-24af9562e2d9]
+name = "near-copse.png"
+sha256 = "9f3acdf10a7725e55cda44b43234e3ae0658a8757eb7caf0bbe1ccdf9fa3ee1c"
+width = 2048
+height = 392

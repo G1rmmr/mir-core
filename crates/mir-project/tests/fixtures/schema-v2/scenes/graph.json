@@ -1,0 +1,432 @@
+{
+  "start": "f46f4d3b-7796-485f-925b-d28ab8f5d108",
+  "scenes": [
+    {
+      "id": "4cc8c761-bfe3-4256-abc6-0262d1790e83",
+      "name": "Main",
+      "entities": [
+        {
+          "id": "3feded50-b025-441b-96f5-5904e60e4d49",
+          "name": "Runner",
+          "parent": null,
+          "transform": {
+            "position": [
+              -4.0,
+              -1.75,
+              0.2
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.33,
+              0.86,
+              0.74,
+              1.0
+            ],
+            "size": [
+              0.55,
+              0.75,
+              1.0
+            ]
+          },
+          "body": {
+            "kind": "dynamic",
+            "gravity": 16.0
+          },
+          "script": null,
+          "components": {
+            "mir.goal_rule": {
+              "target": "1ea96c3f-419c-4853-bba0-4e645f459c4a",
+              "victory_label": "966f0165-1552-45c3-a4c9-dc55f5893326"
+            },
+            "mir.player_controller": {
+              "platformer": {
+                "jump_speed": 7.0,
+                "fall_limit": -5.0
+              },
+              "speed": 4.0
+            }
+          }
+        },
+        {
+          "id": "1ea96c3f-419c-4853-bba0-4e645f459c4a",
+          "name": "Beacon",
+          "parent": null,
+          "transform": {
+            "position": [
+              4.0,
+              -0.35,
+              0.1
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              1.0,
+              0.72,
+              0.27,
+              1.0
+            ],
+            "size": [
+              0.55,
+              0.9,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {
+            "mir.disc_material": {}
+          }
+        },
+        {
+          "id": "966f0165-1552-45c3-a4c9-dc55f5893326",
+          "name": "Label",
+          "parent": null,
+          "ui": {
+            "kind": "label",
+            "caption": "CLEARED!   SPACE TO RESTART"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              1.5,
+              0.4
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "size": [
+              7.0,
+              0.65,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "9bd593c9-7786-48d4-add9-41072f62085d",
+          "name": "Landing",
+          "parent": null,
+          "transform": {
+            "position": [
+              -3.5,
+              -2.5,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.34,
+              0.44,
+              0.58,
+              1.0
+            ],
+            "size": [
+              4.0,
+              0.5,
+              1.0
+            ]
+          },
+          "body": {
+            "kind": "static",
+            "gravity": 9.8
+          },
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "0f2b7ba9-9658-4945-95d6-8a837f5b4798",
+          "name": "Step",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.0,
+              -1.9,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.34,
+              0.44,
+              0.58,
+              1.0
+            ],
+            "size": [
+              1.8,
+              0.5,
+              1.0
+            ]
+          },
+          "body": {
+            "kind": "static",
+            "gravity": 9.8
+          },
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "97dbb9d8-e2c1-4b26-a2ce-680613cd545d",
+          "name": "Summit",
+          "parent": null,
+          "transform": {
+            "position": [
+              3.6,
+              -1.2,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.34,
+              0.44,
+              0.58,
+              1.0
+            ],
+            "size": [
+              3.0,
+              0.5,
+              1.0
+            ]
+          },
+          "body": {
+            "kind": "static",
+            "gravity": 9.8
+          },
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "73b2752f-aaa2-4d96-b849-773c303ff238",
+          "name": "Label",
+          "parent": null,
+          "ui": {
+            "kind": "label",
+            "caption": "A / D   +   SPACE   >   BEACON"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              2.4,
+              0.3
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "size": [
+              7.0,
+              0.55,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "90b6fab2-eb0f-4934-bfd9-2c26a6eba7fc",
+          "name": "Settings",
+          "parent": null,
+          "ui": {
+            "settings_button": true,
+            "kind": "button",
+            "caption": "설정"
+          },
+          "transform": {
+            "position": [
+              4.0,
+              3.0,
+              0.8
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.16,
+              0.32,
+              0.55,
+              1.0
+            ],
+            "size": [
+              2.8,
+              0.7,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        }
+      ]
+    },
+    {
+      "id": "2148628d-e8c2-4e05-8151-89f3e6d5043d",
+      "name": "Loading",
+      "entities": [
+        {
+          "id": "a80e0f92-56fd-4f9c-9958-cd63ece498e8",
+          "name": "Label",
+          "parent": null,
+          "ui": {
+            "english": "Loading…",
+            "kind": "label",
+            "caption": "불러오는 중…"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              0.0,
+              0.2
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "size": [
+              2.8,
+              0.7,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "from": "f46f4d3b-7796-485f-925b-d28ab8f5d108",
+      "to": "4cc8c761-bfe3-4256-abc6-0262d1790e83",
+      "trigger": {
+        "button": "510aa38b-24a0-4035-9567-7d70c7663832"
+      },
+      "loading": "2148628d-e8c2-4e05-8151-89f3e6d5043d"
+    }
+  ],
+  "positions": {}
+}

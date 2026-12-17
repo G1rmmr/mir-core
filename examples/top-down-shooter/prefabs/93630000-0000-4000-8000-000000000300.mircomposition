@@ -1,0 +1,56 @@
+{
+  "version": 3,
+  "id": "93630000-0000-4000-8000-000000000300",
+  "name": "Enemy",
+  "max_instances": 6,
+  "entities": [
+    {
+      "id": "93630000-0000-4000-8000-000000000301",
+      "name": "Enemy",
+      "parent": null,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.9,
+          0.25,
+          0.3,
+          1.0
+        ],
+        "size": [
+          0.7,
+          0.7,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 0.0,
+        "restitution": 1.0
+      },
+      "script": "scripts/enemy.rs",
+      "components": {
+        "Enemy": {
+          "hp": 2.0
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112">
+<polygon points="0.00,0.00 112.00,0.00 112.00,112.00 0.00,112.00" fill="#2d2d2d"/>
+<polygon points="4.00,4.00 107.00,4.00 102.00,11.00 10.00,11.00 10.00,103.00 4.00,108.00" fill="#b4b4b4"/>
+<polygon points="109.00,4.00 109.00,109.00 5.00,109.00 12.00,102.00 102.00,102.00 102.00,11.00" fill="#545454"/>
+<polygon points="13.00,14.00 30.00,14.00 30.00,98.00 13.00,98.00" fill="#575757"/>
+<polyline points="17.00,16.00 15.00,93.00" fill="none" stroke="#747474" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="34.00,14.00 51.00,14.00 51.00,98.00 34.00,98.00" fill="#575757"/>
+<polyline points="38.00,16.00 36.00,93.00" fill="none" stroke="#747474" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="58.00,14.00 75.00,14.00 75.00,98.00 58.00,98.00" fill="#575757"/>
+<polyline points="62.00,16.00 60.00,93.00" fill="none" stroke="#747474" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="82.00,14.00 99.00,14.00 99.00,98.00 82.00,98.00" fill="#575757"/>
+<polyline points="86.00,16.00 84.00,93.00" fill="none" stroke="#747474" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="13.00,83.00 84.00,13.00 97.00,13.00 97.00,26.00 27.00,96.00 13.00,96.00" fill="#8f8f8f"/>
+<ellipse cx="9" cy="9" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+<ellipse cx="103" cy="9" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+<ellipse cx="9" cy="103" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+<ellipse cx="103" cy="103" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+<ellipse cx="21" cy="88" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+<ellipse cx="89" cy="23" rx="2.3" ry="2.3" fill="#d9d9d9"/>
+</svg>

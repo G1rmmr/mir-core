@@ -1,0 +1,41 @@
+[workspace]
+members = ["crates/mir-compiler", "crates/mir-project", "crates/mir-mcp-core", "crates/mir-engine", "crates/mir-editor-core", "crates/mir-script", "apps/mir-cli", "apps/mir-web-runtime", "apps/mir-player", "apps/mir-server"]
+exclude = ["examples/headless-runner", "vendor/cpal", "vendor/wgpu/wgpu", "vendor/wgpu/wgpu-core", "vendor/wgpu/wgpu-hal", "vendor/rapier2d", "vendor/parry2d", "vendor/rayon-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/G1rmmr/mir-core"
+# Open-source crates opt in with `license.workspace = true`.
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+glam = { version = "0.30", features = ["serde"] }
+thiserror = "2"
+wgpu = "24.0.5"
+winit = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+
+[profile.dev]
+debug = 1
+
+# Keep the CPU lighting pass interactive in editor previews and development player templates.
+[profile.dev.package.mir-engine]
+opt-level = 2
+
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }
+parry2d = { path = "vendor/parry2d" }
+rapier2d = { path = "vendor/rapier2d" }
+rayon-core = { path = "vendor/rayon-core" }
+wgpu = { path = "vendor/wgpu/wgpu" }
+wgpu-core = { path = "vendor/wgpu/wgpu-core" }
+wgpu-hal = { path = "vendor/wgpu/wgpu-hal" }

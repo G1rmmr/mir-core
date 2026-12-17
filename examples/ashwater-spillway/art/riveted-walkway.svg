@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="52" viewBox="0 0 256 52">
+<polygon points="0.00,0.00 256.00,0.00 256.00,52.00 0.00,52.00" fill="#212121"/>
+<polygon points="0.00,0.00 256.00,0.00 256.00,5.00 0.00,5.00" fill="#8e8e8e"/>
+<polygon points="0.00,7.00 256.00,7.00 256.00,11.00 0.00,11.00" fill="#545454"/>
+<polyline points="11.00,10.00 6.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="11" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="34.00,10.00 29.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="34" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="57.00,10.00 52.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="57" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="80.00,10.00 75.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="80" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="103.00,10.00 98.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="103" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="126.00,10.00 121.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="126" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="149.00,10.00 144.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="149" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="172.00,10.00 167.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="172" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="195.00,10.00 190.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="195" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="218.00,10.00 213.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="218" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polyline points="241.00,10.00 236.00,42.00" fill="none" stroke="#333333" stroke-width="2" stroke-linejoin="round"/>
+<ellipse cx="241" cy="34" rx="1.7" ry="1.7" fill="#808080"/>
+<polygon points="0.00,45.00 256.00,45.00 256.00,48.00 0.00,48.00" fill="#393939"/>
+</svg>

@@ -1,0 +1,10 @@
+[
+  {"ticks": 18, "move_x": 0, "move_y": 1, "jump": false},
+  {"ticks": 55, "move_x": 1, "move_y": 0, "jump": false},
+  {"ticks": 18, "move_x": 0, "move_y": -1, "jump": false},
+  {"ticks": 12, "move_x": 0, "move_y": 0, "jump": false},
+  {"ticks": 50, "move_x": 1, "move_y": 0, "jump": false},
+  {"ticks": 1, "move_x": 0, "move_y": 0, "jump": true},
+  {"ticks": 1, "move_x": 0, "move_y": 0, "jump": false},
+  {"ticks": 90, "move_x": 1, "move_y": 0, "jump": false}
+]

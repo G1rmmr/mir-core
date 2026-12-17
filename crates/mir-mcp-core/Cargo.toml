@@ -1,0 +1,28 @@
+[package]
+name = "mir-mcp-core"
+description = "MCP tools for MIR projects: generic read, patch and transaction tools, a permission gate and a stdio server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[features]
+# Screen capture in debug sessions. It pulls in the GPU renderer (wgpu), so it is off
+# by default and the headless server stays free of GPU code.
+capture = ["mir-engine/render", "dep:pollster"]
+
+[dependencies]
+# Default features only: without `capture` the server never creates a GPU device or a window.
+mir-engine = { path = "../mir-engine" }
+pollster = { version = "0.4", optional = true }
+mir-editor-core = { path = "../mir-editor-core" }
+mir-project = { path = "../mir-project" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

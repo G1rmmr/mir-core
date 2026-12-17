@@ -1,0 +1,329 @@
+{
+  "start": "0935db69-91fe-507d-9fb2-9c9df9e547da",
+  "scenes": [
+    {
+      "id": "0935db69-91fe-507d-9fb2-9c9df9e547da",
+      "name": "Title",
+      "entities": [
+        {
+          "parallax": [
+            0.2,
+            0.44
+          ],
+          "id": "8332a11c-6a64-5518-9366-fe790346f5de",
+          "name": "Moonlit estuary",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.0,
+              0.0,
+              -3.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": "sprite",
+            "color": [
+              0.55,
+              0.57,
+              0.61,
+              1.0
+            ],
+            "size": [
+              36.8,
+              12.4,
+              1.0
+            ],
+            "texture": "07b0c197-bacc-564e-b717-71370c777548"
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "parallax": [
+            0.0,
+            0.0
+          ],
+          "id": "93f28770-554b-502f-a407-0252fd5f59e2",
+          "name": "Title heading",
+          "parent": null,
+          "ui": {
+            "english": "Nightwatch Harbour",
+            "kind": "label",
+            "caption": "야간 항구"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              1.45,
+              0.7
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.88,
+              0.91,
+              0.94,
+              1.0
+            ],
+            "size": [
+              8.8,
+              1.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "parallax": [
+            0.0,
+            0.0
+          ],
+          "id": "e38c723c-de59-502b-981c-df293fa35a80",
+          "name": "Start game",
+          "parent": null,
+          "ui": {
+            "english": "Start game",
+            "kind": "button",
+            "caption": "게임 시작"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              -0.65,
+              0.7
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.12,
+              0.17,
+              0.22,
+              1.0
+            ],
+            "size": [
+              3.2,
+              0.64,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "parallax": [
+            0.0,
+            0.0
+          ],
+          "id": "19ecffca-9104-5392-82de-c85b70e1fbc7",
+          "name": "Title settings",
+          "parent": null,
+          "ui": {
+            "settings_button": true,
+            "kind": "button",
+            "caption": "⚙"
+          },
+          "transform": {
+            "position": [
+              -10.0,
+              5.33,
+              0.9
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.18,
+              0.2,
+              0.22,
+              0.85
+            ],
+            "size": [
+              0.72,
+              0.72,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        }
+      ]
+    },
+    {
+      "id": "beb913d5-cdf4-53ca-b403-cbbf127a275c",
+      "name": "Loading",
+      "entities": [
+        {
+          "parallax": [
+            0.2,
+            0.44
+          ],
+          "id": "90128f72-ab30-551a-bd9d-fbdab48f0a25",
+          "name": "Moonlit estuary",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.0,
+              0.0,
+              -3.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": "sprite",
+            "color": [
+              0.55,
+              0.57,
+              0.61,
+              1.0
+            ],
+            "size": [
+              36.8,
+              12.4,
+              1.0
+            ],
+            "texture": "07b0c197-bacc-564e-b717-71370c777548"
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "parallax": [
+            0.0,
+            0.0
+          ],
+          "id": "dc25f47e-d6ac-5523-90cb-7e981794bb45",
+          "name": "Loading caption",
+          "parent": null,
+          "ui": {
+            "english": "Loading harbour…",
+            "kind": "label",
+            "caption": "항구를 불러오는 중…"
+          },
+          "transform": {
+            "position": [
+              0.0,
+              0.0,
+              0.7
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "shape": "sprite",
+            "color": [
+              0.88,
+              0.91,
+              0.94,
+              1.0
+            ],
+            "size": [
+              6.0,
+              0.68,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "from": "0935db69-91fe-507d-9fb2-9c9df9e547da",
+      "to": "bedd5022-6f22-5def-8ec4-af38100e1cb2",
+      "trigger": {
+        "button": "e38c723c-de59-502b-981c-df293fa35a80"
+      },
+      "loading": "beb913d5-cdf4-53ca-b403-cbbf127a275c"
+    }
+  ],
+  "positions": {
+    "0935db69-91fe-507d-9fb2-9c9df9e547da": [
+      220.0,
+      52.0
+    ],
+    "beb913d5-cdf4-53ca-b403-cbbf127a275c": [
+      440.0,
+      206.0
+    ],
+    "bedd5022-6f22-5def-8ec4-af38100e1cb2": [
+      658.0,
+      52.0
+    ]
+  }
+}

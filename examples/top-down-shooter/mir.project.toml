@@ -1,0 +1,41 @@
+schema_version = 2
+id = "93630000-0000-4000-8000-000000000031"
+name = "Top-Down Shooter"
+scene = "scenes/main.mirscene"
+scripts = [
+    "scripts/bullet.rs",
+    "scripts/enemy.rs",
+    "scripts/ship.rs",
+    "scripts/waves.rs",
+]
+systems = []
+prefabs = [
+    "93630000-0000-4000-8000-000000000100",
+    "93630000-0000-4000-8000-000000000200",
+    "93630000-0000-4000-8000-000000000300",
+]
+
+[settings]
+game_title = "Top-Down Shooter"
+max_components = 64
+max_entities = 4096
+max_systems = 64
+two_dimensional = true
+
+[settings.game_variables.93630000-0000-4000-8000-000000000501]
+initial = 0.0
+name = "score"
+
+[settings.game_variables.93630000-0000-4000-8000-000000000502]
+initial = 0.0
+name = "starts"
+
+[settings.game_variables.93630000-0000-4000-8000-000000000503]
+initial = 0.0
+name = "stops"
+
+[components.Enemy.fields.hp]
+type = "number"
+default = 2.0
+
+[events.Hit.fields]

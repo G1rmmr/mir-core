@@ -1,0 +1,22 @@
+[package]
+name = "mir-web-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "WebAssembly bindings and browser shell for running MIR game packages"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mir-engine = { path = "../../crates/mir-engine", features = ["render"] }
+serde_json.workspace = true
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+console_error_panic_hook = "0.1"
+wgpu.workspace = true

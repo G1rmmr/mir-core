@@ -1,0 +1,35 @@
+# Rust build output at any depth and repository-local tools/data
+target/
+/.tools/
+/.local/
+*.rs.bk
+
+# Frontend dependencies and generated bundles
+node_modules/
+/apps/mir-web-runtime/web/wasm/
+*.tsbuildinfo
+
+# Test reports, coverage, and logs
+test-results/
+playwright-report/
+playwright/.cache/
+coverage/
+*.log
+
+# MIR project recovery, locks, and exports (keep assets/.mir-textures/)
+.mir/
+
+# Local environment files; examples may be committed
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Operating system and editor temporary files
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

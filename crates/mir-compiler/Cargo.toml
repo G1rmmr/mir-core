@@ -1,0 +1,24 @@
+[package]
+name = "mir-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bakes MIR scenes and resources into game packages and reports what the target player needs"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[dependencies]
+mir-engine = { path = "../mir-engine" }
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1"
+
+[dev-dependencies]
+wat = "1"

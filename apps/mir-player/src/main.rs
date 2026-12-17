@@ -1,0 +1,2329 @@
+use allocation_audit::{Scope as AllocationScope, Stage as AllocationStage};
+use mir_engine::{
+    Project,
+    render::{Renderer, View},
+    input::{Bindings, InputFrame, sources::MOUSE_BUTTONS},
+    runtime::{Runtime, exposure_trace},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
+    io::Read,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+mod allocation_audit;
+mod benchmark;
+mod checkpoint;
+mod controls;
+#[cfg(windows)]
+mod crash;
+mod debugger;
+mod gamepad;
+mod graphics;
+mod menu;
+mod recording;
+const SMOKE_PRESENT_TIMEOUT: Duration = Duration::from_secs(10);
+// Keep the first pending clicks in order when input outpaces simulation.
+const MAX_CLICKS: usize = 16;
+
+struct Player {
+    debugger: Option<debugger::Debugger>,
+    #[cfg(feature = "audio")]
+    audio: mir_engine::audio::GameAudio,
+    game: mir_engine::package::GamePackage,
+    project: Project,
+    runtime: Runtime,
+    renderer: Option<Renderer>,
+    graphics_api: Option<graphics::GraphicsApi>,
+    renderer_recovery_attempted: bool,
+    graphics_preferences: graphics::GraphicsPreferences,
+    graphics_baseline: bool,
+    redraw_dirty: bool,
+    resize_pending: bool,
+    material_warnings: BTreeMap<String, String>,
+    frame: mir_engine::runtime::PresentationFrame,
+    frame_scene: uuid::Uuid,
+    spare_frames: Vec<(uuid::Uuid, mir_engine::runtime::PresentationFrame)>,
+    window: Option<Arc<Window>>,
+    controls: controls::Controls,
+    focus_buttons: Vec<uuid::Uuid>,
+    replay: Vec<InputFrame>,
+    recording: Option<recording::Recording>,
+    replay_tick: usize,
+    capture: VecDeque<(usize, PathBuf)>,
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
+    pressed_button: Option<uuid::Uuid>,
+    clicks: VecDeque<uuid::Uuid>,
+    menu_focus: Option<uuid::Uuid>,
+    shift: bool,
+    gamepad_device: mir_engine::input::gamepad::Device,
+    window_focused: bool,
+    last: Instant,
+    accumulator: f32,
+    view: View,
+    frames: u64,
+    presentation_intervals: Vec<Duration>,
+    /// A warm interval arrived after `presentation_intervals` filled, so the summary covers
+    /// only the start of the run.
+    presentation_truncated: bool,
+    last_presentation: Instant,
+    frame_limit: Option<u64>,
+    /// Stop the frame-limited run once this many input-trace ticks have been replayed.
+    replay_tick_limit: Option<usize>,
+    failure: Option<String>,
+    checkpoint: Option<checkpoint::Slot>,
+    #[cfg(windows)]
+    notice: Vec<u16>,
+    #[cfg(not(windows))]
+    notice: String,
+    save_replay_tick: Option<usize>,
+    verify_no_allocations: bool,
+    #[cfg(feature = "allocation-audit")]
+    playback_heap: Option<(usize, usize)>,
+    #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
+    playback_native_heap: Option<(usize, usize)>,
+}
+/// Writes the binding name of `key` into `name`, reusing its buffer.
+///
+/// Bindings use the W3C `KeyboardEvent.code` names, which call winit's Super keys Meta.
+fn key_name(key: KeyCode, name: &mut String) {
+    use std::fmt::Write;
+    name.clear();
+    match key {
+        KeyCode::SuperLeft => name.push_str("MetaLeft"),
+        KeyCode::SuperRight => name.push_str("MetaRight"),
+        _ => write!(name, "{key:?}").expect("String write"),
+    }
+}
+struct GameKeys {
+    held: BTreeMap<String, bool>,
+    name: String,
+}
+impl GameKeys {
+    fn new(bindings: &Bindings) -> Self {
+        Self {
+            held: bindings.0.iter().flat_map(|row| row.sources())
+                .chain(MOUSE_BUTTONS)
+                .map(|key| (key.to_owned(), false)).collect(),
+            name: String::with_capacity(64),
+        }
+    }
+
+    fn set(&mut self, key: KeyCode, pressed: bool) -> bool {
+        key_name(key, &mut self.name);
+        self.set_current(pressed)
+    }
+
+    /// Sets a source that is not a key, such as `Mouse:Right`.
+    fn set_name(&mut self, source: &str, pressed: bool) -> bool {
+        self.name.clear();
+        self.name.push_str(source);
+        self.set_current(pressed)
+    }
+
+    fn set_current(&mut self, pressed: bool) -> bool {
+        self.held.get_mut(&self.name).is_some_and(|old| std::mem::replace(old, pressed) != pressed)
+    }
+
+    fn clear(&mut self) {
+        for held in self.held.values_mut() { *held = false; }
+    }
+
+    fn mouse_buttons(&self) -> u8 {
+        let mut mask = 0;
+        for (index, source) in MOUSE_BUTTONS.into_iter().enumerate() {
+            if self.held.get(source) == Some(&true) {
+                mask |= 1 << index;
+            }
+        }
+        mask
+    }
+
+    #[cfg(test)]
+    fn input_pad(&self, bindings: &Bindings, pad: Option<&mir_engine::input::sources::PadState>) -> InputFrame {
+        let mut devices = mir_engine::input::DeviceInput::default();
+        devices.set_pad(0, pad.copied());
+        devices.set_mouse_buttons(self.mouse_buttons());
+        bindings.sample_frame(&devices, |key| self.held.get(key) == Some(&true))
+    }
+}
+
+impl Player {
+    fn prepare_menu_buttons(&mut self) {
+        let view = self.play_view();
+        let scene = menu::scene(
+            &mut self.frame,
+            &self.runtime,
+            &view,
+            &self.graphics_preferences,
+        );
+        menu::button_order(scene, &self.runtime.options, &mut self.focus_buttons);
+    }
+
+    fn move_focus(&mut self, backwards: bool) {
+        self.prepare_menu_buttons();
+        self.menu_focus = menu::move_focus(&self.focus_buttons, self.menu_focus, backwards);
+    }
+
+    fn activate_focus(&mut self, select_first: bool) -> bool {
+        self.prepare_menu_buttons();
+        let buttons = &self.focus_buttons;
+        let id = self
+            .menu_focus
+            .filter(|id| buttons.contains(id))
+            .or_else(|| select_first.then(|| buttons.first().copied()).flatten());
+        if let Some(id) = id
+            && self.clicks.len() < MAX_CLICKS
+        {
+            self.menu_focus = Some(id);
+            self.clicks.push_back(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_settings(&mut self) {
+        self.pressed_button = None;
+        self.controls.clear();
+        self.record_checkpoint(mir_engine::runtime::checkpoint::Action::ToggleSettings);
+        self.runtime.toggle_settings();
+        self.menu_focus = self.default_menu_focus();
+    }
+
+    fn default_menu_focus(&self) -> Option<uuid::Uuid> {
+        self.runtime.options.focus_order().next().or_else(|| {
+            self.runtime
+                .room_won()
+                .then_some(mir_engine::runtime::ROOM_RESTART_CONTROL)
+        })
+    }
+
+    fn menu_active(&self) -> bool {
+        self.runtime.options.opened || self.runtime.room_won() || self.title_controls()
+    }
+
+    fn title_controls(&self) -> bool {
+        let scene = self.runtime.active_scene();
+        self.project.flow.links.iter().any(|link| {
+            link.from == scene.id
+                && matches!(link.trigger, mir_engine::authoring::Trigger::Button(_))
+        }) && !scene
+            .entities
+            .iter()
+            .any(|entity| entity.player_controller.is_some())
+    }
+
+    fn set_source(&mut self, source: &str, pressed: bool) {
+        self.controls.mouse(&self.project.settings.bindings, self.menu_active(), source, pressed);
+    }
+
+    fn poll_gamepad(&mut self) {
+        use gamepad::{ACCEPT, BACK, DOWN, LEFT, RIGHT, START, UP};
+        if !self.window_focused || !self.replay.is_empty() {
+            return;
+        }
+        let bindings = &self.project.settings.bindings;
+        let samples = self.gamepad_device.sample_slots(true, bindings);
+        let pressed = self.controls.pads(bindings, self.menu_active(), samples);
+        if pressed == 0 {
+            return;
+        }
+        self.redraw_dirty = true;
+        if pressed & START != 0 || (self.runtime.options.opened && pressed & BACK != 0) {
+            self.toggle_settings();
+            self.controls.suppress_menu_pad();
+        } else if self.menu_active() {
+            if pressed & (DOWN | RIGHT) != 0 {
+                self.move_focus(false);
+            } else if pressed & (UP | LEFT) != 0 {
+                self.move_focus(true);
+            }
+            if pressed & ACCEPT != 0 && self.activate_focus(true) {
+                self.controls.suppress_menu_pad();
+            }
+        }
+    }
+
+    fn record_checkpoint(&mut self, action: mir_engine::runtime::checkpoint::Action) {
+        if let Some(slot) = &mut self.checkpoint {
+            slot.record(action);
+        }
+    }
+
+    fn checkpoint_notice(&mut self, message: &str) {
+        let Some(window) = &self.window else { return };
+        self.notice.clear();
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            self.notice.extend(self.project.name.encode_utf16());
+            self.notice.extend(" | ".encode_utf16());
+            self.notice.extend(message.encode_utf16().chain(Some(0)));
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(native) = handle.as_raw()
+            {
+                // Called on the window thread with a borrowed HWND and NUL-terminated title.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                        native.hwnd.get() as _,
+                        self.notice.as_ptr(),
+                    )
+                };
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.notice.push_str(&self.project.name);
+            self.notice.push_str(" | ");
+            self.notice.push_str(message);
+            window.set_title(&self.notice);
+        }
+    }
+
+    fn save_checkpoint(&mut self) -> bool {
+        let Some(slot) = &mut self.checkpoint else {
+            return false;
+        };
+        let _allocations = AllocationScope::enter(AllocationStage::Save);
+        if let Err(error) = slot.save(&self.runtime) {
+            eprintln!("Save checkpoint: {error}");
+            self.checkpoint_notice(self.runtime.options.language.text(
+                "체크포인트 저장 실패",
+                "Checkpoint save failed",
+                "チェックポイントの保存に失敗",
+            ));
+            false
+        } else {
+            self.checkpoint_notice(self.runtime.options.language.text(
+                "체크포인트 저장됨",
+                "Checkpoint saved",
+                "チェックポイントを保存しました",
+            ));
+            true
+        }
+    }
+
+    fn load_checkpoint(&mut self) {
+        let Some(slot) = &mut self.checkpoint else {
+            return;
+        };
+        let _allocations = AllocationScope::enter(AllocationStage::Restore);
+        let mut restored = match slot.load(&self.project) {
+            Ok(Some(runtime)) => runtime,
+            Ok(None) => {
+                self.checkpoint_notice(self.runtime.options.language.text(
+                    "저장된 체크포인트 없음",
+                    "No checkpoint saved",
+                    "保存したチェックポイントはありません",
+                ));
+                return;
+            }
+            Err(error) => {
+                eprintln!("Load checkpoint: {error}");
+                self.checkpoint_notice(self.runtime.options.language.text(
+                    "체크포인트 복원 실패",
+                    "Checkpoint restore failed",
+                    "チェックポイントの復元に失敗",
+                ));
+                return;
+            }
+        };
+        if let Err(error) = restored.prepare_deployment() {
+            eprintln!("Load checkpoint: {error}");
+            self.checkpoint_notice(self.runtime.options.language.text(
+                "체크포인트 복원 실패",
+                "Checkpoint restore failed",
+                "チェックポイントの復元に失敗",
+            ));
+            return;
+        }
+        restored
+            .options
+            .set_audio_available(cfg!(feature = "audio"));
+        #[cfg(feature = "audio")]
+        {
+            let warnings = self
+                .audio
+                .enter(restored.active_scene(), |path| self.game.sound_bytes(path));
+            restored.diagnostics.extend(warnings);
+        }
+        self.runtime = restored;
+        self.prepare_scene_frame();
+        self.last = Instant::now();
+        self.controls.reset();
+        self.clicks.clear();
+        self.pressed_button = None;
+        self.menu_focus = self.default_menu_focus();
+        self.accumulator = 0.;
+        self.checkpoint_notice(self.runtime.options.language.text(
+            "체크포인트 복원됨",
+            "Checkpoint restored",
+            "チェックポイントを復元しました",
+        ));
+    }
+
+    fn prepare_scene_frame(&mut self) {
+        let _allocations = AllocationScope::enter(AllocationStage::Presentation);
+        let next = self.runtime.active_scene().id;
+        if self.frame_scene != next
+            && let Some((id, frame)) = self.spare_frames.iter_mut().find(|(id, _)| *id == next)
+        {
+            std::mem::swap(&mut self.frame_scene, id);
+            std::mem::swap(&mut self.frame, frame);
+        }
+        let view = self.play_view();
+        self.frame.update(&self.runtime, &view);
+    }
+    fn play_view(&self) -> View {
+        if self.view.mode == "2d" {
+            self.runtime
+                .play_camera()
+                .unwrap_or_else(|| self.view.clone())
+        } else {
+            self.view.clone()
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn window_icon(
+    game: &mir_engine::package::GamePackage,
+    preferred: u32,
+) -> Result<Option<winit::window::Icon>, String> {
+    let slots = &game.project.settings.game_icons;
+    let pixels = if let Some((_, id)) = slots
+        .range(preferred..)
+        .next()
+        .or_else(|| slots.last_key_value())
+    {
+        if !game.project.textures.contains_key(id) {
+            return Err("The game icon texture is missing.".into());
+        }
+        let decoded = game.texture_rgba(*id)?;
+        Some((decoded.width, decoded.height, decoded.rgba))
+    } else {
+        game.project
+            .settings
+            .icon
+            .as_ref()
+            .and_then(|icon| icon.rgba())
+    };
+    pixels
+        .map(|(w, h, rgba)| winit::window::Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string()))
+        .transpose()
+}
+fn player_renderer(
+    window: &Arc<Window>,
+    choice: Option<graphics::GraphicsApi>,
+    saved: graphics::GraphicsApi,
+    exclude_adapter: Option<&str>,
+) -> Result<Renderer, String> {
+    graphics::initialize(choice, saved, |backends| {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|error| format!("Cannot create game rendering surface: {error}"))?;
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MIR_DISABLE_METAL4").is_none() {
+            // The closure only records a preference. wgpu owns the layer and
+            // checks the selected GPU when it configures the surface.
+            unsafe {
+                surface.as_hal::<wgpu::hal::api::Metal, _, _>(|surface| {
+                    if let Some(surface) = surface {
+                        surface.prefer_metal4_presentation();
+                    }
+                });
+            }
+        }
+        let size = window.inner_size();
+        if let Some(excluded) = exclude_adapter {
+            let adapter = instance.enumerate_adapters(backends).into_iter()
+                .filter(|adapter| adapter.get_info().name != excluded && adapter.is_surface_supported(&surface))
+                .min_by_key(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu)
+                .ok_or_else(|| format!("No other presentation adapter available after losing {excluded}"))?;
+            return pollster::block_on(Renderer::new_on_adapter(adapter, surface, size.width, size.height));
+        }
+        pollster::block_on(Renderer::new(&instance, surface, size.width, size.height))
+    })
+}
+
+impl Player {
+    fn initialize_renderer(
+        &mut self,
+        window: &Arc<Window>,
+        api: Option<graphics::GraphicsApi>,
+        exclude_adapter: Option<&str>,
+    ) -> Result<Renderer, String> {
+        let mut renderer = player_renderer(window, api, self.graphics_preferences.saved(), exclude_adapter)?;
+        self.graphics_preferences.renderer_started(renderer.adapter_backend);
+        renderer.set_material_programs_enabled(!self.graphics_baseline);
+        renderer.load_streamed_textures(&self.game)?;
+        renderer.prepare_frame_reuse();
+        println!("Renderer: {} ({:?}), baseline graphics={}",
+            renderer.adapter_name, renderer.adapter_backend, self.graphics_baseline);
+        self.prepare_scene_frame();
+        renderer.prepare_deployment(&self.runtime, &self.view, self.graphics_baseline)?;
+        #[cfg(feature = "allocation-audit")]
+        if self.verify_no_allocations {
+            renderer.allocation_probe.enable(allocation_audit::thread_sample);
+        }
+        renderer.presented_frames = self.frames;
+        Ok(renderer)
+    }
+
+    fn recover_renderer(&mut self, error: String) -> Result<(), String> {
+        let Some(failed) = self.renderer.as_ref().filter(|gpu| gpu.is_device_lost()) else {
+            return Err(error);
+        };
+        let backend = failed.adapter_backend;
+        if self.renderer_recovery_attempted || self.verify_no_allocations {
+            return Err(format!("{backend:?} render failed: {error}"));
+        }
+        // An explicit API stays pinned. Retry on a different adapter that can
+        // present to this window. In automatic mode prefer the Windows DX12 path.
+        let failed_adapter = failed.adapter_name.clone();
+        let (api, excluded) = match self.graphics_api {
+            Some(api) if api != graphics::GraphicsApi::Auto => (api, Some(failed_adapter.as_str())),
+            _ if cfg!(windows) && backend == wgpu::Backend::Vulkan => (graphics::GraphicsApi::Dx12, None),
+            _ => (graphics::GraphicsApi::Auto, None),
+        };
+        self.renderer_recovery_attempted = true;
+        let window = self.window.clone().ok_or_else(|| error.clone())?;
+        eprintln!("{failed_adapter} ({backend:?}) device lost: {error}. Rebuilding graphics ({api:?}).");
+        drop(self.renderer.take());
+        let gpu = self.initialize_renderer(&window, Some(api), excluded)
+            .map_err(|cause| format!("{backend:?} device lost: {error}. Graphics recovery failed: {cause}"))?;
+        self.renderer = Some(gpu);
+        self.redraw_dirty = true;
+        self.last = Instant::now();
+        self.last_presentation = self.last;
+        window.request_redraw();
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for Player {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let scale = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+            .map_or(1., |m| m.scale_factor());
+        #[cfg(windows)]
+        let preferred = (16. * scale).round() as u32;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let preferred = (48. * scale).round() as u32;
+        #[cfg(target_os = "macos")]
+        let icon = None; // LaunchServices selects the ICNS slot of the enclosing bundle.
+        #[cfg(not(target_os = "macos"))]
+        let icon = match window_icon(&self.game, preferred) {
+            Ok(icon) => icon,
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
+        let attributes = Window::default_attributes()
+            .with_title(self.project.game_title())
+            .with_window_icon(icon)
+            // Some Linux compositors cannot present GPU frames to a hidden window.
+            .with_visible(!cfg!(windows) || !self.bounded() || self.verify_no_allocations)
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640, 400))
+            .with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
+        #[cfg(windows)]
+        let attributes = match window_icon(&self.game, (32. * scale).round() as u32) {
+            Ok(icon) => winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(
+                attributes, icon,
+            ),
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            let id = format!("dev.mir.game.g{}", self.project.id.simple());
+            let attributes = winit::platform::x11::WindowAttributesExtX11::with_name(
+                attributes,
+                id.clone(),
+                id.clone(),
+            );
+            winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                attributes,
+                id.clone(),
+                id,
+            )
+        };
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.failure = Some(format!("Cannot create game window: {error}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        // An input method can hold letter keys for composition and withhold their key
+        // events, so only games whose scripts read committed text enable it.
+        window.set_ime_allowed(self.runtime.reads_text_input());
+        match self.initialize_renderer(&window, self.graphics_api, None) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.window_focused = window.has_focus();
+                self.window = Some(window);
+                self.last = Instant::now();
+                self.last_presentation = self.last;
+                if self.verify_no_allocations {
+                    allocation_audit::start();
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                self.failure = Some(graphics::renderer_error(e));
+                event_loop.exit();
+            }
+        }
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) { self.redraw_dirty = true; }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            // Windows can queue several intermediate client sizes while creating or
+            // dragging a window. Only the final drawable size needs a swapchain.
+            WindowEvent::Resized(size) => {
+                self.resize_pending = true;
+                if self.window_focused && self.replay.is_empty() {
+                    self.controls.pointer(self.cursor, size);
+                }
+            }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::Ime(_)
+            | WindowEvent::KeyboardInput { .. }
+                if !self.window_focused || !self.replay.is_empty() => {}
+            // Track the cursor while unfocused so the click that refocuses the window hits
+            // the UI under it; the game's pointer waits for focus.
+            WindowEvent::CursorMoved { position, .. }
+                if !self.window_focused || !self.replay.is_empty() =>
+            {
+                self.cursor = Some(position);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
+                self.controls.wheel(delta, scale);
+            }
+            WindowEvent::Touch(touch) => {
+                if let Some(window) = &self.window {
+                    self.controls.touch(
+                        touch.id,
+                        touch.location,
+                        touch.phase,
+                        window.inner_size(),
+                    );
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.controls.text(&text),
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(window) = &self.window {
+                    self.controls.pointer(Some(position), window.inner_size());
+                }
+                if let Some(old) = self.cursor.replace(position)
+                    && let Some(w) = self
+                        .pressed_button
+                        .and_then(mir_engine::hud::DebugWindow::from_header)
+                    && let Some(window) = &self.window
+                {
+                    let scale = 10. / f64::from(window.inner_size().height.max(1));
+                    self.runtime.move_debug_window(
+                        w,
+                        [
+                            ((position.x - old.x) * scale) as f32,
+                            ((position.y - old.y) * scale) as f32,
+                        ],
+                    );
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.controls.pointer(None, Default::default());
+                self.pressed_button = None;
+            }
+            WindowEvent::MouseInput { state, button, .. }
+                if button != winit::event::MouseButton::Left =>
+            {
+                use winit::event::MouseButton;
+                let source = match button {
+                    MouseButton::Right => Some("Mouse:Right"),
+                    MouseButton::Middle => Some("Mouse:Middle"),
+                    MouseButton::Back => Some("Mouse:Back"),
+                    MouseButton::Forward => Some("Mouse:Forward"),
+                    _ => None,
+                };
+                if let Some(source) = source {
+                    self.set_source(source, state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::MouseInput { state, .. } => {
+                let hit = self.cursor.and_then(|point| {
+                    let size = self.window.as_ref()?.inner_size();
+                    let view = self.play_view();
+                    let scene = menu::scene(
+                        &mut self.frame,
+                        &self.runtime,
+                        &view,
+                        &self.graphics_preferences,
+                    );
+                    let id = view
+                        .pick(
+                            scene,
+                            point.x as f32,
+                            point.y as f32,
+                            size.width as f32,
+                            size.height as f32,
+                        )?
+                        .parse()
+                        .ok()?;
+                    scene
+                        .entities
+                        .iter()
+                        .any(|e| {
+                            e.id == id
+                                && e.ui
+                                    .as_ref()
+                                    .is_some_and(|u| u.kind == mir_engine::UiKind::Button)
+                        })
+                        .then_some(id)
+                });
+                // A press on a game button is a click; anywhere else it is the left mouse
+                // button source.
+                self.set_source(
+                    "Mouse:Left",
+                    state == ElementState::Pressed && hit.is_none(),
+                );
+                if state == ElementState::Pressed {
+                    self.menu_focus = None;
+                    self.pressed_button = hit;
+                    if let Some(w) = hit.and_then(mir_engine::hud::DebugWindow::from_header) {
+                        self.runtime.move_debug_window(w, [0.; 2]);
+                    }
+                } else if let Some(id) = self.pressed_button.take()
+                    && mir_engine::hud::DebugWindow::from_header(id).is_none()
+                    && Some(id) == hit
+                    && self.clicks.len() < MAX_CLICKS
+                {
+                    self.clicks.push_back(id);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.pressed_button = None;
+                    self.clicks.clear();
+                    self.controls.reset();
+                    self.gamepad_device.sample_slots(false, &self.project.settings.bindings);
+                    self.shift = false;
+                    self.accumulator = 0.;
+                } else if self.replay.is_empty()
+                    && let Some(window) = &self.window
+                {
+                    self.controls.pointer(self.cursor, window.inner_size());
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift = modifiers.state().shift_key();
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // winit sends ordinary typed characters here; IME compositions
+                // arrive separately as Commit. Never record pre-edit or focus synthesis.
+                if event.state == ElementState::Pressed && !is_synthetic
+                    && let Some(text) = event.text.as_deref()
+                    && !text.chars().any(char::is_control)
+                {
+                    self.controls.text(text);
+                }
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    if event.state == ElementState::Released {
+                        self.controls.key(&self.project.settings.bindings, self.menu_active(), key, false);
+                    } else if key == KeyCode::F3 {
+                        if !event.repeat {
+                            self.record_checkpoint(
+                                mir_engine::runtime::checkpoint::Action::ToggleDebug,
+                            );
+                            self.runtime.toggle_debug();
+                        }
+                    } else if key == KeyCode::F6 && self.checkpoint.is_some() {
+                        if !event.repeat {
+                            self.save_checkpoint();
+                        }
+                    } else if key == KeyCode::F9 && self.checkpoint.is_some() {
+                        if !event.repeat {
+                            self.load_checkpoint();
+                        }
+                    } else if key == KeyCode::Escape {
+                        if !event.repeat {
+                            self.toggle_settings();
+                        }
+                    } else if key == KeyCode::Tab {
+                        if !event.repeat {
+                            self.move_focus(self.shift);
+                        }
+                    } else if self.menu_active()
+                        && matches!(
+                            key,
+                            KeyCode::ArrowUp
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowDown
+                                | KeyCode::ArrowRight
+                        )
+                    {
+                        if !event.repeat {
+                            self.move_focus(matches!(key, KeyCode::ArrowUp | KeyCode::ArrowLeft));
+                        }
+                    } else if key == KeyCode::Enter
+                        && (self.menu_active() || self.menu_focus.is_some())
+                    {
+                        if !event.repeat {
+                            self.activate_focus(self.menu_active());
+                        }
+                    } else {
+                        self.controls.key(&self.project.settings.bindings, self.menu_active(), key, true);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested if self.bounded() && self.run_complete() => {}
+            WindowEvent::RedrawRequested => {
+                if std::mem::take(&mut self.resize_pending)
+                    && let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer)
+                {
+                    let _allocations = AllocationScope::enter(AllocationStage::Render);
+                    let size = window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        self.runtime.record_presentation(0., 0, size.width as f32 / size.height as f32);
+                        renderer.resize(size.width, size.height);
+                    }
+                }
+                let now = Instant::now();
+                self.accumulator += (now - self.last).as_secs_f32().min(0.1);
+                self.last = now;
+                if let Some(debugger) = &mut self.debugger {
+                    debugger.poll(&self.runtime);
+                }
+                self.poll_gamepad();
+                for _ in 0..5 {
+                    if self.debugger.as_ref().is_some_and(|d| d.blocked()) {
+                        self.accumulator = 0.;
+                        break;
+                    }
+                    if self.accumulator < 1. / 60. {
+                        break;
+                    }
+                    if self.replay_ticks_done() {
+                        self.accumulator = 0.;
+                        break;
+                    }
+                    self.redraw_dirty = true;
+                    let input = if self.replay.is_empty() {
+                        let mut input = self.controls.tick(&self.project.settings.bindings, self.menu_active());
+                        input.clicked_button = self.clicks.pop_front();
+                        input
+                    } else {
+                        let input = self.replay[self.replay_tick % self.replay.len()];
+                        self.replay_tick += 1;
+                        input
+                    };
+                    // Recordings keep only the device samples this project's ticks read.
+                    let recorded = self.runtime.observed_frame(&input);
+                    let generation = self.runtime.scene_generation;
+                    let size = self.runtime.options.resolution;
+                    let options_open = self.runtime.options.opened;
+                    let won = self.runtime.room_won();
+                    let started = self.debugger.as_ref().map(|_| Instant::now());
+                    let paused = options_open && self.replay.is_empty();
+                    if paused {
+                        if let Some(button) = input.clicked_button
+                            && !self.graphics_preferences.activate(button)
+                        {
+                            self.record_checkpoint(
+                                mir_engine::runtime::checkpoint::Action::PausedControl(button),
+                            );
+                            self.runtime.activate_paused_control(button);
+                        }
+                    } else {
+                        if let Some(recording) = &mut self.recording
+                            && let Err(error) = recording.push(recorded)
+                        {
+                            self.failure = Some(error.into());
+                            event_loop.exit();
+                            return;
+                        }
+                        if self.checkpoint.is_some() {
+                            self.record_checkpoint(mir_engine::runtime::checkpoint::Action::Frame(recorded));
+                        }
+                        let scene = self.runtime.active_scene().id;
+                        let allocations = AllocationScope::enter(AllocationStage::Tick);
+                        self.runtime.step_frame(1. / 60., &input);
+                        allocations.classify(if generation == self.runtime.scene_generation {
+                            AllocationStage::Tick
+                        } else if scene == self.runtime.active_scene().id {
+                            AllocationStage::Restart
+                        } else {
+                            AllocationStage::Transition
+                        });
+                    }
+                    if options_open != self.runtime.options.opened || won != self.runtime.room_won()
+                    {
+                        self.menu_focus = self.default_menu_focus();
+                        self.controls.clear();
+                    }
+                    if let (Some(debugger), Some(started)) = (&mut self.debugger, started) {
+                        debugger.advanced(started.elapsed());
+                    }
+                    if generation != self.runtime.scene_generation {
+                        self.menu_focus = None;
+                        self.prepare_scene_frame();
+                        #[cfg(feature = "audio")]
+                        {
+                            let _allocations = AllocationScope::enter(AllocationStage::Audio);
+                            let warnings = self.audio.enter(self.runtime.active_scene(), |path| self.game.sound_bytes(path));
+                            self.runtime.diagnostics.extend(warnings);
+                        }
+                    }
+                    if size != self.runtime.options.resolution
+                        && let Some([w, h]) = self.runtime.options.resolution
+                        && let Some(window) = &self.window
+                    {
+                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    }
+                    #[cfg(feature = "audio")]
+                    if !paused {
+                        let _allocations = AllocationScope::enter(AllocationStage::Audio);
+                        let submitted = self.audio.update_mix(&self.runtime);
+                        allocation_audit::audio_cues(submitted);
+                    }
+                    if self.save_replay_tick == Some(self.replay_tick) {
+                        self.save_replay_tick = None;
+                        if !self.save_checkpoint() {
+                            self.failure =
+                                Some("Unable to save the requested replay checkpoint".into());
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                    self.accumulator -= 1. / 60.;
+                    if self
+                        .capture
+                        .front()
+                        .is_some_and(|(tick, _)| *tick == self.replay_tick)
+                        && let Some(renderer) = &mut self.renderer
+                    {
+                        renderer.capture_path = self.capture.pop_front().map(|(_, path)| path);
+                        break;
+                    }
+                }
+                self.accumulator = self.accumulator.min(1. / 60.);
+                let presentation = AllocationScope::enter(AllocationStage::Presentation);
+                let view = self.play_view();
+                let scene = menu::scene(
+                    &mut self.frame,
+                    &self.runtime,
+                    &view,
+                    &self.graphics_preferences,
+                );
+                let authored_graphics = scene.graphics;
+                if self.graphics_baseline {
+                    scene.graphics = Default::default();
+                }
+                let focused = self.menu_focus.and_then(|id| {
+                    scene
+                        .entities
+                        .iter_mut()
+                        .enumerate()
+                        .find_map(|(index, entity)| {
+                            if entity.id != id
+                                || !entity
+                                    .ui
+                                    .as_ref()
+                                    .is_some_and(|ui| ui.kind == mir_engine::UiKind::Button)
+                            {
+                                return None;
+                            }
+                            let visual = entity.visual.as_mut()?;
+                            Some((
+                                index,
+                                std::mem::replace(&mut visual.color, mir_engine::runtime::FOCUSED_BUTTON_COLOR),
+                            ))
+                        })
+                });
+                drop(presentation);
+                let rendering = AllocationScope::enter(AllocationStage::Render);
+                let result = self
+                    .renderer
+                    .as_mut()
+                    .map_or(Ok(()), |renderer| renderer.present_game(scene, &view,
+                        !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug()));
+                self.redraw_dirty = false;
+                drop(rendering);
+                scene.graphics = authored_graphics;
+                if let Some((index, original)) = focused {
+                    scene.entities[index].visual.as_mut().unwrap().color = original;
+                }
+                if let Err(error) = result {
+                    if let Err(error) = self.recover_renderer(error) {
+                        eprintln!("Render failed: {error}");
+                        self.failure = Some(error);
+                        event_loop.exit();
+                    }
+                    return;
+                }
+                if let Some(renderer) = &self.renderer {
+                    for (program, diagnostic) in renderer.material_fallbacks() {
+                        if self
+                            .material_warnings
+                            .get(program)
+                            .is_none_or(|seen| seen != diagnostic)
+                        {
+                            self.material_warnings.insert(program.into(), diagnostic.into());
+                            eprintln!("Material fallback ({program}): {diagnostic}");
+                        }
+                    }
+                }
+                let frames = self.renderer.as_ref().map_or(0, |r| r.presented_frames);
+                if frames > self.frames {
+                    let now = Instant::now();
+                    let interval = now - self.last_presentation;
+                    // Pushes stay within the capacity reserved at startup, so a tick-bounded
+                    // run that presents more often than expected keeps its first intervals
+                    // instead of reallocating.
+                    let warm = self.bounded() && self.frames >= 30;
+                    let intervals = &mut self.presentation_intervals;
+                    if warm && intervals.len() < intervals.capacity() {
+                        intervals.push(interval);
+                    } else if warm {
+                        self.presentation_truncated = true;
+                    }
+                    if let Some(window) = &self.window {
+                        let size = window.inner_size();
+                        self.runtime.record_presentation(
+                            interval.as_secs_f64() * 1000.,
+                            (frames - self.frames) as u32,
+                            size.width as f32 / size.height.max(1) as f32,
+                        );
+                    }
+                    self.frames = frames;
+                    self.last_presentation = now;
+                }
+                if self.bounded() {
+                    if self.run_complete() {
+                        println!("Rendered {} frames", self.frames);
+                        if self.verify_no_allocations && let Some(renderer) = &self.renderer {
+                            println!("MIR allocation audit repeated_frames={}", renderer.repeated_frames());
+                        }
+                        if self.replay_tick > 0 {
+                            println!("Replayed {} simulation ticks", self.replay_tick);
+                        }
+                        if let Some(metrics) = self
+                            .renderer
+                            .as_ref()
+                            .and_then(Renderer::tile_stream_metrics)
+                        {
+                            println!(
+                                "Tile residency: {} pixels active, {} pixels peak, {} superseded prefetches",
+                                metrics.gpu_pixels,
+                                metrics.peak_gpu_pixels,
+                                metrics.cancelled_prefetches
+                            );
+                        }
+                        if let Some((reads, bytes)) = self.game.archived_texture_reads() {
+                            println!("Tile archive: {reads} reads, {bytes} bytes");
+                        }
+                        let intervals = &mut self.presentation_intervals;
+                        if !intervals.is_empty() {
+                            intervals.sort_unstable();
+                            let ms = |p: usize| {
+                                intervals[(intervals.len() * p).div_ceil(100) - 1].as_secs_f64()
+                                    * 1000.
+                            };
+                            let fps = intervals.len() as f64
+                                / intervals.iter().sum::<Duration>().as_secs_f64();
+                            println!(
+                                "Presentation intervals after 30 warm-up frames: n={}, mean_fps={fps:.2}, p50_ms={:.3}, p95_ms={:.3}, p99_ms={:.3}{}",
+                                intervals.len(),
+                                ms(50),
+                                ms(95),
+                                ms(99),
+                                if self.presentation_truncated { " (truncated)" } else { "" }
+                            );
+                        }
+                        event_loop.exit();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(feature = "allocation-audit")]
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if self.verify_no_allocations
+            && let Some(renderer) = &self.renderer
+        {
+            let _render = AllocationScope::enter(AllocationStage::Render);
+            renderer.wait_for_gpu();
+            self.playback_heap = Some(allocation_audit::totals());
+            #[cfg(target_os = "macos")]
+            if let Some((calls, bytes)) = wgpu::hal::resource_audit::metal_heap::totals() {
+                self.playback_native_heap = Some((calls, bytes));
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bounded() {
+            use winit::event_loop::ControlFlow;
+
+            let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
+            if !self.run_complete() && Instant::now() >= deadline {
+                self.failure = Some(match self.frame_limit {
+                    Some(limit) => format!(
+                        "No GPU frame presented for {} seconds ({}/{limit} rendered)",
+                        SMOKE_PRESENT_TIMEOUT.as_secs(),
+                        self.frames,
+                    ),
+                    None => format!(
+                        "No GPU frame presented for {} seconds ({} rendered)",
+                        SMOKE_PRESENT_TIMEOUT.as_secs(),
+                        self.frames,
+                    ),
+                });
+                event_loop.exit();
+                return;
+            }
+            if cfg!(windows) {
+                // Hidden Windows surfaces do not receive normal repaint events.
+                event_loop.set_control_flow(ControlFlow::Poll);
+                if let Some(id) = self.window.as_ref().map(|window| window.id()) {
+                    self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+                }
+                return;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+impl Player {
+    fn replay_ticks_done(&self) -> bool {
+        self.replay_tick_limit.is_some_and(|limit| self.replay_tick >= limit)
+    }
+
+    /// A bounded run exits by itself, after a frame count, a replay tick count, or both.
+    fn bounded(&self) -> bool {
+        self.frame_limit.is_some() || self.replay_tick_limit.is_some()
+    }
+
+    fn run_complete(&self) -> bool {
+        run_complete(self.frames, self.frame_limit, self.replay_tick, self.replay_tick_limit)
+    }
+}
+
+/// A bounded run ends once it has presented its frame limit or replayed its tick limit,
+/// whichever comes first.
+fn run_complete(
+    frames: u64,
+    frame_limit: Option<u64>,
+    replay_tick: usize,
+    replay_tick_limit: Option<usize>,
+) -> bool {
+    frame_limit.is_some_and(|limit| frames >= limit)
+        || replay_tick_limit.is_some_and(|limit| replay_tick >= limit)
+}
+
+/// Presentation intervals reserved for a bounded run, counted after 30 warm-up frames. A
+/// tick limit alone allows four presentations per 60 Hz tick (240 Hz), up to 2^20 intervals.
+fn presentation_capacity(frame_limit: Option<u64>, replay_tick_limit: Option<usize>) -> usize {
+    match (frame_limit, replay_tick_limit) {
+        (Some(limit), _) => limit.saturating_sub(30) as usize,
+        (None, Some(ticks)) => ticks.saturating_mul(4).min(1 << 20),
+        (None, None) => 0,
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    help: bool,
+    benchmark_fx: bool,
+    benchmark_budget_ms: Option<f64>,
+    benchmark_adaptive_first: bool,
+    project: Option<PathBuf>,
+    frame_limit: Option<u64>,
+    smoke: bool,
+    perspective: bool,
+    capabilities: bool,
+    probe_graphics: bool,
+    graphics_api: Option<graphics::GraphicsApi>,
+    graphics_baseline: bool,
+    profile_inputs: Option<PathBuf>,
+    record_inputs: Option<PathBuf>,
+    exposure_ticks: Option<usize>,
+    exposure_scene: Option<uuid::Uuid>,
+    capture: VecDeque<(usize, PathBuf)>,
+    checkpoint_dir: Option<PathBuf>,
+    save_replay_tick: Option<usize>,
+    replay_tick_limit: Option<usize>,
+    verify_no_allocations: bool,
+}
+impl Options {
+    fn is_interactive(&self) -> bool {
+        !self.help
+            && !self.capabilities
+            && !self.probe_graphics
+            && !self.smoke
+            && !self.benchmark_fx
+            && self.benchmark_budget_ms.is_none()
+            && self.exposure_ticks.is_none()
+            && self.frame_limit.is_none()
+            && self.replay_tick_limit.is_none()
+            && !self.verify_no_allocations
+    }
+
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--help" | "-h") => options.help = true,
+                Some("--graphics-api") => {
+                    let value = args
+                        .next()
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or("--graphics-api requires auto, dx12, vulkan, or metal")?;
+                    options.graphics_api = Some(graphics::GraphicsApi::parse(&value)?);
+                }
+                Some("--capture-tick") => {
+                    let tick = args
+                        .next()
+                        .and_then(|v| v.to_str()?.parse::<usize>().ok())
+                        .filter(|v| *v > 0)
+                        .ok_or("Expected positive capture tick")?;
+                    if options
+                        .capture
+                        .back()
+                        .is_some_and(|(last, _)| tick <= *last)
+                    {
+                        return Err("Capture ticks must be in ascending order".into());
+                    }
+                    options
+                        .capture
+                        .push_back((tick, args.next().ok_or("Expected capture PNG path")?.into()));
+                }
+                Some("--record-inputs") => {
+                    if options.record_inputs.is_some() {
+                        return Err("--record-inputs can only be supplied once".into());
+                    }
+                    let path = args
+                        .next()
+                        .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with('-'))
+                        .ok_or("--record-inputs requires a new file path")?;
+                    options.record_inputs = Some(recording::destination(path.into())?);
+                }
+                Some("--profile-inputs") => {
+                    options.profile_inputs = Some(
+                        args.next()
+                            .ok_or("--profile-inputs requires an input trace")?
+                            .into(),
+                    )
+                }
+                Some("--trace-exposures") => {
+                    options.exposure_ticks = Some(exposure_trace::parse_tick_count(
+                        args.next()
+                            .and_then(|value| value.into_string().ok())
+                            .as_deref()
+                            .ok_or("--trace-exposures requires a tick count")?,
+                    )?);
+                }
+                Some("--checkpoint-dir") => {
+                    options.checkpoint_dir = Some(
+                        args.next()
+                            .ok_or("--checkpoint-dir requires a save directory")?
+                            .into(),
+                    );
+                }
+                Some("--save-at-replay-tick") => {
+                    options.save_replay_tick = Some(
+                        args.next()
+                            .and_then(|tick| tick.to_str()?.parse::<usize>().ok())
+                            .filter(|tick| *tick > 0)
+                            .ok_or("Expected a positive replay tick to save")?,
+                    );
+                }
+                Some("--replay-ticks") => {
+                    options.replay_tick_limit = Some(
+                        args.next()
+                            .and_then(|ticks| ticks.to_str()?.parse::<usize>().ok())
+                            .filter(|ticks| *ticks > 0)
+                            .ok_or("--replay-ticks requires a positive tick count")?,
+                    );
+                }
+                Some("--trace-scene") => {
+                    options.exposure_scene = Some(
+                        args.next()
+                            .and_then(|value| value.into_string().ok())
+                            .and_then(|value| uuid::Uuid::parse_str(&value).ok())
+                            .ok_or("--trace-scene requires a scene UUID")?,
+                    );
+                }
+                Some("--benchmark-fx") => options.benchmark_fx = true,
+                Some("--benchmark-adaptive-first") => options.benchmark_adaptive_first = true,
+                Some("--benchmark-budget-ms") => {
+                    let limit = args
+                        .next()
+                        .and_then(|value| value.to_str()?.parse::<f64>().ok())
+                        .ok_or("Expected a render budget in milliseconds")?;
+                    mir_engine::render::quality::GiBudget::new(limit)?;
+                    options.benchmark_budget_ms = Some(limit);
+                }
+                Some("--smoke") => options.smoke = true,
+                Some("--3d") => options.perspective = true,
+                Some("--capabilities") => options.capabilities = true,
+                Some("--probe-graphics") => options.probe_graphics = true,
+                Some("--graphics-baseline") => options.graphics_baseline = true,
+                Some("--verify-no-allocations") => {
+                    if !cfg!(feature = "allocation-audit") {
+                        return Err("Player template was built without allocation-audit".into());
+                    }
+                    options.verify_no_allocations = true;
+                }
+                Some("--frames" | "--smoke-frames") => {
+                    let count = args
+                        .next()
+                        .ok_or("--frames requires a positive frame count")?;
+                    let frames: u64 = count
+                        .to_str()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or("Invalid frame count")?;
+                    if !(1..=10_000).contains(&frames) {
+                        return Err("Frame count must be between 1 and 10000".into());
+                    }
+                    options.frame_limit = Some(frames);
+                }
+                Some(flag) if flag.starts_with("--") => {
+                    return Err(format!("Unknown option: {flag}"));
+                }
+                _ if options.project.is_none() => options.project = Some(arg.into()),
+                _ => return Err("Only one game.json path may be supplied".into()),
+            }
+        }
+        if options.record_inputs.is_some()
+            && (!options.is_interactive()
+                || options.profile_inputs.is_some()
+                || options.checkpoint_dir.is_some())
+        {
+            return Err("--record-inputs requires live play without checkpoints or replay".into());
+        }
+        if options.graphics_baseline
+            && (options.benchmark_fx || options.benchmark_budget_ms.is_some())
+        {
+            return Err("Use --graphics-baseline with normal player rendering, or --probe-graphics".into());
+        }
+        if options.probe_graphics
+            && (options.project.is_some()
+                || options.capabilities
+                || options.smoke
+                || options.frame_limit.is_some()
+                || options.exposure_ticks.is_some()
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some())
+        {
+            return Err("--probe-graphics runs independently of a game package or other checks".into());
+        }
+        if options.graphics_api.is_some()
+            && (options.capabilities
+                || options.smoke
+                || options.exposure_ticks.is_some()
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some())
+        {
+            return Err("--graphics-api runs with normal player rendering or --probe-graphics".into());
+        }
+        if !options.capture.is_empty() && options.profile_inputs.is_none() {
+            return Err("Capture tick requires an input trace".into());
+        }
+        if options.save_replay_tick.is_some()
+            && (options.profile_inputs.is_none()
+                || options.checkpoint_dir.is_none()
+                || options.frame_limit.is_none()
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some()
+                || options.smoke)
+        {
+            return Err(
+                "--save-at-replay-tick requires --profile-inputs, --frames and --checkpoint-dir"
+                    .into(),
+            );
+        }
+        if options.replay_tick_limit.is_some()
+            && (options.profile_inputs.is_none()
+                || options.exposure_ticks.is_some()
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some()
+                || options.smoke)
+        {
+            return Err("--replay-ticks requires --profile-inputs".into());
+        }
+        if options.exposure_ticks.is_some()
+            && (options.smoke
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some()
+                || options.frame_limit.is_some())
+        {
+            return Err(
+                "--trace-exposures runs separately from smoke, benchmark, and frame capture".into(),
+            );
+        }
+        if options.exposure_scene.is_some() && options.exposure_ticks.is_none() {
+            return Err("--trace-scene requires --trace-exposures".into());
+        }
+        if options.benchmark_adaptive_first && options.benchmark_budget_ms.is_none() {
+            return Err("--benchmark-adaptive-first requires --benchmark-budget-ms".into());
+        }
+        if options.benchmark_budget_ms.is_some()
+            && (options.smoke || options.benchmark_fx || !options.capture.is_empty())
+        {
+            return Err(
+                "--benchmark-budget-ms has its own offscreen run and does not accept captures"
+                    .into(),
+            );
+        }
+        if options.profile_inputs.is_some()
+            && options.frame_limit.is_none()
+            && options.replay_tick_limit.is_none()
+            && options.exposure_ticks.is_none()
+        {
+            return Err("An input trace requires --frames or --replay-ticks".into());
+        }
+        if options.verify_no_allocations
+            && (options.capabilities
+                || options.smoke
+                || options.probe_graphics
+                || options.exposure_ticks.is_some()
+                || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some())
+        {
+            return Err("--verify-no-allocations runs with normal player rendering".into());
+        }
+        Ok(options)
+    }
+}
+
+fn read_replay(
+    path: &std::path::Path,
+    bindings: &Bindings,
+) -> Result<Vec<InputFrame>, Box<dyn std::error::Error>> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Cannot open input trace {}: {e}", path.display()))?;
+    exposure_trace::read_bound_frames(
+        file,
+        bindings,
+        |_| Ok(()),
+        |name, segment| {
+            eprintln!(
+                "mir-player: warning: input segment {segment} ignored undeclared action {name:?}."
+            );
+        },
+    )
+    .map_err(|e| format!("Cannot read input trace {}: {e}", path.display()).into())
+}
+
+fn write_exposure_trace(
+    mut project: Project,
+    options: &Options,
+    ticks: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut runtime = if let Some(scene) = options.exposure_scene {
+        project.select_scene(scene)?;
+        Runtime::from_current_scene(&project)?
+    } else {
+        Runtime::new(&project)?
+    };
+    let inputs = options
+        .profile_inputs
+        .as_deref()
+        .map(|path| read_replay(path, &project.settings.bindings))
+        .transpose()?
+        .unwrap_or_default();
+    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    for tick in 0..=ticks {
+        if tick != 0 {
+            let frame = if inputs.is_empty() {
+                InputFrame::default()
+            } else {
+                inputs[(tick - 1) % inputs.len()]
+            };
+            runtime.step_frame(1. / 60., &frame);
+        }
+        exposure_trace::check_diagnostics(&runtime, tick, "player")?;
+        serde_json::to_writer(&mut output, &exposure_trace::Tick::capture(&runtime, tick))?;
+        output.write_all(b"\n")?;
+    }
+    output.flush()?;
+    Ok(())
+}
+fn load_project(options: &Options) -> Result<mir_engine::package::GamePackage, String> {
+    use mir_engine::package::{GamePackage, read_native_game};
+    use std::io::{Seek, SeekFrom};
+
+    let read_path = |path: &std::path::Path, mut file: std::fs::File| {
+        let context = |e: String| format!("Cannot read {}: {e}", path.display());
+        if let Some(game) = read_native_game(&mut file).map_err(context)? {
+            return Ok(game);
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|e| context(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(mir_engine::package::MAX_PACKAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| context(e.to_string()))?;
+        GamePackage::from_json(&bytes).map_err(|e| format!("Cannot load {}: {e}", path.display()))
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let open = |path: &std::path::Path| {
+        if path.is_dir() {
+            return Err(format!(
+                "Cannot open {}: it is a folder; pass a game package built with mir build",
+                path.display()
+            ));
+        }
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))
+    };
+    let project = if let Some(path) = &options.project {
+        read_path(path, open(path)?)?
+    } else if exe.file_name().and_then(|n| n.to_str()) == Some("mir-game") {
+        let dir = exe.parent().ok_or("Missing player directory")?;
+        let resources = if cfg!(target_os = "macos") {
+            dir.join("../Resources")
+        } else {
+            dir.into()
+        };
+        let archive = resources.join("game.mir");
+        match std::fs::File::open(&archive) {
+            Ok(file) => read_path(&archive, file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let json = resources.join("game.json");
+                read_path(&json, open(&json)?)?
+            }
+            Err(error) => return Err(format!("Cannot open {}: {error}", archive.display())),
+        }
+    } else {
+        match read_native_game(&mut open(&exe)?)? {
+            Some(game) => game,
+            None => GamePackage::new(Project::new("MIR 2D Template".into(), "starter-2d")?),
+        }
+    };
+    mir_engine::package::PlayerProfile {
+        post_filters: cfg!(feature = "post-fx"),
+        native_audio: cfg!(feature = "audio"),
+    }
+    .check(&project.project)?;
+    Ok(project)
+}
+
+fn smoke(project: &Project) -> Result<(), String> {
+    let diagnostics = mir_engine::runtime::validate_scripts(project);
+    if !diagnostics.is_empty() {
+        return Err(format!(
+            "Game script compilation failed: {}",
+            diagnostics[0].message
+        ));
+    }
+    let mut runtime = Runtime::new(project)?;
+    for _ in 0..120 {
+        runtime.step_frame(
+            1. / 60.,
+            &InputFrame {
+                move_x: 1.,
+                ..Default::default()
+            },
+        );
+    }
+    if !runtime.diagnostics.is_empty() {
+        return Err(format!(
+            "Game runtime failed: {}",
+            runtime.diagnostics[0].message
+        ));
+    }
+    println!(
+        "MIR smoke passed: project={}, entities={}, ticks=120",
+        project.name,
+        runtime.snapshot().entities.len()
+    );
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
+    if std::env::var_os("MIR_NATIVE_HEAP_AUDIT").is_some() {
+        if !unsafe { wgpu::hal::resource_audit::metal_heap::install() } {
+            return Err("Native heap audit could not verify libmalloc instrumentation".into());
+        }
+        println!("MIR native heap positive control calls=1 bytes=305");
+    }
+    #[cfg(not(windows))]
+    let options = Options::parse(std::env::args_os().skip(1))?;
+    #[cfg(windows)]
+    let options = {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let options = Options::parse(args.iter().cloned())?;
+        if options.is_interactive() && !crash::is_supervised() {
+            std::process::exit(crash::supervise(&args));
+        }
+        options
+    };
+    if options.help {
+        println!("{}", concat!(
+            "Usage: mir-player [options] [game.json]\n\n",
+            "  --graphics-api <auto|dx12|vulkan|metal>  Select the API at startup\n",
+            "  --probe-graphics                       Test the graphics API without a game window\n",
+            "  --frames <count>                       Exit after presenting this many frames\n",
+            "  --checkpoint-dir <directory>           Set the checkpoint location\n",
+            "  --record-inputs <new file>             Save a v2 input replay on normal close\n",
+            "      Live play from the start, without checkpoint loading or saving (F6/F9 off).\n",
+            "      Records game ticks including committed UTF-8 text typed into the game.\n",
+            "      Settings menu controls, such as a room restart, are not recorded.\n",
+            "      Choose an existing folder. Limit 36,000 ticks (10 minutes) and 8 MiB.\n",
+            "  --help, -h                             Show usage\n\n",
+            "Windows tries DX12 then Vulkan. macOS prefers Metal.\n",
+            "MIR tries WGPU_BACKEND first unless you pass --graphics-api."
+        ));
+        return Ok(());
+    }
+    if options.capabilities {
+        println!("{}", env!("MIR_TEMPLATE_LIMITS"));
+        #[cfg(not(feature = "post-fx"))]
+        println!("{}", mir_engine::package::PLAYER_WITHOUT_POST_FILTERS);
+        #[cfg(not(feature = "audio"))]
+        println!("{}", mir_engine::package::PLAYER_WITHOUT_NATIVE_AUDIO);
+        println!(
+            "{}",
+            [
+                mir_engine::package::PLAYER_PACKAGE_V4,
+                mir_engine::package::PLAYER_LOCALIZATION,
+                mir_engine::package::PLAYER_RUST_SCRIPTS,
+                mir_engine::package::PLAYER_SCRIPT_INPUT,
+                mir_engine::package::PLAYER_NAMED_INPUT,
+                mir_engine::package::PLAYER_INPUT_SOURCES,
+                mir_engine::package::PLAYER_PAD_MOUSE_INPUT,
+                mir_engine::package::PLAYER_TOUCH_INPUT,
+                mir_engine::package::PLAYER_SIZED_CAPACITY,
+                mir_engine::package::PLAYER_GAME_ICON_SLOTS,
+                mir_engine::package::PLAYER_ANIMATION_VOLUMES,
+                mir_engine::package::PLAYER_AUTHORING,
+                mir_engine::package::PLAYER_BOUNCE_MATERIAL,
+                mir_engine::package::PLAYER_FOLLOW_CAMERA,
+                mir_engine::package::PLAYER_ENTITY_CAMERA,
+                mir_engine::package::PLAYER_SETTINGS_PANEL,
+                mir_engine::package::PLAYER_SPOTLIGHT,
+                mir_engine::package::PLAYER_WATER_JUMP,
+                mir_engine::package::PLAYER_WATER_OPTICS_BLOOM,
+                mir_engine::package::PLAYER_MOTION,
+                mir_engine::package::PLAYER_LIGHT_FIELDS,
+                mir_engine::package::PLAYER_MAP_FX_CAPABILITY,
+                mir_engine::package::PLAYER_SPRITE_GRID,
+                mir_engine::package::PLAYER_DRAW_LAYERS,
+                mir_engine::package::PLAYER_PLATFORMER_CAPABILITY,
+                mir_engine::package::PLAYER_GOAL_RULE,
+                mir_engine::package::PLAYER_PRESSURE_PLATES,
+                mir_engine::package::PLAYER_SOUND_CAPABILITY,
+                mir_engine::package::PLAYER_UI_GROUP_CAPABILITY,
+                mir_engine::package::PLAYER_TEXTURE_CAPABILITY,
+                mir_engine::package::PLAYER_TEXTURE_REGIONS,
+                mir_engine::package::PLAYER_SPRITE_STYLES,
+                mir_engine::package::PLAYER_TILE_ARCHIVE,
+                mir_engine::package::PLAYER_EXPOSURE_TIMING,
+                mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,
+                mir_engine::package::PLAYER_MATERIAL_PROGRAMS,
+                mir_engine::package::PLAYER_DOOR_SEQUENCES,
+                mir_engine::package::PLAYER_DIRECTOR_SEQUENCES,
+                mir_engine::package::PLAYER_GAMEPLAY_RULES,
+                mir_engine::package::PLAYER_LOGIC_GRAPHS,
+                mir_engine::package::PLAYER_PRODUCTION_2D,
+                mir_engine::package::PLAYER_COMPONENT_INSTANCE_LIMITS,
+                mir_engine::package::PLAYER_RAPIER_PROPS,
+                mir_engine::package::PLAYER_PHYSICS_V2,
+                mir_engine::package::PLAYER_PHYSICS_DYNAMICS,
+                mir_engine::package::PLAYER_PHYSICS_QUERIES,
+                mir_engine::package::PLAYER_INTERACTIVE_PROPS,
+                mir_engine::package::PLAYER_SMOOTH_SPRITES,
+                mir_engine::package::PLAYER_FRAME_INTENT,
+                mir_engine::package::PLAYER_NPC_NAVIGATION,
+                mir_engine::package::NATIVE_BUNDLE_CAPABILITY,
+                mir_engine::package::PLAYER_RIGIDBODY_CAPABILITY
+            ]
+            .join(" ")
+        );
+        return Ok(());
+    }
+    if options.probe_graphics {
+        return graphics::probe(options.graphics_baseline, options.graphics_api).map_err(Into::into);
+    }
+    let game = load_project(&options)?;
+    if let Some(ticks) = options.exposure_ticks {
+        return write_exposure_trace(game.project, &options, ticks);
+    }
+    if let Some(limit) = options.benchmark_budget_ms {
+        return benchmark::run_budget(&game, &options, limit).map_err(Into::into);
+    }
+    if options.benchmark_fx {
+        if !cfg!(feature = "post-fx") {
+            return Err("The effects benchmark requires a player with post-fx enabled.".into());
+        }
+        return benchmark::run(&game, &options).map_err(Into::into);
+    }
+    let project = game.project.clone();
+    if options.smoke {
+        return smoke(&project).map_err(Into::into);
+    }
+    let replay = options
+        .profile_inputs
+        .as_deref()
+        .map(|path| read_replay(path, &project.settings.bindings))
+        .transpose()?
+        .unwrap_or_default();
+    let recording = options.record_inputs.map(recording::Recording::new);
+    let (checkpoint, restored) = match options.checkpoint_dir {
+        // A game-input replay always starts from the authored state. Never
+        // open a save slot or enable F6/F9 during recording.
+        _ if recording.is_some() => (None, None),
+        Some(path) => {
+            let (slot, runtime) = checkpoint::Slot::open(path, &project)?;
+            (Some(slot), runtime)
+        }
+        None => match checkpoint::default_directory(&project)
+            .and_then(|path| checkpoint::Slot::open(path, &project))
+        {
+            Ok((slot, runtime)) => (Some(slot), runtime),
+            Err(error) => {
+                eprintln!("Checkpoint unavailable: {error}");
+                (None, None)
+            }
+        },
+    };
+    let mut runtime = match restored {
+        Some(runtime) => runtime,
+        None => Runtime::new(&project)?,
+    };
+    runtime.prepare_deployment()?;
+    runtime.options.set_audio_available(cfg!(feature = "audio"));
+    #[cfg(feature = "audio")]
+    let mut audio = mir_engine::audio::GameAudio::new(&project, |path| game.sound_bytes(path));
+    #[cfg(feature = "audio")]
+    let warnings = audio.enter(runtime.active_scene(), |path| game.sound_bytes(path));
+    #[cfg(feature = "audio")]
+    for warning in warnings {
+        eprintln!("Audio warning ({}): {}", warning.file, warning.message);
+    }
+    let frame_scene = runtime.active_scene().id;
+    let mut spare_frames: Vec<_> = project.scenes().filter(|scene| scene.id != frame_scene)
+        .map(|scene| (scene.id, mir_engine::runtime::PresentationFrame::default())).collect();
+    for world in runtime.prepared_worlds().skip(1) {
+        if let Some((_, frame)) = spare_frames.iter_mut().find(|(id, _)| *id == world.active_scene().id) {
+            frame.update(world, &world.play_camera().unwrap_or_default());
+        }
+    }
+    let frame_limit = options.frame_limit;
+    let mut player = Player {
+        debugger: debugger::Debugger::connect(),
+        graphics_preferences: graphics::GraphicsPreferences::load(project.id),
+        checkpoint,
+        #[cfg(windows)]
+        notice: Vec::with_capacity(project.name.len() + 128),
+        #[cfg(not(windows))]
+        notice: String::with_capacity(project.name.len() + 128),
+        save_replay_tick: options.save_replay_tick,
+        verify_no_allocations: options.verify_no_allocations,
+        #[cfg(feature = "allocation-audit")]
+        playback_heap: None,
+        #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
+        playback_native_heap: None,
+        #[cfg(feature = "audio")]
+        audio,
+        game,
+        runtime,
+        controls: controls::Controls::new(&project.settings.bindings),
+        focus_buttons: Vec::with_capacity(project.scenes().map(|s| s.entities.len()).max()
+            .unwrap_or(0).max(menu::SETTINGS_BUTTON_CAPACITY)),
+        project,
+        renderer: None,
+        graphics_api: options.graphics_api,
+        renderer_recovery_attempted: false,
+        graphics_baseline: options.graphics_baseline,
+        redraw_dirty: true,
+        resize_pending: false,
+        material_warnings: BTreeMap::new(),
+        frame: Default::default(),
+        frame_scene,
+        spare_frames,
+        window: None,
+        replay,
+        recording,
+        replay_tick: 0,
+        capture: options.capture,
+        cursor: None,
+        pressed_button: None,
+        clicks: VecDeque::with_capacity(MAX_CLICKS),
+        menu_focus: None,
+        shift: false,
+        gamepad_device: mir_engine::input::gamepad::Device::open(),
+        window_focused: false,
+        last: Instant::now(),
+        accumulator: 0.,
+        view: View {
+            grid: false,
+            ..Default::default()
+        },
+        frames: 0,
+        presentation_intervals: Vec::with_capacity(presentation_capacity(
+            frame_limit,
+            options.replay_tick_limit,
+        )),
+        presentation_truncated: false,
+        last_presentation: Instant::now(),
+        frame_limit,
+        replay_tick_limit: options.replay_tick_limit,
+        failure: None,
+    };
+    if options.perspective {
+        player.view.mode = "3d".into();
+    }
+    let event_result = EventLoop::new()?.run_app(&mut player);
+    let allocations = if player.verify_no_allocations {
+        if let Some(renderer) = &player.renderer {
+            let _render = AllocationScope::enter(AllocationStage::Render);
+            renderer.wait_for_gpu();
+        }
+        allocation_audit::finish()
+    } else {
+        Ok(())
+    };
+    #[cfg(feature = "audio")]
+    if player.verify_no_allocations {
+        println!("MIR allocation audit mixed_pcm_frames={}", player.audio.mixed_frames());
+    }
+    #[cfg(feature = "allocation-audit")]
+    if player.verify_no_allocations && let Some(renderer) = &player.renderer {
+        if let Some((calls, bytes)) = player.playback_heap {
+            println!("MIR allocation audit through gameplay fence calls={calls} bytes={bytes}");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((calls, bytes)) = player.playback_native_heap {
+            println!("MIR native heap through gameplay fence calls={calls} bytes={bytes}");
+        }
+        for (name, count) in wgpu::hal::resource_audit::ACTIVITY_NAMES.into_iter()
+            .zip(wgpu::hal::resource_audit::activity())
+        {
+            println!("MIR GPU activity {name} calls={count}");
+        }
+        for (name, samples, calls, bytes) in renderer.allocation_probe.totals() {
+            println!("MIR wgpu allocation audit {name} samples={samples} calls={calls} bytes={bytes}");
+        }
+        let (outdated, lost, first) = renderer.allocation_probe.surface_recoveries();
+        println!("MIR surface audit outdated={outdated} lost={lost} first_after_frames={first:?}");
+        let mut requests = 0;
+        for (name, startup, postload) in renderer.allocation_probe.gpu_requests() {
+            println!("MIR GPU resource audit {name} startup={startup} postload={postload}");
+            requests += postload;
+        }
+        if requests != 0 {
+            return Err(format!("GPU resource requests after first load: {requests}").into());
+        }
+    }
+    event_result?;
+    if player.save_replay_tick.is_some() {
+        return Err("Checkpoint replay tick was not reached".into());
+    }
+    if !player.capture.is_empty() {
+        return Err("Capture tick was not reached".into());
+    }
+    if let Some(error) = player.failure {
+        return Err(error.into());
+    }
+    if let Some(ticks) = player.replay_tick_limit
+        && player.replay_tick < ticks
+    {
+        return Err(format!(
+            "Replayed {} of {ticks} input ticks before the run ended",
+            player.replay_tick
+        )
+        .into());
+    }
+    if let Some(limit) = player.frame_limit
+        && player.frames < limit
+        && !player.replay_ticks_done()
+    {
+        return Err(format!("Game closed before rendering {limit} frames").into());
+    }
+    if player.verify_no_allocations && player.frames == 0 {
+        return Err("Allocation verification did not present a game frame".into());
+    }
+    allocations?;
+    if let Some(recording) = player.recording {
+        recording.finish()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replays_bind_names_once_and_validate_indexed_frames_before_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.json");
+        let mut bindings = Bindings::default();
+        bindings.add("interact").unwrap();
+        std::fs::write(
+            &path,
+            r#"[{"move_x":2,"move_y":0,"jump":false,"actions":["interact"],"ticks":3}]"#,
+        )
+        .unwrap();
+        let frames = read_replay(&path, &bindings).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| f.move_x == 1. && f.actions.contains(0)));
+        let unbound = read_replay(&path, &Bindings::default()).unwrap();
+        assert_eq!(unbound.len(), 3);
+        assert!(unbound.iter().all(|f| f.move_x == 1. && f.actions.is_empty()));
+
+        let mut frame = frames[0];
+        frame.device.set_pointer(0.75, 0.25);
+        frame.device.set_viewport(1000., 500.);
+        frame.device.push_text("안녕");
+        frame.analog[0] = 18525;
+        let recorded = [frame, frame, InputFrame::default()];
+        exposure_trace::write_frames(std::fs::File::create(&path).unwrap(), &recorded).unwrap();
+        assert_eq!(read_replay(&path, &bindings).unwrap(), recorded);
+        assert!(read_replay(&path, &Bindings::default()).is_err());
+    }
+
+    #[test]
+    fn native_frames_restore_from_checkpoint_without_sampling_devices() {
+        use mir_engine::runtime::checkpoint::{Action, state_hash};
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = Project::new("Frame restore".into(), "starter-2d").unwrap();
+        project.settings.bindings.add("interact").unwrap();
+        let (mut slot, _) = checkpoint::Slot::open(dir.path().into(), &project).unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        let mut frame = InputFrame { move_x: 1., ..Default::default() };
+        frame.actions.insert(0);
+        frame.analog[0] = 20000;
+        frame.device.push_text("한글");
+        frame.device.set_viewport(1280., 720.);
+        frame.device.set_pointer(0.3, 0.8);
+        frame.device.add_wheel(0., 1.);
+        for _ in 0..8 {
+            slot.record(Action::Frame(frame));
+            runtime.step_frame(1. / 60., &frame);
+            frame.device.finish_tick();
+        }
+        slot.save(&runtime).unwrap();
+        drop(slot);
+        let (_, restored) = checkpoint::Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(state_hash(&restored.unwrap()).unwrap(), state_hash(&runtime).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn crash_dialog_is_reserved_for_interactive_launches() {
+        for args in [vec![], vec!["game.json", "--graphics-api", "dx12"]] {
+            let options = Options::parse(args.into_iter().map(OsString::from)).unwrap();
+            assert!(options.is_interactive());
+        }
+        for args in [
+            vec!["--help"],
+            vec!["--capabilities"],
+            vec!["--probe-graphics"],
+            vec!["--smoke"],
+            vec!["--frames", "2"],
+            vec!["--trace-exposures", "2"],
+            vec!["--frames", "2", "--profile-inputs", "inputs.json"],
+            vec!["--benchmark-fx"],
+            vec!["--benchmark-budget-ms", "4", "--frames", "60"],
+        ] {
+            let options = Options::parse(args.into_iter().map(OsString::from)).unwrap();
+            assert!(!options.is_interactive());
+        }
+    }
+
+    #[test]
+    fn benchmark_order_is_opt_in_and_requires_a_budget() {
+        assert!(!Options::parse([]).unwrap().benchmark_adaptive_first);
+        assert!(Options::parse(["--benchmark-adaptive-first"].map(OsString::from)).is_err());
+        let options = Options::parse(
+            ["--benchmark-adaptive-first", "--benchmark-budget-ms", "8"].map(OsString::from),
+        ).unwrap();
+        assert!(options.benchmark_adaptive_first);
+        assert_eq!(options.benchmark_budget_ms, Some(8.));
+    }
+
+    #[test]
+    fn baseline_is_an_explicit_render_override_and_probe_needs_no_package() {
+        assert!(!Options::parse([]).unwrap().graphics_baseline);
+        let args = ["--probe-graphics", "--graphics-baseline"].map(OsString::from);
+        let options = Options::parse(args).unwrap();
+        assert!(options.graphics_baseline && options.probe_graphics);
+        assert!(Options::parse(["--probe-graphics", "game.json"].map(OsString::from)).is_err());
+        assert!(
+            Options::parse(["--graphics-baseline", "--benchmark-fx"].map(OsString::from)).is_err()
+        );
+    }
+
+    #[test]
+    fn graphics_api_is_a_validated_startup_or_probe_option() {
+        let options = Options::parse(
+            ["--probe-graphics", "--graphics-api", "Vulkan"].map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(options.graphics_api, Some(graphics::GraphicsApi::Vulkan));
+        for args in [
+            vec!["--graphics-api"],
+            vec!["--graphics-api", "unknown"],
+            vec!["--graphics-api", "metal", "--smoke"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_infinite_or_malformed_smoke_options() {
+        for args in [
+            vec!["--frames"],
+            vec!["--frames", "0"],
+            vec!["--frames", "bad"],
+            vec!["--unknown"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
+        }
+        let options =
+            Options::parse(["--smoke-frames", "3", "game.json"].map(OsString::from)).unwrap();
+        assert_eq!(options.frame_limit, Some(3));
+        assert_eq!(options.project, Some("game.json".into()));
+    }
+
+    #[test]
+    fn replay_tick_limit_needs_an_input_trace_and_bounds_the_run_alone() {
+        let options = Options::parse(
+            ["--frames", "10000", "--profile-inputs", "inputs.json", "--replay-ticks", "245"]
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(options.replay_tick_limit, Some(245));
+        let options = Options::parse(
+            ["--profile-inputs", "inputs.json", "--replay-ticks", "245"].map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!((options.frame_limit, options.replay_tick_limit), (None, Some(245)));
+        for args in [
+            vec!["--replay-ticks", "5"],
+            vec!["--frames", "10", "--replay-ticks", "5"],
+            vec!["--profile-inputs", "inputs.json"],
+            vec!["--frames", "10", "--profile-inputs", "inputs.json", "--replay-ticks", "0"],
+            vec!["--frames", "10", "--profile-inputs", "inputs.json", "--replay-ticks"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_bounded_run_ends_at_its_tick_or_frame_limit() {
+        // The tick limit alone ends a replay, whatever the presented frame count.
+        assert!(run_complete(50_000, None, 245, Some(245)));
+        assert!(!run_complete(50_000, None, 244, Some(245)));
+        // The frame limit ends a run first when it comes first.
+        assert!(run_complete(10, Some(10), 3, Some(245)));
+        assert!(run_complete(10, Some(10), 0, None));
+        // Neither limit reached, or no limit at all, keeps the run going.
+        assert!(!run_complete(9, Some(10), 244, Some(245)));
+        assert!(!run_complete(9, Some(10), 0, None));
+        assert!(!run_complete(u64::MAX, None, usize::MAX, None));
+    }
+
+    #[test]
+    fn presentation_capacity_follows_the_bound_of_the_run() {
+        assert_eq!(presentation_capacity(Some(130), Some(245)), 100);
+        assert_eq!(presentation_capacity(Some(10), None), 0);
+        assert_eq!(presentation_capacity(None, Some(245)), 980);
+        assert_eq!(presentation_capacity(None, Some(usize::MAX)), 1 << 20);
+        assert_eq!(presentation_capacity(None, None), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_project_path_with_non_utf8_filename() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let filename = OsString::from_vec(b"game-\xff.json".to_vec());
+        let options = Options::parse([filename.clone()]).unwrap();
+        assert_eq!(
+            options.project.as_deref(),
+            Some(std::path::Path::new(&filename))
+        );
+    }
+
+    #[test]
+    fn smoke_executes_scripts_and_reports_runtime_errors() {
+        let mut project = Project::new("Game".into(), "starter-2d").unwrap();
+        smoke(&project).unwrap();
+        use base64::Engine as _;
+        let path = "scripts/player.rs";
+        project.scene.entities[0].script = Some(path.into());
+        project.scripts.insert(
+            path.into(),
+            "use mir_script::prelude::*; pub fn on_fixed_update(_: &mut Game) { panic!() }".into(),
+        );
+        let wasm = wat::parse_str(
+            r#"(module (func (export "mir_fixed_update") (param f32 f32 f32 i32) unreachable))"#,
+        )
+        .unwrap();
+        project.rust_modules.insert(
+            path.into(),
+            base64::engine::general_purpose::STANDARD.encode(wasm),
+        );
+        assert!(smoke(&project).unwrap_err().contains("Game runtime failed"));
+    }
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::*;
+
+    /// Every winit key, in declaration order, names a bindable key or is one the player
+    /// handles itself; winit's legacy `Meta` key has no browser code and stays unbound.
+    #[test]
+    fn winit_keys_match_the_binding_key_table() {
+        let names = mir_engine::input::sources::KEY_NAMES;
+        let mut name = String::new();
+        let mut table = names.iter();
+        for key in [
+            KeyCode::Backquote,
+            KeyCode::Backslash,
+            KeyCode::BracketLeft,
+            KeyCode::BracketRight,
+            KeyCode::Comma,
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+            KeyCode::Equal,
+            KeyCode::IntlBackslash,
+            KeyCode::IntlRo,
+            KeyCode::IntlYen,
+            KeyCode::KeyA,
+            KeyCode::KeyB,
+            KeyCode::KeyC,
+            KeyCode::KeyD,
+            KeyCode::KeyE,
+            KeyCode::KeyF,
+            KeyCode::KeyG,
+            KeyCode::KeyH,
+            KeyCode::KeyI,
+            KeyCode::KeyJ,
+            KeyCode::KeyK,
+            KeyCode::KeyL,
+            KeyCode::KeyM,
+            KeyCode::KeyN,
+            KeyCode::KeyO,
+            KeyCode::KeyP,
+            KeyCode::KeyQ,
+            KeyCode::KeyR,
+            KeyCode::KeyS,
+            KeyCode::KeyT,
+            KeyCode::KeyU,
+            KeyCode::KeyV,
+            KeyCode::KeyW,
+            KeyCode::KeyX,
+            KeyCode::KeyY,
+            KeyCode::KeyZ,
+            KeyCode::Minus,
+            KeyCode::Period,
+            KeyCode::Quote,
+            KeyCode::Semicolon,
+            KeyCode::Slash,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::Backspace,
+            KeyCode::CapsLock,
+            KeyCode::ContextMenu,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::Enter,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+            KeyCode::ShiftLeft,
+            KeyCode::ShiftRight,
+            KeyCode::Space,
+            KeyCode::Tab,
+            KeyCode::Convert,
+            KeyCode::KanaMode,
+            KeyCode::Lang1,
+            KeyCode::Lang2,
+            KeyCode::Lang3,
+            KeyCode::Lang4,
+            KeyCode::Lang5,
+            KeyCode::NonConvert,
+            KeyCode::Delete,
+            KeyCode::End,
+            KeyCode::Help,
+            KeyCode::Home,
+            KeyCode::Insert,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::ArrowUp,
+            KeyCode::NumLock,
+            KeyCode::Numpad0,
+            KeyCode::Numpad1,
+            KeyCode::Numpad2,
+            KeyCode::Numpad3,
+            KeyCode::Numpad4,
+            KeyCode::Numpad5,
+            KeyCode::Numpad6,
+            KeyCode::Numpad7,
+            KeyCode::Numpad8,
+            KeyCode::Numpad9,
+            KeyCode::NumpadAdd,
+            KeyCode::NumpadBackspace,
+            KeyCode::NumpadClear,
+            KeyCode::NumpadClearEntry,
+            KeyCode::NumpadComma,
+            KeyCode::NumpadDecimal,
+            KeyCode::NumpadDivide,
+            KeyCode::NumpadEnter,
+            KeyCode::NumpadEqual,
+            KeyCode::NumpadHash,
+            KeyCode::NumpadMemoryAdd,
+            KeyCode::NumpadMemoryClear,
+            KeyCode::NumpadMemoryRecall,
+            KeyCode::NumpadMemoryStore,
+            KeyCode::NumpadMemorySubtract,
+            KeyCode::NumpadMultiply,
+            KeyCode::NumpadParenLeft,
+            KeyCode::NumpadParenRight,
+            KeyCode::NumpadStar,
+            KeyCode::NumpadSubtract,
+            KeyCode::Escape,
+            KeyCode::Fn,
+            KeyCode::FnLock,
+            KeyCode::PrintScreen,
+            KeyCode::ScrollLock,
+            KeyCode::Pause,
+            KeyCode::BrowserBack,
+            KeyCode::BrowserFavorites,
+            KeyCode::BrowserForward,
+            KeyCode::BrowserHome,
+            KeyCode::BrowserRefresh,
+            KeyCode::BrowserSearch,
+            KeyCode::BrowserStop,
+            KeyCode::Eject,
+            KeyCode::LaunchApp1,
+            KeyCode::LaunchApp2,
+            KeyCode::LaunchMail,
+            KeyCode::MediaPlayPause,
+            KeyCode::MediaSelect,
+            KeyCode::MediaStop,
+            KeyCode::MediaTrackNext,
+            KeyCode::MediaTrackPrevious,
+            KeyCode::Power,
+            KeyCode::Sleep,
+            KeyCode::AudioVolumeDown,
+            KeyCode::AudioVolumeMute,
+            KeyCode::AudioVolumeUp,
+            KeyCode::WakeUp,
+            KeyCode::Meta,
+            KeyCode::Hyper,
+            KeyCode::Turbo,
+            KeyCode::Abort,
+            KeyCode::Resume,
+            KeyCode::Suspend,
+            KeyCode::Again,
+            KeyCode::Copy,
+            KeyCode::Cut,
+            KeyCode::Find,
+            KeyCode::Open,
+            KeyCode::Paste,
+            KeyCode::Props,
+            KeyCode::Select,
+            KeyCode::Undo,
+            KeyCode::Hiragana,
+            KeyCode::Katakana,
+            KeyCode::F1,
+            KeyCode::F2,
+            KeyCode::F3,
+            KeyCode::F4,
+            KeyCode::F5,
+            KeyCode::F6,
+            KeyCode::F7,
+            KeyCode::F8,
+            KeyCode::F9,
+            KeyCode::F10,
+            KeyCode::F11,
+            KeyCode::F12,
+            KeyCode::F13,
+            KeyCode::F14,
+            KeyCode::F15,
+            KeyCode::F16,
+            KeyCode::F17,
+            KeyCode::F18,
+            KeyCode::F19,
+            KeyCode::F20,
+            KeyCode::F21,
+            KeyCode::F22,
+            KeyCode::F23,
+            KeyCode::F24,
+            KeyCode::F25,
+            KeyCode::F26,
+            KeyCode::F27,
+            KeyCode::F28,
+            KeyCode::F29,
+            KeyCode::F30,
+            KeyCode::F31,
+            KeyCode::F32,
+            KeyCode::F33,
+            KeyCode::F34,
+            KeyCode::F35,
+        ] {
+            key_name(key, &mut name);
+            if key == KeyCode::Meta {
+                assert!(!names.contains(&name.as_str()));
+                continue;
+            }
+            assert_eq!(table.next(), Some(&name.as_str()));
+        }
+        assert_eq!(table.next(), None);
+    }
+}
