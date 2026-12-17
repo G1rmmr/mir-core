@@ -22,6 +22,7 @@ render = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "ui-raster"]
 ui-raster = ["dep:cosmic-text", "dep:web-sys"]
 
 [dependencies]
+libm = "0.2.16"
 hecs = "0.11"
 web-time = "1.1"
 cosmic-text = { version = "0.15", optional = true }

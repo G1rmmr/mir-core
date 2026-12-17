@@ -48,10 +48,20 @@ pub(super) struct Props {
     drives: Vec<bool>,
 }
 
+/// The angle of the direction `(x, y)`, the same on every platform.
+///
+/// `f32::atan2` calls the system math library, which rounds some inputs to a
+/// different f32 on GitHub's Ubuntu runners than on macOS, Windows or other Linux
+/// machines. The angle feeds body poses and checkpoint hashes, so a replay would
+/// end differently. The engine's own f64 atan2 rounded once to f32 does not vary.
+pub(super) fn angle_of(y: f32, x: f32) -> f32 {
+    crate::time::atan2(f64::from(y), f64::from(x)) as f32
+}
+
 fn coordinates(matrix: glam::Mat4) -> (Vector, f32) {
     (
         Vector::new(matrix.w_axis.x, matrix.w_axis.y),
-        matrix.x_axis.y.atan2(matrix.x_axis.x),
+        angle_of(matrix.x_axis.y, matrix.x_axis.x),
     )
 }
 
@@ -328,7 +338,7 @@ impl Runtime {
                 ancestor.transform_point3(transform.position.into()).z,
             ));
             transform.position = relative.to_array();
-            let parent_angle = ancestor.x_axis.y.atan2(ancestor.x_axis.x);
+            let parent_angle = angle_of(ancestor.x_axis.y, ancestor.x_axis.x);
             transform.rotation =
                 glam::Quat::from_rotation_z(body.rotation().angle() - parent_angle).to_array();
             *self.velocities.get_mut(moving.entity).unwrap() = body.linvel().to_array();
