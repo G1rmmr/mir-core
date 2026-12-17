@@ -93,6 +93,9 @@ repository on top of this core and is not part of this project. Nothing here may
 on the editor; `scripts/check-public-boundary.py` checks that public crates only depend on
 public crates. Changes that the editor needs should be expressed as general core APIs.
 
+Engine bugs and planned engine work are tracked in this repository's issues. Before you
+start on something large, comment on its issue or open one, so the work is not done twice.
+
 ## License of contributions
 
 The code is licensed under either of the [MIT license](LICENSE-MIT) or the
