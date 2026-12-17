@@ -1,0 +1,65 @@
+[package]
+name = "mir-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "MIR 2D engine: project and scene model, package format, fixed-tick runtime, physics, scripting hosts, rendering and audio"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[features]
+default = ["post-fx", "zero-alloc"]
+post-fx = []
+render-allocation-audit = ["render", "zero-alloc", "wgpu/resource-audit"]
+# Calls the allocation-reserving entry points that MIR adds to its vendored wgpu and
+# Rapier (vendor/). Requires the workspace's [patch.crates-io]; without it the engine
+# builds against the crates.io releases and may allocate during the first frames.
+zero-alloc = []
+native-audio = ["dep:rodio", "dep:oddio"]
+render = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "ui-raster"]
+ui-raster = ["dep:cosmic-text", "dep:web-sys"]
+
+[dependencies]
+hecs = "0.11"
+web-time = "1.1"
+cosmic-text = { version = "0.15", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+png = "0.18"
+naga = { version = "24.0.0", features = ["wgsl-in"] }
+base64 = "0.22"
+sha2 = "0.11"
+hex = "0.4"
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rapier2d = { version = "0.36", features = ["enhanced-determinism"] }
+wasmi = { version = "0.46", default-features = false, features = ["std"] }
+web-sys = { version = "0.3", optional = true, features = ["Window", "Document", "HtmlCanvasElement", "CanvasRenderingContext2d", "TextMetrics", "ImageData"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gilrs = "0.11"
+oddio = { version = "0.7", optional = true }
+rapier2d = { version = "0.36", features = ["parallel", "enhanced-determinism"] }
+rayon = "1"
+wasmtime = { version = "51", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "reexport-wasmparser"] }
+pollster = { version = "0.4", optional = true }
+rodio = { version = "0.20.1", optional=true, default-features = false, features = ["symphonia-wav", "symphonia-flac", "symphonia-mp3", "vorbis"] }
+
+[dev-dependencies]
+wat = "1"
+pollster = "0.4"
+
+[[example]]
+name = "tile_stream"
+required-features = ["render"]
+
+[[example]]
+name = "audio_device_probe"
+required-features = ["native-audio"]

@@ -1,0 +1,74 @@
+[
+  {
+    "body": null,
+    "components": {},
+    "group": true,
+    "id": "00000000-0000-0000-0000-000000001111",
+    "name": "Room",
+    "parent": null,
+    "script": null,
+    "transform": {
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "visual": null
+  },
+  {
+    "body": null,
+    "components": {},
+    "glow": true,
+    "id": "00000000-0000-0000-0000-000000002222",
+    "name": "Plate",
+    "parent": "00000000-0000-0000-0000-000000001111",
+    "pressure_plate": {
+      "latch": true
+    },
+    "script": null,
+    "transform": {
+      "position": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "visual": {
+      "color": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "shape": "sprite",
+      "size": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  }
+]

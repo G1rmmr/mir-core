@@ -1,0 +1,2256 @@
+//! Portable Windows game packages: a native player followed by a bounded project payload.
+//!
+//! The footer checksum detects damaged copies; it is not a signature or trust boundary.
+use crate::Project;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use uuid::Uuid;
+
+pub mod atlas;
+mod pe_certificate;
+mod tile_archive;
+
+pub use atlas::TextureAtlas;
+pub(crate) use tile_archive::TileArchive;
+
+/// Maximum size in bytes of the serialized project JSON in a package (8 MiB).
+pub const MAX_PROJECT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum size in bytes of a whole game package payload (64 MiB).
+pub const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total size in bytes of the PNG files packaged in a game (32 MiB), measured as encoded PNG data.
+pub const MAX_PACKAGED_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+/// Compatibility marker, not a signature or authenticity check.
+pub const NATIVE_BUNDLE_CAPABILITY: &str =
+    concat!("MIR_NATIVE_BUNDLE_1_", env!("CARGO_PKG_VERSION"));
+/// Marker in a player built without post-processing; such a player rejects authored post effects, Bloom and FXAA.
+pub const PLAYER_WITHOUT_POST_FILTERS: &str = "MIR_PLAYER_WITHOUT_POST_FILTERS_1";
+/// Marker in a player built without audio; such a player rejects scenes with sound sources.
+pub const PLAYER_WITHOUT_NATIVE_AUDIO: &str = "MIR_PLAYER_WITHOUT_NATIVE_AUDIO_1";
+
+/// Visit the sound paths a scene or a spawnable prefab needs in a package.
+/// Custom component fields and built-in sound components share the same file budget.
+pub fn visit_sound_paths<'a>(
+    project: &Project,
+    entities: &'a [crate::Entity],
+    mut visit: impl FnMut(&'a str),
+) {
+    for entity in entities {
+        if let Some(path) = entity.sound.as_ref().and_then(|sound| sound.source.as_deref()) {
+            visit(path);
+        }
+        crate::component_asset_references(entity, &project.components, &mut |kind, path| {
+            if kind == crate::AssetKind::Sound {
+                visit(path);
+            }
+        });
+    }
+}
+
+/// Both native export and the player check the same feature requirements.
+#[derive(Clone, Copy)]
+pub struct PlayerProfile {
+    /// Whether the player renders post-processing, Bloom and FXAA.
+    pub post_filters: bool,
+    /// Whether the player plays sound.
+    pub native_audio: bool,
+}
+
+impl PlayerProfile {
+    /// Checks that every scene of `project` uses only features this player supports, naming the first offending scene in the error.
+    pub fn check(self, project: &Project) -> Result<(), String> {
+        if !self.post_filters {
+            use crate::effects::GraphicsEffect::{Aa, Bloom};
+            if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
+                return Err(format!(
+                    "Scene '{}' requires authored post-processing. Use a player with post-fx enabled.",
+                    scene.name
+                ));
+            }
+            if let Some(scene) = project.scenes().find(|scene| {
+                scene.graphics.bloom
+                    || scene.graphics.aa
+                    || scene.sequences.iter().flat_map(|sequence| &sequence.cues).any(|cue| {
+                        matches!(cue.action, crate::direction::Action::Effect { effect: Bloom | Aa, enabled: true })
+                    })
+                    || scene.entities.iter().any(|entity| {
+                        entity
+                            .ui
+                            .as_ref()
+                            .is_some_and(|ui| matches!(ui.toggle_effect, Some(Bloom | Aa)))
+                    })
+            }) {
+                return Err(format!(
+                    "Scene '{}' requires Bloom or FXAA. Use a player with post-fx enabled.",
+                    scene.name
+                ));
+            }
+        }
+        if !self.native_audio {
+            let plays_sound = |entities: &[crate::Entity]| {
+                entities.iter().any(|e| e.sound.as_ref().is_some_and(|s| s.source.is_some()))
+            };
+            if let Some(scene) = project.scenes().find(|s| plays_sound(&s.entities)) {
+                return Err(format!(
+                    "Scene '{}' requires sound playback. Use a player with audio enabled.",
+                    scene.name
+                ));
+            }
+            if let Some(prefab) = project.prefabs.values().find(|p| p.spawnable() && plays_sound(&p.entities)) {
+                return Err(format!(
+                    "Prefab '{}' requires sound playback. Use a player with audio enabled.",
+                    prefab.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+/// Player marker for live settings panels: UI settings buttons and panel UI elements.
+pub const PLAYER_SETTINGS_PANEL: &str = "MIR_LIVE_SETTINGS_PANEL_3";
+/// Player marker for animation sets, audio volumes and pinned UI gears.
+pub const PLAYER_ANIMATION_VOLUMES: &str = "MIR_ANIMATION_SETS_AUDIO_VOLUMES_1";
+/// Player marker for scene flow graphs and authored 2D components such as tile clips, animated or material visuals, and positional sound.
+pub const PLAYER_AUTHORING: &str = "MIR_SCENE_AUTHORING_1";
+/// Player marker for platformer motion clips, dash effects and horizontally mirrored sprites.
+pub const PLAYER_MOTION: &str = "MIR_PLATFORMER_MOTION_4";
+/// Player marker for indirect-light (bounce albedo) materials.
+pub const PLAYER_BOUNCE_MATERIAL: &str = "MIR_BOUNCE_ALBEDO_1";
+/// Player marker for Camera2D entities.
+pub const PLAYER_ENTITY_CAMERA: &str = "MIR_PLAYER_ENTITY_CAMERA_1";
+/// Player marker for the scene follow camera and parallax layers.
+pub const PLAYER_FOLLOW_CAMERA: &str = "MIR_PLAYER_CAMERA_PARALLAX_1";
+/// Player marker for directional (beam) lights, unlit visuals and monochrome materials.
+pub const PLAYER_SPOTLIGHT: &str = "MIR_SPOTLIGHT_MATERIALS_1";
+/// Player marker for 2D lighting, physics fields and UI effect toggles.
+pub const PLAYER_LIGHT_FIELDS: &str = "MIR_LIGHT_FIELDS_1";
+/// Player marker for water optics and light-source bloom.
+pub const PLAYER_WATER_OPTICS_BLOOM: &str = "MIR_WATER_OPTICS_LIGHT_BLOOM_1";
+/// Player marker for jumping out of water physics fields.
+pub const PLAYER_WATER_JUMP: &str = "MIR_FIELD_WATER_JUMP_1";
+/// Player marker for package version 4, which may pack textures into atlas pages. Every
+/// package this build exports needs it.
+pub const PLAYER_PACKAGE_V4: &str = "MIR_PACKAGE_V4_1";
+/// Player marker for non-default game localization settings.
+pub const PLAYER_LOCALIZATION: &str = "MIR_PLAYER_LOCALIZATION_1";
+/// Player marker for compiled Rust script modules.
+pub const PLAYER_RUST_SCRIPTS: &str = "MIR_RUST_SCRIPT_ABI_1";
+/// Player marker for the `mir_v2` input-frame script imports.
+pub const PLAYER_SCRIPT_INPUT: &str = "MIR_SCRIPT_INPUT_1";
+/// Player marker for custom named input actions beyond the legacy binding layout.
+pub const PLAYER_NAMED_INPUT: &str = "MIR_PLAYER_NAMED_INPUT_1";
+/// Player marker for bindings with more than two sources per action or keys beyond the
+/// first-release key set.
+pub const PLAYER_INPUT_SOURCES: &str = "MIR_PLAYER_INPUT_SOURCES_1";
+/// Player marker for gamepad and mouse binding sources and action deadzones.
+pub const PLAYER_PAD_MOUSE_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_2";
+/// Player supports normalized touch-zone bindings.
+pub const PLAYER_TOUCH_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_3";
+/// Player marker for project capacities above 4096 entities, 64 components or 64 systems.
+pub const PLAYER_SIZED_CAPACITY: &str = "MIR_PLAYER_SIZED_CAPACITY_1";
+/// Player marker for PNG game icons.
+pub const PLAYER_GAME_ICON_SLOTS: &str = "MIR_PLAYER_GAME_ICON_SLOTS_1";
+/// Player marker for sprite-derived tile grids on layers.
+pub const PLAYER_SPRITE_GRID: &str = "MIR_SPRITE_GRID_1";
+/// Player marker for entity draw layers and layer stack depth.
+pub const PLAYER_DRAW_LAYERS: &str = "MIR_PLAYER_DRAW_LAYERS_1";
+/// Player marker for tile maps, custom input bindings and 2D effects such as dash, lights, glow, water and film grain.
+pub const PLAYER_MAP_FX_CAPABILITY: &str = "MIR_MAP_FX_INPUT_2";
+/// Player marker for pressure plates and linked doors.
+pub const PLAYER_PRESSURE_PLATES: &str = "MIR_PLAYER_PRESSURE_PLATES_1";
+/// Player marker for independent goal rules and platformer movement without a legacy goal.
+pub const PLAYER_GOAL_RULE: &str = "MIR_PLAYER_GOAL_RULE_1";
+/// Player marker for platformer player controllers.
+pub const PLAYER_PLATFORMER_CAPABILITY: &str = "MIR_PLAYER_PLATFORMER_1";
+/// Player marker for Sound2D components.
+pub const PLAYER_SOUND_CAPABILITY: &str = "MIR_PLAYER_SOUND2D_1";
+/// Player marker for UI elements and entity groups.
+pub const PLAYER_UI_GROUP_CAPABILITY: &str = "MIR_PLAYER_UI_GROUP_1";
+/// Player marker for per-frame exposure timing and pivots in animations.
+pub const PLAYER_EXPOSURE_TIMING: &str = "MIR_PLAYER_EXPOSURES_1";
+/// Player marker for exposure trim and sockets.
+pub const PLAYER_EXPOSURE_GEOMETRY: &str = "MIR_PLAYER_EXPOSURE_GEOMETRY_1";
+/// Player marker for custom sprite material programs.
+pub const PLAYER_MATERIAL_PROGRAMS: &str = "MIR_PLAYER_MATERIAL_PROGRAMS_1";
+/// Player marker for door sequences.
+pub const PLAYER_DOOR_SEQUENCES: &str = "MIR_PLAYER_DOOR_SEQUENCES_1";
+/// Player marker for scene director sequences.
+pub const PLAYER_DIRECTOR_SEQUENCES: &str = "MIR_PLAYER_DIRECTOR_SEQUENCES_1";
+/// Player marker for gameplay rules and progress, including Rust scripts that import the gameplay host.
+pub const PLAYER_GAMEPLAY_RULES: &str = "MIR_PLAYER_GAMEPLAY_RULES_1";
+/// Player marker for structured state tables, logic graphs and runtime compositions, including Rust scripts that import game state.
+pub const PLAYER_LOGIC_GRAPHS: &str = "MIR_PLAYER_LOGIC_GRAPHS_1";
+/// Player marker for authored post effects, audio mix strips, WGSL materials, parameter maps and NPC guards.
+pub const PLAYER_PRODUCTION_2D: &str = "MIR_PLAYER_PRODUCTION_2D_1";
+/// Player marker for per-component instance limits.
+pub const PLAYER_COMPONENT_INSTANCE_LIMITS: &str = "MIR_PLAYER_COMPONENT_INSTANCE_LIMITS_1";
+/// Player marker for scenes that simulate props with Rapier.
+pub const PLAYER_RAPIER_PROPS: &str = "MIR_PLAYER_RAPIER_PROPS_1";
+/// Player capability marker for projects that run physics v2 (one Rapier world for every
+/// body, kinematic character controllers).
+pub const PLAYER_PHYSICS_V2: &str = "MIR_PHYSICS_V2_1";
+/// Player support for custom gravity, body dynamics, joints and force/impulse imports.
+pub const PLAYER_PHYSICS_DYNAMICS: &str = "MIR_PHYSICS_DYNAMICS_1";
+/// Player support for shape-aware sensors, goals, queries and contact details.
+pub const PLAYER_PHYSICS_QUERIES: &str = "MIR_PHYSICS_QUERIES_1";
+/// Player marker for latched pressure plates and pushable props.
+pub const PLAYER_INTERACTIVE_PROPS: &str = "MIR_PLAYER_INTERACTIVE_PROPS_1";
+/// Player marker for smooth (filtered) sprite sampling.
+pub const PLAYER_SMOOTH_SPRITES: &str = "MIR_PLAYER_SMOOTH_SPRITES_1";
+/// Player marker for protected frame intent on animation exposures.
+pub const PLAYER_FRAME_INTENT: &str = "MIR_PLAYER_FRAME_INTENT_1";
+/// Player marker for NPC follow navigation.
+pub const PLAYER_NPC_NAVIGATION: &str = "MIR_PLAYER_NPC_NAVIGATION_1";
+/// Player marker for packages with embedded PNG textures.
+pub const PLAYER_TEXTURE_CAPABILITY: &str = "MIR_PLAYER_PACKAGE_V2_PNG";
+/// Player marker for sprite sheets and subrectangles on sprites and tiles.
+pub const PLAYER_TEXTURE_REGIONS: &str = "MIR_TEXTURE_REGIONS_1";
+/// Player marker for the R5 sprite drawing fields: vertical mirroring, pivots, order
+/// in layer, Y-sorted layers, blend modes, nine slices and repeats.
+/// The version moves with each field added, so a player built before it is refused.
+pub const PLAYER_SPRITE_STYLES: &str = "MIR_SPRITE_STYLES_2";
+/// Browser player marker for package atlas pages. Native players read them with
+/// [`PLAYER_PACKAGE_V4`].
+pub const PLAYER_TEXTURE_ATLAS: &str = "MIR_TEXTURE_ATLAS_1";
+/// Player marker for disk-backed tile archives that load PNGs on demand.
+pub const PLAYER_TILE_ARCHIVE: &str = "MIR_PLAYER_TILE_ARCHIVE_1";
+/// Player marker for extended rigidbody properties and player controllers.
+pub const PLAYER_RIGIDBODY_CAPABILITY: &str = "MIR_PLAYER_RIGIDBODY2D_1";
+/// Game package format version this build writes. Older versions are upgraded when read
+/// (see [`crate::migrate::PACKAGE`]); version 1 is plain project JSON.
+pub const PACKAGE_VERSION: u32 = 4;
+const MAGIC: &[u8; 16] = b"MIR_GAME_V1\0\0\0\0\0";
+const MAGIC_V2: &[u8; 16] = b"MIR_GAME_V2\0\0\0\0\0";
+const FOOTER_BYTES: u64 = 32;
+
+/// A playable game: a project with baked animations plus its encoded texture and sound data.
+///
+/// Deserializing a package first upgrades it from its `package_version` with
+/// [`crate::migrate::PACKAGE`]; the embedded project upgrades its own schema.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub struct GamePackage {
+    package_version: u32,
+    /// Project with animation assets baked into its scenes.
+    pub project: Project,
+    /// Base64 encoded PNGs, only in distribution packages, never editor history.
+    pub textures: BTreeMap<Uuid, String>,
+    /// Base64 encoded sound files keyed by the source path that entities reference; empty by default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sounds: BTreeMap<String, String>,
+    /// Atlas pages holding the textures that are neither inline PNGs nor archived.
+    #[serde(default, skip_serializing_if = "TextureAtlas::is_empty")]
+    pub atlas: TextureAtlas,
+    #[serde(skip)]
+    archive: Option<TileArchive>,
+}
+
+impl Serialize for GamePackage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GamePackage::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GamePackage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut value = crate::migrate::read_document(deserializer)?;
+        crate::migrate::upgrade(&mut value, &crate::migrate::PACKAGE).map_err(D::Error::custom)?;
+        GamePackage::deserialize(value).map_err(D::Error::custom)
+    }
+}
+
+impl GamePackage {
+    /// Package format version; validation accepts only [`PACKAGE_VERSION`].
+    pub fn package_version(&self) -> u32 {
+        self.package_version
+    }
+
+    /// Bakes the project's animation assets into every scene, drops the assets and starts an empty package.
+    ///
+    /// Placed prefab instances lose their editor links, and prefabs that cannot spawn at
+    /// runtime are left out.
+    pub fn new(mut project: Project) -> Self {
+        project.strip_prefabs_for_package();
+        project.scene.bake_animations(&project.animation_assets);
+        for scene in &mut project.flow.scenes {
+            scene.bake_animations(&project.animation_assets);
+        }
+        project.animation_assets.clear();
+        Self::with_baked_project(project)
+    }
+
+    /// Start package assembly from scenes already baked by the project compiler.
+    pub fn from_baked_project(project: Project) -> Result<Self, String> {
+        if !project.animation_assets.is_empty()
+            || project
+                .scenes()
+                .flat_map(|scene| &scene.entities)
+                .chain(project.prefabs.values().flat_map(|prefab| &prefab.entities))
+                .any(|entity| entity.animation_asset.is_some())
+        {
+            return Err("Game package contains unbaked animation assets".into());
+        }
+        if project.prefabs.values().any(|prefab| !prefab.spawnable())
+            || project
+                .scenes()
+                .flat_map(|scene| &scene.entities)
+                .chain(project.prefabs.values().flat_map(|prefab| &prefab.entities))
+                .any(|entity| entity.prefab.is_some())
+        {
+            return Err("Game package contains editor-only prefab data".into());
+        }
+        Ok(Self::with_baked_project(project))
+    }
+
+    fn with_baked_project(project: Project) -> Self {
+        Self {
+            package_version: PACKAGE_VERSION,
+            project,
+            textures: BTreeMap::new(),
+            sounds: BTreeMap::new(),
+            atlas: TextureAtlas::default(),
+            archive: None,
+        }
+    }
+    /// Returns the PNG bytes of texture `id`, reading archived textures from disk and verifying them against the project metadata.
+    pub fn texture_bytes(&self, id: Uuid) -> Result<Vec<u8>, String> {
+        if let Some(png) = self.textures.get(&id) {
+            return Self::decode_texture_bytes(png);
+        }
+        if self.atlas.placements.contains_key(&id) {
+            return Err(format!("Texture {id} is packed in an atlas page"));
+        }
+        let bytes = self
+            .archived_texture(id)
+            .ok_or("Missing texture data")?
+            .read(id)?;
+        self.project
+            .textures
+            .get(&id)
+            .ok_or("Missing texture metadata")?
+            .verify_png_bytes(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Decodes texture `id` to RGBA, cropping it from its atlas page when it is packed.
+    pub fn texture_rgba(&self, id: Uuid) -> Result<crate::texture::DecodedTexture, String> {
+        let texture = self.project.textures.get(&id).ok_or("Missing texture metadata")?;
+        match self.atlas.placements.get(&id) {
+            Some(placement) => {
+                let page = self.atlas.decode_page(placement.page as usize)?;
+                self.atlas.crop(id, texture, &page)
+            }
+            None => texture.decode(&self.texture_bytes(id)?),
+        }
+    }
+
+    pub(crate) fn archived_texture(&self, id: Uuid) -> Option<&TileArchive> {
+        self.archive
+            .as_ref()
+            .filter(|archive| archive.index().ranges.contains_key(&id))
+    }
+
+    /// Number of archived texture reads and total bytes read so far, or `None` without a disk-backed archive.
+    pub fn archived_texture_reads(&self) -> Option<(u64, u64)> {
+        self.archive.as_ref().map(TileArchive::reads)
+    }
+
+    pub(crate) fn decode_texture_bytes(png: &str) -> Result<Vec<u8>, String> {
+        if png.len() > crate::texture::MAX_TEXTURE_BYTES.div_ceil(3) * 4 {
+            return Err("Encoded texture exceeds the 8 MiB budget".into());
+        }
+        STANDARD
+            .decode(png)
+            .map_err(|_| "Invalid texture encoding".into())
+    }
+    /// Decodes the packaged sound file for source `path`.
+    pub fn sound_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        STANDARD
+            .decode(self.sounds.get(path).ok_or("Missing sound data")?)
+            .map_err(|e| e.to_string())
+    }
+    /// Validates the package for export: version, project, compiled Rust scripts, size budgets, exact texture and sound sets, and protected exposure pixels.
+    pub fn validate(&self) -> Result<(), String> {
+        self.check(true)
+    }
+    pub(crate) fn validate_playback(&self) -> Result<(), String> {
+        self.check(false)
+    }
+    fn check(&self, strict_audio: bool) -> Result<(), String> {
+        if self.package_version != PACKAGE_VERSION {
+            return Err("Unsupported game package version".into());
+        }
+        self.project.validate()?;
+        for path in self.project.scripts.keys().filter(|p| p.ends_with(".rs")) {
+            if !self.project.rust_modules.contains_key(path) {
+                return Err(format!("Missing compiled Rust script: {path}"));
+            }
+        }
+        if serde_json::to_vec(&self.project)
+            .map_err(|e| e.to_string())?
+            .len()
+            > MAX_PROJECT_BYTES
+        {
+            return Err("Game document exceeds the 8 MiB project budget".into());
+        }
+        let archived = self
+            .archive
+            .as_ref()
+            .map_or(0, |archive| archive.index().ranges.len());
+        // Every texture is exactly one of: an inline PNG, an archived PNG or an atlas slot.
+        if self.textures.len() + archived + self.atlas.placements.len()
+            != self.project.textures.len()
+            || self.atlas.placements.keys().any(|id| {
+                self.textures.contains_key(id) || self.archived_texture(*id).is_some()
+            })
+        {
+            return Err("Game package is missing textures or contains unregistered data".into());
+        }
+        self.atlas.validate(&self.project.textures)?;
+        let mut required = std::collections::BTreeSet::new();
+        let mut protected = BTreeMap::<Uuid, Vec<_>>::new();
+        let scenes = self.project.scenes().map(|scene| &scene.entities);
+        let prefabs = self.project.prefabs.values().filter(|p| p.spawnable()).map(|p| &p.entities);
+        for entities in scenes.chain(prefabs) {
+            visit_sound_paths(&self.project, entities, |path| {
+                required.insert(path);
+            });
+            for entity in entities {
+                for state in entity
+                    .animation(&self.project)
+                    .into_iter()
+                    .flat_map(|set| &set.states)
+                {
+                    for key in &state.clip.exposures_v1 {
+                        if let Some(mask) = key
+                            .intent
+                            .as_ref()
+                            .and_then(|intent| intent.protected.as_ref())
+                        {
+                            protected
+                                .entry(key.texture)
+                                .or_default()
+                                .push((key.id, mask));
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .sounds
+            .keys()
+            .any(|key| !required.contains(key.as_str()))
+            || (strict_audio && required.len() != self.sounds.len())
+        {
+            return Err("Sound asset count mismatch".into());
+        }
+        let mut audio_bytes = 0;
+        for path in required {
+            let Some(encoded) = self.sounds.get(path) else {
+                continue;
+            };
+            if encoded.len() > MAX_PACKAGE_BYTES || (strict_audio && encoded.is_empty()) {
+                return Err("Invalid sound asset size".into());
+            }
+            audio_bytes += if strict_audio {
+                STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "Invalid sound encoding")?
+                    .len()
+            } else {
+                let padding = encoded
+                    .as_bytes()
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .take_while(|&&b| b == b'=')
+                    .count();
+                (encoded.len().div_ceil(4) * 3).saturating_sub(padding)
+            };
+            if audio_bytes > 32 * 1024 * 1024 {
+                return Err("Packaged audio exceeds 32 MiB".into());
+            }
+        }
+        let mut total = 0;
+        let mut pages = Vec::with_capacity(self.atlas.pages.len());
+        for page in 0..self.atlas.pages.len() {
+            total += self.atlas.page_bytes(page)?.len();
+            if total > MAX_PACKAGED_TEXTURE_BYTES {
+                return Err("Packaged PNGs exceed 32 MiB".into());
+            }
+            pages.push(self.atlas.decode_page(page)?);
+        }
+        for (id, texture) in &self.project.textures {
+            if !strict_audio
+                && !protected.contains_key(id)
+                && let Some(archive) = self.archived_texture(*id)
+            {
+                total += archive.index().ranges[id].len();
+                if total > MAX_PACKAGED_TEXTURE_BYTES {
+                    return Err("Packaged PNGs exceed 32 MiB".into());
+                }
+                continue;
+            }
+            let image = if let Some(placement) = self.atlas.placements.get(id) {
+                self.atlas.crop(*id, texture, &pages[placement.page as usize])?
+            } else {
+                let bytes = self.texture_bytes(*id)?;
+                total += bytes.len();
+                if total > MAX_PACKAGED_TEXTURE_BYTES {
+                    return Err("Packaged PNGs exceed 32 MiB".into());
+                }
+                texture.decode(&bytes)?
+            };
+            if let Some(checks) = protected.get(id) {
+                let mut hashes = BTreeMap::new();
+                for (key, mask) in checks {
+                    let digest = match hashes.entry(mask.bounds.0) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(mask.bounds.rgba_sha256(&image)?)
+                        }
+                    };
+                    if *digest != mask.rgba_sha256 {
+                        return Err(format!(
+                            "Exposure {key}: protected RGBA pixels changed in {:?}",
+                            mask.bounds.0
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Parses a package, or a plain project JSON that is packaged without assets, and validates it for playback.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err("Game package exceeds 64 MiB".into());
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let game = if value.get("package_version").is_some() {
+            serde_json::from_value(value).map_err(|e| e.to_string())?
+        } else {
+            if bytes.len() > MAX_PROJECT_BYTES {
+                return Err("Game document exceeds 8 MiB".into());
+            }
+            Self::new(serde_json::from_value(value).map_err(|e| e.to_string())?)
+        };
+        game.validate_playback()?;
+        Ok(game)
+    }
+    /// Serializes the validated package, inlining archived textures; games without textures or sounds are written as plain project JSON.
+    pub fn to_json(&self) -> Result<Vec<u8>, String> {
+        if let Some(archive) = &self.archive {
+            let mut materialized = self.clone();
+            materialized.archive = None;
+            for &id in archive.index().ranges.keys() {
+                materialized
+                    .textures
+                    .insert(id, STANDARD.encode(self.texture_bytes(id)?));
+            }
+            return materialized.to_json();
+        }
+        self.validate()?;
+        // Preserve the existing plain JSON export for games without image data.
+        let bytes = if self.textures.is_empty() && self.sounds.is_empty() && self.atlas.is_empty() {
+            serde_json::to_vec(&self.project)
+        } else {
+            serde_json::to_vec(self)
+        }
+        .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err("Game package exceeds 64 MiB".into());
+        }
+        Ok(bytes)
+    }
+}
+
+/// Build native bundle data when the player understands disk-backed tile resources.
+pub fn native_tile_data(template: &[u8], game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
+    if !template
+        .windows(PLAYER_TILE_ARCHIVE.len())
+        .any(|part| part == PLAYER_TILE_ARCHIVE.as_bytes())
+    {
+        return Ok(None);
+    }
+    tile_archive::encode(game)
+}
+
+/// Open an embedded game while keeping its archived tile PNGs on disk until requested.
+pub fn read_native_game(file: &mut std::fs::File) -> Result<Option<GamePackage>, String> {
+    let end = payload_end(file)?;
+    if let Some((mut game, index)) = tile_archive::read_manifest(file, end)? {
+        game.archive = Some(TileArchive::new(
+            file.try_clone().map_err(|e| e.to_string())?,
+            index,
+        ));
+        game.validate_playback()?;
+        return Ok(Some(game));
+    }
+    read_legacy_game(file, end)
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Append a validated game to an unsigned PE player template.
+pub fn windows_executable(template: &[u8], project: &Project) -> Result<Vec<u8>, String> {
+    windows_game(template, &GamePackage::new(project.clone()))
+}
+
+// Read limits from the template itself, including cross-platform executables that
+// the editor cannot run. A zero denotes a general-purpose build for that dimension.
+fn template_limits(bytes: &[u8]) -> Option<[u64; 3]> {
+    let prefix = b"MIR_CAPACITY_V1(";
+    for (i, s) in bytes.windows(prefix.len()).enumerate() {
+        if s != prefix {
+            continue;
+        }
+        let tail = &bytes[i + prefix.len()..];
+        let Some(end) = tail.iter().take(64).position(|&b| b == b')') else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&tail[..end]) else {
+            continue;
+        };
+        let mut parts = text.split(',');
+        if let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && let (Ok(a), Ok(b), Ok(c)) = (a.parse(), b.parse(), c.parse())
+        {
+            return Some([a, b, c]);
+        }
+    }
+    None
+}
+
+// A pre-query v2 player understands the same document fields but would test
+// visual rectangles instead of the authored shapes. Check the entire game,
+// including scenes and prefab instances that only become active later.
+fn uses_shape_rules(project: &Project) -> bool {
+    if project.settings.physics.version != crate::PhysicsVersion::V2 {
+        return false;
+    }
+    let uses_rules = |entities: &[crate::Entity]| {
+        entities.iter().any(|e| {
+            e.emits_sensor_events()
+                || e.gameplay.report_contacts
+                || e.goal_rule().is_some()
+                || e.pressure_plate
+                    .and_then(|p| p.actor.zip(p.door))
+                    .is_some_and(|(actor, _)| {
+                        entities.iter().any(|a| a.id == actor && a.collider.is_some())
+                    })
+        })
+    };
+    project.scenes().any(|scene| uses_rules(&scene.entities))
+        || project.prefabs.values().any(|p| p.spawnable() && uses_rules(&p.entities))
+}
+
+// Compiled module imports decide whether the input ABI is needed. Neither an
+// action binding nor a method name in a script's source implies an import.
+#[cfg(not(target_arch = "wasm32"))]
+fn input_script(project: &Project) -> Option<&str> {
+    project.rust_modules.iter().find_map(|(path, encoded)| {
+        STANDARD
+            .decode(encoded)
+            .is_ok_and(|bytes| crate::script_vm::requires_input_host(&bytes))
+            .then_some(path.as_str())
+    })
+}
+
+// Like regions, a later scene or a spawned prefab may be the first to use them.
+fn uses_sprite_styles(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.layers.iter().any(|layer| layer.y_sort))
+        || any_visual(project, crate::Visual::uses_styles)
+}
+
+/// Whether a visual of any scene or spawnable prefab satisfies `test`.
+pub(crate) fn any_visual(project: &Project, mut test: impl FnMut(&crate::Visual) -> bool) -> bool {
+    let mut entity = |entity: &crate::Entity| entity.visual.as_ref().is_some_and(&mut test);
+    project.scenes().any(|scene| scene.entities.iter().any(&mut entity))
+        || project
+            .prefabs
+            .values()
+            .any(|prefab| prefab.spawnable() && prefab.entities.iter().any(&mut entity))
+}
+
+// A package may first encounter a region in a later scene or a spawned prefab.
+// Sheet metadata also needs a compatible reader even before a region is selected.
+fn uses_texture_regions(project: &Project) -> bool {
+    let has_region =
+        |entity: &crate::Entity| entity.visual.as_ref().is_some_and(|v| v.region.is_some());
+    !project.sprite_sheets.is_empty()
+        || project.scenes().any(|scene| {
+            scene.tiles.iter().any(|tile| tile.region.is_some())
+                || scene.entities.iter().any(has_region)
+        })
+        || project
+            .prefabs
+            .values()
+            .any(|prefab| prefab.spawnable() && prefab.entities.iter().any(has_region))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn web_profile(wasm: &[u8], javascript: &[u8], marker: &str, name: &str) -> bool {
+    use wasmtime::wasmparser::{ExternalKind, Parser, Payload};
+
+    let has_export = Parser::new(0).parse_all(wasm).any(|part| {
+        let Ok(Payload::ExportSection(exports)) = part else {
+            return false;
+        };
+        exports
+            .into_iter()
+            .flatten()
+            .any(|export| export.kind == ExternalKind::Func && export.name == name)
+    });
+    let binding = format!("function {name}(");
+    has_export
+        && wasm.windows(marker.len()).any(|s| s == marker.as_bytes())
+        && javascript
+            .windows(binding.len())
+            .any(|s| s == binding.as_bytes())
+}
+
+/// Whether the browser player and its bindings load atlas pages; web export packs
+/// textures only for such a player.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn web_player_reads_atlas(wasm: &[u8], javascript: &[u8]) -> bool {
+    web_profile(wasm, javascript, PLAYER_TEXTURE_ATLAS, "texture_atlas_profile")
+        && javascript.windows(b"set_atlas(".len()).any(|s| s == b"set_atlas(")
+}
+
+/// Checks the WebAssembly player and generated bindings for all features the
+/// exported game requires, including games that have no Rust scripts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_web_player_features(
+    project: &Project,
+    wasm: &[u8],
+    javascript: &[u8],
+) -> Result<(), String> {
+    if uses_texture_regions(project)
+        && !web_profile(
+            wasm,
+            javascript,
+            PLAYER_TEXTURE_REGIONS,
+            "texture_regions_profile",
+        )
+    {
+        return Err(format!(
+            "Sprite sheets and texture regions require {PLAYER_TEXTURE_REGIONS}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+        ));
+    }
+    if uses_sprite_styles(project)
+        && !web_profile(wasm, javascript, PLAYER_SPRITE_STYLES, "sprite_styles_profile")
+    {
+        return Err(format!(
+            "Sprite mirroring, pivots and drawing styles require {PLAYER_SPRITE_STYLES}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+        ));
+    }
+    check_web_script_input(project, wasm, javascript)
+}
+
+/// Check the browser template and its generated bindings before exporting a
+/// game whose compiled scripts read input frames. Older games still run with
+/// the pre-frame browser template and its legacy input adapter.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_web_script_input(
+    project: &Project,
+    wasm: &[u8],
+    javascript: &[u8],
+) -> Result<(), String> {
+    let Some(path) = input_script(project) else {
+        return Ok(());
+    };
+    if !web_profile(
+        wasm,
+        javascript,
+        PLAYER_SCRIPT_INPUT,
+        "script_input_profile",
+    ) || !javascript
+        .windows(b"advance_frame(".len())
+        .any(|s| s == b"advance_frame(")
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_SCRIPT_INPUT}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that the player template's capability markers and capacity limits cover every feature `project` uses.
+pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), String> {
+    let includes = |marker: &str| {
+        template
+            .windows(marker.len())
+            .any(|bytes| bytes == marker.as_bytes())
+    };
+    if !includes(PLAYER_PACKAGE_V4) {
+        return Err(format!(
+            "Rebuild the player template to read package version {PACKAGE_VERSION}"
+        ));
+    }
+    if uses_texture_regions(project) && !includes(PLAYER_TEXTURE_REGIONS) {
+        return Err(format!(
+            "Rebuild the player template for sprite sheets and texture regions ({PLAYER_TEXTURE_REGIONS})"
+        ));
+    }
+    if uses_sprite_styles(project) && !includes(PLAYER_SPRITE_STYLES) {
+        return Err(format!(
+            "Rebuild the player template for sprite mirroring, pivots and drawing styles ({PLAYER_SPRITE_STYLES})"
+        ));
+    }
+    PlayerProfile {
+        post_filters: !includes(PLAYER_WITHOUT_POST_FILTERS),
+        native_audio: !includes(PLAYER_WITHOUT_NATIVE_AUDIO),
+    }
+    .check(project)?;
+    if project
+        .scenes()
+        .flat_map(|scene| &scene.entities)
+        .filter_map(|entity| entity.animation(project))
+        .any(crate::animation::AnimationSet::has_exposures)
+        && !template
+            .windows(PLAYER_EXPOSURE_TIMING.len())
+            .any(|marker| marker == PLAYER_EXPOSURE_TIMING.as_bytes())
+    {
+        return Err("Rebuild the player template for per-frame exposure timing and pivots".into());
+    }
+    let uses_exposure_geometry = project.scenes().any(|scene| {
+        scene.tile_clips.values().any(crate::authoring::FrameClip::has_exposure_geometry)
+            || scene.entities.iter().any(|entity| {
+                entity.animation(project).is_some_and(crate::animation::AnimationSet::has_exposure_geometry)
+                    || entity.visual.as_ref().and_then(|visual| visual.animation.as_ref())
+                        .is_some_and(crate::authoring::FrameClip::has_exposure_geometry)
+            })
+    });
+    if uses_exposure_geometry
+        && !template.windows(PLAYER_EXPOSURE_GEOMETRY.len())
+            .any(|marker| marker == PLAYER_EXPOSURE_GEOMETRY.as_bytes())
+    {
+        return Err("Rebuild the player template for exposure trim and sockets".into());
+    }
+    if project.scenes().flat_map(|scene| &scene.entities).any(|entity| entity.pressure_plate.is_some())
+        && !template.windows(PLAYER_PRESSURE_PLATES.len())
+            .any(|marker| marker == PLAYER_PRESSURE_PLATES.as_bytes())
+    {
+        return Err("Rebuild the player template for pressure plates and linked doors".into());
+    }
+    if let Some(limits) = template_limits(template) {
+        for ((name, requested), max) in [
+            ("MIR_MAX_ENTITIES", project.settings.max_entities),
+            ("MIR_MAX_COMPONENTS", project.settings.max_components),
+            ("MIR_MAX_SYSTEMS", project.settings.max_systems),
+        ]
+        .into_iter()
+        .zip(limits)
+        {
+            if max != 0 && requested as u64 > max {
+                return Err(format!(
+                    "Player template {name}={max}, project requests {requested}"
+                ));
+            }
+        }
+    }
+    for (required, marker, feature) in [
+        (
+            project
+                .scenes()
+                .flat_map(|s| &s.entities)
+                .any(|e| e.npc_follow.is_some()),
+            PLAYER_NPC_NAVIGATION,
+            "NPC navigation",
+        ),
+        (
+            project
+                .scenes()
+                .flat_map(|s| &s.entities)
+                .filter_map(|e| e.animation(project))
+                .flat_map(|set| &set.states)
+                .any(|state| {
+                    state
+                        .clip
+                        .exposures_v1
+                        .iter()
+                        .any(|key| key.intent.is_some())
+                }),
+            PLAYER_FRAME_INTENT,
+            "protected frame intent",
+        ),
+        (
+            project
+                .scenes()
+                .flat_map(|s| &s.entities)
+                .any(|e| e.door_sequence.is_some()),
+            PLAYER_DOOR_SEQUENCES,
+            "door sequences",
+        ),
+        (
+            project.scenes().any(|scene| !scene.sequences.is_empty()),
+            PLAYER_DIRECTOR_SEQUENCES,
+            "director sequences",
+        ),
+        (
+            crate::gameplay::authored_gameplay(project),
+            PLAYER_GAMEPLAY_RULES,
+            "gameplay rules and progress",
+        ),
+        (
+            !project.settings.materials.is_empty()
+                || project.scenes().any(|scene| {
+                    !scene.post_process.is_empty() || !scene.audio_mix.is_default()
+                        || scene.entities.iter().any(|entity| {
+                            entity.npc_guard.is_some()
+                                || entity.sound.as_ref().is_some_and(|sound| !sound.bus.is_default())
+                                || entity.visual.as_ref().is_some_and(|visual| {
+                                    matches!(visual.material_program, Some(crate::material::MaterialProgram::Wgsl { .. }))
+                                        || visual.material.is_some_and(|surface| surface.parameter_map.is_some())
+                                })
+                        })
+                }),
+            PLAYER_PRODUCTION_2D,
+            "authored post effects, audio strips, WGSL or NPC guards",
+        ),
+        (
+            !project.settings.state_tables.is_empty() || project.scenes().any(|scene| {
+                !scene.logic_graphs.is_empty() || scene.entities.iter().any(|entity| entity.group && entity.gameplay.spawn_capacity != 0)
+            }),
+            PLAYER_LOGIC_GRAPHS,
+            "structured state, logic graphs and runtime compositions",
+        ),
+        (
+            !project.settings.max_component_instances.is_empty(),
+            PLAYER_COMPONENT_INSTANCE_LIMITS,
+            "component instance limits",
+        ),
+        (
+            project.scenes().any(|scene| scene.rapier_props),
+            PLAYER_RAPIER_PROPS,
+            "Rapier props",
+        ),
+        (
+            project.settings.physics.version == crate::PhysicsVersion::V2,
+            PLAYER_PHYSICS_V2,
+            "physics v2",
+        ),
+        (
+            project.settings.physics.gravity != crate::DEFAULT_GRAVITY
+                || project.has_physics_commands()
+                || project.scenes().flat_map(|scene| &scene.entities)
+                    .chain(project.prefabs.values().filter(|p| p.spawnable()).flat_map(|p| &p.entities))
+                    .any(|entity| {
+                        entity.joint.is_some()
+                            || entity.body.as_ref().is_some_and(|body| body.has_dynamics_settings())
+                    }),
+            PLAYER_PHYSICS_DYNAMICS,
+            "physics v2 dynamics",
+        ),
+        (
+            uses_shape_rules(project),
+            PLAYER_PHYSICS_QUERIES,
+            "physics v2 shape queries and contacts",
+        ),
+        (
+            project.scenes().any(|scene| {
+                scene.rapier_player_push || scene.entities.iter().any(|entity| {
+                    entity.pressure_plate.is_some_and(|plate| plate.latch)
+                        || entity.player_controller.as_ref()
+                            .and_then(|controller| controller.platformer.as_ref())
+                            .and_then(|platformer| platformer.animation.as_ref())
+                            .is_some_and(|clips| !clips.push.is_empty())
+                })
+            }),
+            PLAYER_INTERACTIVE_PROPS,
+            "latched pressure plates and pushable props",
+        ),
+        (
+            project.scenes().any(|scene| scene.smooth_sprites),
+            PLAYER_SMOOTH_SPRITES,
+            "smooth sprite sampling",
+        ),
+        (
+            project.scenes().flat_map(|s| &s.entities).any(|entity| {
+                entity
+                    .visual
+                    .as_ref()
+                    .is_some_and(|visual| visual.material_program.is_some())
+            }),
+            PLAYER_MATERIAL_PROGRAMS,
+            "custom sprite materials",
+        ),
+        (!project.rust_modules.is_empty(), PLAYER_RUST_SCRIPTS, "Rust scripts"),
+        (!project.settings.localization.is_default(), PLAYER_LOCALIZATION, "game localization"),
+        (!project.settings.game_icons.is_empty(), PLAYER_GAME_ICON_SLOTS, "PNG game icons"),
+        (
+            project.scenes().any(|scene| {
+                scene
+                    .entities
+                    .iter()
+                    .any(|entity| entity.draw_layer.is_some())
+                    || scene.layers.iter().any(|layer| layer.stack_depth.is_some())
+            }),
+            PLAYER_DRAW_LAYERS,
+            "2D draw layers",
+        ),
+        (
+            project.scenes().flat_map(|s| &s.entities).any(|e| {
+                e.goal_rule.is_some()
+                    || e.player_controller
+                        .as_ref()
+                        .and_then(|c| c.platformer.as_ref())
+                        .is_some_and(|m| m.legacy_goal.is_none())
+            }),
+            PLAYER_GOAL_RULE,
+            "independent goal rules and platformer movement",
+        ),
+        (
+            !project.settings.bindings.is_legacy_layout(),
+            PLAYER_NAMED_INPUT,
+            "custom input actions",
+        ),
+        (
+            project.settings.bindings.uses_input_sources(),
+            PLAYER_INPUT_SOURCES,
+            "input sources beyond two first-release keys per action",
+        ),
+        (
+            project.settings.bindings.uses_pad_or_mouse(),
+            PLAYER_PAD_MOUSE_INPUT,
+            "gamepad and mouse input sources",
+        ),
+        (
+            project.settings.bindings.0.iter().any(|row| row.sources().any(|s| crate::input::sources::TOUCH_ZONES.contains(&s))),
+            PLAYER_TOUCH_INPUT,
+            "touch input sources",
+        ),
+        (
+            project.settings.max_entities > 4096
+                || project.settings.max_components > 64
+                || project.settings.max_systems > 64,
+            PLAYER_SIZED_CAPACITY,
+            "expanded project capacities",
+        ),
+    ] {
+        if required
+            && !template
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        {
+            return Err(format!("Rebuild the player template for {feature}"));
+        }
+    }
+    if project.scenes().flat_map(|s| &s.entities).any(|e| {
+        e.animation_set.is_some()
+            || e.audio_volume.is_some()
+            || e.ui.as_ref().is_some_and(|u| u.pinned_gear.is_some())
+    }) && !template
+        .windows(PLAYER_ANIMATION_VOLUMES.len())
+        .any(|w| w == PLAYER_ANIMATION_VOLUMES.as_bytes())
+    {
+        return Err("Rebuild the player template for animation sets and audio volumes".into());
+    }
+    if project
+        .scenes()
+        .any(|s| s.entities.iter().any(|e| e.camera.is_some()))
+        && !template
+            .windows(PLAYER_ENTITY_CAMERA.len())
+            .any(|w| w == PLAYER_ENTITY_CAMERA.as_bytes())
+    {
+        return Err("Rebuild the player template for Camera2D entities".into());
+    }
+    let authored = !project.flow.is_empty()
+        || !project.scene.tile_clips.is_empty()
+        || project.scene.entities.iter().any(|e| {
+            e.visual
+                .as_ref()
+                .is_some_and(|v| v.animation.is_some() || v.material.is_some())
+                || e.light.as_ref().is_some_and(|l| l.parallel_width.is_some())
+                || e.sound.as_ref().is_some_and(|s| s.radius.is_some())
+                || e.ui
+                    .as_ref()
+                    .is_some_and(|u| u.settings_button || u.english.is_some())
+        });
+    if authored
+        && !template
+            .windows(PLAYER_AUTHORING.len())
+            .any(|w| w == PLAYER_AUTHORING.as_bytes())
+    {
+        return Err("Rebuild the player for scene graphs and authored 2D components".into());
+    }
+    if project.scene.entities.iter().any(|e| {
+        e.motion_clips().is_some()
+            || (e.dash.is_some() && e.emitter.is_some())
+            || e.dash.as_ref().is_some_and(|d| d.ribbon_color.is_some())
+            || e.visual.as_ref().is_some_and(|v| v.flip_x)
+    }) && !template
+        .windows(PLAYER_MOTION.len())
+        .any(|w| w == PLAYER_MOTION.as_bytes())
+    {
+        return Err("Rebuild the player for platformer animation and sprite mirroring".into());
+    }
+    if (project.scene.monochrome_materials
+        || project.scene.entities.iter().any(|e| {
+            e.visual.as_ref().is_some_and(|v| v.unlit)
+                || e.light.as_ref().is_some_and(|l| l.beam_angle > 0.)
+        }))
+        && !template
+            .windows(PLAYER_SPOTLIGHT.len())
+            .any(|w| w == PLAYER_SPOTLIGHT.as_bytes())
+    {
+        return Err("Rebuild the player for directional lighting and monochrome materials".into());
+    }
+    if project
+        .scene
+        .entities
+        .iter()
+        .any(|e| e.physics_field.is_some_and(|f| f.water_jump_speed > 0.))
+        && !template
+            .windows(PLAYER_WATER_JUMP.len())
+            .any(|w| w == PLAYER_WATER_JUMP.as_bytes())
+    {
+        return Err("Rebuild the player for water jumps".into());
+    }
+    if (project.scene.graphics.bloom
+        || project.scene.entities.iter().any(|e| {
+            e.water.is_some()
+                || e.ui.as_ref().is_some_and(|ui| {
+                    ui.toggle_effect == Some(crate::effects::GraphicsEffect::Bloom)
+                })
+        }))
+        && !template
+            .windows(PLAYER_WATER_OPTICS_BLOOM.len())
+            .any(|w| w == PLAYER_WATER_OPTICS_BLOOM.as_bytes())
+    {
+        return Err("Rebuild the player for water optics and light-source bloom".into());
+    }
+    if (!project.scene.graphics.disabled()
+        || project.scene.entities.iter().any(|e| {
+            e.physics_field.is_some() || e.ui.as_ref().is_some_and(|u| u.toggle_effect.is_some())
+        }))
+        && !template
+            .windows(PLAYER_LIGHT_FIELDS.len())
+            .any(|w| w == PLAYER_LIGHT_FIELDS.as_bytes())
+    {
+        return Err("Rebuild the player for 2D lighting and physics fields".into());
+    }
+    if project
+        .scenes()
+        .any(|s| s.layers.iter().any(|l| l.grid.is_some()))
+        && !template
+            .windows(PLAYER_SPRITE_GRID.len())
+            .any(|w| w == PLAYER_SPRITE_GRID.as_bytes())
+    {
+        return Err("Rebuild the player for sprite-derived tile grids".into());
+    }
+    if (!project.scene.tiles.is_empty()
+        || !project.settings.bindings.is_default()
+        || project.scene.entities.iter().any(|e| {
+            e.dash.is_some() || e.light.is_some() || e.glow || e.water.is_some() || e.film_grain
+        }))
+        && !template
+            .windows(PLAYER_MAP_FX_CAPABILITY.len())
+            .any(|w| w == PLAYER_MAP_FX_CAPABILITY.as_bytes())
+    {
+        return Err("Rebuild the player for tile maps, input bindings and 2D effects".into());
+    }
+    if project.scene.entities.iter().any(|e| {
+        e.player_controller
+            .as_ref()
+            .is_some_and(|c| c.platformer.is_some())
+    }) && !template
+        .windows(PLAYER_PLATFORMER_CAPABILITY.len())
+        .any(|w| w == PLAYER_PLATFORMER_CAPABILITY.as_bytes())
+    {
+        return Err("Rebuild the player template for platformer support".into());
+    }
+    if project.scene.entities.iter().any(|e| e.sound.is_some())
+        && !template
+            .windows(PLAYER_SOUND_CAPABILITY.len())
+            .any(|w| w == PLAYER_SOUND_CAPABILITY.as_bytes())
+    {
+        return Err("Rebuild the player template for Sound2D support".into());
+    }
+    if project
+        .scene
+        .entities
+        .iter()
+        .any(|e| e.ui.is_some() || e.group)
+        && !template
+            .windows(PLAYER_UI_GROUP_CAPABILITY.len())
+            .any(|w| w == PLAYER_UI_GROUP_CAPABILITY.as_bytes())
+    {
+        return Err("This scene requires a player template with UI and group support.".into());
+    }
+    let extended = project.scene.entities.iter().any(|entity| {
+        entity.player_controller.is_some()
+            || entity.body.as_ref().is_some_and(|body| {
+                body.initial_velocity != [0.; 2]
+                    || body.angular_velocity != 0.
+                    || body.linear_damping != 0.
+                    || body.restitution != 0.
+                    || body.friction != 0.
+            })
+    });
+    let marker = PLAYER_RIGIDBODY_CAPABILITY.as_bytes();
+    if extended && !template.windows(marker.len()).any(|bytes| bytes == marker) {
+        return Err(
+            "이 게임의 2DRigidbody 또는 플레이어 컨트롤러를 지원하는 플레이어 템플릿이 필요합니다."
+                .into(),
+        );
+    }
+    if (project.scene.player_camera.is_some()
+        || project.scene.entities.iter().any(|e| e.parallax.is_some()))
+        && !template
+            .windows(PLAYER_FOLLOW_CAMERA.len())
+            .any(|w| w == PLAYER_FOLLOW_CAMERA.as_bytes())
+    {
+        return Err("Rebuild the player for the follow camera and parallax layers".into());
+    }
+    if project
+        .scene
+        .entities
+        .iter()
+        .any(|e| e.visual.as_ref().is_some_and(|v| v.bounce_albedo.is_some()))
+        && !template
+            .windows(PLAYER_BOUNCE_MATERIAL.len())
+            .any(|b| b == PLAYER_BOUNCE_MATERIAL.as_bytes())
+    {
+        return Err("Rebuild the player for indirect-light materials".into());
+    }
+    if project.scenes().any(|s| {
+        s.entities.iter().any(|e| {
+            e.ui.as_ref()
+                .is_some_and(|ui| ui.settings_button || ui.kind == crate::UiKind::Panel)
+        })
+    }) && !template
+        .windows(PLAYER_SETTINGS_PANEL.len())
+        .any(|w| w == PLAYER_SETTINGS_PANEL.as_bytes())
+    {
+        return Err("Rebuild the player for live settings panels".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !project.rust_modules.is_empty()
+        && !includes(PLAYER_SCRIPT_INPUT)
+        && let Some(path) = input_script(project)
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_SCRIPT_INPUT}. Rebuild the player template for Rust input frame imports."
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !includes(PLAYER_GAMEPLAY_RULES)
+        && project.rust_modules.values().any(|encoded| {
+            STANDARD.decode(encoded).is_ok_and(|bytes| {
+                crate::script_vm::requires_gameplay_host(&bytes)
+            })
+        })
+    {
+        return Err("Rebuild the player template for Rust gameplay imports".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !includes(PLAYER_LOGIC_GRAPHS) && project.rust_modules.values().any(|encoded| {
+        STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_record_host(&bytes))
+    }) {
+        return Err("Rebuild the player template for Rust game state imports".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !project.rust_modules.is_empty()
+        && !includes(PLAYER_PHYSICS_DYNAMICS)
+        && project.rust_modules.values().any(|encoded| {
+            STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_dynamics_host(&bytes))
+        })
+    {
+        return Err("Rebuild the player template for Rust physics v2 dynamics imports".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !project.rust_modules.is_empty()
+        && !includes(PLAYER_PHYSICS_QUERIES)
+        && project.rust_modules.values().any(|encoded| {
+            STANDARD.decode(encoded).is_ok_and(|bytes| {
+                // The legacy fraction-only ray still has its original ABI.
+                // It must use actual collider shapes when the game runs v2.
+                crate::script_vm::requires_queries_host(&bytes)
+                    || (project.settings.physics.version == crate::PhysicsVersion::V2
+                        && crate::script_vm::imports_raycast(&bytes))
+            })
+        })
+    {
+        return Err("Rebuild the player template for Rust physics query imports".into());
+    }
+    Ok(())
+}
+
+/// Appends a validated game to an unsigned Windows PE player template, as a tile archive when the player supports it, otherwise as JSON with a checksummed footer.
+pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, String> {
+    game.validate()?;
+    if (!game.textures.is_empty() || !game.atlas.is_empty())
+        && !template
+            .windows(PLAYER_TEXTURE_CAPABILITY.len())
+            .any(|bytes| bytes == PLAYER_TEXTURE_CAPABILITY.as_bytes())
+    {
+        return Err(
+            "Player template does not support PNG assets. Rebuild the player template.".into(),
+        );
+    }
+    if template.len() < 64 || &template[..2] != b"MZ" {
+        return Err("Player template is not a Windows executable".into());
+    }
+    let pe_offset = u32::from_le_bytes(template[60..64].try_into().unwrap()) as usize;
+    if template.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
+        return Err("Player template has no valid PE header".into());
+    }
+    if pe_certificate::certificate_start(&mut std::io::Cursor::new(template), template.len() as u64)?.is_some() {
+        return Err("Use an unsigned player template and sign the finished game executable".into());
+    }
+    check_player_features(template, &game.project)?;
+    if read_embedded(&mut std::io::Cursor::new(template))?.is_some() {
+        return Err("Player template already contains a game".into());
+    }
+    if let Some(archive) = native_tile_data(template, game)? {
+        let mut result = Vec::with_capacity(template.len() + archive.len());
+        result.extend_from_slice(template);
+        result.extend_from_slice(&archive);
+        return Ok(result);
+    }
+    let payload = game.to_json()?;
+    let mut result = Vec::with_capacity(template.len() + payload.len() + FOOTER_BYTES as usize);
+    result.extend_from_slice(template);
+    result.extend_from_slice(&payload);
+    result.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    result.extend_from_slice(&checksum(&payload).to_le_bytes());
+    result.extend_from_slice(if game.textures.is_empty() && game.sounds.is_empty() && game.atlas.is_empty() {
+        MAGIC
+    } else {
+        MAGIC_V2
+    });
+    Ok(result)
+}
+
+/// Read only the footer and project, rather than loading the native executable into memory.
+pub fn read_embedded<R: Read + Seek>(reader: &mut R) -> Result<Option<Project>, String> {
+    Ok(read_game(reader)?.map(|game| game.project))
+}
+
+/// Reads the embedded game from a player executable, loading archived textures into memory; returns `None` when no game is embedded.
+pub fn read_game<R: Read + Seek>(reader: &mut R) -> Result<Option<GamePackage>, String> {
+    let end = payload_end(reader)?;
+    if let Some((mut game, index)) = tile_archive::read_manifest(reader, end)? {
+        for &id in index.ranges.keys() {
+            game.textures
+                .insert(id, STANDARD.encode(index.read(reader, id)?));
+        }
+        game.validate_playback()?;
+        return Ok(Some(game));
+    }
+    read_legacy_game(reader, end)
+}
+
+fn payload_end(reader: &mut (impl Read + Seek)) -> Result<u64, String> {
+    let size = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let Some(certificate) = pe_certificate::certificate_start(reader, size)? else {
+        return Ok(size);
+    };
+    // Authenticode aligns the certificate table with up to seven zero bytes.
+    let mut tail = [0; 23];
+    reader.seek(SeekFrom::Start(certificate - tail.len() as u64)).map_err(|e| e.to_string())?;
+    reader.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    for padding in 0..8 {
+        let split = tail.len() - padding;
+        if tail[split..].iter().any(|&byte| byte != 0) {
+            break;
+        }
+        let magic = &tail[split - 16..split];
+        if [MAGIC, MAGIC_V2, tile_archive::MAGIC].iter().any(|expected| magic == *expected) {
+            return Ok(certificate - padding as u64);
+        }
+    }
+    Ok(certificate)
+}
+
+fn read_legacy_game<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Option<GamePackage>, String> {
+    if size < FOOTER_BYTES {
+        return Ok(None);
+    }
+    reader
+        .seek(SeekFrom::Start(size - FOOTER_BYTES))
+        .map_err(|e| e.to_string())?;
+    let mut footer = [0; FOOTER_BYTES as usize];
+    reader.read_exact(&mut footer).map_err(|e| e.to_string())?;
+    if &footer[16..] != MAGIC && &footer[16..] != MAGIC_V2 {
+        return Ok(None);
+    }
+    let length = u64::from_le_bytes(footer[..8].try_into().unwrap());
+    let expected = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    let limit = if &footer[16..] == MAGIC {
+        MAX_PROJECT_BYTES
+    } else {
+        MAX_PACKAGE_BYTES
+    };
+    if length == 0 || length > limit as u64 || length > size - FOOTER_BYTES {
+        return Err("Invalid embedded game length".into());
+    }
+    reader
+        .seek(SeekFrom::Start(size - FOOTER_BYTES - length))
+        .map_err(|e| e.to_string())?;
+    let mut payload = vec![0; length as usize];
+    reader.read_exact(&mut payload).map_err(|e| e.to_string())?;
+    if checksum(&payload) != expected {
+        return Err("Embedded game is damaged (checksum mismatch)".into());
+    }
+    Ok(Some(GamePackage::from_json(&payload)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn released_game_formats_remain_readable() {
+        let v1 = include_bytes!("../tests/fixtures/architecture-baseline/game-v1.footer");
+        let game = read_game(&mut Cursor::new(v1)).unwrap().unwrap();
+        assert_eq!(game.project.id, Uuid::from_u128(101));
+        assert_eq!(game.project.scene.id, Uuid::from_u128(102));
+        assert!(game.project.scene.entities.is_empty());
+        game.validate().unwrap();
+
+        let v2 = include_bytes!("../tests/fixtures/architecture-baseline/game-v2.json");
+        let game = GamePackage::from_json(v2).unwrap();
+        game.validate().unwrap();
+        assert_eq!(game.project.id, Uuid::from_u128(101));
+        let sprite = &game.project.scene.entities[0];
+        assert_eq!(sprite.id, Uuid::from_u128(103));
+        assert_eq!(
+            sprite.visual.as_ref().unwrap().texture,
+            Some(Uuid::from_u128(110))
+        );
+        assert_eq!(
+            game.texture_bytes(Uuid::from_u128(110)).unwrap(),
+            include_bytes!("../tests/fixtures/sprite.png")
+        );
+    }
+
+    #[test]
+    fn template_rejects_a_project_above_its_explicit_build_limits() {
+        let mut project = Project::new("Export".into(), "empty").unwrap();
+        project.settings.max_entities = 1025;
+        assert!(
+            check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project)
+                .unwrap_err()
+                .contains("MIR_MAX_ENTITIES=1024")
+        );
+        project.settings.max_entities = 1024;
+        check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project).unwrap();
+    }
+    #[test]
+    fn custom_controls_and_large_worlds_require_compatible_player_templates() {
+        let mut project = Project::new("Controls".into(), "empty").unwrap();
+        project.settings.bindings.add("interact").unwrap();
+        assert!(
+            check_player_features(&v4(b"old"), &project)
+                .unwrap_err()
+                .contains("custom input actions")
+        );
+        project.settings.max_entities = 8192;
+        let named = PLAYER_NAMED_INPUT.as_bytes();
+        assert!(
+            check_player_features(&v4(named), &project)
+                .unwrap_err()
+                .contains("expanded project capacities")
+        );
+        let supported =
+            format!("{PLAYER_NAMED_INPUT} {PLAYER_SIZED_CAPACITY} {PLAYER_MAP_FX_CAPABILITY}");
+        check_player_features(&v4(supported.as_bytes()), &project).unwrap();
+        for (index, source) in [(0, "F1"), (2, "KeyE"), (0, "Pad:North"), (0, "Mouse:Right")] {
+            let mut sources = project.clone();
+            sources.settings.bindings.0[6].set_source(index, Some(source.into()));
+            assert!(
+                check_player_features(&v4(supported.as_bytes()), &sources)
+                    .unwrap_err()
+                    .contains("input sources")
+            );
+            let keys = format!("{supported} {PLAYER_INPUT_SOURCES}");
+            let pad_or_mouse = source.contains(':');
+            assert_eq!(
+                check_player_features(&v4(keys.as_bytes()), &sources).is_err(),
+                pad_or_mouse
+            );
+            let all = format!("{keys} {PLAYER_PAD_MOUSE_INPUT}");
+            check_player_features(&v4(all.as_bytes()), &sources).unwrap();
+        }
+        let mut touch = project.clone();
+        touch.settings.bindings.0[6].set_source(0, Some("Touch:Center".into()));
+        let previous = format!("{supported} {PLAYER_INPUT_SOURCES} {PLAYER_PAD_MOUSE_INPUT}");
+        assert!(check_player_features(&v4(previous.as_bytes()), &touch).unwrap_err().contains("touch input"));
+        check_player_features(&v4(format!("{previous} {PLAYER_TOUCH_INPUT}").as_bytes()), &touch).unwrap();
+    }
+
+    #[test]
+    fn edited_draw_layers_require_a_compatible_player() {
+        let mut project = Project::new("Layers".into(), "empty").unwrap();
+        assert!(check_player_features(&v4(b"old"), &project).is_ok());
+        crate::tilemap::apply_2d_stack_order(&mut project.scene.layers);
+        assert!(
+            check_player_features(&v4(b"old"), &project)
+                .unwrap_err()
+                .contains("2D draw layers")
+        );
+        assert!(check_player_features(&v4(PLAYER_DRAW_LAYERS.as_bytes()), &project).is_ok());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn web_export_packs_only_for_a_browser_player_that_loads_pages() {
+        let browser = |exports: &str, marker: &str| {
+            wat::parse_str(format!(
+                r#"(module (memory 1) (data (i32.const 0) "{marker}") {exports})"#
+            ))
+            .unwrap()
+        };
+        let export = r#"(func (export "texture_atlas_profile"))"#;
+        let glue = b"function texture_atlas_profile() {} viewport.set_atlas(a, t)";
+        assert!(web_player_reads_atlas(&browser(export, PLAYER_TEXTURE_ATLAS), glue));
+        assert!(!web_player_reads_atlas(&browser("", PLAYER_TEXTURE_ATLAS), glue));
+        assert!(!web_player_reads_atlas(&browser(export, ""), glue));
+        assert!(!web_player_reads_atlas(
+            &browser(export, PLAYER_TEXTURE_ATLAS),
+            b"function texture_atlas_profile() {}"
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_browser_profile(
+        project: &Project,
+        marker: &str,
+        export: &str,
+        glue: &[u8],
+        stale_glue: &[u8],
+    ) -> String {
+        let browser = |exports: &str, marker: &str| {
+            wat::parse_str(format!(
+                r#"(module (memory 1) (data (i32.const 0) "{marker}") {exports})"#
+            ))
+            .unwrap()
+        };
+        let wasm = browser(export, marker);
+        check_web_player_features(project, &wasm, glue).unwrap();
+        // The marker, WebAssembly export and JavaScript binding are all required.
+        for stale in [browser("", marker), browser(export, "")] {
+            let error = check_web_player_features(project, &stale, glue).unwrap_err();
+            assert!(error.contains(marker), "{error}");
+        }
+        let error = check_web_player_features(project, &wasm, stale_glue).unwrap_err();
+        assert!(error.contains(marker), "{error}");
+        error
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn texture_regions_require_matching_native_and_browser_players_without_scripts() {
+        use crate::texture::{SpriteSheet, TextureAsset, TextureRegion};
+
+        let mut project = Project::new("Regions".into(), "empty").unwrap();
+        let texture = Uuid::from_u128(75);
+        let png = include_bytes!("../tests/fixtures/sprite.png");
+        project.textures.insert(
+            texture,
+            TextureAsset::from_png("sprite.png".into(), png).unwrap(),
+        );
+        let old = template();
+        check_player_features(&old, &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+
+        let region = TextureRegion {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        };
+        let needs_regions = |project: &Project| {
+            assert!(
+                check_player_features(&old, project)
+                    .unwrap_err()
+                    .contains(PLAYER_TEXTURE_REGIONS)
+            );
+            assert!(
+                check_web_player_features(project, b"legacy", b"legacy")
+                    .unwrap_err()
+                    .contains(PLAYER_TEXTURE_REGIONS)
+            );
+        };
+        project.sprite_sheets.insert(
+            texture,
+            SpriteSheet::Grid {
+                columns: 2,
+                rows: 1,
+            },
+        );
+        needs_regions(&project);
+        project.sprite_sheets.clear();
+
+        let mut later = Project::new("Later".into(), "empty").unwrap().scene;
+        later.tiles.push(crate::tilemap::Tile {
+            layer: crate::tilemap::Layer::Ground,
+            cell: [0, 0],
+            texture: Some(texture),
+            region: Some(region),
+        });
+        project.flow.scenes.push(later);
+        needs_regions(&project);
+        project.flow.scenes.clear();
+
+        let mut sprite = crate::Entity::sprite("Cut", [0.; 3], [1.; 3], [1.; 4]);
+        let visual = sprite.visual.as_mut().unwrap();
+        visual.texture = Some(texture);
+        visual.region = Some(region);
+        let id = Uuid::from_u128(76);
+        project.prefabs.insert(
+            id,
+            crate::Prefab {
+                id,
+                name: "Cut".into(),
+                max_instances: 1,
+                entities: vec![sprite.clone()],
+            },
+        );
+        needs_regions(&project);
+        project.prefabs.clear();
+        project.scene.entities.push(sprite);
+        needs_regions(&project);
+
+        let mut game = GamePackage::new(project.clone());
+        game.textures.insert(texture, STANDARD.encode(png));
+        let mut current = old;
+        current.extend_from_slice(PLAYER_TEXTURE_REGIONS.as_bytes());
+        let packaged = windows_game(&current, &game).unwrap();
+        let loaded = read_game(&mut Cursor::new(packaged)).unwrap().unwrap();
+        assert_eq!(loaded.project, project);
+
+        check_browser_profile(
+            &project,
+            PLAYER_TEXTURE_REGIONS,
+            r#"(func (export "texture_regions_profile"))"#,
+            b"export function texture_regions_profile(){}",
+            b"export function old_texture_regions_profile(){}",
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sprite_styles_in_any_scene_or_spawnable_prefab_need_a_player_that_draws_them() {
+        let mut project = Project::new("Styles".into(), "empty").unwrap();
+        let old = template();
+        check_player_features(&old, &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+        let mut sprite = crate::Entity::sprite("Sign", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().pivot = [0.5, 1.];
+        let id = Uuid::from_u128(77);
+        project.prefabs.insert(
+            id,
+            crate::Prefab { id, name: "Sign".into(), max_instances: 1, entities: vec![sprite.clone()] },
+        );
+        let mut later = Project::new("Later".into(), "empty").unwrap().scene;
+        sprite.visual.as_mut().unwrap().pivot = [0.5; 2];
+        sprite.visual.as_mut().unwrap().flip_y = true;
+        later.entities.push(sprite);
+        for prefab in [true, false] {
+            let mut project = project.clone();
+            if prefab {
+                assert!(project.prefabs[&id].spawnable());
+            } else {
+                project.prefabs.clear();
+                project.flow.scenes.push(later.clone());
+            }
+            let error = check_player_features(&old, &project).unwrap_err();
+            assert!(error.contains(PLAYER_SPRITE_STYLES), "{error}");
+            let current = [&old, PLAYER_SPRITE_STYLES.as_bytes(), b" ", PLAYER_AUTHORING.as_bytes()].concat();
+            check_player_features(&current, &project).unwrap();
+            check_browser_profile(
+                &project,
+                PLAYER_SPRITE_STYLES,
+                r#"(func (export "sprite_styles_profile"))"#,
+                b"export function sprite_styles_profile(){}",
+                b"export function old_sprite_styles_profile(){}",
+            );
+        }
+        // A Y-sorted layer or an order in layer needs the same player.
+        let mut layered = Project::new("Layered".into(), "empty").unwrap();
+        layered.scene.layers[0].y_sort = true;
+        assert!(check_player_features(&old, &layered).unwrap_err().contains(PLAYER_SPRITE_STYLES));
+        let mut ordered = Project::new("Ordered".into(), "empty").unwrap();
+        let mut sprite = crate::Entity::sprite("Sign", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().sort_order = -3;
+        ordered.scene.entities.push(sprite);
+        assert!(check_player_features(&old, &ordered).unwrap_err().contains(PLAYER_SPRITE_STYLES));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn script_input_profile_follows_compiled_imports_even_with_default_bindings() {
+        let mut project = Project::new("Script input".into(), "empty").unwrap();
+        let old = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_TOUCH_INPUT}").as_bytes());
+        let path = "scripts/controls.rs";
+        let legacy = wat::parse_str(
+            r#"(module
+            (import "mir_v2" "scene_time" (func (result f32)))
+            (memory 1)
+            (data (i32.const 0) "mir_v2 input_action"))"#,
+        )
+        .unwrap();
+        project
+            .rust_modules
+            .insert(path.into(), STANDARD.encode(legacy));
+        check_player_features(&old, &project).unwrap();
+        check_web_player_features(&project, b"\0asm", b"legacy").unwrap();
+
+        let module = wat::parse_str(
+            r#"(module
+            (import "mir_v2" "input_action" (func (param i32 i32 i32) (result f32))))"#,
+        )
+        .unwrap();
+        project
+            .rust_modules
+            .insert(path.into(), STANDARD.encode(module));
+        let error = check_player_features(&old, &project).unwrap_err();
+        assert!(
+            error.contains(path) && error.contains(PLAYER_SCRIPT_INPUT),
+            "{error}"
+        );
+        let current = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_SCRIPT_INPUT}").as_bytes());
+        check_player_features(&current, &project).unwrap();
+
+        let error = check_browser_profile(
+            &project,
+            PLAYER_SCRIPT_INPUT,
+            r#"(func (export "script_input_profile"))"#,
+            b"export function script_input_profile(){} class PlaySession { advance_frame(){} }",
+            b"class PlaySession { advance_frame(){} }",
+        );
+        assert!(
+            error.contains(path) && error.contains("build-web.sh"),
+            "{error}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn world_query_imports_require_a_compatible_player_without_authored_rules() {
+        let mut project = Project::new("World query".into(), "empty").unwrap();
+        let script = "scripts/query.rs".to_owned();
+        let legacy_module = wat::parse_str(r#"(module (import "mir_v1" "state" (func)))"#).unwrap();
+        project.rust_modules.insert(script.clone(), STANDARD.encode(legacy_module));
+        check_player_features(&v4(PLAYER_RUST_SCRIPTS.as_bytes()), &project).unwrap();
+
+        let query_module = wat::parse_str(
+            r#"(module (import "mir_v1" "game_position" (func (param i64 i64 i32) (result f32))))"#,
+        )
+        .unwrap();
+        project
+            .rust_modules
+            .insert(script, STANDARD.encode(query_module));
+        let error =
+            check_player_features(&v4(PLAYER_RUST_SCRIPTS.as_bytes()), &project).unwrap_err();
+        assert!(error.contains("Rust gameplay imports"));
+        let markers = format!("{PLAYER_RUST_SCRIPTS} {PLAYER_GAMEPLAY_RULES}");
+        check_player_features(&v4(markers.as_bytes()), &project).unwrap();
+    }
+    #[test]
+    fn v2_scripts_and_raised_limits_export_with_the_current_markers() {
+        let mut project = Project::new("Lifecycle".into(), "empty").unwrap();
+        let mut actor = crate::Entity::empty("Actor", [0.; 3]);
+        actor.script = Some("scripts/life.rs".into());
+        project.scene.entities.push(actor);
+        project
+            .scripts
+            .insert("scripts/life.rs".into(), "// v2".into());
+        let module = wat::parse_str(
+            r#"(module
+                (import "mir_v2" "set_position" (func (param i64 i64 f32 f32 f32)))
+                (import "mir_v2" "random_u32" (func (result i32)))
+                (func (export "mir_start") (param f32 f32 f32 i32 i32)))"#,
+        )
+        .unwrap();
+        project
+            .rust_modules
+            .insert("scripts/life.rs".into(), STANDARD.encode(module));
+        project.settings.script_limits.fuel_per_callback = 1_000_000;
+        project.settings.script_limits.consecutive_traps = 10;
+        check_player_features(&v4(PLAYER_RUST_SCRIPTS.as_bytes()), &project).unwrap();
+        let package = GamePackage::new(project.clone());
+        let read = GamePackage::from_json(&package.to_json().unwrap()).unwrap();
+        assert_eq!(
+            read.project.settings.script_limits,
+            project.settings.script_limits
+        );
+        crate::runtime::Runtime::new(&read.project).unwrap();
+    }
+    #[test]
+    fn corrupt_optional_audio_does_not_block_playback_or_disable_export_checks() {
+        let mut project = Project::new("Beacon".into(), "platformer-2d").unwrap();
+        project.scene.entities[0].sound = Some(crate::Sound2D {
+            source: Some("assets/music.wav".into()),
+            ..Default::default()
+        });
+        let mut game = GamePackage::new(project);
+        for value in [None, Some("broken?")] {
+            if let Some(value) = value {
+                game.sounds.insert("assets/music.wav".into(), value.into());
+            }
+            let loaded = GamePackage::from_json(&serde_json::to_vec(&game).unwrap()).unwrap();
+            assert!(loaded.sound_bytes("assets/music.wav").is_err());
+            assert!(game.to_json().is_err());
+        }
+    }
+    #[test]
+    fn texture_package_roundtrips_and_requires_matching_image_bytes() {
+        let bytes = include_bytes!("../tests/fixtures/sprite.png");
+        let mut project = Project::new("Images".into(), "starter-2d").unwrap();
+        let id = Uuid::new_v4();
+        project.textures.insert(
+            id,
+            crate::texture::TextureAsset::from_png("sprite.png".into(), bytes).unwrap(),
+        );
+        project.scene.entities[0].visual.as_mut().unwrap().texture = Some(id);
+        let mut game = GamePackage::new(project.clone());
+        assert!(game.validate().is_err());
+        game.textures.insert(id, STANDARD.encode(bytes));
+        let mut old_template = template();
+        old_template[160..160 + PLAYER_TEXTURE_CAPABILITY.len()].fill(0);
+        assert!(
+            windows_game(&old_template, &game)
+                .unwrap_err()
+                .contains("does not support PNG")
+        );
+        let packaged = windows_game(&template(), &game).unwrap();
+        assert_eq!(&packaged[packaged.len() - 16..], MAGIC_V2);
+        let restored = read_game(&mut Cursor::new(packaged)).unwrap().unwrap();
+        assert_eq!(restored.project, project);
+        assert_eq!(restored.textures, game.textures);
+        let json = game.to_json().unwrap();
+        assert_eq!(
+            GamePackage::from_json(&json).unwrap().textures,
+            game.textures
+        );
+        game.textures.insert(id, STANDARD.encode(b"broken PNG"));
+        assert!(game.validate().is_err());
+        game.textures.clear();
+        assert!(windows_game(&template(), &game).is_err());
+        let mut invalid = project;
+        invalid.textures.clear();
+        assert!(invalid.validate().is_err());
+    }
+
+    /// A project whose `count` sprites each draw their own generated PNG, with the package
+    /// holding every PNG inline.
+    fn sprite_game(count: u8) -> (GamePackage, Vec<(Uuid, crate::texture::DecodedTexture)>) {
+        let mut project = Project::new("Atlas".into(), "starter-2d").unwrap();
+        let template = project.scene.entities[0].clone();
+        project.scene.entities.clear();
+        let mut images = Vec::new();
+        let mut game = GamePackage::new(project.clone());
+        for i in 0..count {
+            // The third image is square so that it can also be a 32 px game icon.
+            let (width, height) = match i {
+                2 => (32, 32),
+                _ => (3 + u32::from(i), 2 + u32::from(i % 3)),
+            };
+            let image = crate::texture::DecodedTexture {
+                width,
+                height,
+                rgba: (0..width * height * 4).map(|v| (v as u8).wrapping_mul(17) ^ i).collect(),
+            };
+            let png = crate::texture::encode_png(&image).unwrap();
+            let id = Uuid::from_u128(500 + u128::from(i));
+            let asset = crate::texture::TextureAsset::from_png(format!("{i}.png"), &png).unwrap();
+            project.textures.insert(id, asset);
+            let mut entity = template.clone();
+            entity.id = Uuid::from_u128(600 + u128::from(i));
+            entity.visual.as_mut().unwrap().texture = Some(id);
+            project.scene.entities.push(entity);
+            game.textures.insert(id, STANDARD.encode(png));
+            images.push((id, image));
+        }
+        game.project = project;
+        game.validate().unwrap();
+        (game, images)
+    }
+
+    #[test]
+    fn atlas_packages_keep_each_texture_once_and_detect_damage() {
+        let (mut game, images) = sprite_game(3);
+        let icon = images[2].0;
+        game.project.settings.game_icons.insert(32, icon);
+        let candidates = atlas::atlas_candidates(&game.project);
+        assert_eq!(candidates, images[..2].iter().map(|(id, _)| *id).collect());
+        // The test template has no icon marker; the icon's image simply stays inline.
+        game.project.settings.game_icons.clear();
+        let project = game.project.clone();
+        assert_eq!(game.pack_textures(&candidates).unwrap(), 2);
+        assert_eq!(game.textures.keys().collect::<Vec<_>>(), vec![&icon]);
+        assert_eq!(game.project, project, "packing never changes the project or its game id");
+        game.validate().unwrap();
+        for (id, image) in &images {
+            assert_eq!(&game.texture_rgba(*id).unwrap().rgba, &image.rgba);
+        }
+        assert!(game.texture_bytes(images[0].0).unwrap_err().contains("atlas"));
+
+        // Native executables and JSON both carry the atlas.
+        let packaged = windows_game(&template(), &game).unwrap();
+        assert_eq!(&packaged[packaged.len() - 16..], MAGIC_V2);
+        let restored = read_game(&mut Cursor::new(packaged)).unwrap().unwrap();
+        assert_eq!(restored.atlas, game.atlas);
+        assert_eq!(restored.textures, game.textures);
+        let json = game.to_json().unwrap();
+        assert_eq!(GamePackage::from_json(&json).unwrap().atlas, game.atlas);
+
+        // Every texture is in exactly one place, on a page that matches its hash.
+        let id = images[0].0;
+        let mut twice = game.clone();
+        twice.textures.insert(id, game.atlas.pages[0].png.clone());
+        assert!(twice.validate().is_err());
+        let mut moved = game.clone();
+        moved.atlas.placements.get_mut(&id).unwrap().x += 1;
+        assert!(moved.validate().unwrap_err().contains("damaged"));
+        let mut outside = game.clone();
+        outside.atlas.placements.get_mut(&id).unwrap().y = outside.atlas.pages[0].height;
+        assert!(outside.validate().unwrap_err().contains("past its atlas page"));
+        let mut swapped = game.clone();
+        swapped.atlas.pages[0].sha256 = "0".repeat(64);
+        assert!(swapped.validate().unwrap_err().contains("damaged"));
+        let mut unused = game.clone();
+        unused.atlas.pages.push(unused.atlas.pages[0].clone());
+        assert!(unused.validate().unwrap_err().contains("unused page"));
+        // Pages are bounded before any of them is decoded.
+        let mut huge = game.clone();
+        huge.atlas.pages[0].width = 2048;
+        huge.atlas.pages[0].height = 2048;
+        for _ in 0..4 {
+            huge.atlas.pages.push(huge.atlas.pages[0].clone());
+        }
+        assert!(huge.validate().unwrap_err().contains("16 Mi pixel"));
+        let mut again = game.clone();
+        assert!(again.pack_textures(&candidates).is_err());
+    }
+
+    #[test]
+    fn released_v3_packages_read_as_packages_without_an_atlas() {
+        let v3 = include_bytes!("../tests/fixtures/architecture-baseline/game-v3.json");
+        let game = GamePackage::from_json(v3).unwrap();
+        game.validate().unwrap();
+        assert!(game.atlas.is_empty());
+        assert_eq!(
+            game.texture_bytes(Uuid::from_u128(110)).unwrap(),
+            include_bytes!("../tests/fixtures/sprite.png")
+        );
+        let written: serde_json::Value = serde_json::from_slice(&game.to_json().unwrap()).unwrap();
+        assert_eq!(written["package_version"], PACKAGE_VERSION);
+        assert!(written.get("atlas").is_none());
+    }
+
+    fn template() -> Vec<u8> {
+        let mut bytes = vec![0; 256];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        bytes[160..160 + PLAYER_TEXTURE_CAPABILITY.len()]
+            .copy_from_slice(PLAYER_TEXTURE_CAPABILITY.as_bytes());
+        bytes[200..200 + PLAYER_RIGIDBODY_CAPABILITY.len()]
+            .copy_from_slice(PLAYER_RIGIDBODY_CAPABILITY.as_bytes());
+        bytes[230..230 + PLAYER_PACKAGE_V4.len()].copy_from_slice(PLAYER_PACKAGE_V4.as_bytes());
+        bytes
+    }
+
+    /// A template with `markers` that reads the current package version.
+    fn v4(markers: &[u8]) -> Vec<u8> {
+        [markers, b" ", PLAYER_PACKAGE_V4.as_bytes()].concat()
+    }
+
+    #[test]
+    fn templates_without_the_current_package_marker_are_refused() {
+        let project = Project::new("Game".into(), "empty").unwrap();
+        let error = check_player_features(b"old", &project).unwrap_err();
+        assert!(error.contains("package version 4"), "{error}");
+        check_player_features(&v4(b"old"), &project).unwrap();
+    }
+
+    #[test]
+    fn package_remains_readable_before_the_pe_certificate_table() {
+        let mut player = template();
+        player.resize(400, 0);
+        let optional = 128 + 24;
+        let directory = optional + 144;
+        player[148..150].copy_from_slice(&152u16.to_le_bytes());
+        player[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        player[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        let project = Project::new("Signed fixture".into(), "empty").unwrap();
+        let mut executable = windows_executable(&player, &project).unwrap();
+        let length = executable.len().next_multiple_of(8);
+        executable.resize(length, 0);
+        executable[directory..directory + 4].copy_from_slice(&(length as u32).to_le_bytes());
+        executable[directory + 4..directory + 8].copy_from_slice(&16u32.to_le_bytes());
+        executable.extend_from_slice(&16u32.to_le_bytes());
+        executable.extend_from_slice(&0x200u16.to_le_bytes());
+        executable.extend_from_slice(&2u16.to_le_bytes());
+        executable.extend_from_slice(&[1; 8]);
+        assert_eq!(read_embedded(&mut Cursor::new(&executable)).unwrap(), Some(project.clone()));
+        assert!(windows_executable(&executable, &project).unwrap_err().contains("unsigned player template"));
+
+        executable.push(1);
+        assert!(read_embedded(&mut Cursor::new(executable)).unwrap_err().contains("certificate table bounds"));
+    }
+
+    #[test]
+    fn minimal_profiles_check_all_packaged_scenes_and_gameplay_toggles() {
+        use crate::effects::GraphicsEffect;
+
+        let mut project = Project::new("Profile check".into(), "empty").unwrap();
+        let mut other = Project::new("Another room".into(), "empty").unwrap().scene;
+        let profile = PlayerProfile {
+            post_filters: false,
+            native_audio: false,
+        };
+        assert!(profile.check(&project).is_ok());
+        let mut toggle = crate::Entity::ui_control(crate::UiKind::Button, [0.; 3]);
+        toggle.ui.as_mut().unwrap().toggle_effect = Some(GraphicsEffect::Aa);
+        other.entities.push(toggle);
+        project.flow.scenes.push(other);
+        assert!(
+            profile
+                .check(&project)
+                .unwrap_err()
+                .contains("Bloom or FXAA")
+        );
+        project.flow.scenes[0].entities[0]
+            .ui
+            .as_mut()
+            .unwrap()
+            .toggle_effect = None;
+        project.flow.scenes[0].entities[0].sound = Some(crate::Sound2D {
+            source: Some("assets/sounds/ring.wav".into()),
+            ..Default::default()
+        });
+        assert!(
+            profile
+                .check(&project)
+                .unwrap_err()
+                .contains("sound playback")
+        );
+        assert!(
+            PlayerProfile {
+                post_filters: true,
+                native_audio: true
+            }
+            .check(&project)
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn native_export_requires_dynamics_only_for_projects_using_them() {
+        let mut old = template();
+        for marker in [PLAYER_PHYSICS_V2, PLAYER_AUTHORING, PLAYER_GAMEPLAY_RULES] {
+            old.extend_from_slice(marker.as_bytes());
+        }
+        let mut current = old.clone();
+        current.extend_from_slice(PLAYER_PHYSICS_DYNAMICS.as_bytes());
+        let needs_dynamics = |project: &Project| {
+            let error = windows_executable(&old, project).unwrap_err();
+            assert!(error.contains("physics v2 dynamics"), "{error}");
+            let bytes = windows_executable(&current, project).unwrap();
+            assert_eq!(read_embedded(&mut Cursor::new(bytes)).unwrap().as_ref(), Some(project));
+        };
+        let mut project = Project::new("Dynamics".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut body = crate::Entity::sprite("Box", [0.; 3], [1.; 3], [1.; 4]);
+        body.body = Some(crate::Body::default());
+        project.scene.entities.push(body.clone());
+        windows_executable(&old, &project).unwrap();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        windows_executable(&old, &project).unwrap();
+
+        project.settings.physics.gravity = [1., 0.];
+        needs_dynamics(&project);
+        project.settings.physics.gravity = crate::DEFAULT_GRAVITY;
+        let mut other = project.scene.clone();
+        other.id = Uuid::from_u128(73);
+        other.name = "Second".into();
+        other.entities[0].id = Uuid::from_u128(74);
+        project.flow.scenes.push(other);
+        for settings in [
+            crate::Body { lock_rotation: true, ..Default::default() },
+            crate::Body { friction_combine: crate::CombineRule::Min, ..Default::default() },
+            crate::Body { restitution_combine: crate::CombineRule::Average, ..Default::default() },
+        ] {
+            project.flow.scenes[0].entities[0].body = Some(settings);
+            needs_dynamics(&project);
+        }
+        project.flow.scenes.clear();
+        body.id = Uuid::from_u128(75);
+        body.transform.position[0] = 2.;
+        project.scene.entities[0].joint = Some(crate::Joint2D::new(crate::JointKind::Fixed, body.id));
+        project.scene.entities.push(body.clone());
+        needs_dynamics(&project);
+        project.scene.entities.clear();
+        body.body.as_mut().unwrap().mass = Some(2.);
+        let id = Uuid::from_u128(76);
+        project.prefabs.insert(id, crate::Prefab {
+            id,
+            name: "Spawned box".into(),
+            max_instances: 1,
+            entities: vec![body],
+        });
+        needs_dynamics(&project);
+    }
+
+    #[test]
+    fn native_export_requires_shape_rules_even_without_script_imports() {
+        let mut old = template();
+        for marker in [
+            PLAYER_PHYSICS_V2, PLAYER_AUTHORING, PLAYER_GAMEPLAY_RULES, PLAYER_GOAL_RULE,
+            PLAYER_PLATFORMER_CAPABILITY, PLAYER_PRESSURE_PLATES,
+        ] {
+            old.extend_from_slice(marker.as_bytes());
+        }
+        let mut current = old.clone();
+        current.extend_from_slice(PLAYER_PHYSICS_QUERIES.as_bytes());
+        let requires_queries = |project: &Project| {
+            let error = windows_executable(&old, project).unwrap_err();
+            assert!(error.contains("physics v2 shape queries"), "{error}");
+            let bytes = windows_executable(&current, project).unwrap();
+            assert_eq!(read_embedded(&mut Cursor::new(bytes)).unwrap().as_ref(), Some(project));
+        };
+
+        let mut project = Project::new("Shape rules".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut actor = crate::Entity::sprite("Actor", [0.; 3], [1.; 3], [1.; 4]);
+        actor.body = Some(crate::Body::default());
+        let mut door = crate::Entity::sprite("Door", [2., 0., 0.], [1.; 3], [1.; 4]);
+        door.body = Some(crate::Body { kind: crate::BodyKind::Static, ..Default::default() });
+        project.scene.entities.extend([actor.clone(), door.clone()]);
+        let mut other = project.scene.clone();
+        other.id = Uuid::from_u128(81);
+        other.name = "Second".into();
+        other.entities.truncate(1);
+        other.entities[0].id = Uuid::from_u128(82);
+        other.entities[0].gameplay.sensor = Some(crate::gameplay::Sensor {
+            size: [1.; 2], mask: u32::MAX,
+        });
+        project.flow.scenes.push(other);
+        // Existing v1 sensor games still run with their original player.
+        windows_executable(&old, &project).unwrap();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        requires_queries(&project);
+        project.flow.scenes.clear();
+        project.scene.entities[0].gameplay.report_contacts = true;
+        requires_queries(&project);
+        project.scene.entities[0].gameplay.report_contacts = false;
+
+        actor.player_controller = Some(crate::PlayerController2D::default());
+        actor.collider = Some(crate::Collider2D::boxed([0.5; 2]));
+        project.scene.entities[0] = actor.clone();
+        windows_executable(&old, &project).unwrap();
+        project.scene.entities[0].goal_rule = Some(crate::GoalRule {
+            target: door.id, victory_label: None,
+        });
+        requires_queries(&project);
+        project.scene.entities[0].goal_rule = None;
+        let mut platformer = crate::Platformer::new(0.);
+        platformer.legacy_goal = Some(door.id);
+        project.scene.entities[0].player_controller.as_mut().unwrap().platformer = Some(platformer);
+        assert!(check_player_features(&old, &project).unwrap_err().contains("physics v2 shape queries"));
+        check_player_features(&current, &project).unwrap();
+        project.scene.entities[0] = actor.clone();
+        let mut plate = crate::Entity::sprite("Plate", [1., 0., 0.], [1.; 3], [1.; 4]);
+        plate.pressure_plate = Some(crate::PressurePlate {
+            actor: Some(actor.id), door: Some(door.id), latch: false,
+        });
+        project.scene.entities.push(plate);
+        requires_queries(&project);
+        project.scene.entities[0].collider = None;
+        windows_executable(&old, &project).unwrap();
+
+        // A runtime prefab's sensor can be absent from every authored scene.
+        project.scene.entities.clear();
+        door.collider = Some(crate::Collider2D {
+            sensor: true,
+            ..crate::Collider2D::boxed([1.; 2])
+        });
+        let id = Uuid::from_u128(83);
+        project.prefabs.insert(id, crate::Prefab {
+            id,
+            name: "Sensor".into(),
+            max_instances: 1,
+            entities: vec![door],
+        });
+        requires_queries(&project);
+    }
+
+    #[test]
+    fn older_player_accepts_legacy_physics_and_rejects_unsupported_behaviour() {
+        let mut old = template();
+        old[200..200 + PLAYER_RIGIDBODY_CAPABILITY.len()].fill(0);
+        let mut project = Project::new("Room".into(), "starter-2d").unwrap();
+        assert!(
+            windows_executable(&old, &project)
+                .unwrap_err()
+                .contains("플레이어 템플릿")
+        );
+        project.scene.entities[0].player_controller = None;
+        project.scene.entities[0].body = Some(crate::Body::default());
+        assert!(windows_executable(&old, &project).is_ok());
+        project.scene.entities[0].body.as_mut().unwrap().restitution = 0.5;
+        assert!(
+            windows_executable(&old, &project)
+                .unwrap_err()
+                .contains("2DRigidbody")
+        );
+        assert!(windows_executable(&template(), &project).is_ok());
+    }
+
+    #[test]
+    fn standalone_game_roundtrip_and_plain_player() {
+        let source = template();
+        assert!(read_embedded(&mut Cursor::new(&source)).unwrap().is_none());
+        let mut project = Project::new("포터블 게임".into(), "starter-2d").unwrap();
+        project.settings.game_title = "Embedded title".into();
+        project.settings.max_entities = 12;
+        project.settings.max_components = 3;
+        project.settings.max_systems = 4;
+        let package = windows_executable(&source, &project).unwrap();
+        assert!(package.starts_with(&source));
+        assert_eq!(
+            read_embedded(&mut Cursor::new(&package)).unwrap(),
+            Some(project)
+        );
+        assert!(
+            windows_executable(&package, &Project::new("Other".into(), "empty").unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_damage_lengths_and_non_executable_template() {
+        let project = Project::new("Game".into(), "empty").unwrap();
+        assert!(windows_executable(b"not an executable", &project).is_err());
+        let package = windows_executable(&template(), &project).unwrap();
+        let mut damaged = package.clone();
+        damaged[260] ^= 1;
+        assert!(
+            read_embedded(&mut Cursor::new(damaged))
+                .unwrap_err()
+                .contains("checksum")
+        );
+        let mut oversized = package;
+        let footer = oversized.len() - FOOTER_BYTES as usize;
+        oversized[footer..footer + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(
+            read_embedded(&mut Cursor::new(oversized))
+                .unwrap_err()
+                .contains("length")
+        );
+    }
+}

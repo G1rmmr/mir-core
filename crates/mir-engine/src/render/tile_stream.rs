@@ -1,0 +1,534 @@
+use crate::{
+    Scene,
+    camera::View,
+    package::{GamePackage, TileArchive},
+    texture::{DecodedTexture, TextureAsset},
+    tilemap::{
+        Cell, Layer, LayerInfo,
+        chunks::{ChunkId, SIDE},
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Condvar, Mutex},
+};
+use uuid::Uuid;
+
+// Keep recently used tile pixels off the GPU so a camera reversal can reuse them.
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+type Sources = BTreeMap<Uuid, Source>;
+struct Source {
+    png: Png,
+    asset: TextureAsset,
+}
+
+enum Png {
+    Encoded(String),
+    Archived(TileArchive, Uuid),
+}
+
+/// Counters describing how streamed tile textures were prepared for rendering.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TileStreamMetrics {
+    /// Frames whose required streamed textures were prepared.
+    pub prepared_frames: u64,
+    /// Times a pending or running background prefetch was replaced before finishing.
+    pub cancelled_prefetches: u64,
+    /// Largest number of streamed texture pixels resident on the GPU at once, counted while staging before the previous frame's textures are released.
+    pub peak_gpu_pixels: u64,
+    /// Streamed texture pixels the last prepared frame requires.
+    pub gpu_pixels: u64,
+}
+
+pub(super) struct TileStream {
+    sources: Arc<Sources>,
+    indices: Vec<(Uuid, TileIndex)>,
+    spare: FramePlan,
+    cache: DecodedCache,
+    prefetch: Option<Prefetch>,
+    pub(super) metrics: TileStreamMetrics,
+}
+
+impl TileStream {
+    pub(super) fn new(game: &GamePackage, tiles: BTreeSet<Uuid>) -> Result<Self, String> {
+        let sources: Sources = tiles
+            .into_iter()
+            .map(|id| {
+                let asset = game
+                    .project
+                    .textures
+                    .get(&id)
+                    .ok_or("Missing tile texture metadata")?;
+                let png = if let Some(archive) = game.archived_texture(id) {
+                    Png::Archived(archive.clone(), id)
+                } else {
+                    Png::Encoded(
+                        game.textures
+                            .get(&id)
+                            .ok_or("Missing tile texture data")?
+                            .clone(),
+                    )
+                };
+                Ok((
+                    id,
+                    Source {
+                        png,
+                        asset: asset.clone(),
+                    },
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        let sources = Arc::new(sources);
+        let prefetch = (!sources.is_empty())
+            .then(|| Prefetch::start(sources.clone()))
+            .flatten();
+        Ok(Self {
+            sources,
+            indices: game
+                .project
+                .scenes()
+                .map(|scene| {
+                    let mut index = TileIndex::default();
+                    index.update(scene);
+                    (scene.id, index)
+                })
+                .collect(),
+            spare: FramePlan::with_capacity(game),
+            cache: Default::default(),
+            prefetch,
+            metrics: Default::default(),
+        })
+    }
+
+    pub(super) fn has_streamed_images(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    pub(super) fn recycle_plan(&mut self, mut plan: FramePlan) -> Vec<bool> {
+        let visible = std::mem::take(&mut plan.visible);
+        self.spare = plan;
+        visible
+    }
+
+    pub(super) fn recycle_visibility(&mut self, visible: Vec<bool>) {
+        self.spare.visible = visible;
+    }
+
+    pub(super) fn manages(&self, id: Uuid) -> bool {
+        self.sources.contains_key(&id)
+    }
+
+    pub(super) fn plan(&mut self, scene: &Scene, view: &View, aspect: f32) -> FramePlan {
+        let index = match self.indices.iter().position(|(id, _)| *id == scene.id) {
+            Some(index) => index,
+            None => {
+                self.indices.push((scene.id, TileIndex::default()));
+                self.indices.len() - 1
+            }
+        };
+        let mut plan = std::mem::take(&mut self.spare);
+        let index = &mut self.indices[index].1;
+        index.update(scene);
+        index.plan(scene, view, aspect, &mut plan);
+        plan.required.retain(|id| self.manages(*id));
+        plan.required
+            .extend(scene.entities.iter().filter_map(|entity| {
+                entity
+                    .visual
+                    .as_ref()?
+                    .texture
+                    .filter(|id| self.manages(*id))
+            }));
+        plan.required.sort_unstable();
+        plan.required.dedup();
+        plan.prefetch.sort_unstable();
+        plan.prefetch.dedup();
+        plan.prefetch
+            .retain(|id| self.manages(*id) && plan.required.binary_search(id).is_err());
+        plan
+    }
+
+    pub(super) fn decode(&mut self, id: Uuid) -> Result<Arc<DecodedTexture>, String> {
+        if let Some(decoded) = self.cache.get(id) {
+            return Ok(decoded);
+        }
+        let decoded = match self.prefetch.as_ref().and_then(|worker| worker.take(id)) {
+            Some(decoded) => decoded,
+            None => decode(&self.sources[&id])?,
+        };
+        let decoded = Arc::new(decoded);
+        self.cache.insert(id, decoded.clone());
+        Ok(decoded)
+    }
+
+    pub(super) fn publish(&mut self, plan: &FramePlan, pixels: u64, staged_pixels: u64) {
+        self.metrics.prepared_frames += 1;
+        self.metrics.gpu_pixels = pixels;
+        self.metrics.peak_gpu_pixels = self.metrics.peak_gpu_pixels.max(staged_pixels);
+        if let Some(worker) = &mut self.prefetch {
+            // At most 4 MiB of decoded speculative pixels. Visible textures use the normal GPU budget.
+            let mut remaining = 1024 * 1024;
+            let mut wanted = std::mem::take(&mut worker.spare);
+            wanted.clear();
+            wanted.extend(
+                plan.prefetch
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.cache.contains(*id))
+                    .filter(|id| {
+                        let asset = &self.sources[id].asset;
+                        let pixels = u64::from(asset.width) * u64::from(asset.height);
+                        if pixels > remaining {
+                            return false;
+                        }
+                        remaining -= pixels;
+                        true
+                    }),
+            );
+            if worker.replace(wanted) {
+                self.metrics.cancelled_prefetches += 1;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecodedCache {
+    textures: VecDeque<(Uuid, Arc<DecodedTexture>)>,
+    bytes: usize,
+}
+
+impl DecodedCache {
+    fn contains(&self, id: Uuid) -> bool {
+        self.textures.iter().any(|(key, _)| *key == id)
+    }
+
+    fn get(&mut self, id: Uuid) -> Option<Arc<DecodedTexture>> {
+        let index = self.textures.iter().position(|(key, _)| *key == id)?;
+        let tile = self.textures.remove(index)?;
+        let decoded = tile.1.clone();
+        self.textures.push_back(tile);
+        Some(decoded)
+    }
+
+    fn insert(&mut self, id: Uuid, decoded: Arc<DecodedTexture>) {
+        let bytes = decoded.rgba.len();
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        while self.bytes > CACHE_BYTES - bytes {
+            let (_, evicted) = self
+                .textures
+                .pop_front()
+                .expect("cache contains counted bytes");
+            self.bytes -= evicted.rgba.len();
+        }
+        self.bytes += bytes;
+        self.textures.push_back((id, decoded));
+    }
+}
+
+fn decode(source: &Source) -> Result<DecodedTexture, String> {
+    let bytes = match &source.png {
+        Png::Encoded(png) => GamePackage::decode_texture_bytes(png)?,
+        Png::Archived(archive, id) => archive.read(*id)?,
+    };
+    source.asset.decode(&bytes)
+}
+
+#[derive(Default)]
+pub(super) struct FramePlan {
+    pub(super) visible: Vec<bool>,
+    pub(super) required: Vec<Uuid>,
+    prefetch: Vec<Uuid>,
+}
+
+impl FramePlan {
+    fn with_capacity(game: &GamePackage) -> Self {
+        let tiles = game
+            .project
+            .scenes()
+            .map(|s| s.tiles.len())
+            .max()
+            .unwrap_or(0);
+        let required = game
+            .project
+            .scenes()
+            .map(|s| s.tiles.len() + s.entities.len())
+            .max()
+            .unwrap_or(0);
+        Self {
+            visible: Vec::with_capacity(tiles),
+            required: Vec::with_capacity(required),
+            prefetch: Vec::with_capacity(tiles),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TileIndex {
+    layout: Vec<(Layer, Cell)>,
+    chunks: BTreeMap<ChunkId, Vec<usize>>,
+}
+
+impl TileIndex {
+    fn update(&mut self, scene: &Scene) {
+        let layout = scene.tiles.iter().map(|tile| (tile.layer, tile.cell));
+        if self.layout.iter().copied().eq(layout.clone()) {
+            return;
+        }
+        self.layout.clear();
+        self.layout.extend(layout);
+        self.chunks.clear();
+        for (index, &(layer, cell)) in self.layout.iter().enumerate() {
+            self.chunks
+                .entry(ChunkId::for_cell(layer, cell))
+                .or_default()
+                .push(index);
+        }
+    }
+
+    fn plan(&self, scene: &Scene, view: &View, aspect: f32, plan: &mut FramePlan) {
+        plan.visible.clear();
+        plan.visible.resize(self.layout.len(), false);
+        plan.required.clear();
+        plan.prefetch.clear();
+        let planar = view.mode == "2d"
+            && view.center.iter().all(|value| value.is_finite())
+            && view.zoom.is_finite();
+        let zoom = view.zoom.clamp(0.2, 500.);
+        let half = [zoom * aspect, zoom];
+        for (id, indices) in &self.chunks {
+            let Some(layer) = scene
+                .layers
+                .iter()
+                .rfind(|layer| layer.visible && layer.id == id.layer)
+            else {
+                continue;
+            };
+            if !planar || overlaps(layer, id.coordinate, view.center, half, 0.) {
+                for &index in indices {
+                    plan.visible[index] = true;
+                    plan.required.extend(scene.tiles[index].texture);
+                }
+            } else if overlaps(layer, id.coordinate, view.center, half, f32::from(SIDE)) {
+                plan.prefetch.extend(
+                    indices
+                        .iter()
+                        .filter_map(|&index| scene.tiles[index].texture),
+                );
+            }
+        }
+    }
+}
+
+fn overlaps(layer: &LayerInfo, chunk: Cell, center: [f32; 3], half: [f32; 2], cells: f32) -> bool {
+    let [x, y] = chunk.map(|value| value * SIDE);
+    let lower = layer.corners_for_view([x, y], 0, true)[0];
+    let upper = layer.corners_for_view([x + (SIDE - 1), y + (SIDE - 1)], 0, true)[2];
+    let pitch = layer.grid.map_or([1.; 2], |grid| grid.pitch);
+    (0..2).all(|axis| {
+        let radius = half[axis] + cells * pitch[axis] + 0.0001;
+        lower[axis] <= center[axis] + radius && upper[axis] >= center[axis] - radius
+    })
+}
+
+#[derive(Default)]
+struct Queue {
+    generation: u64,
+    closed: bool,
+    busy: bool,
+    pending: Option<Vec<Uuid>>,
+    ready: BTreeMap<Uuid, DecodedTexture>,
+}
+
+impl Queue {
+    fn put(&mut self, generation: u64, id: Uuid, texture: DecodedTexture) {
+        if self.generation == generation && !self.closed {
+            self.ready.insert(id, texture);
+        }
+    }
+}
+
+struct Prefetch {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    wanted: Vec<Uuid>,
+    spare: Vec<Uuid>,
+}
+
+impl Prefetch {
+    fn start(sources: Arc<Sources>) -> Option<Self> {
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let shared = queue.clone();
+        let capacity = sources.len();
+        std::thread::Builder::new()
+            .name("mir-tile-png".into())
+            .spawn(move || {
+                let (lock, wake) = &*shared;
+                loop {
+                    let mut state = wake
+                        .wait_while(lock.lock().unwrap(), |state| {
+                            !state.closed && state.pending.is_none()
+                        })
+                        .unwrap();
+                    if state.closed {
+                        return;
+                    }
+                    let wanted = state.pending.take().unwrap();
+                    let generation = state.generation;
+                    state.busy = true;
+                    drop(state);
+                    for id in wanted {
+                        {
+                            let state = lock.lock().unwrap();
+                            if state.closed || state.generation != generation {
+                                break;
+                            }
+                        }
+                        if let Ok(texture) = decode(&sources[&id]) {
+                            lock.lock().unwrap().put(generation, id, texture);
+                        }
+                    }
+                    lock.lock().unwrap().busy = false;
+                }
+            })
+            .ok()?;
+        Some(Self {
+            queue,
+            wanted: Vec::with_capacity(capacity),
+            spare: Vec::with_capacity(capacity),
+        })
+    }
+
+    fn take(&self, id: Uuid) -> Option<DecodedTexture> {
+        self.queue.0.lock().unwrap().ready.remove(&id)
+    }
+
+    fn replace(&mut self, mut wanted: Vec<Uuid>) -> bool {
+        if self.wanted == wanted {
+            self.spare = wanted;
+            return false;
+        }
+        let mut queue = self.queue.0.lock().unwrap();
+        let cancelled = queue.busy || queue.pending.is_some();
+        queue.generation = queue.generation.wrapping_add(1);
+        queue.ready.retain(|id, _| wanted.contains(id));
+        let pending: Vec<_> = wanted
+            .iter()
+            .copied()
+            .filter(|id| !queue.ready.contains_key(id))
+            .collect();
+        queue.pending = (!pending.is_empty()).then_some(pending);
+        std::mem::swap(&mut self.wanted, &mut wanted);
+        self.spare = wanted;
+        self.queue.1.notify_one();
+        cancelled
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.queue.0.lock().unwrap().closed = true;
+        self.queue.1.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Project, tilemap::Tile};
+
+    #[test]
+    fn revisits_negative_and_maximum_grid_chunks_with_the_current_texture() {
+        let mut scene = Project::new("World".into(), "empty").unwrap().scene;
+        let [left, right, next] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        scene.tiles = vec![
+            Tile {
+                cell: [-17, 0],
+                layer: Layer::Ground,
+                texture: Some(left),
+                region: None,
+            },
+            Tile {
+                cell: [i16::MAX, 0],
+                layer: Layer::Ground,
+                texture: Some(right),
+                region: None,
+            },
+        ];
+        let mut index = TileIndex::default();
+        index.update(&scene);
+        let camera = |x| View {
+            center: [x, 0., 0.],
+            zoom: 2.,
+            ..Default::default()
+        };
+        let mut frame = FramePlan::default();
+        index.plan(&scene, &camera(-17.), 1., &mut frame);
+        assert_eq!(frame.required, [left]);
+        index.plan(&scene, &camera(32767.), 1., &mut frame);
+        assert_eq!(frame.required, [right]);
+        scene.tiles[0].texture = Some(next);
+        index.update(&scene);
+        index.plan(&scene, &camera(-17.), 1., &mut frame);
+        assert_eq!(frame.visible, [true, false]);
+        assert_eq!(frame.required, [next]);
+    }
+
+    #[test]
+    fn reversing_the_request_retains_wanted_results_and_discards_late_decodes() {
+        let mut worker = Prefetch {
+            queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            wanted: Vec::new(),
+            spare: Vec::new(),
+        };
+        let [left, right, shared] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let pixels = || DecodedTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        };
+        assert!(!worker.replace(vec![left, shared]));
+        let left_generation = worker.queue.0.lock().unwrap().generation;
+        worker
+            .queue
+            .0
+            .lock()
+            .unwrap()
+            .put(left_generation, shared, pixels());
+        assert!(worker.replace(vec![right, shared]));
+        {
+            let mut state = worker.queue.0.lock().unwrap();
+            assert_eq!(state.pending.as_deref(), Some(&[right][..]));
+            state.put(left_generation, left, pixels());
+            let right_generation = state.generation;
+            state.put(right_generation, right, pixels());
+        }
+        assert!(worker.take(left).is_none());
+        assert_eq!(worker.take(shared).unwrap().rgba, [1, 2, 3, 255]);
+        assert_eq!(worker.take(right).unwrap().rgba, [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn decoded_cache_reuses_recent_pixels_and_evicts_by_bytes() {
+        let [left, right, next] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let texture = || {
+            Arc::new(DecodedTexture {
+                width: 1024,
+                height: 1024,
+                rgba: vec![0; CACHE_BYTES / 2],
+            })
+        };
+        let mut cache = DecodedCache::default();
+        let retained = texture();
+        cache.insert(left, retained.clone());
+        cache.insert(right, texture());
+        assert!(Arc::ptr_eq(&cache.get(left).unwrap(), &retained));
+
+        cache.insert(next, texture());
+        assert!(!cache.contains(right));
+        assert_eq!(cache.bytes, CACHE_BYTES);
+        assert!(Arc::ptr_eq(&cache.get(left).unwrap(), &retained));
+    }
+}

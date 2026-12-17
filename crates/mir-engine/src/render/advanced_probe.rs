@@ -1,0 +1,204 @@
+//! Opt-in experiment. Uses the shipping render graph with a smaller freshly computed GI grid.
+use super::Renderer;
+use crate::{
+    Project, Scene,
+    camera::View,
+    package::GamePackage,
+    runtime::{PresentationFrame, Runtime, exposure_trace},
+};
+use std::{fs::File, time::Instant};
+
+const SIZE: [u32; 2] = [640, 360];
+const FRAMES: usize = 180;
+const SAMPLES: [usize; 6] = [30, 59, 89, 90, 119, 179];
+
+fn renderer(coarse: bool) -> Renderer {
+    let mut gpu = pollster::block_on(Renderer::offscreen_profiled(SIZE[0], SIZE[1])).unwrap();
+    if coarse {
+        gpu.transport_rows = 44;
+    }
+    gpu
+}
+
+fn frame(gpu: &mut Renderer, scene: &Scene, camera: &View) -> Vec<u8> {
+    gpu.render(scene, camera, None).unwrap();
+    gpu.pixels().unwrap()
+}
+
+#[test]
+#[ignore = "requires a native GPU and the compiled RADIANCE package"]
+fn half_resolution_indirect_light_on_radiance() {
+    let game_path = std::env::var_os("MIR_RADIANCE_GAME")
+        .expect("Set MIR_RADIANCE_GAME to the RADIANCE package");
+    let game = GamePackage::from_json(&std::fs::read(game_path).unwrap()).unwrap();
+    assert!(
+        game.project.scene.graphics.gi,
+        "RADIANCE must enable indirect light"
+    );
+    let inputs = exposure_trace::read_inputs(
+        File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/nightwatch-harbour/profile-inputs.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let neutral_camera = View {
+        grid: false,
+        ..Default::default()
+    };
+    let mut reference_images: Vec<Vec<u8>> = Vec::new();
+    let mut reference_states = Vec::new();
+    let mut p99_ms = [0.; 2];
+    let mut memory = [0; 2];
+    let mut max_mean = 0_f64;
+    let mut max_p99 = 0;
+    let mut max_rgb = 0;
+    for (run, coarse) in [false, true].into_iter().enumerate() {
+        let mut gpu = renderer(coarse);
+        let mut runtime = Runtime::from_current_scene(&game.project).unwrap();
+        let mut presentation = PresentationFrame::default();
+        gpu.load_textures(&game).unwrap();
+        let mut times = Vec::new();
+        let mut sample = 0;
+        for index in 0..FRAMES {
+            exposure_trace::step(&mut runtime, &inputs, index);
+            let mut view = runtime
+                .play_camera()
+                .unwrap_or_else(|| neutral_camera.clone());
+            if index >= 90 {
+                view.center[0] += 2.;
+            }
+            let scene = presentation.update(&runtime, &view);
+            let start = Instant::now();
+            gpu.render(scene, &view, None).unwrap();
+            gpu.wait_for_gpu();
+            if index >= 30 {
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let state =
+                serde_json::to_vec(&exposure_trace::Tick::capture(&runtime, index + 1)).unwrap();
+            if coarse {
+                assert_eq!(state, reference_states[index]);
+            } else {
+                reference_states.push(state);
+            }
+            if SAMPLES.get(sample) != Some(&index) {
+                continue;
+            }
+            let pixels = gpu.pixels().unwrap();
+            if coarse {
+                let (mean, p99, peak) = super::rgb_error(&reference_images[sample], &pixels);
+                max_mean = max_mean.max(mean);
+                max_p99 = max_p99.max(p99);
+                max_rgb = max_rgb.max(peak);
+            } else {
+                reference_images.push(pixels);
+            }
+            if coarse && index == 90 {
+                // Grain uses the presentation sequence, so start both cut draws from the same sequence.
+                gpu.reset_frame_sequence();
+                let after_cut = frame(&mut gpu, scene, &view);
+                let mut fresh = renderer(true);
+                fresh.load_textures(&game).unwrap();
+                assert_eq!(after_cut, frame(&mut fresh, scene, &view));
+            } else if index == 90 {
+                gpu.reset_frame_sequence();
+                gpu.render(scene, &view, None).unwrap();
+                gpu.wait_for_gpu();
+            }
+            sample += 1;
+        }
+        times.sort_by(f64::total_cmp);
+        p99_ms[run] = times[(times.len() * 99).div_ceil(100) - 1];
+        let (width, height) = gpu.transport.as_ref().unwrap().dimensions();
+        memory[run] = gpu.transport_working_bytes();
+        println!(
+            "{} {:?} coarse={coarse} {width}×{height}: {} frames, P99 {:.3} ms, {} transport bytes",
+            gpu.adapter_name,
+            gpu.adapter_backend,
+            times.len(),
+            p99_ms[run],
+            memory[run]
+        );
+    }
+    let accepted = max_rgb != 0
+        && max_mean <= 2.
+        && max_p99 <= 12
+        && p99_ms[1] <= p99_ms[0] * 0.85
+        && memory[1] <= memory[0];
+    println!(
+        "worst sampled mean RGB error={max_mean:.4}, P99 RGB error={max_p99}, maximum RGB error={max_rgb}, meets adoption thresholds={accepted}"
+    );
+
+    // GI-disabled 2D and legacy cube rendering reuse the standard path.
+    let mut baseline = renderer(false);
+    let mut candidate = renderer(true);
+    for template in ["starter-2d", "empty"] {
+        let mut project = Project::new("Existing project".into(), template).unwrap();
+        let mut view = neutral_camera.clone();
+        if template == "empty" {
+            view.mode = "3d".into();
+            let mut cube = crate::Entity::sprite("Cube", [0.; 3], [2.; 3], [0.4, 0.7, 0.2, 1.]);
+            cube.visual.as_mut().unwrap().shape = crate::Shape::Cube;
+            project.scene.entities.push(cube);
+        }
+        let game = GamePackage::from_json(&GamePackage::new(project).to_json().unwrap()).unwrap();
+        assert!(game.project.scene.graphics.disabled());
+        let reference = frame(&mut baseline, &game.project.scene, &view);
+        assert!(reference.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert_eq!(reference, frame(&mut candidate, &game.project.scene, &view));
+    }
+}
+
+#[test]
+#[ignore = "requires a native GPU"]
+fn coarse_indirect_light_preserves_protected_translucent_pixels() {
+    let mut project = Project::new("Protected pixels".into(), "empty").unwrap();
+    let mut sprite = crate::Entity::sprite(
+        "Protected art",
+        [0., 0., 0.2],
+        [2., 2., 1.],
+        [0.9, 0.3, 0.2, 0.5],
+    );
+    sprite.visual.as_mut().unwrap().render_protection = Some([0., 0., 1., 1.]);
+    let view = View {
+        grid: false,
+        ..Default::default()
+    };
+    let mut baseline = renderer(false);
+    let mut candidate = renderer(true);
+    project.scene.entities.push(sprite);
+    let center = ((SIZE[1] / 2 * SIZE[0] + SIZE[0] / 2) * 4) as usize;
+    let blended = frame(&mut baseline, &project.scene, &view);
+    let source = &blended[center..center + 4];
+    project.scene.entities[0].visual.as_mut().unwrap().color[3] = 1.;
+    let opaque = frame(&mut baseline, &project.scene, &view);
+    assert_ne!(
+        source,
+        &opaque[center..center + 4],
+        "test pixel must include translucent art"
+    );
+    project.scene.entities[0].visual.as_mut().unwrap().color[3] = 0.5;
+
+    let mut lamp = crate::Entity::empty("Moving light", [0.5, 1., 0.3]);
+    lamp.light = Some(crate::effects::Light2D::default());
+    project.scene.entities.push(lamp);
+    project.scene.graphics.gi = true;
+    project.scene.graphics.ao = true;
+    for x in [-1., 0., 1.] {
+        project.scene.entities[1].transform.position[0] = x;
+        let full = frame(&mut baseline, &project.scene, &view);
+        let coarse = frame(&mut candidate, &project.scene, &view);
+        for y in SIZE[1] / 2 - 20..SIZE[1] / 2 + 20 {
+            let start = ((y * SIZE[0] + SIZE[0] / 2 - 20) * 4) as usize;
+            let row = start..start + 40 * 4;
+            assert_eq!(&coarse[row.clone()], &full[row]);
+        }
+        assert!(
+            full.chunks_exact(4)
+                .zip(coarse.chunks_exact(4))
+                .all(|(a, b)| a[3] == b[3])
+        );
+    }
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 126" width="72" height="126">
+<polyline points="27.00,80.00 20.00,100.00 20.00,120.00 28.00,120.00" fill="none" stroke="#cccccc" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><polyline points="27.00,80.00 20.00,100.00 20.00,120.00 28.00,120.00" fill="none" stroke="#404040" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="43.00,54.00 56.00,66.00 69.00,64.00" fill="none" stroke="#cccccc" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><polyline points="43.00,54.00 56.00,66.00 69.00,64.00" fill="none" stroke="#404040" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="27.00,80.00 32.00,102.00 22.00,120.00 30.00,120.00" fill="none" stroke="#cccccc" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><polyline points="27.00,80.00 32.00,102.00 22.00,120.00 30.00,120.00" fill="none" stroke="#151515" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="27.00,80.00 43.00,54.00 47.00,47.00" fill="none" stroke="#cccccc" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><polyline points="27.00,80.00 43.00,54.00 47.00,47.00" fill="none" stroke="#151515" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="43.00,54.00 55.00,61.00 69.00,57.00" fill="none" stroke="#cccccc" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><polyline points="43.00,54.00 55.00,61.00 69.00,57.00" fill="none" stroke="#151515" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="47" cy="34" r="13" fill="#171717" stroke="#dedede" stroke-width="1.7"/>
+</svg>

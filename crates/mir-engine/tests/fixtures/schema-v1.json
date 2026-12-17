@@ -1,0 +1,1725 @@
+{
+  "flow": {
+    "start": "f46f4d3b-7796-485f-925b-d28ab8f5d108",
+    "scenes": [
+      {
+        "id": "4cc8c761-bfe3-4256-abc6-0262d1790e83",
+        "name": "Main",
+        "entities": [
+          {
+            "goal_rule": {
+              "target": "1ea96c3f-419c-4853-bba0-4e645f459c4a",
+              "victory_label": "966f0165-1552-45c3-a4c9-dc55f5893326"
+            },
+            "id": "3feded50-b025-441b-96f5-5904e60e4d49",
+            "name": "Runner",
+            "parent": null,
+            "transform": {
+              "position": [
+                -4.0,
+                -1.75,
+                0.2
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                0.33,
+                0.86,
+                0.74,
+                1.0
+              ],
+              "size": [
+                0.55,
+                0.75,
+                1.0
+              ]
+            },
+            "body": {
+              "kind": "dynamic",
+              "gravity": 16.0
+            },
+            "player_controller": {
+              "platformer": {
+                "jump_speed": 7.0,
+                "fall_limit": -5.0
+              },
+              "speed": 4.0
+            },
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "1ea96c3f-419c-4853-bba0-4e645f459c4a",
+            "name": "Beacon",
+            "parent": null,
+            "disc_material": true,
+            "transform": {
+              "position": [
+                4.0,
+                -0.35,
+                0.1
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                1.0,
+                0.72,
+                0.27,
+                1.0
+              ],
+              "size": [
+                0.55,
+                0.9,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "966f0165-1552-45c3-a4c9-dc55f5893326",
+            "name": "Label",
+            "parent": null,
+            "ui": {
+              "kind": "label",
+              "caption": "CLEARED!   SPACE TO RESTART"
+            },
+            "transform": {
+              "position": [
+                0.0,
+                1.5,
+                0.4
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "size": [
+                7.0,
+                0.65,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "9bd593c9-7786-48d4-add9-41072f62085d",
+            "name": "Landing",
+            "parent": null,
+            "transform": {
+              "position": [
+                -3.5,
+                -2.5,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                0.34,
+                0.44,
+                0.58,
+                1.0
+              ],
+              "size": [
+                4.0,
+                0.5,
+                1.0
+              ]
+            },
+            "body": {
+              "kind": "static",
+              "gravity": 9.8
+            },
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "0f2b7ba9-9658-4945-95d6-8a837f5b4798",
+            "name": "Step",
+            "parent": null,
+            "transform": {
+              "position": [
+                0.0,
+                -1.9,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                0.34,
+                0.44,
+                0.58,
+                1.0
+              ],
+              "size": [
+                1.8,
+                0.5,
+                1.0
+              ]
+            },
+            "body": {
+              "kind": "static",
+              "gravity": 9.8
+            },
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "97dbb9d8-e2c1-4b26-a2ce-680613cd545d",
+            "name": "Summit",
+            "parent": null,
+            "transform": {
+              "position": [
+                3.6,
+                -1.2,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                0.34,
+                0.44,
+                0.58,
+                1.0
+              ],
+              "size": [
+                3.0,
+                0.5,
+                1.0
+              ]
+            },
+            "body": {
+              "kind": "static",
+              "gravity": 9.8
+            },
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "73b2752f-aaa2-4d96-b849-773c303ff238",
+            "name": "Label",
+            "parent": null,
+            "ui": {
+              "kind": "label",
+              "caption": "A / D   +   SPACE   >   BEACON"
+            },
+            "transform": {
+              "position": [
+                0.0,
+                2.4,
+                0.3
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "size": [
+                7.0,
+                0.55,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          },
+          {
+            "id": "90b6fab2-eb0f-4934-bfd9-2c26a6eba7fc",
+            "name": "Settings",
+            "parent": null,
+            "ui": {
+              "settings_button": true,
+              "kind": "button",
+              "caption": "설정"
+            },
+            "transform": {
+              "position": [
+                4.0,
+                3.0,
+                0.8
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                0.16,
+                0.32,
+                0.55,
+                1.0
+              ],
+              "size": [
+                2.8,
+                0.7,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          }
+        ]
+      },
+      {
+        "id": "2148628d-e8c2-4e05-8151-89f3e6d5043d",
+        "name": "Loading",
+        "entities": [
+          {
+            "id": "a80e0f92-56fd-4f9c-9958-cd63ece498e8",
+            "name": "Label",
+            "parent": null,
+            "ui": {
+              "english": "Loading…",
+              "kind": "label",
+              "caption": "불러오는 중…"
+            },
+            "transform": {
+              "position": [
+                0.0,
+                0.0,
+                0.2
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "size": [
+                2.8,
+                0.7,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          }
+        ]
+      }
+    ],
+    "links": [
+      {
+        "from": "f46f4d3b-7796-485f-925b-d28ab8f5d108",
+        "to": "4cc8c761-bfe3-4256-abc6-0262d1790e83",
+        "trigger": {
+          "button": "510aa38b-24a0-4035-9567-7d70c7663832"
+        },
+        "loading": "2148628d-e8c2-4e05-8151-89f3e6d5043d"
+      }
+    ],
+    "positions": {}
+  },
+  "schema_version": 1,
+  "id": "310c80be-357a-44f3-84cc-fbb95d751a63",
+  "name": "Schema v1 fixture",
+  "settings": {
+    "bindings": [
+      {
+        "name": "left",
+        "keys": [
+          "KeyA",
+          "ArrowLeft"
+        ]
+      },
+      {
+        "name": "right",
+        "keys": [
+          "KeyD",
+          "ArrowRight"
+        ]
+      },
+      {
+        "name": "up",
+        "keys": [
+          "KeyW",
+          "ArrowUp"
+        ]
+      },
+      {
+        "name": "down",
+        "keys": [
+          "KeyS",
+          "ArrowDown"
+        ]
+      },
+      {
+        "name": "jump",
+        "keys": [
+          "Space",
+          null
+        ]
+      },
+      {
+        "name": "dash",
+        "keys": [
+          "ShiftLeft",
+          "ShiftRight"
+        ]
+      },
+      {
+        "name": "interact",
+        "keys": [
+          null,
+          "KeyE"
+        ]
+      }
+    ],
+    "game_title": "",
+    "two_dimensional": true,
+    "icon": null,
+    "max_entities": 4096,
+    "max_components": 64,
+    "max_systems": 64
+  },
+  "scene": {
+    "id": "f46f4d3b-7796-485f-925b-d28ab8f5d108",
+    "name": "Pressure Plate Room",
+    "entities": [
+      {
+        "goal_rule": {
+          "target": "93630000-0000-4000-8000-000000000004",
+          "victory_label": "93630000-0000-4000-8000-000000000005"
+        },
+        "dash": {
+          "speed": 18.0,
+          "duration": 0.18
+        },
+        "id": "93630000-0000-4000-8000-000000000001",
+        "name": "Runner",
+        "parent": null,
+        "transform": {
+          "position": [
+            -3.0,
+            0.0,
+            0.3
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            0.27,
+            0.85,
+            0.7,
+            1.0
+          ],
+          "size": [
+            0.5,
+            0.5,
+            1.0
+          ]
+        },
+        "body": {
+          "kind": "dynamic",
+          "gravity": 0.0
+        },
+        "player_controller": {
+          "speed": 4.0
+        },
+        "script": null,
+        "components": {}
+      },
+      {
+        "pressure_plate": {
+          "actor": "93630000-0000-4000-8000-000000000001",
+          "door": "93630000-0000-4000-8000-000000000003"
+        },
+        "id": "93630000-0000-4000-8000-000000000002",
+        "name": "Floor switch",
+        "parent": null,
+        "transform": {
+          "position": [
+            -0.6,
+            -0.35,
+            0.15
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            0.95,
+            0.66,
+            0.2,
+            1.0
+          ],
+          "size": [
+            2.0,
+            0.4,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "door_sequence": {
+          "ticks": 4,
+          "camera_offset": [
+            0.4,
+            0.2
+          ],
+          "socket": [
+            0.1,
+            0.2
+          ],
+          "particles": 4,
+          "seed": 17,
+          "sound": "87a64c85-0457-422c-943f-bea8bb4ad494"
+        },
+        "id": "93630000-0000-4000-8000-000000000003",
+        "name": "Gate",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.2
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            0.82,
+            0.28,
+            0.21,
+            1.0
+          ],
+          "size": [
+            0.4,
+            3.6,
+            1.0
+          ]
+        },
+        "body": {
+          "kind": "static",
+          "gravity": 0.0
+        },
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "93630000-0000-4000-8000-000000000004",
+        "name": "Exit",
+        "parent": null,
+        "transform": {
+          "position": [
+            2.5,
+            0.0,
+            0.15
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            0.25,
+            0.66,
+            0.92,
+            1.0
+          ],
+          "size": [
+            0.5,
+            1.0,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "93630000-0000-4000-8000-000000000005",
+        "name": "Victory label",
+        "parent": null,
+        "ui": {
+          "kind": "label",
+          "caption": "CLEARED!  JUMP TO RESTART"
+        },
+        "transform": {
+          "position": [
+            0.0,
+            2.2,
+            0.4
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            7.0,
+            0.65,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "93630000-0000-4000-8000-000000000006",
+        "name": "Room floor",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            -0.2
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "unlit": true,
+          "shape": "sprite",
+          "color": [
+            0.1,
+            0.15,
+            0.19,
+            1.0
+          ],
+          "size": [
+            8.0,
+            4.0,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "bd53452d-0d76-449d-b6c0-26887a07061b",
+        "name": "Label",
+        "parent": null,
+        "ui": {
+          "kind": "label",
+          "caption": "Schema v1 fixture"
+        },
+        "transform": {
+          "position": [
+            0.0,
+            1.3,
+            0.2
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            2.8,
+            0.7,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "510aa38b-24a0-4035-9567-7d70c7663832",
+        "name": "Start game",
+        "parent": null,
+        "ui": {
+          "english": "Start game",
+          "kind": "button",
+          "caption": "게임 시작"
+        },
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.2
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            0.16,
+            0.32,
+            0.55,
+            1.0
+          ],
+          "size": [
+            2.8,
+            0.7,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "b696d7ce-6968-40f1-8626-d1561aceb4e1",
+        "name": "Settings",
+        "parent": null,
+        "ui": {
+          "settings_button": true,
+          "kind": "button",
+          "caption": "설정"
+        },
+        "transform": {
+          "position": [
+            0.0,
+            -1.0,
+            0.2
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            0.16,
+            0.32,
+            0.55,
+            1.0
+          ],
+          "size": [
+            2.8,
+            0.7,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "animation_asset": "2f6978ef-66d0-58e7-960b-425c1a22e8ef",
+        "id": "0b94a8c2-6286-4085-a80b-63a46dff82c6",
+        "name": "Keeper",
+        "parent": null,
+        "transform": {
+          "position": [
+            1.5,
+            0.5,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            0.5,
+            0.5,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {
+          "Drift": {
+            "label": "fast",
+            "on": false,
+            "speed": 3.0
+          }
+        }
+      },
+      {
+        "light": {
+          "radius": 5.0,
+          "color": [
+            1.0,
+            0.73,
+            0.39,
+            0.78
+          ]
+        },
+        "glow": true,
+        "id": "c4ebdba3-8aef-40d4-b358-70d506f90fc6",
+        "name": "Lamp",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.5,
+            2.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": null,
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "physics_field": {
+          "size": [
+            4.0,
+            2.0
+          ],
+          "buoyancy": 9.8,
+          "drag": 1.0,
+          "echo": 0.35
+        },
+        "water": 0.5,
+        "id": "b4011fce-402b-49c9-8a11-5a6a349bf056",
+        "name": "Pool",
+        "parent": null,
+        "transform": {
+          "position": [
+            3.0,
+            -1.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            0.2,
+            0.4,
+            0.8,
+            1.0
+          ],
+          "size": [
+            2.0,
+            0.5,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "4f97e05c-6a12-408b-9bf0-03b2247256e2",
+        "name": "Disc",
+        "parent": null,
+        "disc_material": true,
+        "transform": {
+          "position": [
+            4.0,
+            1.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            0.9,
+            0.8,
+            0.2,
+            1.0
+          ],
+          "size": [
+            0.5,
+            0.5,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "film_grain": true,
+        "id": "ad51389d-e7e3-4cf4-8638-0fc5263717a5",
+        "name": "Grain",
+        "parent": null,
+        "scanlines": true,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": null,
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "audio_volume": {
+          "size": [
+            4.0,
+            2.0
+          ],
+          "cutoff_hz": 0.0,
+          "playback_rate": 1.0,
+          "step_distance": 0.85,
+          "drying_seconds": 0.0,
+          "step": null,
+          "wet_step": null,
+          "enter": null,
+          "exit": null
+        },
+        "id": "a61419b6-3010-4f62-a84e-1510a1eb48c3",
+        "name": "Echo",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": null,
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "87a64c85-0457-422c-943f-bea8bb4ad494",
+        "name": "Gate latch",
+        "parent": null,
+        "sound": {
+          "source": "assets/door.wav",
+          "volume": 1.0,
+          "autoplay": false,
+          "clip": {
+            "looping": false,
+            "start": null,
+            "end": null,
+            "breakpoint": null
+          }
+        },
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": null,
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "id": "bdbd30ad-c2d6-4e51-be83-e2dfaf5001e8",
+        "name": "Sparks",
+        "parent": null,
+        "emitter": {
+          "particles": 16,
+          "speed": 2.0,
+          "lifetime": 1.0
+        },
+        "transform": {
+          "position": [
+            5.0,
+            1.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            0.6,
+            0.2,
+            1.0
+          ],
+          "size": [
+            0.2,
+            0.2,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "npc_guard": {
+          "waypoints": [
+            [
+              6.5,
+              0.5
+            ],
+            [
+              6.5,
+              1.5
+            ]
+          ],
+          "target": "93630000-0000-4000-8000-000000000001",
+          "speed": 6.0,
+          "search_radius": 8,
+          "sight_radius": 5.0,
+          "attack_radius": 0.75,
+          "attack_interval": 4,
+          "attack_signal": 21,
+          "detect_signal": 20
+        },
+        "id": "09c92c32-cc6a-4e83-beec-5ff130203648",
+        "name": "Guard",
+        "parent": null,
+        "transform": {
+          "position": [
+            6.5,
+            0.5,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            0.4,
+            0.4,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      },
+      {
+        "npc_follow": {
+          "companion": "93630000-0000-4000-8000-000000000001",
+          "speed": 4.0,
+          "search_radius": 12
+        },
+        "id": "c09183dd-9e95-4fc8-a294-8e7c6ff6d135",
+        "name": "Scout",
+        "parent": null,
+        "transform": {
+          "position": [
+            7.5,
+            0.5,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            0.4,
+            0.4,
+            1.0
+          ]
+        },
+        "body": null,
+        "script": null,
+        "components": {}
+      }
+    ]
+  },
+  "scripts": {
+    "scripts/drift.rs": "use mir_script::prelude::*;\n\n/// Runs once per tick for each entity matching the system's component query.\npub fn on_update(game: &mut Game) {\n    // Read a component field with game.number(\"Speed\", \"value\").\n}\n"
+  },
+  "components": {
+    "Drift": {
+      "fields": {
+        "label": {
+          "type": "string",
+          "default": "slow"
+        },
+        "on": {
+          "type": "boolean",
+          "default": true
+        },
+        "speed": {
+          "type": "number",
+          "default": 2.0
+        }
+      }
+    }
+  },
+  "systems": [
+    {
+      "name": "Drift",
+      "script": "scripts/drift.rs",
+      "query": [
+        "Drift"
+      ],
+      "enabled": true
+    }
+  ],
+  "textures": {
+    "0020833a-b10c-5956-92ab-3f3baba81120": {
+      "name": "Keeper run 11.png",
+      "sha256": "666e7806bd54872945d7fe4b1e1b5294b717f81890682a5f086a4a06268b683e",
+      "width": 72,
+      "height": 98
+    },
+    "05cface3-95af-58e9-9434-33878e6525be": {
+      "name": "Keeper idle 01.png",
+      "sha256": "b5124e4d68667b1aefc012bf774eff519c5d4d337287ccd1f2a305a6f00d6bd1",
+      "width": 72,
+      "height": 98
+    },
+    "1ce9fec3-b68c-566e-9389-a17407ebc299": {
+      "name": "Keeper run 05.png",
+      "sha256": "1b076a5fe3f3f6db203d22cf250562cced2c2da9044c47f273ced61ff1f8d76b",
+      "width": 72,
+      "height": 98
+    },
+    "23564370-a354-5493-956a-8ce1857bbcf7": {
+      "name": "Keeper run 04.png",
+      "sha256": "8a542be9bf283328f9825e42f5ea90e778101b51fd0da10a289d5830e06bb953",
+      "width": 72,
+      "height": 98
+    },
+    "27d5ed48-7c63-51e2-8799-4c7f883c3563": {
+      "name": "Keeper run 08.png",
+      "sha256": "d3258a577aa6ddbe9bb4a23135bc1970e9f0a73eb9594c0ace34c2518afa7d00",
+      "width": 72,
+      "height": 98
+    },
+    "2fdfdfb7-dec1-57da-8c22-18fba79f61b5": {
+      "name": "Keeper idle 03.png",
+      "sha256": "cf6fcfa7cee1b473fcb2c10fea87030ca63828fbd592652b8e7df98389b33a51",
+      "width": 72,
+      "height": 98
+    },
+    "30b20abd-373e-5528-ad6a-f6a1e37b6570": {
+      "name": "Keeper run 16.png",
+      "sha256": "2aaef0ad34f76f769a6a85bf230ec0c261db20f2064cd5e300723cad2daf2c52",
+      "width": 72,
+      "height": 98
+    },
+    "3fa0f4fd-7f3d-5a40-9593-9abd5332a2b0": {
+      "name": "Keeper run 03.png",
+      "sha256": "e027cd4bd74fe30e362ba8a8b0ab031597c5d5d38deda5bc00e499aee0449b4c",
+      "width": 72,
+      "height": 98
+    },
+    "42c9b813-398c-5ef2-9eee-b6b4718fc0bb": {
+      "name": "Keeper idle 04.png",
+      "sha256": "791ae06037015f04db6ff66aa885566a03a984c3755dd706540de9f47fc4c4bb",
+      "width": 72,
+      "height": 98
+    },
+    "430c59f5-0694-5047-8abe-0a5724a53e0d": {
+      "name": "Keeper run 13.png",
+      "sha256": "a154b7315412d93084fcad5ec774d9ea15bbc7e3d6fa7e58f580b277ef695cad",
+      "width": 72,
+      "height": 98
+    },
+    "4b5fb911-5e6b-5587-b8de-177d05b012fd": {
+      "name": "Keeper jump 05.png",
+      "sha256": "d1558615c3e23d1f1afac7c8f3c0353c18ec912e04ae08424c8409a53405262c",
+      "width": 72,
+      "height": 98
+    },
+    "4cd90d57-1ac7-571c-a789-e6fe8dd43ccc": {
+      "name": "Keeper jump 02.png",
+      "sha256": "279c73f11c1e3bbe74007e8793959579078f7ffe799e8c4e2e62a4251309b7a5",
+      "width": 72,
+      "height": 98
+    },
+    "54d74fa7-a2bb-5d2c-9623-9bb5bf149b1d": {
+      "name": "Keeper run 15.png",
+      "sha256": "9427f7bf86d87dbe008e6eee1d8ce8db83d94e66e67b09e545f4466ee5329227",
+      "width": 72,
+      "height": 98
+    },
+    "5901e2f3-cec2-58f5-a1b3-6df939b69172": {
+      "name": "Keeper run 02.png",
+      "sha256": "6190ceb22b9ee4eaefb89e1b0b9d7d18ada362f43344e54c90fd2c87ea78c3ec",
+      "width": 72,
+      "height": 98
+    },
+    "5b3fcc17-65f9-5366-b4f8-3d512b6a4f48": {
+      "name": "Keeper run 14.png",
+      "sha256": "cb7039457306e7b1e237c7cfdd4e0ce66434ac2fa1c9f2169b19e342dfb7fd42",
+      "width": 72,
+      "height": 98
+    },
+    "5f7a3aff-4dce-5294-a3d8-231f7be7a112": {
+      "name": "Keeper run 09.png",
+      "sha256": "4ed8d86474f830a8361543794148e0fc7f29b5474839b3f33d62e6f8b3d1da17",
+      "width": 72,
+      "height": 98
+    },
+    "668b1750-6f50-530b-b4ec-9deb4ae68fa6": {
+      "name": "Keeper run 10.png",
+      "sha256": "b3e2ae26aca7fdaba0091e6b63327fa13c7fa49919975f5ba32e8102c3293359",
+      "width": 72,
+      "height": 98
+    },
+    "6947566e-979d-5b5f-9dca-e1e909f48931": {
+      "name": "Keeper run 12.png",
+      "sha256": "898e75501a359d047543f41779f126db5061e49dccb438201fedbcbeacd52ec3",
+      "width": 72,
+      "height": 98
+    },
+    "7d6479c7-d835-52fe-a689-cccebd4bafc1": {
+      "name": "Keeper dash 02.png",
+      "sha256": "2a3cbe7fbbc078c68a7abb0385f2ec6175015b23c41b8d87eeb1c69bf41958f1",
+      "width": 72,
+      "height": 98
+    },
+    "876c40d3-0b54-5c9d-936f-2292f3ce1602": {
+      "name": "Keeper idle 02.png",
+      "sha256": "0070c990892257ed8c06831972518298e720af0aa0e8513eeb9cc2d5065cce2c",
+      "width": 72,
+      "height": 98
+    },
+    "8a8108b4-4078-5a5b-8535-426c142b648a": {
+      "name": "Keeper jump 01.png",
+      "sha256": "7b7427d54b740a9800255b770406957431681fd1fb0f1179e73027305fde1858",
+      "width": 72,
+      "height": 98
+    },
+    "b69ff649-1f22-5ff0-b45a-c3c8d47bce04": {
+      "name": "Keeper dash 04.png",
+      "sha256": "af126af7abeb0651b67e66ac0e1424456e8006a07db150c9bb131bf023e16f68",
+      "width": 72,
+      "height": 98
+    },
+    "c5a2a3ba-094d-535d-8ab2-de47b1dce37f": {
+      "name": "Keeper run 01.png",
+      "sha256": "da07a7181f6eed46eb65a3a79509f16380e53fbc1cb6b760397ff2ab6683afa3",
+      "width": 72,
+      "height": 98
+    },
+    "cce1d01d-7066-53ac-a53d-b5f78d1873c4": {
+      "name": "Keeper run 07.png",
+      "sha256": "033514b7715820ace4c7e4258318265aa34fab2b1e755e86b97b3c2d47db0ce8",
+      "width": 72,
+      "height": 98
+    },
+    "da73050a-2af4-5ade-8249-b2a67f2563f0": {
+      "name": "Keeper jump 03.png",
+      "sha256": "e79ad2f1fa4077e0bd7af0e7d7784b8dc31532404a57536e36e0835dc4b23aa5",
+      "width": 72,
+      "height": 98
+    },
+    "dd9fbf70-f17f-5b57-b9bf-b2fa9b3a6c4d": {
+      "name": "Keeper dash 05.png",
+      "sha256": "6e3e3f2a9e098499f1c80d231477eed98eae14682eb02ffad4ee1a43bac8e967",
+      "width": 72,
+      "height": 98
+    },
+    "de68fcbe-ceb5-556c-87f6-fefa711aff31": {
+      "name": "Keeper jump 04.png",
+      "sha256": "8033708fc5e0e4f5d5239462caa6861bc8db77914557384d46500e16bde09670",
+      "width": 72,
+      "height": 98
+    },
+    "df14e64b-d904-5f0d-b4cd-66d5e14b3aed": {
+      "name": "Keeper dash 03.png",
+      "sha256": "e23dad6dedb39ec183419739e255d8e4b018e8f30248e5d0afb6cd7acf273da7",
+      "width": 72,
+      "height": 98
+    },
+    "ee3c74c6-207e-5596-863b-4565c5d33bbc": {
+      "name": "Keeper dash 01.png",
+      "sha256": "2e5e4815a8637436edd4a56d3f8adafbf27c33f5f48e7f058d3e3d11004c7475",
+      "width": 72,
+      "height": 98
+    },
+    "f4319eee-1535-5163-b54d-82d6717b1f9e": {
+      "name": "Keeper run 06.png",
+      "sha256": "63c1ec2e766f3049a4d1d3a99f5baa82f818e91c70acb33bc87c18cffab9b869",
+      "width": 72,
+      "height": 98
+    }
+  },
+  "sound_clips": {
+    "assets/door.wav": {
+      "looping": false,
+      "start": null,
+      "end": null,
+      "breakpoint": null
+    }
+  },
+  "animation_assets": {
+    "2f6978ef-66d0-58e7-960b-425c1a22e8ef": {
+      "name": "Harbour keeper",
+      "set": {
+        "states": [
+          {
+            "id": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+            "name": "Idle",
+            "clip": {
+              "frames": [
+                "05cface3-95af-58e9-9434-33878e6525be",
+                "876c40d3-0b54-5c9d-936f-2292f3ce1602",
+                "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+                "42c9b813-398c-5ef2-9eee-b6b4718fc0bb",
+                "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+                "876c40d3-0b54-5c9d-936f-2292f3ce1602"
+              ],
+              "fps": 3.75,
+              "looping": true
+            },
+            "transitions": [
+              {
+                "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+                "condition": "dash",
+                "enabled": true
+              },
+              {
+                "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+                "condition": "jump",
+                "enabled": true
+              },
+              {
+                "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+                "condition": "move",
+                "enabled": true
+              }
+            ]
+          },
+          {
+            "id": "8af3cab9-7fd7-517b-932a-18565867837c",
+            "name": "Run",
+            "clip": {
+              "frames": [
+                "c5a2a3ba-094d-535d-8ab2-de47b1dce37f",
+                "5901e2f3-cec2-58f5-a1b3-6df939b69172",
+                "3fa0f4fd-7f3d-5a40-9593-9abd5332a2b0",
+                "23564370-a354-5493-956a-8ce1857bbcf7",
+                "1ce9fec3-b68c-566e-9389-a17407ebc299",
+                "f4319eee-1535-5163-b54d-82d6717b1f9e",
+                "cce1d01d-7066-53ac-a53d-b5f78d1873c4",
+                "27d5ed48-7c63-51e2-8799-4c7f883c3563",
+                "5f7a3aff-4dce-5294-a3d8-231f7be7a112",
+                "668b1750-6f50-530b-b4ec-9deb4ae68fa6",
+                "0020833a-b10c-5956-92ab-3f3baba81120",
+                "6947566e-979d-5b5f-9dca-e1e909f48931",
+                "430c59f5-0694-5047-8abe-0a5724a53e0d",
+                "5b3fcc17-65f9-5366-b4f8-3d512b6a4f48",
+                "54d74fa7-a2bb-5d2c-9623-9bb5bf149b1d",
+                "30b20abd-373e-5528-ad6a-f6a1e37b6570"
+              ],
+              "fps": 12.0,
+              "looping": true
+            },
+            "transitions": [
+              {
+                "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+                "condition": "dash",
+                "enabled": true
+              },
+              {
+                "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+                "condition": "jump",
+                "enabled": true
+              },
+              {
+                "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+                "condition": "rest",
+                "enabled": true
+              }
+            ]
+          },
+          {
+            "id": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+            "name": "Jump",
+            "clip": {
+              "frames": [
+                "8a8108b4-4078-5a5b-8535-426c142b648a",
+                "4cd90d57-1ac7-571c-a789-e6fe8dd43ccc",
+                "da73050a-2af4-5ade-8249-b2a67f2563f0",
+                "de68fcbe-ceb5-556c-87f6-fefa711aff31",
+                "4b5fb911-5e6b-5587-b8de-177d05b012fd"
+              ],
+              "fps": 12.0,
+              "looping": false
+            },
+            "transitions": [
+              {
+                "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+                "condition": "dash",
+                "enabled": true
+              },
+              {
+                "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+                "condition": "move",
+                "enabled": true
+              },
+              {
+                "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+                "condition": "rest",
+                "enabled": true
+              }
+            ]
+          },
+          {
+            "id": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+            "name": "Dash",
+            "clip": {
+              "frames": [
+                "ee3c74c6-207e-5596-863b-4565c5d33bbc",
+                "7d6479c7-d835-52fe-a689-cccebd4bafc1",
+                "df14e64b-d904-5f0d-b4cd-66d5e14b3aed",
+                "b69ff649-1f22-5ff0-b45a-c3c8d47bce04",
+                "dd9fbf70-f17f-5b57-b9bf-b2fa9b3a6c4d"
+              ],
+              "fps": 12.0,
+              "looping": false
+            },
+            "transitions": [
+              {
+                "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+                "condition": "jump",
+                "enabled": true
+              },
+              {
+                "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+                "condition": "move",
+                "enabled": true
+              },
+              {
+                "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+                "condition": "rest",
+                "enabled": true
+              }
+            ]
+          }
+        ],
+        "entry": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+        "start_png": "05cface3-95af-58e9-9434-33878e6525be",
+        "joints": []
+      }
+    }
+  }
+}

@@ -1,0 +1,40 @@
+[package]
+name = "mir-project"
+description = "MIR project folders: files, locking, save journal, assets, Rust script compilation, packaging and export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[features]
+# Exposes fixtures and helpers that other crates' tests use.
+test-support = []
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+mir-compiler = { path = "../mir-compiler" }
+mir-engine = { path = "../mir-engine" }
+mir-editor-core = { path = "../mir-editor-core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+directories = "6"
+toml = "0.8"
+tempfile = "3"
+syn = { version = "2", features = ["full", "visit"] }
+tar = "0.4"
+tracing = "0.1"
+
+[target.'cfg(not(windows))'.dependencies]
+editpe = { version = "0.2.4", default-features = false, features = ["std"] }
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

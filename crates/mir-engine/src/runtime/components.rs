@@ -1,0 +1,912 @@
+//! Runtime storage for user-defined components. Each field has a packed column: typed for
+//! numbers, booleans and strings, JSON values for the structured types (vectors, colors,
+//! references, enums and lists). Prepare string and list capacity at load and keep
+//! inactive rows as spares. Nullable references changing shape and nested list
+//! items removed on shrink can still need new backing storage.
+//!
+//! Maps of component values (script drafts, carry slots, presentation entities) park the
+//! entries of components an entity lost in a [`ComponentSpares`] pool and take them back
+//! when it gains a component of that name, so a membership change reuses the name and the
+//! field map instead of allocating them.
+use crate::{
+    ComponentDefinition, ComponentValues, Entity, FieldType,
+    storage::{CapacityError, EntityId, GenerationalPool, SparseSet},
+};
+use serde_json::{Number, Value};
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+enum Column {
+    Number(Vec<Number>),
+    Boolean(Vec<bool>),
+    Text(Vec<String>),
+    Json(Vec<Value>),
+}
+
+type Fields = BTreeMap<String, Value>;
+
+// A schema can have thousands of legal rows, each with many 4 KiB strings.
+// Limit speculative growth separately for columns, drafts, presentation and
+// the entire transfer scratch. This is a payload budget, not an allocator or
+// a limit on legal game data. Exhaustion falls back to normal growing copies.
+pub(super) struct Preparation(usize);
+
+impl Default for Preparation {
+    fn default() -> Self {
+        Self(4 * 1024 * 1024)
+    }
+}
+
+impl Preparation {
+    fn spend(&mut self, bytes: usize) -> bool {
+        if bytes > self.0 {
+            return false;
+        }
+        self.0 -= bytes;
+        true
+    }
+
+    fn text(&mut self, value: &mut String, limit: usize) {
+        if self.spend(limit.saturating_sub(value.capacity())) {
+            value.reserve_exact(limit.saturating_sub(value.len()));
+        }
+    }
+
+    fn value(&mut self, value: &mut Value, kind: &FieldType) {
+        match (value, kind) {
+            (Value::String(s), FieldType::String) => self.text(s, 4096),
+            (Value::String(s), FieldType::Enum(options)) => {
+                self.text(s, options.iter().map(String::len).max().unwrap_or(0));
+            }
+            (Value::String(s), FieldType::Asset(crate::AssetKind::Sound)) => self.text(s, 1024),
+            (Value::Array(items), FieldType::List { item, max }) => {
+                let limit = usize::from(*max);
+                if self.spend(limit.saturating_sub(items.capacity()) * size_of::<Value>()) {
+                    items.reserve_exact(limit.saturating_sub(items.len()));
+                }
+                for entry in items {
+                    self.value(entry, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fields(&mut self, fields: &mut Fields, definition: &ComponentDefinition) {
+        for (name, value) in fields {
+            self.value(value, &definition.fields[name].kind);
+        }
+    }
+
+    // A BTreeMap keeps its root when its last entry is removed. Do this once
+    // during preparation, never put a dummy component in the simulation.
+    pub(super) fn empty_map(&mut self, values: &mut ComponentValues) {
+        if values.is_empty() && self.spend(1024) {
+            values.insert(String::new(), BTreeMap::new());
+            values.pop_first();
+        }
+    }
+}
+
+fn payload(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => {
+            items.len() * size_of::<Value>() + items.iter().map(payload).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+// Account for the default payload and estimate the cost of map nodes/keys
+// before cloning even the first entry of a pool.
+fn entry_cost(definition: &ComponentDefinition) -> usize {
+    1024 + definition
+        .fields
+        .values()
+        .map(|field| 128 + payload(&field.default))
+        .sum::<usize>()
+}
+
+/// Keep a separate stack per definition. A burst of removals of one type
+/// must not evict all the prepared entries of another type.
+#[derive(Default)]
+pub(crate) struct ComponentSpares(BTreeMap<String, Vec<(String, Fields)>>);
+
+impl ComponentSpares {
+    pub(super) fn for_definitions(
+        definitions: &BTreeMap<String, ComponentDefinition>,
+        preparation: &mut Preparation,
+    ) -> Self {
+        let mut pools = BTreeMap::new();
+        for (name, definition) in definitions {
+            let mut pool = Vec::with_capacity(2);
+            if preparation.spend(entry_cost(definition)) {
+                let mut fields: Fields = definition
+                    .fields
+                    .iter()
+                    .map(|(key, field)| (key.clone(), field.default.clone()))
+                    .collect();
+                preparation.fields(&mut fields, definition);
+                pool.push((name.clone(), fields));
+            }
+            pools.insert(name.clone(), pool);
+        }
+        Self(pools)
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub(crate) fn park(&mut self, entry: (String, Fields)) {
+        if let Some(pool) = self.0.get_mut(&entry.0)
+            && pool.len() < pool.capacity()
+        {
+            pool.push(entry);
+        }
+    }
+
+    pub(crate) fn take(&mut self, name: &str) -> Option<(String, Fields)> {
+        self.0.get_mut(name)?.pop()
+    }
+
+    /// Removes the entries `keep` rejects from `values` and parks them.
+    pub(crate) fn retain(
+        &mut self,
+        values: &mut ComponentValues,
+        mut keep: impl FnMut(&str) -> bool,
+    ) {
+        for entry in values.extract_if(.., |name, _| !keep(name)) {
+            self.park(entry);
+        }
+    }
+}
+
+/// Sets `fields` to `defaults`, reusing its strings and arrays when both have the same
+/// fields.
+pub(crate) fn reset_fields(
+    fields: &mut BTreeMap<String, Value>,
+    defaults: &BTreeMap<String, Value>,
+) {
+    if fields.len() == defaults.len() && fields.keys().eq(defaults.keys()) {
+        for (to, from) in fields.values_mut().zip(defaults.values()) {
+            copy_value(from, to);
+        }
+    } else {
+        fields.clone_from(defaults);
+    }
+}
+
+/// Copies `from` into `to`, reusing `to`'s strings and arrays.
+fn copy_value(from: &Value, to: &mut Value) {
+    match (from, to) {
+        (Value::String(from), Value::String(to)) => to.clone_from(from),
+        (Value::Array(from), Value::Array(to)) => {
+            to.truncate(from.len());
+            for (from, to) in from.iter().zip(to.iter_mut()) {
+                copy_value(from, to);
+            }
+            to.extend(from[to.len()..].iter().cloned());
+        }
+        (from, to) => *to = from.clone(),
+    }
+}
+
+impl Column {
+    fn new(kind: &FieldType, rows: usize) -> Self {
+        match kind {
+            FieldType::Number => Self::Number(Vec::with_capacity(rows)),
+            FieldType::Boolean => Self::Boolean(Vec::with_capacity(rows)),
+            FieldType::String => Self::Text(Vec::with_capacity(rows)),
+            _ => Self::Json(Vec::with_capacity(rows)),
+        }
+    }
+    fn value(&self, row: usize) -> Value {
+        match self {
+            Self::Number(v) => Value::Number(v[row].clone()),
+            Self::Boolean(v) => Value::Bool(v[row]),
+            Self::Text(v) => Value::String(v[row].clone()),
+            Self::Json(v) => v[row].clone(),
+        }
+    }
+    fn copy_to(&self, row: usize, out: &mut Value) {
+        match (self, &mut *out) {
+            (Self::Text(v), Value::String(current)) => current.clone_from(&v[row]),
+            (Self::Json(v), out) => copy_value(&v[row], out),
+            _ => *out = self.value(row),
+        }
+    }
+    fn write(&mut self, row: usize, value: &Value) {
+        fn put<T>(values: &mut Vec<T>, row: usize, value: T) {
+            if row == values.len() {
+                values.push(value);
+            } else {
+                values[row] = value;
+            }
+        }
+        match (self, value) {
+            (Self::Number(v), Value::Number(n)) => put(v, row, n.clone()),
+            (Self::Boolean(v), Value::Bool(b)) => put(v, row, *b),
+            (Self::Text(v), Value::String(s)) => {
+                if let Some(current) = v.get_mut(row) {
+                    current.clone_from(s);
+                } else {
+                    v.push(s.clone());
+                }
+            }
+            (Self::Json(v), value) => {
+                if let Some(current) = v.get_mut(row) {
+                    copy_value(value, current);
+                } else {
+                    v.push(value.clone());
+                }
+            }
+            _ => unreachable!("component fields are validated before committing to storage"),
+        }
+    }
+    /// Removes `row` the way the member set does: the last of the `live` remaining rows
+    /// moves into it. Strings and JSON values keep the removed value past the live rows,
+    /// where [`Self::write`] reuses it for the next added row.
+    fn remove(&mut self, row: usize, live: usize) {
+        match self {
+            Self::Number(v) => {
+                v.swap_remove(row);
+            }
+            Self::Boolean(v) => {
+                v.swap_remove(row);
+            }
+            Self::Text(v) => v.swap(row, live),
+            Self::Json(v) => v.swap(row, live),
+        }
+    }
+}
+#[derive(Clone)]
+struct Table {
+    prepared_rows: usize,
+    members: SparseSet<()>,
+    fields: BTreeMap<String, Column>,
+}
+impl Table {
+    fn write_fields(&self, row: usize, fields: &mut BTreeMap<String, Value>) {
+        for (key, column) in &self.fields {
+            if let Some(value) = fields.get_mut(key) {
+                column.copy_to(row, value);
+            } else {
+                fields.insert(key.clone(), column.value(row));
+            }
+        }
+    }
+
+    fn record(&self, row: usize) -> BTreeMap<String, Value> {
+        self.fields
+            .iter()
+            .map(|(name, field)| (name.clone(), field.value(row)))
+            .collect()
+    }
+
+    /// The entry of component `name` with the values of `row`, from a parked entry when
+    /// `spares` has one.
+    fn entry(
+        &self,
+        name: &str,
+        row: usize,
+        spares: &mut ComponentSpares,
+    ) -> (String, BTreeMap<String, Value>) {
+        match spares.take(name) {
+            Some((name, mut fields)) => {
+                self.write_fields(row, &mut fields);
+                (name, fields)
+            }
+            None => (name.to_owned(), self.record(row)),
+        }
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct Components {
+    tables: BTreeMap<String, Table>,
+}
+impl Column {
+    /// Makes this column a copy of `from`, reusing its strings and arrays.
+    fn copy_from(&mut self, from: &Self) {
+        match (self, from) {
+            (Self::Number(to), Self::Number(from)) => to.clone_from(from),
+            (Self::Boolean(to), Self::Boolean(from)) => to.clone_from(from),
+            // Strings and JSON values past `from`'s rows stay as spare buffers.
+            (Self::Text(to), Self::Text(from)) => {
+                for (from, to) in from.iter().zip(to.iter_mut()) {
+                    to.clone_from(from);
+                }
+                if to.len() < from.len() {
+                    to.extend(from[to.len()..].iter().cloned());
+                }
+            }
+            (Self::Json(to), Self::Json(from)) => {
+                for (from, to) in from.iter().zip(to.iter_mut()) {
+                    copy_value(from, to);
+                }
+                if to.len() < from.len() {
+                    to.extend(from[to.len()..].iter().cloned());
+                }
+            }
+            (to, from) => *to = from.clone(),
+        }
+    }
+}
+impl Components {
+    /// Makes this store a copy of `from`, a copy of it taken earlier (see
+    /// [`crate::runtime::Runtime`]'s rewind), reusing the column buffers: allocation-free
+    /// while values keep their shape.
+    pub(crate) fn copy_from(&mut self, from: &Self) {
+        for ((_, to), (_, from)) in self.tables.iter_mut().zip(&from.tables) {
+            to.members.copy_from(&from.members);
+            for ((_, to), (_, from)) in to.fields.iter_mut().zip(&from.fields) {
+                to.copy_from(from);
+            }
+        }
+    }
+
+    pub fn new(
+        entities: &[Entity],
+        definitions: &BTreeMap<String, ComponentDefinition>,
+        instance_limits: &BTreeMap<String, usize>,
+        dynamic_membership: bool,
+    ) -> Self {
+        let mut counts = BTreeMap::new();
+        for entity in entities {
+            for name in entity.components.keys() {
+                *counts.entry(name.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        // A system needs a non-empty query. Only a row carrying an authored
+        // or template component can first enter such a query.
+        let eligible = entities.iter().filter(|e| !e.components.is_empty()).count();
+        let tables = definitions
+            .iter()
+            .filter_map(|(name, definition)| {
+                let rows = if dynamic_membership {
+                    instance_limits
+                        .get(name)
+                        .copied()
+                        .unwrap_or(entities.len())
+                        .min(entities.len())
+                } else {
+                    counts.get(name.as_str()).copied().unwrap_or(0)
+                };
+                if rows == 0 {
+                    return None;
+                }
+                Some((
+                    name.clone(),
+                    Table {
+                        prepared_rows: rows.min(eligible.max(1)),
+                        members: SparseSet::with_dense_capacity(entities.len(), rows),
+                        fields: definition
+                            .fields
+                            .iter()
+                            .map(|(name, def)| (name.clone(), Column::new(&def.kind, rows)))
+                            .collect(),
+                    },
+                ))
+            })
+            .collect();
+        Self { tables }
+    }
+
+    /// Prepare drafts or presentation maps for the same set of potential
+    /// memberships as the packed store. Include inactive prefab template rows.
+    pub(super) fn prepare_maps<'a>(
+        &self,
+        definitions: &BTreeMap<String, ComponentDefinition>,
+        rows: impl Iterator<Item = &'a mut ComponentValues>,
+    ) -> ComponentSpares {
+        let mut preparation = Preparation::default();
+        let mut present = BTreeMap::<&str, usize>::new();
+        let mut first_empty = true;
+        for values in rows {
+            if first_empty && values.is_empty() && !definitions.is_empty() {
+                preparation.empty_map(values);
+                first_empty = false;
+            }
+            for (name, fields) in values {
+                let (key, definition) = definitions
+                    .get_key_value(name)
+                    .expect("validated component");
+                preparation.fields(fields, definition);
+                *present.entry(key.as_str()).or_default() += 1;
+            }
+        }
+        let mut spares = ComponentSpares::for_definitions(definitions, &mut preparation);
+        for (name, table) in &self.tables {
+            let wanted = table
+                .prepared_rows
+                .saturating_sub(present.get(name.as_str()).copied().unwrap_or(0));
+            let pool = spares.0.get_mut(name).unwrap();
+            // Make room for the existing entries too. All members of one
+            // type can disappear in the same tick and later return.
+            let slots = table.prepared_rows.saturating_add(1);
+            let growth = slots.saturating_sub(pool.capacity());
+            if preparation.spend(growth.saturating_mul(size_of::<(String, Fields)>())) {
+                pool.reserve_exact(slots.saturating_sub(pool.len()));
+            }
+            if pool.is_empty() {
+                continue;
+            }
+            let definition = &definitions[name];
+            let cost = entry_cost(definition);
+            while pool.len() < wanted && preparation.spend(cost) {
+                let mut entry = pool[0].clone();
+                preparation.fields(&mut entry.1, definition);
+                pool.push(entry);
+            }
+        }
+        spares
+    }
+
+    /// Populate the backing buffers of inactive dense rows without inserting
+    /// members. Run after capturing the original world for rewind.
+    pub(super) fn prepare_columns(
+        &mut self,
+        definitions: &BTreeMap<String, ComponentDefinition>,
+        templates: &[Entity],
+        writable: bool,
+    ) {
+        let mut preparation = Preparation::default();
+        // A template may have a non-null reference or an array that is not
+        // in the default. Start that spare row with its real data shape.
+        for entity in templates {
+            for (name, values) in &entity.components {
+                let Some(table) = self.tables.get_mut(name) else {
+                    continue;
+                };
+                for (key, column) in &mut table.fields {
+                    match column {
+                        Column::Text(v)
+                            if v.len() < table.prepared_rows
+                                && preparation.spend(payload(&values[key])) =>
+                        {
+                            v.push(values[key].as_str().unwrap().to_owned());
+                        }
+                        Column::Json(v)
+                            if v.len() < table.prepared_rows
+                                && preparation.spend(payload(&values[key])) =>
+                        {
+                            v.push(values[key].clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !writable {
+            return;
+        }
+        for (name, table) in &mut self.tables {
+            for (key, column) in &mut table.fields {
+                let field = &definitions[name].fields[key];
+                match column {
+                    Column::Text(v) => {
+                        if v.len() < table.prepared_rows {
+                            v.resize_with(table.prepared_rows, String::new);
+                        }
+                        for s in v {
+                            preparation.text(s, 4096);
+                        }
+                    }
+                    Column::Json(v) => {
+                        let cost = payload(&field.default);
+                        while v.len() < table.prepared_rows && preparation.spend(cost) {
+                            v.push(field.default.clone());
+                        }
+                        for value in v {
+                            preparation.value(value, &field.kind);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn prepare_world_membership(&self) -> BTreeMap<String, Vec<usize>> {
+        self.tables
+            .iter()
+            .map(|(name, table)| {
+                (
+                    name.clone(),
+                    Vec::with_capacity(table.members.dense_capacity()),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn write_world_membership(&self, destination: &mut BTreeMap<String, Vec<usize>>) {
+        for (name, slots) in destination {
+            slots.clear();
+            slots.extend(
+                self.tables[name]
+                    .members
+                    .iter()
+                    .map(|(handle, _)| handle.slot()),
+            );
+            slots.sort_unstable();
+        }
+    }
+
+    pub(crate) fn collect_matches(
+        &self,
+        entities: &GenerationalPool<uuid::Uuid>,
+        query: &[String],
+        matches: &mut Vec<EntityId>,
+    ) {
+        matches.clear();
+        if query.is_empty() {
+            matches.extend(entities.iter().map(|(handle, _)| handle));
+            return;
+        }
+        let mut leader = None;
+        for name in query {
+            let Some(table) = self.tables.get(name) else {
+                return;
+            };
+            let members = &table.members;
+            if leader.is_none_or(|other: &SparseSet<()>| members.len() < other.len()) {
+                leader = Some(members);
+            }
+        }
+        let leader = leader.expect("non-empty query");
+        matches.extend(leader.iter().map(|(handle, _)| handle));
+        for name in query {
+            let members = &self.tables[name].members;
+            if !std::ptr::eq(members, leader) {
+                matches.retain(|&handle| members.get(handle).is_some());
+            }
+        }
+        // Swap-removal can reorder a dense table. Scripts commit in scene slot order.
+        matches.sort_unstable_by_key(|handle| handle.slot());
+    }
+    /// Every component of `handle` with its values. Allocates.
+    #[cfg(test)]
+    pub fn read(&self, handle: EntityId) -> ComponentValues {
+        self.tables
+            .iter()
+            .filter_map(|(name, t)| Some((name.clone(), t.record(t.members.index_of(handle)?))))
+            .collect()
+    }
+    /// The engine validates the entire returned record before committing any field.
+    pub fn replace(
+        &mut self,
+        handle: EntityId,
+        values: &ComponentValues,
+    ) -> Result<bool, CapacityError> {
+        for name in values.keys() {
+            let members = &self.tables.get(name).ok_or(CapacityError)?.members;
+            if members.is_full() && members.get(handle).is_none() {
+                return Err(CapacityError);
+            }
+        }
+        let mut changed = false;
+        for (name, t) in &mut self.tables {
+            if !values.contains_key(name)
+                && let Some(row) = t.members.index_of(handle)
+            {
+                t.members.remove(handle);
+                let live = t.members.len();
+                for column in t.fields.values_mut() {
+                    column.remove(row, live);
+                }
+                changed = true;
+            }
+        }
+        for (name, fields) in values {
+            let table = self
+                .tables
+                .get_mut(name)
+                .expect("validated component table prepared when scene loaded");
+            let row = match table.members.index_of(handle) {
+                Some(row) => row,
+                None => {
+                    table
+                        .members
+                        .insert(handle, ())
+                        .expect("validated world handle");
+                    changed = true;
+                    table.members.index_of(handle).unwrap()
+                }
+            };
+            for (key, column) in &mut table.fields {
+                column.write(row, &fields[key]);
+            }
+        }
+        Ok(changed)
+    }
+    /// Removes from `values` the components `handle` no longer has, parking them in
+    /// `spares`.
+    pub(crate) fn retain_snapshot_members(
+        &self,
+        handle: EntityId,
+        values: &mut ComponentValues,
+        spares: &mut ComponentSpares,
+    ) {
+        spares.retain(values, |name| {
+            self.tables
+                .get(name)
+                .is_some_and(|table| table.members.get(handle).is_some())
+        });
+    }
+    /// Makes `values` the components of `handle`, reusing its entries and the entries
+    /// parked in `spares`.
+    pub(crate) fn write_script_values(
+        &self,
+        handle: EntityId,
+        values: &mut ComponentValues,
+        spares: &mut ComponentSpares,
+    ) {
+        self.retain_snapshot_members(handle, values, spares);
+        for (name, table) in &self.tables {
+            if let Some(row) = table.members.index_of(handle) {
+                if let Some(fields) = values.get_mut(name) {
+                    table.write_fields(row, fields);
+                } else {
+                    let (name, fields) = table.entry(name, row, spares);
+                    values.insert(name, fields);
+                }
+            }
+        }
+    }
+
+    /// Whether `handle` carries `component`.
+    pub(crate) fn has(&self, handle: EntityId, component: &str) -> bool {
+        self.tables
+            .get(component)
+            .is_some_and(|table| table.members.get(handle).is_some())
+    }
+
+    fn column(&self, handle: EntityId, component: &str, field: &str) -> Option<(&Column, usize)> {
+        let table = self.tables.get(component)?;
+        Some((table.fields.get(field)?, table.members.index_of(handle)?))
+    }
+
+    /// The committed number in `component.field` of `handle`.
+    pub(crate) fn number(&self, handle: EntityId, component: &str, field: &str) -> Option<f64> {
+        match self.column(handle, component, field)? {
+            (Column::Number(values), row) => values[row].as_f64(),
+            _ => None,
+        }
+    }
+
+    /// The committed boolean in `component.field` of `handle`.
+    pub(crate) fn boolean(&self, handle: EntityId, component: &str, field: &str) -> Option<bool> {
+        match self.column(handle, component, field)? {
+            (Column::Boolean(values), row) => Some(values[row]),
+            _ => None,
+        }
+    }
+
+    /// The committed structured value in `component.field` of `handle`.
+    pub(crate) fn json(&self, handle: EntityId, component: &str, field: &str) -> Option<&Value> {
+        match self.column(handle, component, field)? {
+            (Column::Json(values), row) => Some(&values[row]),
+            _ => None,
+        }
+    }
+
+    /// Writes `members` with the entities carrying `component`, in scene slot order.
+    pub(crate) fn members(&self, component: &str, members: &mut Vec<EntityId>) {
+        if let Some(table) = self.tables.get(component) {
+            members.extend(table.members.iter().map(|(handle, _)| handle));
+            members.sort_unstable_by_key(|handle| handle.slot());
+        }
+    }
+
+    /// Overwrites a number, boolean, `vec2` or `color` field of `handle` in place. Returns
+    /// `false` when the entity does not carry the component.
+    pub(crate) fn set_field(
+        &mut self,
+        handle: EntityId,
+        component: &str,
+        field: &str,
+        value: crate::script_vm::FieldValue,
+    ) -> bool {
+        use crate::script_vm::FieldValue;
+        let Some(table) = self.tables.get_mut(component) else {
+            return false;
+        };
+        let (Some(row), Some(column)) =
+            (table.members.index_of(handle), table.fields.get_mut(field))
+        else {
+            return false;
+        };
+        fn put(slot: &mut Value, values: &[f64]) {
+            match slot {
+                Value::Array(items) if items.len() == values.len() => {
+                    for (item, value) in items.iter_mut().zip(values) {
+                        *item = Number::from_f64(*value).map_or(Value::Null, Value::Number);
+                    }
+                }
+                _ => *slot = serde_json::json!(values),
+            }
+        }
+        match (column, value) {
+            (Column::Number(values), FieldValue::Number(n)) => {
+                if let Some(n) = Number::from_f64(n) {
+                    values[row] = n;
+                }
+            }
+            (Column::Boolean(values), FieldValue::Boolean(b)) => values[row] = b,
+            (Column::Json(values), FieldValue::Vec2(v)) => put(&mut values[row], &v),
+            (Column::Json(values), FieldValue::Color(c)) => put(&mut values[row], &c),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Writes every member's values into its entity, taking missing entries from `spares`.
+    pub(crate) fn write_snapshot(&self, entities: &mut [Entity], spares: &mut ComponentSpares) {
+        for (name, table) in &self.tables {
+            for (row, (handle, _)) in table.members.iter().enumerate() {
+                let components = &mut entities[handle.slot()].components;
+                if let Some(fields) = components.get_mut(name) {
+                    table.write_fields(row, fields);
+                } else {
+                    let (name, fields) = table.entry(name, row, spares);
+                    components.insert(name, fields);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FieldDefinition, storage::GenerationalPool};
+    use serde_json::json;
+    #[test]
+    fn whole_group_can_detach_and_reattach_without_losing_prepared_storage() {
+        let definitions: BTreeMap<String, ComponentDefinition> = serde_json::from_value(json!({
+            "Tag": { "fields": { "name": {"type":"string", "default": ""} } },
+            "Stats": { "fields": { "hp": {"type":"number", "default": 1} } }
+        }))
+        .unwrap();
+        let mut scene = vec![Entity::ui_control(crate::UiKind::Label, [0.; 3]); 6];
+        for row in &mut scene {
+            row.components =
+                serde_json::from_value(json!({"Tag":{"name":"a"}, "Stats":{"hp":3}})).unwrap();
+        }
+        let mut store = Components::new(&scene, &definitions, &BTreeMap::new(), true);
+        let mut ids = GenerationalPool::new(scene.len());
+        let handles: Vec<_> = scene
+            .iter()
+            .map(|row| {
+                let id = ids.insert(()).unwrap();
+                store.replace(id, &row.components).unwrap();
+                id
+            })
+            .collect();
+        let initial = store.clone();
+        store.prepare_columns(&definitions, &[], true);
+        let mut spares =
+            store.prepare_maps(&definitions, scene.iter_mut().map(|e| &mut e.components));
+        let blank: ComponentValues = serde_json::from_value(json!({"Stats":{"hp":2}})).unwrap();
+        let full: ComponentValues = serde_json::from_value(json!({
+            "Tag": {"name":"x".repeat(4096)}, "Stats":{"hp":7}
+        }))
+        .unwrap();
+        let buffers = |store: &Components| {
+            let Column::Text(values) = &store.tables["Tag"].fields["name"] else {
+                unreachable!()
+            };
+            let mut addresses = values.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
+            addresses.sort_unstable();
+            addresses
+        };
+        // An exhausted budget skips even the initial default clone. The
+        // fallback must still copy real values and park the resulting entry.
+        let mut fallback = ComponentSpares::for_definitions(&definitions, &mut Preparation(0));
+        assert!(fallback.take("Tag").is_none());
+        let mut values = ComponentValues::default();
+        store.write_script_values(handles[0], &mut values, &mut fallback);
+        assert_eq!(values, scene[0].components);
+        fallback.retain(&mut values, |_| false);
+        assert!(values.is_empty());
+        assert_eq!(fallback.take("Tag").unwrap().1["name"], "a");
+
+        let prepared = buffers(&store);
+        for (&id, row) in handles.iter().zip(&mut scene) {
+            store.replace(id, &blank).unwrap();
+            store.write_script_values(id, &mut row.components, &mut spares);
+            assert_eq!(row.components, blank);
+        }
+        for (&id, row) in handles.iter().zip(&mut scene).rev() {
+            let (name, mut fields) = spares.take("Tag").expect("lost a removed row");
+            let Value::String(text) = fields.get_mut("name").unwrap() else {
+                unreachable!()
+            };
+            assert!(text.capacity() >= 4096);
+            text.clear();
+            text.push_str(full["Tag"]["name"].as_str().unwrap());
+            row.components.insert(name, fields);
+            store.replace(id, &full).unwrap();
+            store.write_script_values(id, &mut row.components, &mut spares);
+            assert_eq!(row.components, full);
+        }
+        assert_eq!(buffers(&store), prepared);
+        store.copy_from(&initial);
+        assert_eq!(buffers(&store), prepared);
+        for id in handles {
+            assert_eq!(store.read(id)["Tag"]["name"], "a");
+        }
+    }
+
+    #[test]
+    fn removing_a_row_moves_all_field_columns_together() {
+        let definitions = BTreeMap::from([(
+            "Stats".into(),
+            ComponentDefinition {
+                fields: BTreeMap::from([
+                    (
+                        "alive".into(),
+                        FieldDefinition {
+                            kind: FieldType::Boolean,
+                            default: json!(true),
+                        },
+                    ),
+                    (
+                        "label".into(),
+                        FieldDefinition {
+                            kind: FieldType::String,
+                            default: json!(""),
+                        },
+                    ),
+                    (
+                        "score".into(),
+                        FieldDefinition {
+                            kind: FieldType::Number,
+                            default: json!(0),
+                        },
+                    ),
+                ]),
+            },
+        )]);
+        let stats = |score: u64| {
+            serde_json::from_value(
+                json!({"Stats":{"score":score,"alive":score%2==1,"label":score.to_string()}}),
+            )
+            .unwrap()
+        };
+        let mut ids = GenerationalPool::new(4);
+        let scene = vec![Entity::ui_control(crate::UiKind::Label, [0.; 3]); 4];
+        let mut store = Components::new(
+            &scene,
+            &definitions,
+            &BTreeMap::from([("Stats".into(), 3)]),
+            true,
+        );
+        let handles = [
+            ids.insert(()).unwrap(),
+            ids.insert(()).unwrap(),
+            ids.insert(()).unwrap(),
+        ];
+        for (i, handle) in handles.iter().enumerate() {
+            assert!(store.replace(*handle, &stats(i as u64)).unwrap());
+        }
+        let overflow = ids.insert(()).unwrap();
+        assert_eq!(store.replace(overflow, &stats(99)), Err(CapacityError));
+        assert!(store.read(overflow).is_empty());
+        let mut frame = scene.clone();
+        let mut spares = ComponentSpares::default();
+        store.write_snapshot(&mut frame, &mut spares);
+        assert_eq!(frame[0].components, stats(0));
+        assert!(store.replace(handles[0], &ComponentValues::new()).unwrap());
+        store.retain_snapshot_members(handles[0], &mut frame[0].components, &mut spares);
+        store.write_snapshot(&mut frame, &mut spares);
+        assert!(frame[0].components.is_empty());
+        assert_eq!(frame[2].components, stats(2));
+        assert_eq!(store.read(handles[2]), stats(2));
+        assert!(!store.replace(handles[2], &stats(u64::MAX)).unwrap());
+        assert_eq!(store.read(handles[2]), stats(u64::MAX));
+        assert!(store.replace(handles[0], &stats(3)).unwrap());
+        assert_eq!(store.read(handles[1]), stats(1));
+    }
+}

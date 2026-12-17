@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MIR Game</title><link rel="stylesheet" href="./preview.css">
+</head>
+<body>
+  <canvas id="game" tabindex="0" aria-label="게임 뷰포트"></canvas>
+  <div id="status">런타임 준비 중…</div>
+  <details id="debug" hidden>
+    <summary>디버거 · 프로파일러</summary>
+    <div class="debug-body">
+      <div><button id="pause">일시정지</button> <button id="step" disabled>한 틱 진행</button> <output id="tick"></output></div>
+      <div><label>틱 중단점 <input id="break-at" type="number" min="1" step="1"></label> <button id="set-break">설정</button> <button id="clear-break" disabled>해제</button></div>
+      <output id="break-state" aria-live="polite"></output>
+      <label>실행 객체 <select id="watch"></select></label>
+      <pre id="values"></pre>
+      <pre id="errors"></pre>
+      <strong>최근 0.5초 성능</strong>
+      <div id="profile"></div>
+    </div>
+  </details>
+  <div id="touch"><button data-action="0">←</button><button data-action="2">↑</button><button data-action="3">↓</button><button data-action="1">→</button></div>
+  <script type="module" src="./preview.js"></script>
+</body></html>

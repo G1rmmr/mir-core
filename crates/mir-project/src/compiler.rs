@@ -1,0 +1,154 @@
+//! Filesystem and Rust toolchain adapters shared by editor Play and command-line export.
+
+use crate::project;
+use mir_engine::{Project, package::GamePackage, texture::TextureAsset};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
+
+pub use mir_compiler::{BuildReport, Cancellation, Entry, PackageCache};
+use mir_compiler::{Inputs, Target};
+
+pub fn patch_saved_game(
+    output: &Path,
+    candidate: &Path,
+    base_sha256: &str,
+    target_sha256: &str,
+    cancellation: &Cancellation,
+) -> Result<(), String> {
+    crate::export::patch_game_json(output, candidate, base_sha256, target_sha256, cancellation)
+}
+
+#[derive(Default)]
+struct SharedCache {
+    latest_request: u64,
+    completed: Arc<PackageCache>,
+}
+
+static SHARED_CACHE: LazyLock<Mutex<SharedCache>> = LazyLock::new(Mutex::default);
+
+struct LocalInputs(PathBuf);
+
+impl LocalInputs {
+    fn new(root: &Path) -> Result<Self, String> {
+        root.canonicalize().map(Self).map_err(|e| e.to_string())
+    }
+}
+
+impl Inputs for LocalInputs {
+    fn png(&self, texture: &TextureAsset) -> Result<Vec<u8>, String> {
+        crate::assets::read_texture_png(&self.0, texture)
+    }
+
+    fn sound(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        project::read_limited(&project::confined(&self.0, path, false)?, max_bytes)
+    }
+
+    fn rust_modules(
+        &self,
+        sources: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Vec<u8>>, String> {
+        crate::rust_scripts::compile_modules(sources)
+            .map_err(|error| format!("{}: {}", error.file, error.message))
+    }
+}
+
+pub struct PackagePlan<'a>(mir_compiler::PackagePlan<'a>);
+
+impl<'a> PackagePlan<'a> {
+    pub fn new(document: &'a Project, entry: Entry) -> Result<Self, String> {
+        mir_compiler::PackagePlan::new(document, Target::portable(entry)).map(Self)
+    }
+
+    /// A distributed `game.json`: sprite images are packed onto atlas pages.
+    pub fn for_distribution(document: &'a Project) -> Result<Self, String> {
+        mir_compiler::PackagePlan::new(document, Target::portable(Entry::Export).with_atlas())
+            .map(Self)
+    }
+
+    /// A browser game; it packs sprite images only for a browser player that reads pages.
+    pub fn for_web(document: &'a Project, atlas: bool) -> Result<Self, String> {
+        let target = Target::portable(Entry::Export);
+        let target = if atlas { target.with_atlas() } else { target };
+        mir_compiler::PackagePlan::new(document, target).map(Self)
+    }
+
+    /// A game executable or bundle for `template`, with sprite images on atlas pages.
+    pub fn for_native(document: &'a Project, template: &'a [u8]) -> Result<Self, String> {
+        mir_compiler::PackagePlan::new(document, Target::native(template).with_atlas()).map(Self)
+    }
+
+    pub fn build(self, root: &Path) -> Result<(GamePackage, BuildReport), String> {
+        self.build_with_cancellation(root, &Cancellation::default())
+    }
+
+    pub fn build_with_cancellation(
+        self,
+        root: &Path,
+        cancellation: &Cancellation,
+    ) -> Result<(GamePackage, BuildReport), String> {
+        let span = tracing::info_span!("mir.package", root = %root.display());
+        let _scope = span.enter();
+        let inputs = LocalInputs::new(root)?;
+        let (request, previous) = {
+            let mut cache = SHARED_CACHE.lock().unwrap();
+            cache.latest_request = cache.latest_request.wrapping_add(1);
+            (cache.latest_request, Arc::clone(&cache.completed))
+        };
+        let (game, report, fresh) = self.0.build(&inputs, &previous, cancellation).inspect_err(
+            |error| tracing::warn!(request, %error, "Package build failed"),
+        )?;
+        cancellation.finish(|| {
+            let mut cache = SHARED_CACHE.lock().unwrap();
+            if request == cache.latest_request {
+                cache.completed = Arc::new(fresh);
+            }
+            Ok((game, report))
+        })
+    }
+
+    pub fn build_with_cache(
+        self,
+        root: &Path,
+        previous: &mut PackageCache,
+    ) -> Result<(GamePackage, BuildReport), String> {
+        let (game, report, fresh) =
+            self.0
+                .build(&LocalInputs::new(root)?, previous, &Cancellation::default())?;
+        *previous = fresh;
+        Ok((game, report))
+    }
+}
+
+/// Read a saved project through MIR's normal project reader, then release its session
+/// before running the same compiler and writer used by desktop export.
+pub fn compile_saved_project(path: &Path, output: &Path) -> Result<BuildReport, String> {
+    compile_saved_project_with_cancellation(path, output, &Cancellation::default())
+}
+
+pub fn compile_saved_project_with_cancellation(
+    path: &Path,
+    output: &Path,
+    cancellation: &Cancellation,
+) -> Result<BuildReport, String> {
+    cancellation.checkpoint()?;
+    let (document, root) = {
+        let session = project::ProjectSession::open(&project::input_root(path)?)?;
+        (session.editor.project.clone(), session.root.clone())
+    };
+    crate::export::game_json_with_cancellation(&document, &root, output, cancellation)
+}
+
+/// Assemble a saved game and its browser player into a new static directory.
+pub fn export_saved_web(path: &Path, runtime: &Path, output: &Path) -> Result<PathBuf, String> {
+    let (document, root) = {
+        let session = project::ProjectSession::open(&project::input_root(path)?)?;
+        (session.editor.project.clone(), session.root.clone())
+    };
+    crate::export::web(&document, &root, runtime, output)
+}
+
+#[cfg(test)]
+mod tests;

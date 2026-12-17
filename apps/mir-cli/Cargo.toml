@@ -1,0 +1,27 @@
+[package]
+name = "mir-cli"
+description = "Create, check, build, run, export and replay MIR projects without the editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[[bin]]
+name = "mir"
+path = "src/main.rs"
+
+[features]
+# `mir mcp` can capture the screen of a debug session. Needs a GPU, so it is opt-in.
+capture = ["mir-mcp-core/capture"]
+
+[dependencies]
+mir-engine = { path = "../../crates/mir-engine" }
+mir-project = { path = "../../crates/mir-project" }
+mir-mcp-core = { path = "../../crates/mir-mcp-core" }
+mir-editor-core = { path = "../../crates/mir-editor-core" }
+serde_json.workspace = true
+tempfile = "3"
+uuid.workspace = true

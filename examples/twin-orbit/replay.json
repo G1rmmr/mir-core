@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "segments": [
+    {"ticks":6,"frame":{"device":{"viewport":[1920,1080],"pads":[{},{},null,null]}}},
+    {"ticks":10,"frame":{"actions":1,"device":{"viewport":[1920,1080],"pads":[{},{"buttons":128,"axes":[0,0,22859,-23477]},null,null],"pointer":[15257,12015],"mouse_buttons":1}}},
+    {"ticks":10,"frame":{"actions":1,"device":{"viewport":[1920,1080],"pads":[{},{"buttons":128,"axes":[0,0,22444,-23874]},null,null],"pointer":[16308,13260],"mouse_buttons":1}}},
+    {"ticks":1,"frame":{"actions":1,"device":{"viewport":[1920,1080],"pads":[{},{"buttons":128,"axes":[0,0,21946,-24332]},null,null],"pointer":[17359,14505],"mouse_buttons":1}}},
+    {"ticks":12,"frame":{"device":{"viewport":[1920,1080],"pads":[{"axes":[-16384,16384,0,0]},{"axes":[16384,-16384,0,0]},null,null]}}},
+    {"ticks":18,"frame":{"device":{"viewport":[1920,1080],"pads":[{},{},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,18345,27150]},{"buttons":128,"axes":[0,0,-18345,-27150]},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,19361,26436]},{"buttons":128,"axes":[0,0,-19361,-26436]},null,null]}}},
+    {"ticks":1,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,20460,25594]},{"buttons":128,"axes":[0,0,-20460,-25594]},null,null]}}},
+    {"ticks":12,"frame":{"move_x":1,"device":{"viewport":[1920,1080],"pads":[null,{"axes":[-16384,16384,0,0]},null,null]}}},
+    {"ticks":18,"frame":{"device":{"viewport":[1920,1080],"pads":[{},{},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-32598,-3326]},{"buttons":128,"axes":[0,0,32767,0]},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-32557,-3704]},{"buttons":128,"axes":[0,0,32767,0]},null,null]}}},
+    {"ticks":1,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-32500,-4178]},{"buttons":128,"axes":[0,0,32767,0]},null,null]}}},
+    {"ticks":12,"frame":{"device":{"viewport":[1920,1080],"pads":[{"axes":[0,-16384,0,0]},{"axes":[0,16384,0,0]},null,null]}}},
+    {"ticks":18,"frame":{"device":{"viewport":[1920,1080],"pads":[{},{},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-24298,-21984]},{"buttons":128,"axes":[0,0,24454,21810]},null,null]}}},
+    {"ticks":10,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-23881,-22436]},{"buttons":128,"axes":[0,0,23995,22314]},null,null]}}},
+    {"ticks":1,"frame":{"jump":true,"device":{"viewport":[1920,1080],"pads":[{"buttons":1,"axes":[0,0,-23332,-23006]},{"buttons":128,"axes":[0,0,23363,22975]},null,null]}}},
+    {"ticks":6,"frame":{"device":{"viewport":[1920,1080],"pads":[{},{},null,null]}}}
+  ]
+}

@@ -1,0 +1,10 @@
+[package]
+name = "mir-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "no_std SDK and guest ABI for MIR game scripts compiled to WebAssembly"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false

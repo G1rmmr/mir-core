@@ -1,0 +1,45 @@
+schema_version = 2
+id = "a4740000-0000-4000-8000-000000000901"
+name = "Twin Orbit"
+scene = "scenes/main.mirscene"
+scripts = ["scripts/orbit.rs"]
+systems = []
+
+[settings]
+game_title = "Twin Orbit"
+max_components = 64
+max_entities = 4096
+max_systems = 64
+two_dimensional = true
+bindings = [
+    { name = "left", keys = ["KeyA", "ArrowLeft"] },
+    { name = "right", keys = ["KeyD", "ArrowRight"] },
+    { name = "up", keys = ["KeyW", "ArrowUp"] },
+    { name = "down", keys = ["KeyS", "ArrowDown"] },
+    { name = "fire", keys = ["Space", "Mouse:Left"] },
+    { name = "jump", keys = ["Pad:South", "Pad:RightTrigger"] },
+]
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000501]
+initial = 0.0
+name = "cyan_kills"
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000502]
+initial = 0.0
+name = "amber_kills"
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000503]
+initial = 0.0
+name = "breaches"
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000504]
+initial = 0.0
+name = "result"
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000505]
+initial = 0.0
+name = "cyan_shots"
+
+[settings.game_variables.a4740000-0000-4000-8000-000000000506]
+initial = 0.0
+name = "amber_shots"

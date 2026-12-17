@@ -1,0 +1,17 @@
+[package]
+name = "mir-editor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Validated edit transactions, project revisions and undo/redo for MIR projects"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[dependencies]
+mir-engine = { path = "../mir-engine" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2 = "0.10"

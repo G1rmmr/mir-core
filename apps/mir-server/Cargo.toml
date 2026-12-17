@@ -1,0 +1,19 @@
+[package]
+name = "mir-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless authority server and fixed-tick replay for MIR game packages"
+license.workspace = true
+repository.workspace = true
+# crates.io publishing waits until the vendored wgpu patches are split out.
+publish = false
+
+[dependencies]
+mir-engine = { path = "../../crates/mir-engine", default-features = false, features = ["zero-alloc"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+uuid.workspace = true
+renet2 = "1"
+renet2_netcode = { version = "1", default-features = false, features = ["native_transport"] }

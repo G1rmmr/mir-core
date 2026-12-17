@@ -1,0 +1,803 @@
+//! Versioned replay checkpoints for a fixed-input single-player session.
+use super::{Input, Runtime};
+use crate::Project;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, io::{self, Write}};
+use uuid::Uuid;
+
+/// Largest checkpoint file accepted or written, in bytes (8 MiB).
+pub const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TICKS: u32 = 360_000;
+const MAX_RUNS: usize = 65_536;
+const VERSION: u32 = 2;
+// Versions 3 and 4 belong to progress saves, not replay checkpoints.
+const FRAME_VERSION: u32 = 5;
+const PROGRESS_VERSION: u32 = 3;
+const STRUCTURED_PROGRESS_VERSION: u32 = 4;
+
+/// One recorded player action, replayed in order to rebuild a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "op",
+    content = "input",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Action {
+    /// Advances one fixed 1/60 s tick with this input; replay requires both move axes in `-1..=1`.
+    Tick(Input),
+    /// An indexed tick, captured without allocating names or storing host-specific coordinates.
+    Frame(#[serde(with = "crate::input::packed")] crate::input::InputFrame),
+    /// Opens or closes the in-game settings menu.
+    ToggleSettings,
+    /// Toggles the debug overlay.
+    ToggleDebug,
+    /// Activates the settings menu control with this ID while the menu is open.
+    PausedControl(uuid::Uuid),
+    /// A force submitted by the host through [`Runtime::apply_force`].
+    ApplyForce(Uuid, [f32; 2]),
+    /// An impulse submitted by the host through [`Runtime::apply_impulse`].
+    ApplyImpulse(Uuid, [f32; 2]),
+}
+
+impl Action {
+    fn valid_load(&self) -> bool {
+        match self {
+            Self::ApplyForce(id, v) | Self::ApplyImpulse(id, v) => {
+                !id.is_nil() && super::valid_force(*v)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Run {
+    repeat: u32,
+    action: Action,
+}
+
+/// Run-length encoded record of a session's actions since the game started.
+///
+/// Holds at most 360,000 ticks and 65,536 runs; consecutive identical ticks share a run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trace {
+    #[serde(deserialize_with = "read_runs")]
+    runs: Vec<Run>,
+    ticks: u32,
+}
+
+fn read_runs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Run>, D::Error> {
+    super::exposure_trace::bounded_runs::<D, Run, MAX_RUNS>(d)
+}
+
+impl Trace {
+    /// Reserves room for the maximum number of runs so recording does not reallocate.
+    pub fn reserve_recording_capacity(&mut self) {
+        self.runs.reserve_exact(MAX_RUNS.saturating_sub(self.runs.len()));
+    }
+
+    /// Appends an action, merging a tick identical to the previous one into its run.
+    /// A tick's movement axes are stored as the game reads them, clamped to -1..1 with NaN as
+    /// 0, so every recorded trace replays.
+    ///
+    /// Fails on an invalid load or when a tick would exceed 360,000 ticks or a new run
+    /// would exceed 65,536 runs. Record only successful host calls. Script and gameplay
+    /// loads replay as part of the tick that issued them.
+    pub fn record(&mut self, mut action: Action) -> Result<(), String> {
+        if matches!(action, Action::ApplyForce(..) | Action::ApplyImpulse(..))
+            && !action.valid_load()
+        {
+            return Err("Invalid checkpoint force or impulse".into());
+        }
+        if let Action::Tick(input) = &mut action && let Some(frame) = input.frame.take() {
+            action = Action::Frame(*frame);
+        }
+        if let Action::Frame(frame) = &mut action {
+            frame.move_x = super::input_axis(frame.move_x);
+            frame.move_y = super::input_axis(frame.move_y);
+            frame.validate(crate::input::MAX_CUSTOM_ACTIONS)?;
+        }
+        if let Action::Tick(input) = &mut action {
+            input.move_x = super::input_axis(input.move_x);
+            input.move_y = super::input_axis(input.move_y);
+        }
+        let is_tick = matches!(action, Action::Tick(_) | Action::Frame(_));
+        if is_tick && self.ticks == MAX_TICKS {
+            return Err("Checkpoint reached its fixed-tick limit".into());
+        }
+        if let Some(previous) = self.runs.last_mut()
+            && is_tick
+            && previous.action == action
+        {
+            previous.repeat += 1;
+        } else {
+            if self.runs.len() >= MAX_RUNS {
+                return Err("Checkpoint reached its input recording limit".into());
+            }
+            self.runs.push(Run { repeat: 1, action });
+        }
+        self.ticks += u32::from(is_tick);
+        Ok(())
+    }
+
+    fn replay(&self, project: &Project) -> Result<Runtime, String> {
+        self.replay_until(project, self.ticks, false)
+    }
+
+    /// Recreate a preview at a recorded tick without mutating the currently playing world.
+    pub fn preview_at(&self, project: &Project, tick: u32) -> Result<Runtime, String> {
+        self.replay_until(project, tick, true)
+    }
+
+    fn replay_until(&self, project: &Project, stop: u32, preview: bool) -> Result<Runtime, String> {
+        if self.runs.len() > MAX_RUNS || self.ticks > MAX_TICKS {
+            return Err("Checkpoint exceeds the replay limit".into());
+        }
+        let mut tick_count = 0u32;
+        let action_count = project.settings.bindings.custom_actions().count();
+        for run in &self.runs {
+            match &run.action {
+                Action::Tick(_) | Action::Frame(_) if run.repeat > 0 => {
+                    match &run.action {
+                        Action::Frame(frame) => frame.validate(action_count)?,
+                        Action::Tick(input) if ![input.move_x, input.move_y]
+                            .into_iter().all(|axis| (-1.0..=1.0).contains(&axis)) =>
+                            return Err("Checkpoint contains an invalid input run".into()),
+                        _ => {}
+                    }
+                    tick_count = tick_count
+                        .checked_add(run.repeat)
+                        .filter(|&n| n <= self.ticks)
+                        .ok_or("Checkpoint tick count is invalid")?;
+                }
+                Action::ToggleSettings | Action::ToggleDebug | Action::PausedControl(_)
+                    if run.repeat == 1 =>
+                {
+                    ()
+                }
+                action if run.repeat == 1 && action.valid_load() => (),
+                _ => return Err("Checkpoint contains an invalid input run".into()),
+            }
+        }
+        if tick_count != self.ticks || stop > tick_count {
+            return Err("Checkpoint tick count does not match its input".into());
+        }
+        let mut runtime = if preview {
+            Runtime::from_current_scene(project)?
+        } else {
+            Runtime::new(project)?
+        };
+        let mut remaining = stop;
+        for run in &self.runs {
+            match &run.action {
+                Action::Tick(_) | Action::Frame(_) => {
+                    let frame = match &run.action {
+                        Action::Tick(input) => runtime.input_frame(input),
+                        Action::Frame(frame) => *frame,
+                        _ => unreachable!(),
+                    };
+                    let advances = run.repeat.min(remaining);
+                    for _ in 0..advances {
+                        runtime.step_frame(1. / 60., &frame);
+                    }
+                    remaining -= advances;
+                    if advances < run.repeat {
+                        break;
+                    }
+                }
+                Action::ToggleSettings => runtime.toggle_settings(),
+                Action::ToggleDebug => runtime.toggle_debug(),
+                Action::PausedControl(button) => runtime.activate_paused_control(*button),
+                Action::ApplyForce(id, force) => {
+                    if !runtime.apply_force(*id, *force) {
+                        return Err("Checkpoint force target is unavailable".into());
+                    }
+                }
+                Action::ApplyImpulse(id, impulse) => {
+                    if !runtime.apply_impulse(*id, *impulse) {
+                        return Err("Checkpoint impulse target is unavailable".into());
+                    }
+                }
+            }
+        }
+        Ok(runtime)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint<Game = String, InputTrace = Trace> {
+    version: u32,
+    generation: u64,
+    game: Game,
+    state_hash: Game,
+    trace: InputTrace,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Legacy {
+    version: u32,
+    generation: u64,
+    game: String,
+    inputs: Vec<Input>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    version: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Progress<Game = String, Values = BTreeMap<Uuid, f64>, Records = BTreeMap<Uuid, crate::game_state::Rows>> {
+    version: u32,
+    generation: u64,
+    game: Game,
+    scene: Uuid,
+    values: Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    records: Option<Records>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<Text = String> {
+    sha256: Text,
+    payload: Text,
+}
+
+/// Returns the hex SHA-256 of the serialized project, identifying the game build a checkpoint belongs to.
+///
+/// The project serializes in the schema version 1 layout here, so a game keeps its ID, and
+/// its checkpoints, when the file format changes.
+pub fn game_id(project: &Project) -> Result<String, String> {
+    let bytes = crate::scene::fingerprint_layout(|| serde_json::to_vec(project))
+        .map_err(|error| error.to_string())?;
+    Ok(sha(&bytes))
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn hash_scene(runtime: &Runtime, scene: &crate::Scene) -> Result<[u8; 32], String> {
+    // Entities hash in the schema version 1 layout, so recorded hashes stay valid.
+    crate::scene::fingerprint_layout(|| hash_scene_fields(runtime, scene))
+}
+
+fn hash_scene_fields(runtime: &Runtime, scene: &crate::Scene) -> Result<[u8; 32], String> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut hash = HashWriter(Sha256::new());
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            scene,
+            runtime.scene_generation,
+            runtime.events.achievement_ids(),
+            runtime.events.current(),
+            runtime.options.opened,
+            runtime.options.language,
+            runtime.options.volume_step,
+            runtime.options.resolution,
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    if runtime.events.user_declared() {
+        serde_json::to_writer(&mut hash, &runtime.events.user_payload_view())
+            .map_err(|error| error.to_string())?;
+    }
+    if !scene.sequences.is_empty() {
+        serde_json::to_writer(&mut hash, &runtime.directed_camera())
+            .map_err(|error| error.to_string())?;
+        for sequence in runtime.sequence_progress() {
+            serde_json::to_writer(&mut hash, &sequence).map_err(|error| error.to_string())?;
+        }
+    }
+    if runtime.gameplay.enabled() {
+        runtime.gameplay.hash_state(&mut hash).map_err(|error| error.to_string())?;
+    }
+    if let Some(spawner) = &runtime.spawner {
+        spawner
+            .hash_state(&mut hash)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut hash, &runtime.pending_parent)
+            .map_err(|error| error.to_string())?;
+        // Only worlds whose spawnable prefabs carry scripts hash their script state.
+        if runtime.spawn_instances < runtime.instances.len() {
+            runtime
+                .hash_spawn_scripts(&mut hash)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    runtime.logic.hash(&mut hash).map_err(|error| error.to_string())?;
+    // Only worlds that declare timers or used time hash it, so other hashes stay the same.
+    if runtime.time.active() {
+        runtime
+            .time
+            .hash(&mut hash)
+            .map_err(|error| error.to_string())?;
+    }
+    // Only physics v2 worlds hash their Rapier bodies, so v1 hashes stay the same.
+    if runtime.physics == crate::PhysicsVersion::V2
+        && let Some(physics) = &runtime.physics_v2
+    {
+        physics.hash_state(&runtime.velocities, &mut hash).map_err(|error| error.to_string())?;
+        // Identical poses can have different jump opportunities next tick. Leave old
+        // recordings byte-for-byte unchanged when no controller has an active window.
+        for (handle, platform) in runtime.platformers.iter() {
+            if platform.jump != Default::default() {
+                serde_json::to_writer(
+                    &mut hash,
+                    &(
+                        handle.slot(),
+                        &platform.jump,
+                        platform.grounded,
+                        runtime.jump_down,
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    // Only sessions that paused the game by command hash the flag.
+    if runtime.session.pause_touched {
+        serde_json::to_writer(&mut hash, &runtime.session.paused)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(hash.0.finalize().into())
+}
+
+/// Returns the hex SHA-256 of the runtime's checkpoint state, used to verify that a replay matches.
+pub fn state_hash(runtime: &Runtime) -> Result<String, String> {
+    Ok(hex::encode(hash_scene(
+        runtime,
+        &runtime.checkpoint_snapshot(),
+    )?))
+}
+
+struct Limited<'a>(&'a mut Vec<u8>);
+impl Write for Limited<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_CHECKPOINT_BYTES - self.0.len() {
+            return Err(io::Error::other("Checkpoint exceeds the file size limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn hex_digest<'a>(digest: &[u8], buffer: &'a mut [u8; 64]) -> &'a str {
+    hex::encode_to_slice(digest, &mut buffer[..]).expect("SHA-256 hex length");
+    std::str::from_utf8(buffer).expect("hex is ASCII")
+}
+
+fn encode_into(
+    payload: &mut Vec<u8>,
+    output: &mut Vec<u8>,
+    game: &str,
+    generation: u64,
+    trace: &Trace,
+    state: &[u8; 32],
+) -> Result<(), String> {
+    let mut hex = [0; 64];
+    payload.clear();
+    serde_json::to_writer(
+        Limited(payload),
+        &Checkpoint {
+            version: if trace.runs.iter().any(|r| matches!(r.action, Action::Frame(_))) {
+                FRAME_VERSION
+            } else { VERSION },
+            generation,
+            game,
+            state_hash: hex_digest(state, &mut hex),
+            trace,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    seal(payload, output, &mut hex)
+}
+
+fn seal(payload: &[u8], output: &mut Vec<u8>, hex: &mut [u8; 64]) -> Result<(), String> {
+    output.clear();
+    serde_json::to_writer(
+        Limited(output),
+        &Envelope {
+            sha256: hex_digest(&Sha256::digest(payload), hex),
+            payload: std::str::from_utf8(payload).expect("serde_json emits UTF-8"),
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// The native save slot keeps a serialization scene per authored world. Hidden visuals are
+/// returned after hashing so a closed door or restored label can reuse its owned data.
+pub struct Encoder {
+    scenes: Vec<crate::Scene>,
+    material_error: Option<String>,
+    hidden: Vec<super::HiddenPresentation>,
+    payload: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl Encoder {
+    /// Prepares baked copies of every project scene and preallocates the output buffers.
+    ///
+    /// The first material bake error is kept and returned by every replay-mode [`Encoder::encode`] call.
+    pub fn new(project: &Project) -> Self {
+        let mut material_error = None;
+        let scenes = project.scenes().cloned().map(|mut scene| {
+            scene.bake_animations(&project.animation_assets);
+            if let Err(error) = scene.bake_materials(&project.settings.materials) {
+                material_error.get_or_insert(error);
+            }
+            scene
+        }).collect::<Vec<_>>();
+        let hidden = Vec::with_capacity(scenes.iter().map(|s| s.entities.len()).max().unwrap_or(0));
+        Self {
+            scenes,
+            material_error,
+            hidden,
+            payload: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
+            output: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
+        }
+    }
+
+    /// Serializes the session into the encoder's reused buffer and returns it.
+    ///
+    /// When the game saves progress, writes the active scene ID, game variables and state
+    /// records instead of the trace. Otherwise fails on a material error or a scene outside
+    /// the project; both modes fail on output over [`MAX_CHECKPOINT_BYTES`].
+    pub fn encode(&mut self, game: &str, generation: u64, trace: &Trace, runtime: &Runtime) -> Result<&[u8], String> {
+        if runtime.gameplay.save_game_progress {
+            self.payload.clear();
+            serde_json::to_writer(Limited(&mut self.payload), &Progress {
+                version: if runtime.gameplay.states.is_empty() { PROGRESS_VERSION } else { STRUCTURED_PROGRESS_VERSION },
+                generation,
+                game,
+                scene: runtime.active_scene().id,
+                values: &runtime.gameplay.values,
+                records: (!runtime.gameplay.states.is_empty()).then_some(&runtime.gameplay.states),
+            }).map_err(|error| error.to_string())?;
+            seal(&self.payload, &mut self.output, &mut [0; 64])?;
+            return Ok(&self.output);
+        }
+        if let Some(error) = &self.material_error {
+            return Err(error.clone());
+        }
+        let scene = self.scenes.iter_mut().find(|s| s.id == runtime.active_scene().id)
+            .ok_or("Checkpoint scene does not belong to the project")?;
+        if scene.entities.len() < runtime.authored.entities.len() {
+            // Reserved spawn rows; extended once per scene.
+            let start = scene.entities.len();
+            scene
+                .entities
+                .extend_from_slice(&runtime.authored.entities[start..]);
+            // Every row may be hidden once.
+            self.hidden.reserve(scene.entities.len());
+        }
+        runtime.write_snapshot(
+            scene,
+            None,
+            Some(&mut self.hidden),
+            &mut super::ComponentSpares::default(),
+        );
+        let state = if runtime.spawner.is_some() {
+            let mut live = scene.clone();
+            live.entities.retain(|entity| !entity.id.is_nil());
+            hash_scene(runtime, &live)
+        } else {
+            hash_scene(runtime, scene)
+        };
+        for saved in self.hidden.drain(..) {
+            scene.entities[saved.index].visual = saved.visual;
+            scene.entities[saved.index].ui = saved.ui;
+        }
+        encode_into(&mut self.payload, &mut self.output, game, generation, trace, &state?)?;
+        Ok(&self.output)
+    }
+}
+
+/// Writes a replay checkpoint of `trace` with the runtime's state hash into a new buffer.
+pub fn encode(game: &str, generation: u64, trace: &Trace, runtime: &Runtime) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    encode_into(&mut Vec::new(), &mut output, game, generation, trace,
+        &hash_scene(runtime, &runtime.checkpoint_snapshot())?)?;
+    Ok(output)
+}
+
+/// Restores a session from checkpoint bytes, returning its generation, trace and runtime.
+///
+/// Replay checkpoints are replayed from the start and must reproduce the recorded state
+/// hash when one is stored; progress saves start the saved scene with the saved variables and an empty trace.
+/// Rejects damaged data, oversized files, unsupported versions, and saves from another
+/// game build or variable schema.
+pub fn restore(
+    project: &Project,
+    game: &str,
+    bytes: &[u8],
+) -> Result<(u64, Trace, Runtime), String> {
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err("Checkpoint exceeds the file size limit".into());
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if sha(envelope.payload.as_bytes()) != envelope.sha256 {
+        return Err("Checkpoint contains damaged data".into());
+    }
+    let parse = |error: serde_json::Error| error.to_string();
+    let header: Header = serde_json::from_str(&envelope.payload).map_err(parse)?;
+    if matches!(header.version, PROGRESS_VERSION | STRUCTURED_PROGRESS_VERSION) {
+        let progress: Progress = serde_json::from_str(&envelope.payload).map_err(parse)?;
+        if !project.settings.save_game_progress || progress.game != game || progress.generation == 0
+            || !progress.values.keys().eq(project.settings.game_variables.keys())
+            || progress.values.values().any(|&value| !crate::gameplay::valid_value(value))
+            || (header.version == STRUCTURED_PROGRESS_VERSION) != progress.records.is_some()
+        {
+            return Err("Progress save does not match this game and its variable schema".into());
+        }
+        let mut document = project.clone();
+        document.select_scene(progress.scene)?;
+        let mut runtime = Runtime::from_current_scene(&document)?;
+        runtime.gameplay.values = progress.values;
+        if let Some(records) = progress.records {
+            runtime.gameplay.states.restore(records)?;
+        } else if !project.settings.state_tables.is_empty() {
+            return Err("Checkpoint is missing the structured game state".into());
+        }
+        return Ok((progress.generation, Trace::default(), runtime));
+    }
+    let (generation, project_id, trace, expected) = match header.version {
+        1 => {
+            let old: Legacy = serde_json::from_str(&envelope.payload).map_err(parse)?;
+            debug_assert_eq!(old.version, 1);
+            let mut trace = Trace::default();
+            for input in old.inputs {
+                trace.record(Action::Tick(input))?;
+            }
+            (old.generation, old.game, trace, None)
+        }
+        VERSION | FRAME_VERSION => {
+            let record: Checkpoint = serde_json::from_str(&envelope.payload).map_err(parse)?;
+            if record.version == VERSION && record.trace.runs.iter().any(|r| matches!(r.action, Action::Frame(_))) {
+                return Err("Indexed input requires a version 5 checkpoint".into());
+            }
+            (
+                record.generation,
+                record.game,
+                record.trace,
+                Some(record.state_hash),
+            )
+        }
+        version => return Err(format!("Unsupported checkpoint version {version}")),
+    };
+    if project_id != game || generation == 0 {
+        return Err("Checkpoint does not belong to this game build".into());
+    }
+    let runtime = trace.replay(project)?;
+    if let Some(expected) = expected
+        && expected != state_hash(&runtime)?
+    {
+        return Err("Checkpoint replay produced a different state hash".into());
+    }
+    Ok((generation, trace, runtime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project whose custom component values and defaults spell the same numbers as JSON
+    /// integers or as floats.
+    fn number_spelling(base: &serde_json::Value, integers: bool) -> Project {
+        let n = |value: i64| -> serde_json::Value {
+            if integers { value.into() } else { (value as f64).into() }
+        };
+        let mut document = base.clone();
+        document["components"] = serde_json::json!({"Stat": {"fields": {
+            "v": {"type": "number", "default": n(3)},
+            "p": {"type": "vec2", "default": [n(0), n(-2)]},
+            "c": {"type": "color", "default": [n(1), n(0), n(0), n(1)]},
+            "l": {"type": "list", "item": {"type": "number"}, "max": 4, "default": [n(5)]},
+            "s": {"type": "string", "default": "7"},
+        }}});
+        document["events"] = serde_json::json!({"Hit": {"fields": {
+            "amount": {"type": "number", "default": n(2)},
+        }}});
+        document["scene"]["entities"][0]["components"]["Stat"] = serde_json::json!({
+            "v": n(1), "p": [n(1), n(2)], "c": [n(1), n(0), n(0), n(1)], "l": [n(4), n(0)],
+            "s": "1",
+        });
+        serde_json::from_value(document).unwrap()
+    }
+
+    #[test]
+    fn integer_and_float_spellings_give_one_game_and_state() {
+        let base =
+            serde_json::to_value(Project::new("Spelling".into(), "starter-2d").unwrap()).unwrap();
+        let (integers, floats) = (number_spelling(&base, true), number_spelling(&base, false));
+        integers.validate().unwrap();
+        assert_eq!(integers, floats);
+        assert_eq!(serde_json::to_string(&integers).unwrap(), serde_json::to_string(&floats).unwrap());
+        assert_eq!(game_id(&integers).unwrap(), game_id(&floats).unwrap());
+        let stat = &integers.scene.entities[0].components["Stat"];
+        assert_eq!(serde_json::to_string(&stat["p"]).unwrap(), "[1.0,2.0]");
+        assert_eq!(stat["s"], "1");
+        let (mut a, mut b) = (Runtime::new(&integers).unwrap(), Runtime::new(&floats).unwrap());
+        for _ in 0..3 {
+            a.step(1. / 60., Input::default());
+            b.step(1. / 60., Input::default());
+        }
+        assert_eq!(state_hash(&a).unwrap(), state_hash(&b).unwrap());
+
+        // Values built in Rust skip the parser until they are canonicalized.
+        let mut edited = floats.clone();
+        edited.scene.entities[0].components.get_mut("Stat").unwrap().insert("v".into(), 1.into());
+        edited.components.get_mut("Stat").unwrap().fields.get_mut("v").unwrap().default = 3.into();
+        assert_ne!(game_id(&edited).unwrap(), game_id(&floats).unwrap());
+        edited.canonicalize_numbers();
+        assert_eq!(game_id(&edited).unwrap(), game_id(&floats).unwrap());
+    }
+
+    #[test]
+    fn restores_legacy_inputs_and_diagnoses_newer_versions() {
+        let project = Project::new("Checkpoint format".into(), "empty").unwrap();
+        let game = game_id(&project).unwrap();
+        let body = |version| {
+            let payload = serde_json::json!({
+                "version":version, "generation":4, "game":game,
+                "inputs":[Input::default(), Input::default()],
+            })
+            .to_string();
+            serde_json::to_vec(&Envelope {
+                sha256: sha(payload.as_bytes()),
+                payload,
+            })
+            .unwrap()
+        };
+        let (generation, trace, restored) = restore(&project, &game, &body(1)).unwrap();
+        assert_eq!(generation, 4);
+        assert_eq!(trace.ticks, 2);
+        let mut direct = Runtime::new(&project).unwrap();
+        for _ in 0..2 {
+            direct.step(1. / 60., Input::default());
+        }
+        assert_eq!(state_hash(&restored).unwrap(), state_hash(&direct).unwrap());
+        let Err(error) = restore(&project, &game, &body(9)) else {
+            panic!("An unknown version must be refused");
+        };
+        assert_eq!(error, "Unsupported checkpoint version 9");
+    }
+
+    #[test]
+    fn device_samples_no_script_reads_do_not_split_runs() {
+        use crate::input::InputFrame;
+        // No script imports a device read, so pointer motion and pad noise are not
+        // observable: the observed frames share one run and replay to the live state.
+        let project = Project::new("Pointer".into(), "starter-2d").unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        let (mut observed, mut raw) = (Trace::default(), Trace::default());
+        let mut frame = InputFrame { move_x: 1., ..Default::default() };
+        frame.device.set_viewport(800., 600.);
+        for tick in 0..120 {
+            frame.device.set_pointer(tick as f32 / 120., 0.5);
+            frame.device.add_wheel(0., 1.);
+            observed.record(Action::Frame(live.observed_frame(&frame))).unwrap();
+            raw.record(Action::Frame(frame)).unwrap();
+            live.step_frame(1. / 60., &frame);
+        }
+        assert_eq!(observed.runs.len(), 1);
+        assert_eq!(raw.runs.len(), 120);
+        let replayed = observed.replay(&project).unwrap();
+        assert_eq!(state_hash(&replayed).unwrap(), state_hash(&live).unwrap());
+        assert_eq!(replayed.last_input(), &live.observed_frame(live.last_input()));
+    }
+
+    #[test]
+    fn out_of_range_axes_are_recorded_as_the_game_reads_them() {
+        let project = Project::new("Axes".into(), "starter-2d").unwrap();
+        let game = game_id(&project).unwrap();
+        let mut trace = Trace::default();
+        let mut live = Runtime::new(&project).unwrap();
+        for (move_x, move_y) in [(5., -7.), (1., -1.), (f32::NAN, 0.5)] {
+            let input = Input {
+                move_x,
+                move_y,
+                ..Default::default()
+            };
+            trace.record(Action::Tick(input.clone())).unwrap();
+            live.step(1. / 60., input);
+        }
+        let Action::Tick(first) = &trace.runs[0].action else {
+            panic!("{:?}", trace.runs[0]);
+        };
+        assert_eq!((first.move_x, first.move_y), (1., -1.));
+        // The clamped first tick and the in-range second tick share a run.
+        assert_eq!(trace.runs.len(), 2);
+        let Action::Tick(last) = &trace.runs[1].action else {
+            panic!("{:?}", trace.runs[1]);
+        };
+        assert_eq!((last.move_x, last.move_y), (0., 0.5));
+        let bytes = encode(&game, 1, &trace, &live).unwrap();
+        let (_, _, restored) = restore(&project, &game, &bytes).unwrap();
+        assert_eq!(state_hash(&restored).unwrap(), state_hash(&live).unwrap());
+    }
+
+    #[test]
+    fn state_hash_unchanged_without_event_declarations() {
+        let project = Project::new("No events".into(), "starter-2d").unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.step(1. / 60., Input::default());
+        assert!(!runtime.events.user_declared());
+        // The hash still covers exactly the fields it covered before user events existed.
+        let mut declared = project.clone();
+        declared.events.insert("unused".into(), Default::default());
+        let mut with_events = Runtime::new(&declared).unwrap();
+        with_events.step(1. / 60., Input::default());
+        assert!(with_events.events.user_declared());
+        assert_ne!(
+            state_hash(&runtime).unwrap(),
+            state_hash(&with_events).unwrap()
+        );
+        assert_eq!(
+            game_id(&project).unwrap(),
+            game_id(&{
+                let mut copy = declared.clone();
+                copy.events.clear();
+                copy
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_user_event_survives_checkpoint_restore() {
+        let (project, counter) = crate::runtime::direction::tests::user_event_rules(&[(
+            crate::direction::Trigger::UserEvent {
+                event: "ping".into(),
+                entity: None,
+            },
+            1.,
+        )]);
+        let game = game_id(&project).unwrap();
+        let jump = Input {
+            jump: true,
+            ..Default::default()
+        };
+        let mut trace = Trace::default();
+        let mut live = Runtime::new(&project).unwrap();
+        for input in [Input::default(), jump] {
+            trace.record(Action::Tick(input.clone())).unwrap();
+            live.step(1. / 60., input);
+        }
+        // Saved in the tick of the emit: the event is queued but not yet delivered.
+        assert!(
+            live.events
+                .current()
+                .iter()
+                .any(|e| matches!(e, crate::runtime::events::Event::User { .. }))
+        );
+        let bytes = encode(&game, 1, &trace, &live).unwrap();
+        let (_, _, mut restored) = restore(&project, &game, &bytes).unwrap();
+        assert_eq!(state_hash(&restored).unwrap(), state_hash(&live).unwrap());
+        live.step(1. / 60., Input::default());
+        restored.step(1. / 60., Input::default());
+        assert_eq!(restored.game_variable(counter), Some(1.));
+        assert_eq!(state_hash(&restored).unwrap(), state_hash(&live).unwrap());
+    }
+}

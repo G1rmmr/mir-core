@@ -1,0 +1,3501 @@
+{
+  "monochrome_materials": true,
+  "graphics": {
+    "gi": true,
+    "ao": true,
+    "bloom": true,
+    "aa": true
+  },
+  "layers": [
+    {
+      "id": "background",
+      "name": "Background",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "ground",
+      "name": "Ground",
+      "solid": true,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          3.9475,
+          0.55999994
+        ],
+        "pitch": [
+          0.105,
+          0.98
+        ],
+        "size": [
+          0.105,
+          0.98
+        ],
+        "depth": -0.1,
+        "color": [
+          0.0319,
+          0.0512,
+          0.0684,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ]
+      },
+      "id": {
+        "custom": 1
+      },
+      "name": "Beacon post",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -6.46,
+          -1.12
+        ],
+        "pitch": [
+          2.96,
+          0.06
+        ],
+        "size": [
+          0.19,
+          0.06
+        ],
+        "depth": -1.26,
+        "color": [
+          0.0928,
+          0.0896,
+          0.0756,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ]
+      },
+      "id": {
+        "custom": 2
+      },
+      "name": "Dock 0 band",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -6.46,
+          -2.6
+        ],
+        "pitch": [
+          2.96,
+          1.95
+        ],
+        "size": [
+          0.155,
+          1.95
+        ],
+        "depth": -1.26,
+        "color": [
+          0.00696,
+          0.01056,
+          0.01584,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.2,
+          0.2,
+          0.2
+        ]
+      },
+      "id": {
+        "custom": 3
+      },
+      "name": "Dock 0 pile",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -5.5,
+          -0.55
+        ],
+        "pitch": [
+          0.2666664,
+          0.16
+        ],
+        "size": [
+          0.25266665,
+          0.16
+        ],
+        "depth": 0.025,
+        "color": [
+          0.01711,
+          0.01344,
+          0.01332,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.17,
+          0.17,
+          0.17
+        ]
+      },
+      "id": {
+        "custom": 4
+      },
+      "name": "Dock 0 plank",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -1.332,
+          -0.52
+        ],
+        "pitch": [
+          1.332,
+          0.06
+        ],
+        "size": [
+          0.19,
+          0.06
+        ],
+        "depth": -1.26,
+        "color": [
+          0.0928,
+          0.0896,
+          0.0756,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ]
+      },
+      "id": {
+        "custom": 5
+      },
+      "name": "Dock 1 band",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -1.332,
+          -2.6
+        ],
+        "pitch": [
+          1.332,
+          2.55
+        ],
+        "size": [
+          0.155,
+          2.55
+        ],
+        "depth": -1.26,
+        "color": [
+          0.00696,
+          0.01056,
+          0.01584,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.2,
+          0.2,
+          0.2
+        ]
+      },
+      "id": {
+        "custom": 6
+      },
+      "name": "Dock 1 pile",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -0.9,
+          0.049999997
+        ],
+        "pitch": [
+          0.25714284,
+          0.16
+        ],
+        "size": [
+          0.24314286,
+          0.16
+        ],
+        "depth": 0.025,
+        "color": [
+          0.01711,
+          0.01344,
+          0.01332,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.17,
+          0.17,
+          0.17
+        ]
+      },
+      "id": {
+        "custom": 7
+      },
+      "name": "Dock 1 plank",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          1.38,
+          0.17999999
+        ],
+        "pitch": [
+          2.22,
+          0.06
+        ],
+        "size": [
+          0.19,
+          0.06
+        ],
+        "depth": -1.26,
+        "color": [
+          0.0928,
+          0.0896,
+          0.0756,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ]
+      },
+      "id": {
+        "custom": 8
+      },
+      "name": "Dock 2 band",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          1.38,
+          -2.6
+        ],
+        "pitch": [
+          2.22,
+          3.25
+        ],
+        "size": [
+          0.155,
+          3.25
+        ],
+        "depth": -1.26,
+        "color": [
+          0.00696,
+          0.01056,
+          0.01584,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.2,
+          0.2,
+          0.2
+        ]
+      },
+      "id": {
+        "custom": 9
+      },
+      "name": "Dock 2 pile",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          2.1000001,
+          0.75
+        ],
+        "pitch": [
+          0.272727,
+          0.16
+        ],
+        "size": [
+          0.25872728,
+          0.16
+        ],
+        "depth": 0.025,
+        "color": [
+          0.01711,
+          0.01344,
+          0.01332,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.17,
+          0.17,
+          0.17
+        ]
+      },
+      "id": {
+        "custom": 10
+      },
+      "name": "Dock 2 plank",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -5.0,
+          2.3425002
+        ],
+        "pitch": [
+          0.4,
+          0.075
+        ],
+        "size": [
+          0.4,
+          0.075
+        ],
+        "depth": 0.15,
+        "color": [
+          0.01885,
+          0.02784,
+          0.03816,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 11
+      },
+      "name": "Lamp cap 1",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          1.74,
+          3.8925002
+        ],
+        "pitch": [
+          0.4,
+          0.075
+        ],
+        "size": [
+          0.4,
+          0.075
+        ],
+        "depth": 0.15,
+        "color": [
+          0.01885,
+          0.02784,
+          0.03816,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 12
+      },
+      "name": "Lamp cap 2",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          4.84,
+          3.5925002
+        ],
+        "pitch": [
+          0.4,
+          0.075
+        ],
+        "size": [
+          0.4,
+          0.075
+        ],
+        "depth": 0.15,
+        "color": [
+          0.01885,
+          0.02784,
+          0.03816,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 13
+      },
+      "name": "Lamp cap 3",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -4.8675003,
+          2.0400002
+        ],
+        "pitch": [
+          0.135,
+          0.22
+        ],
+        "size": [
+          0.135,
+          0.22
+        ],
+        "depth": 0.29,
+        "color": [
+          1.0,
+          0.9,
+          0.66,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 14
+      },
+      "name": "Lamp glass 1",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          1.8725001,
+          3.5900002
+        ],
+        "pitch": [
+          0.135,
+          0.22
+        ],
+        "size": [
+          0.135,
+          0.22
+        ],
+        "depth": 0.29,
+        "color": [
+          1.0,
+          0.9,
+          0.66,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 15
+      },
+      "name": "Lamp glass 2",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          4.9725,
+          3.2900002
+        ],
+        "pitch": [
+          0.135,
+          0.22
+        ],
+        "size": [
+          0.135,
+          0.22
+        ],
+        "depth": 0.29,
+        "color": [
+          1.0,
+          0.9,
+          0.66,
+          1.0
+        ],
+        "bounce_albedo": null
+      },
+      "id": {
+        "custom": 16
+      },
+      "name": "Lamp glass 3",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          -4.8475003,
+          -0.39999998
+        ],
+        "pitch": [
+          0.095,
+          2.55
+        ],
+        "size": [
+          0.095,
+          2.55
+        ],
+        "depth": -0.1,
+        "color": [
+          0.00696,
+          0.0112,
+          0.01728,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ]
+      },
+      "id": {
+        "custom": 17
+      },
+      "name": "Lamp standard 1",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          1.8925,
+          0.9
+        ],
+        "pitch": [
+          0.095,
+          2.8
+        ],
+        "size": [
+          0.095,
+          2.8
+        ],
+        "depth": -0.1,
+        "color": [
+          0.00696,
+          0.0112,
+          0.01728,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ]
+      },
+      "id": {
+        "custom": 18
+      },
+      "name": "Lamp standard 2",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    },
+    {
+      "grid": {
+        "origin": [
+          4.9925,
+          0.9000001
+        ],
+        "pitch": [
+          0.095,
+          2.5
+        ],
+        "size": [
+          0.095,
+          2.5
+        ],
+        "depth": -0.1,
+        "color": [
+          0.00696,
+          0.0112,
+          0.01728,
+          1.0
+        ],
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ]
+      },
+      "id": {
+        "custom": 19
+      },
+      "name": "Lamp standard 3",
+      "solid": false,
+      "visible": true,
+      "locked": false
+    }
+  ],
+  "tiles": [
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 1
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 2
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 2
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 3
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 3
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        2,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        3,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        4,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        5,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        6,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        7,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        8,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        9,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        10,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        11,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        12,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        13,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        14,
+        0
+      ],
+      "layer": {
+        "custom": 4
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 5
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 5
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 6
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 6
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        2,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        3,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        4,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        5,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        6,
+        0
+      ],
+      "layer": {
+        "custom": 7
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 8
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 8
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 9
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 9
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        1,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        2,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        3,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        4,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        5,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        6,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        7,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        8,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        9,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        10,
+        0
+      ],
+      "layer": {
+        "custom": 10
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 11
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 12
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 13
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 14
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 15
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 16
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 17
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 18
+      }
+    },
+    {
+      "cell": [
+        0,
+        0
+      ],
+      "layer": {
+        "custom": 19
+      }
+    }
+  ],
+  "id": "bedd5022-6f22-5def-8ec4-af38100e1cb2",
+  "name": "Nightwatch Harbour",
+  "entities": [
+    {
+      "id": "839a6112-1f45-58ae-94a7-fed49962c6b4",
+      "name": "Harbour keeper",
+      "parent": "05e12c77-ac6f-5cc4-8229-073e33ce5232",
+      "emitter": {
+        "particles": 60,
+        "speed": 0.0,
+        "lifetime": 1.0
+      },
+      "transform": {
+        "position": [
+          -4.0,
+          0.1,
+          0.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ],
+        "shape": "sprite",
+        "color": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.55,
+          0.75,
+          1.0
+        ],
+        "texture": "05cface3-95af-58e9-9434-33878e6525be"
+      },
+      "body": {
+        "kind": "dynamic",
+        "gravity": 16.0
+      },
+      "script": null,
+      "components": {
+        "mir.dash": {
+          "ribbon_color": [
+            1.0,
+            1.0,
+            1.0,
+            0.86
+          ],
+          "speed": 14.0,
+          "duration": 0.22
+        },
+        "mir.player_controller": {
+          "platformer": {
+            "animation": {
+              "idle": [
+                "05cface3-95af-58e9-9434-33878e6525be",
+                "876c40d3-0b54-5c9d-936f-2292f3ce1602",
+                "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+                "42c9b813-398c-5ef2-9eee-b6b4718fc0bb",
+                "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+                "876c40d3-0b54-5c9d-936f-2292f3ce1602"
+              ],
+              "run": [
+                "c5a2a3ba-094d-535d-8ab2-de47b1dce37f",
+                "5901e2f3-cec2-58f5-a1b3-6df939b69172",
+                "3fa0f4fd-7f3d-5a40-9593-9abd5332a2b0",
+                "23564370-a354-5493-956a-8ce1857bbcf7",
+                "1ce9fec3-b68c-566e-9389-a17407ebc299",
+                "f4319eee-1535-5163-b54d-82d6717b1f9e",
+                "cce1d01d-7066-53ac-a53d-b5f78d1873c4",
+                "27d5ed48-7c63-51e2-8799-4c7f883c3563",
+                "5f7a3aff-4dce-5294-a3d8-231f7be7a112",
+                "668b1750-6f50-530b-b4ec-9deb4ae68fa6",
+                "0020833a-b10c-5956-92ab-3f3baba81120",
+                "6947566e-979d-5b5f-9dca-e1e909f48931",
+                "430c59f5-0694-5047-8abe-0a5724a53e0d",
+                "5b3fcc17-65f9-5366-b4f8-3d512b6a4f48",
+                "54d74fa7-a2bb-5d2c-9623-9bb5bf149b1d",
+                "30b20abd-373e-5528-ad6a-f6a1e37b6570"
+              ],
+              "jump": [
+                "8a8108b4-4078-5a5b-8535-426c142b648a",
+                "4cd90d57-1ac7-571c-a789-e6fe8dd43ccc",
+                "da73050a-2af4-5ade-8249-b2a67f2563f0",
+                "de68fcbe-ceb5-556c-87f6-fefa711aff31",
+                "4b5fb911-5e6b-5587-b8de-177d05b012fd"
+              ],
+              "dash": [
+                "ee3c74c6-207e-5596-863b-4565c5d33bbc",
+                "7d6479c7-d835-52fe-a689-cccebd4bafc1",
+                "df14e64b-d904-5f0d-b4cd-66d5e14b3aed",
+                "b69ff649-1f22-5ff0-b45a-c3c8d47bce04",
+                "dd9fbf70-f17f-5b57-b9bf-b2fa9b3a6c4d"
+              ],
+              "idle_seconds": 1.6,
+              "stride_length": 1.8,
+              "trail_anchor": [
+                -0.13,
+                -0.18
+              ],
+              "follow_to_landing": true
+            },
+            "goal": "0440898a-cdd2-50a8-b353-299e842e242c",
+            "victory_label": "41766cef-936b-51e9-97d0-2ef840ea68d6",
+            "jump_speed": 7.0,
+            "fall_limit": -5.0
+          },
+          "speed": 4.0
+        }
+      }
+    },
+    {
+      "id": "0440898a-cdd2-50a8-b353-299e842e242c",
+      "name": "Beacon",
+      "parent": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "transform": {
+        "position": [
+          4.0,
+          1.5,
+          0.1
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          1.0,
+          0.64,
+          0.2,
+          1.0
+        ],
+        "size": [
+          0.55,
+          0.9,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "parallax": [
+        0.0,
+        0.0
+      ],
+      "id": "41766cef-936b-51e9-97d0-2ef840ea68d6",
+      "name": "Label",
+      "parent": "727e563f-6a48-5f51-8340-c8a8bdc7a20f",
+      "ui": {
+        "kind": "label",
+        "caption": "HARBOR REACHED"
+      },
+      "transform": {
+        "position": [
+          0.0,
+          2.624167,
+          0.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          1.0,
+          0.93,
+          0.76,
+          1.0
+        ],
+        "size": [
+          3.76,
+          0.94,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "9874e606-29b4-5b1c-8a99-0c9c7e3578d3",
+      "name": "Landing",
+      "parent": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "transform": {
+        "position": [
+          -3.5,
+          -0.65,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ],
+        "shape": "sprite",
+        "color": [
+          0.014941,
+          0.016845,
+          0.019958,
+          1.0
+        ],
+        "size": [
+          4.0,
+          0.5,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {
+        "mir.audio_volume": {
+          "size": [
+            4.0,
+            0.68
+          ],
+          "cutoff_hz": 0.0,
+          "playback_rate": 1.0,
+          "step_distance": 0.82,
+          "drying_seconds": 0.0,
+          "step": "b70e875c-3ae2-53a3-a730-f16d439d490f",
+          "wet_step": "58d9fb38-5ce8-58b6-8acf-e5957082313c",
+          "enter": null,
+          "exit": null
+        }
+      }
+    },
+    {
+      "id": "503376ff-3b2c-5a00-b6ab-62694f2bd6a4",
+      "name": "Step",
+      "parent": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "transform": {
+        "position": [
+          0.0,
+          -0.05,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ],
+        "shape": "sprite",
+        "color": [
+          0.014941,
+          0.016845,
+          0.019958,
+          1.0
+        ],
+        "size": [
+          1.8,
+          0.5,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {
+        "mir.audio_volume": {
+          "size": [
+            1.8,
+            0.68
+          ],
+          "cutoff_hz": 0.0,
+          "playback_rate": 1.0,
+          "step_distance": 0.82,
+          "drying_seconds": 0.0,
+          "step": "b70e875c-3ae2-53a3-a730-f16d439d490f",
+          "wet_step": "58d9fb38-5ce8-58b6-8acf-e5957082313c",
+          "enter": null,
+          "exit": null
+        }
+      }
+    },
+    {
+      "id": "d401c838-4c35-512d-8be3-c929c36d77ec",
+      "name": "Summit",
+      "parent": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "transform": {
+        "position": [
+          3.6,
+          0.65,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.29,
+          0.29,
+          0.29
+        ],
+        "shape": "sprite",
+        "color": [
+          0.014941,
+          0.016845,
+          0.019958,
+          1.0
+        ],
+        "size": [
+          3.0,
+          0.5,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 9.8
+      },
+      "script": null,
+      "components": {
+        "mir.audio_volume": {
+          "size": [
+            3.0,
+            0.68
+          ],
+          "cutoff_hz": 0.0,
+          "playback_rate": 1.0,
+          "step_distance": 0.82,
+          "drying_seconds": 0.0,
+          "step": "b70e875c-3ae2-53a3-a730-f16d439d490f",
+          "wet_step": "58d9fb38-5ce8-58b6-8acf-e5957082313c",
+          "enter": null,
+          "exit": null
+        }
+      }
+    },
+    {
+      "parallax": [
+        0.2,
+        0.44
+      ],
+      "id": "68eada5a-8ebb-5208-a058-d2db31e7cbc9",
+      "name": "Estuary sky",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "transform": {
+        "position": [
+          0.059079647,
+          2.15,
+          -3.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "unlit": true,
+        "shape": "sprite",
+        "color": [
+          0.24,
+          0.25,
+          0.26,
+          1.0
+        ],
+        "size": [
+          36.8,
+          12.4,
+          1.0
+        ],
+        "texture": "07b0c197-bacc-564e-b717-71370c777548"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "412c4fd5-56f3-5acd-bdb8-9e4976be346c",
+      "name": "Tidal water",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "transform": {
+        "position": [
+          0.0,
+          -5.95,
+          -1.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.065,
+          0.065,
+          0.065
+        ],
+        "shape": "sprite",
+        "color": [
+          0.00024,
+          0.00196,
+          0.00455,
+          1.0
+        ],
+        "size": [
+          38.0,
+          9.6,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.water": {
+          "phase": 0.0
+        }
+      }
+    },
+    {
+      "light": {
+        "beam_angle": 88.0,
+        "radius": 7.4,
+        "color": [
+          1.0,
+          0.47,
+          0.13,
+          0.619
+        ]
+      },
+      "id": "bd7bee50-e368-55ef-be7a-658cd7cb63b8",
+      "name": "Lantern 1",
+      "parent": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "transform": {
+        "position": [
+          -4.8,
+          2.15,
+          0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          1.0,
+          0.47,
+          0.13,
+          1.0
+        ],
+        "size": [
+          0.46,
+          0.58,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "light": {
+        "beam_angle": 82.0,
+        "radius": 7.4,
+        "color": [
+          0.3,
+          0.61,
+          1.0,
+          0.518
+        ]
+      },
+      "id": "f9d881f2-05f6-5982-91f4-e91ba928ef95",
+      "name": "Lantern 2",
+      "parent": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "transform": {
+        "position": [
+          1.94,
+          3.7,
+          0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.3,
+          0.61,
+          1.0,
+          1.0
+        ],
+        "size": [
+          0.46,
+          0.58,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "light": {
+        "beam_angle": 94.0,
+        "radius": 7.4,
+        "color": [
+          1.0,
+          0.55,
+          0.17,
+          0.605
+        ]
+      },
+      "id": "1d2b8f40-888a-5e44-a483-35ccf07fd34f",
+      "name": "Lantern 3",
+      "parent": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "transform": {
+        "position": [
+          5.04,
+          3.4,
+          0.25
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          1.0,
+          0.55,
+          0.17,
+          1.0
+        ],
+        "size": [
+          0.46,
+          0.58,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.glow": {}
+      }
+    },
+    {
+      "id": "68abb586-6306-5f6b-b56e-d985c63cb406",
+      "name": "Breakwater post 0",
+      "parent": "960fdbd4-ce2e-51d0-956b-041182f5f51d",
+      "transform": {
+        "position": [
+          -0.099999905,
+          -0.050000012,
+          0.12
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ],
+        "shape": "sprite",
+        "color": [
+          0.01044,
+          0.01728,
+          0.027,
+          1.0
+        ],
+        "size": [
+          0.2,
+          1.9,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "f10bf291-4272-577c-959c-915f9f8d8267",
+      "name": "Breakwater post 1",
+      "parent": "960fdbd4-ce2e-51d0-956b-041182f5f51d",
+      "transform": {
+        "position": [
+          -0.48000002,
+          -0.050000012,
+          0.12
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ],
+        "shape": "sprite",
+        "color": [
+          0.01044,
+          0.01728,
+          0.027,
+          1.0
+        ],
+        "size": [
+          0.2,
+          1.9,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "23545238-dbc4-5472-9204-c71028f63a03",
+      "name": "Breakwater post 2",
+      "parent": "4e9ed5f2-7dd3-5348-b709-8952b9e5dc74",
+      "transform": {
+        "position": [
+          0.3000002,
+          -0.15,
+          0.12
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ],
+        "shape": "sprite",
+        "color": [
+          0.01044,
+          0.01728,
+          0.027,
+          1.0
+        ],
+        "size": [
+          0.2,
+          1.9,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "5c8f3c3a-14c7-56ed-9d3d-f08d3f32b8f4",
+      "name": "Breakwater post 3",
+      "parent": "4e9ed5f2-7dd3-5348-b709-8952b9e5dc74",
+      "transform": {
+        "position": [
+          0.69000006,
+          -0.15,
+          0.12
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "bounce_albedo": [
+          0.18,
+          0.18,
+          0.18
+        ],
+        "shape": "sprite",
+        "color": [
+          0.01044,
+          0.01728,
+          0.027,
+          1.0
+        ],
+        "size": [
+          0.2,
+          1.9,
+          1.0
+        ]
+      },
+      "body": {
+        "kind": "static",
+        "gravity": 0.0
+      },
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "609e8db1-8a46-5ceb-a7db-7538e74545f4",
+      "name": "Film grain",
+      "parent": "727e563f-6a48-5f51-8340-c8a8bdc7a20f",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.film_grain": {}
+      }
+    },
+    {
+      "parallax": [
+        0.55,
+        1.0
+      ],
+      "id": "b01a237e-d84e-5b9e-b1d9-cb1df8b7398e",
+      "name": "Channel bed",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "transform": {
+        "position": [
+          0.0,
+          -5.95,
+          -2.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.27,
+          0.32,
+          0.38,
+          1.0
+        ],
+        "size": [
+          37.0,
+          9.6,
+          1.0
+        ],
+        "texture": "2e7e51f7-3838-59cd-8da5-f432c12e2081"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "588f20ab-347d-5a6c-9113-929bc3b35af3",
+      "name": "Basalt 1",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          -7.1,
+          -0.19999981,
+          -1.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          1.65,
+          0.82,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "e6c088a5-66b4-51af-b4f7-96a1d4548971",
+      "name": "Basalt 2",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          -6.3,
+          -0.3699999,
+          -1.599
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.81,
+          0.46,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "759ca9c3-f052-518e-ac46-9d5943b72c0e",
+      "name": "Basalt 3",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          -3.25,
+          -1.0500002,
+          -1.598
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          1.35,
+          0.79,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "ce36b9d0-3374-5dbc-a9f8-c95110f6f9c2",
+      "name": "Basalt 4",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          -1.5,
+          0.45000005,
+          -1.597
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.7,
+          0.44,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "e100efd7-40ee-5116-8beb-df096e11fe0c",
+      "name": "Basalt 5",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          1.8,
+          -0.75,
+          -1.596
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          1.72,
+          1.02,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "90db2a92-ad0c-51c5-8ea8-ff5bfd68f29a",
+      "name": "Basalt 6",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          2.65,
+          -0.9499998,
+          -1.595
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.88,
+          0.5,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "9fb8787e-e693-52b6-87a1-75cf2522218a",
+      "name": "Basalt 7",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          6.35,
+          0.049999952,
+          -1.594
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          1.44,
+          0.72,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "e121080a-697a-5b1c-afb7-e20c8280dd3b",
+      "name": "Basalt 8",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          8.1,
+          -1.1399999,
+          -1.593
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.9,
+          0.53,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "49fe0e4c-d526-56f4-862b-4827f02cce96",
+      "name": "Basalt 9",
+      "parent": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "transform": {
+        "position": [
+          -5.9,
+          1.8,
+          -1.592
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.66,
+          0.36,
+          1.0
+        ],
+        "texture": "cc3a6e80-9b6d-5840-88ad-6bc1fcc79e15"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "58fb69cc-183f-5482-ab5d-4c85b003f03c",
+      "name": "Eelgrass 1",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          -7.85,
+          -0.119999886,
+          -1.77
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.83,
+          1.0,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "ab33bc8e-3f5d-5c7a-b902-4776a22065b8",
+      "name": "Eelgrass 2",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          -5.68,
+          -0.4699998,
+          -1.769
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.76,
+          0.85,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "84abca9d-f8cb-59b3-acd3-ca6c58c133b7",
+      "name": "Eelgrass 3",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          -3.8,
+          -1.0900002,
+          -1.768
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.91,
+          1.27,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "7a874ceb-9c80-5f7d-b255-d01f19d630d2",
+      "name": "Eelgrass 4",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          -0.75,
+          0.5799999,
+          -1.767
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.65,
+          0.89,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "26fc6ec4-43bd-5ac8-8b67-5fd3c77ab11a",
+      "name": "Eelgrass 5",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          1.18,
+          -0.5700002,
+          -1.766
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.81,
+          1.09,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "31d86c86-e863-50fa-ac0c-849edf83f29e",
+      "name": "Eelgrass 6",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          3.25,
+          -1.0100002,
+          -1.765
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.96,
+          1.15,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "75b1d615-eb84-5934-8bf8-b1af1e7ee981",
+      "name": "Eelgrass 7",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          5.95,
+          0.23000002,
+          -1.764
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.77,
+          1.04,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "d6b55fb5-a7c4-5a41-a502-0bb9689cb608",
+      "name": "Eelgrass 8",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          8.62,
+          -1.0,
+          -1.763
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.82,
+          1.24,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.76,
+        1.0
+      ],
+      "id": "d455589c-c8ca-5fc8-9d0b-9334de23adea",
+      "name": "Eelgrass 9",
+      "parent": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "transform": {
+        "position": [
+          -5.2,
+          1.8,
+          -1.762
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.5,
+          0.55,
+          0.6,
+          1.0
+        ],
+        "size": [
+          0.47,
+          0.59,
+          1.0
+        ],
+        "texture": "e96d5fad-a0f9-5777-8b99-2b3f5d20e9be"
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "aced23df-994e-5b0d-b7b1-68bee70618f8",
+      "name": "Tidal buoyancy and echo",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "transform": {
+        "position": [
+          0.0,
+          -3.17,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {
+        "mir.audio_volume": {
+          "size": [
+            20.0,
+            4.0
+          ],
+          "cutoff_hz": 720.0,
+          "playback_rate": 0.74,
+          "step_distance": 0.85,
+          "drying_seconds": 4.0,
+          "step": null,
+          "wet_step": null,
+          "enter": "d8ad11d6-cb6a-5a46-b332-88d6aaa17064",
+          "exit": "3fc4217e-b382-5e60-982f-fe95fd1e1878"
+        },
+        "mir.physics_field": {
+          "size": [
+            20.0,
+            4.0
+          ],
+          "buoyancy": 18.0,
+          "drag": 2.8,
+          "water_jump_speed": 7.0,
+          "echo": 0.82
+        }
+      }
+    },
+    {
+      "id": "7705b648-ee0e-5576-8dd4-299ffd99864b",
+      "name": "Harbour signal bell",
+      "parent": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "sound": {
+        "source": "assets/harbour-bell.wav",
+        "volume": 0.33,
+        "autoplay": true,
+        "clip": {
+          "looping": true,
+          "start": null,
+          "end": null,
+          "breakpoint": null
+        }
+      },
+      "transform": {
+        "position": [
+          -4.8,
+          2.15,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "camera": {
+        "target": "839a6112-1f45-58ae-94a7-fed49962c6b4",
+        "follow_speed": 1.0,
+        "zoom": 4.7,
+        "primary": true
+      },
+      "id": "af6c2555-df1c-5671-87fe-54e996ecca6b",
+      "name": "Harbour camera",
+      "parent": "05e12c77-ac6f-5cc4-8229-073e33ce5232",
+      "transform": {
+        "position": [
+          -4.0,
+          0.1,
+          0.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "parallax": [
+        0.0,
+        0.0
+      ],
+      "id": "a740e296-e876-59d2-bde4-62a114d29efe",
+      "name": "Harbour settings",
+      "parent": "727e563f-6a48-5f51-8340-c8a8bdc7a20f",
+      "ui": {
+        "settings_button": true,
+        "pinned_gear": true,
+        "kind": "button",
+        "caption": "⚙"
+      },
+      "transform": {
+        "position": [
+          -7.8,
+          4.05,
+          0.9
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": {
+        "shape": "sprite",
+        "color": [
+          0.18,
+          0.2,
+          0.22,
+          0.85
+        ],
+        "size": [
+          0.72,
+          0.72,
+          1.0
+        ]
+      },
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "b70e875c-3ae2-53a3-a730-f16d439d490f",
+      "name": "Deck footfall",
+      "parent": "6f4ff21d-edaf-5575-832b-b2ba7affd9df",
+      "sound": {
+        "source": "assets/deck-step.wav",
+        "volume": 0.64,
+        "autoplay": false,
+        "clip": {
+          "looping": false,
+          "start": null,
+          "end": null,
+          "breakpoint": null
+        }
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "d8ad11d6-cb6a-5a46-b332-88d6aaa17064",
+      "name": "Water entry",
+      "parent": "6f4ff21d-edaf-5575-832b-b2ba7affd9df",
+      "sound": {
+        "source": "assets/water-entry.wav",
+        "volume": 0.8,
+        "autoplay": false,
+        "clip": {
+          "looping": false,
+          "start": null,
+          "end": null,
+          "breakpoint": null
+        }
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "3fc4217e-b382-5e60-982f-fe95fd1e1878",
+      "name": "Water exit",
+      "parent": "6f4ff21d-edaf-5575-832b-b2ba7affd9df",
+      "sound": {
+        "source": "assets/water-exit.wav",
+        "volume": 0.64,
+        "autoplay": false,
+        "clip": {
+          "looping": false,
+          "start": null,
+          "end": null,
+          "breakpoint": null
+        }
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "58d9fb38-5ce8-58b6-8acf-e5957082313c",
+      "name": "Wet sole on planks",
+      "parent": "6f4ff21d-edaf-5575-832b-b2ba7affd9df",
+      "sound": {
+        "source": "assets/wet-sole.wav",
+        "volume": 0.51,
+        "autoplay": false,
+        "clip": {
+          "looping": false,
+          "start": null,
+          "end": null,
+          "breakpoint": null
+        }
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "05e12c77-ac6f-5cc4-8229-073e33ce5232",
+      "name": "Keeper rig",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "name": "Harbour boardwalk",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "960fdbd4-ce2e-51d0-956b-041182f5f51d",
+      "name": "West breakwater",
+      "parent": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "group": true,
+      "transform": {
+        "position": [
+          -6.0,
+          -0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "4e9ed5f2-7dd3-5348-b709-8952b9e5dc74",
+      "name": "East breakwater",
+      "parent": "eb8a7cc8-63cc-554c-933e-5969f3cb52cf",
+      "group": true,
+      "transform": {
+        "position": [
+          6.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "6f207767-eeb0-58bd-8fa7-71de1e9f4a88",
+      "name": "Signal lights",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "name": "Tidal estuary",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "c75f6b0e-ca71-539d-9fc0-5c87d53eefae",
+      "name": "Basalt shoals",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          -4.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "30c86703-78d8-56ef-898f-2a2cee346866",
+      "name": "Eelgrass beds",
+      "parent": "7dce8771-2d80-5c43-8a6f-c7c5cd7c55b9",
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          -4.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "6f4ff21d-edaf-5575-832b-b2ba7affd9df",
+      "name": "Footsteps and splashes",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          -4.8,
+          2.15,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    },
+    {
+      "id": "727e563f-6a48-5f51-8340-c8a8bdc7a20f",
+      "name": "Screen and HUD",
+      "parent": null,
+      "group": true,
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "visual": null,
+      "body": null,
+      "script": null,
+      "components": {}
+    }
+  ]
+}

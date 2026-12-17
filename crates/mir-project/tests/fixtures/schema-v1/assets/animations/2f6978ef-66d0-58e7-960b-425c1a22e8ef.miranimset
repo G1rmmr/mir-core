@@ -1,0 +1,150 @@
+{
+  "name": "Harbour keeper",
+  "set": {
+    "states": [
+      {
+        "id": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+        "name": "Idle",
+        "clip": {
+          "frames": [
+            "05cface3-95af-58e9-9434-33878e6525be",
+            "876c40d3-0b54-5c9d-936f-2292f3ce1602",
+            "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+            "42c9b813-398c-5ef2-9eee-b6b4718fc0bb",
+            "2fdfdfb7-dec1-57da-8c22-18fba79f61b5",
+            "876c40d3-0b54-5c9d-936f-2292f3ce1602"
+          ],
+          "fps": 3.75,
+          "looping": true
+        },
+        "transitions": [
+          {
+            "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+            "condition": "dash",
+            "enabled": true
+          },
+          {
+            "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+            "condition": "jump",
+            "enabled": true
+          },
+          {
+            "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+            "condition": "move",
+            "enabled": true
+          }
+        ]
+      },
+      {
+        "id": "8af3cab9-7fd7-517b-932a-18565867837c",
+        "name": "Run",
+        "clip": {
+          "frames": [
+            "c5a2a3ba-094d-535d-8ab2-de47b1dce37f",
+            "5901e2f3-cec2-58f5-a1b3-6df939b69172",
+            "3fa0f4fd-7f3d-5a40-9593-9abd5332a2b0",
+            "23564370-a354-5493-956a-8ce1857bbcf7",
+            "1ce9fec3-b68c-566e-9389-a17407ebc299",
+            "f4319eee-1535-5163-b54d-82d6717b1f9e",
+            "cce1d01d-7066-53ac-a53d-b5f78d1873c4",
+            "27d5ed48-7c63-51e2-8799-4c7f883c3563",
+            "5f7a3aff-4dce-5294-a3d8-231f7be7a112",
+            "668b1750-6f50-530b-b4ec-9deb4ae68fa6",
+            "0020833a-b10c-5956-92ab-3f3baba81120",
+            "6947566e-979d-5b5f-9dca-e1e909f48931",
+            "430c59f5-0694-5047-8abe-0a5724a53e0d",
+            "5b3fcc17-65f9-5366-b4f8-3d512b6a4f48",
+            "54d74fa7-a2bb-5d2c-9623-9bb5bf149b1d",
+            "30b20abd-373e-5528-ad6a-f6a1e37b6570"
+          ],
+          "fps": 12.0,
+          "looping": true
+        },
+        "transitions": [
+          {
+            "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+            "condition": "dash",
+            "enabled": true
+          },
+          {
+            "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+            "condition": "jump",
+            "enabled": true
+          },
+          {
+            "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+            "condition": "rest",
+            "enabled": true
+          }
+        ]
+      },
+      {
+        "id": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+        "name": "Jump",
+        "clip": {
+          "frames": [
+            "8a8108b4-4078-5a5b-8535-426c142b648a",
+            "4cd90d57-1ac7-571c-a789-e6fe8dd43ccc",
+            "da73050a-2af4-5ade-8249-b2a67f2563f0",
+            "de68fcbe-ceb5-556c-87f6-fefa711aff31",
+            "4b5fb911-5e6b-5587-b8de-177d05b012fd"
+          ],
+          "fps": 12.0,
+          "looping": false
+        },
+        "transitions": [
+          {
+            "target": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+            "condition": "dash",
+            "enabled": true
+          },
+          {
+            "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+            "condition": "move",
+            "enabled": true
+          },
+          {
+            "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+            "condition": "rest",
+            "enabled": true
+          }
+        ]
+      },
+      {
+        "id": "a202a30a-0ab0-5cba-ba4a-fcb09901cc48",
+        "name": "Dash",
+        "clip": {
+          "frames": [
+            "ee3c74c6-207e-5596-863b-4565c5d33bbc",
+            "7d6479c7-d835-52fe-a689-cccebd4bafc1",
+            "df14e64b-d904-5f0d-b4cd-66d5e14b3aed",
+            "b69ff649-1f22-5ff0-b45a-c3c8d47bce04",
+            "dd9fbf70-f17f-5b57-b9bf-b2fa9b3a6c4d"
+          ],
+          "fps": 12.0,
+          "looping": false
+        },
+        "transitions": [
+          {
+            "target": "896e4a4a-febf-5912-ad5c-60a4197b9e4e",
+            "condition": "jump",
+            "enabled": true
+          },
+          {
+            "target": "8af3cab9-7fd7-517b-932a-18565867837c",
+            "condition": "move",
+            "enabled": true
+          },
+          {
+            "target": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+            "condition": "rest",
+            "enabled": true
+          }
+        ]
+      }
+    ],
+    "entry": "4eb2ba05-8a78-5607-a931-b05c147e8277",
+    "start_png": "05cface3-95af-58e9-9434-33878e6525be",
+    "joints": []
+  }
+}
