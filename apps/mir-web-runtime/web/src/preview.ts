@@ -448,7 +448,19 @@ async function playSound(scene: SoundScene, id: string, cueGain: number, autopla
 }
 function resumeAudio(){if(!paused && soundContext?.state==="suspended")void soundContext.resume().catch(console.warn);}
 addEventListener("pointerdown",resumeAudio);addEventListener("keydown",resumeAudio);
-function start(project: Project, textures: Record<string, string> = {},sounds: Record<string, string>={},atlas: Atlas | null=null) {
+function start(
+  project: Project,
+  textures: Record<string, string> = {},
+  sounds: Record<string, string> = {},
+  atlas: Atlas | null = null,
+  fonts: Record<string, string> = {},
+) {
+  const fontPaths = project.settings?.ui_fonts ?? [];
+  if (typeof viewport.set_ui_fonts === "function") {
+    viewport.set_ui_fonts(JSON.stringify(fontPaths), JSON.stringify(fonts));
+  } else if (fontPaths.length) {
+    throw new Error("This player cannot load the game's packaged UI fonts.");
+  }
   clearGameInput();
   releasePads();
   gameSounds = sounds; audioGeneration = null;
@@ -634,7 +646,7 @@ try {
         "game.json을 불러오지 못했습니다. HTTP(S) 서버로 실행하세요.",
       );
     const game: GameFile & Project = await response.json();
-    start(game.project || game, game.project ? game.textures : {},game.sounds??{},game.atlas??null);
+    start(game.project || game, game.project ? game.textures : {}, game.sounds, game.atlas, game.ui_fonts);
   } else if (expectedParent)
     parent.postMessage({ type: "preview-ready" }, expectedParent);
 } catch (error) {
@@ -668,7 +680,7 @@ window.addEventListener("message", ({ source, origin, data }: MessageEvent) => {
   fallbackView = { ...defaultView, ...data.view, grid: false };
   Object.assign(view, fallbackView);
   try {
-    start(data.project, data.textures || {},data.sounds??{});
+    start(data.project, data.textures, data.sounds, data.atlas, data.ui_fonts);
   } catch (error) {
     status.textContent = String(error);
     notify({ type: "error", message: String(error) });

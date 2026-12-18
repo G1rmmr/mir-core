@@ -21,11 +21,17 @@ pub struct Slot {
     encoder: checkpoint::Encoder,
     record_error: Option<String>,
     progress_mode: bool,
+    protected: [bool; 2],
+    recovered: bool,
 }
 
-pub fn default_directory(project: &Project) -> Result<PathBuf, String> {
+pub fn default_directory(project: &Project, name: Option<&str>) -> Result<PathBuf, String> {
     let directories = directories::ProjectDirs::from("", "MIR", "MIR Games")
         .ok_or("No per-user game data directory")?;
+    if project.settings.save.is_some() {
+        return Ok(directories.data_local_dir().join("saves")
+            .join(project.id.to_string()).join(format!("slot-{}", name.unwrap_or("default"))));
+    }
     Ok(directories
         .data_local_dir()
         .join("checkpoints")
@@ -49,12 +55,14 @@ impl Slot {
             publication: publication::Publication::new(&directory)
                 .map_err(|error| error.to_string())?,
             _lock: lock,
-            game: checkpoint::game_id(project)?,
+            game: if project.settings.save.is_some() { String::new() } else { checkpoint::game_id(project)? },
             last: None,
             trace: Trace::default(),
             encoder: checkpoint::Encoder::new(project),
             record_error: None,
-            progress_mode: project.settings.save_game_progress,
+            progress_mode: project.settings.save.is_some() || project.settings.save_game_progress,
+            protected: [false; 2],
+            recovered: false,
         };
         let runtime = slot.load(project)?;
         // Progress saves record no inputs, so they skip the run buffer reservation.
@@ -64,10 +72,19 @@ impl Slot {
         Ok((slot, runtime))
     }
 
-    pub fn record(&mut self, action: Action) {
+    pub fn record(&mut self, action: Action) -> bool {
         if !self.progress_mode && self.record_error.is_none() {
             self.record_error = self.trace.record(action).err();
+            if let Some(error) = &self.record_error {
+                eprintln!("{error}. Use a project save schema to save beyond replay limits.");
+                return true;
+            }
         }
+        false
+    }
+
+    pub fn take_recovered(&mut self) -> bool {
+        std::mem::take(&mut self.recovered)
     }
 
     pub fn save(&mut self, runtime: &Runtime) -> Result<(), String> {
@@ -83,6 +100,9 @@ impl Slot {
             ),
             None => (0, 1),
         };
+        if self.protected[index] {
+            return Err("An unreadable or incompatible slot must be kept. Choose another save directory or slot.".into());
+        }
         let bytes = self
             .encoder
             .encode(&self.game, generation, &self.trace, runtime)?;
@@ -95,6 +115,8 @@ impl Slot {
 
     pub fn load(&mut self, project: &Project) -> Result<Option<Runtime>, String> {
         let mut errors = Vec::new();
+        let mut damaged = Vec::new();
+        let mut protected = [false; 2];
         let mut best = None;
         for index in 0..2 {
             let path = self.path(index);
@@ -103,6 +125,7 @@ impl Slot {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     errors.push(format!("{}: {error}", path.display()));
+                    protected[index] = true;
                     continue;
                 }
             };
@@ -111,15 +134,24 @@ impl Slot {
                 .take((checkpoint::MAX_CHECKPOINT_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(|error| error.to_string());
+            let read_failed = read.is_err();
             match read.and_then(|_| checkpoint::restore(project, &self.game, &bytes)) {
                 Ok((generation, trace, runtime)) => {
                     if best.as_ref().is_none_or(|(old, _, _, _)| generation > *old) {
                         best = Some((generation, index, trace, runtime));
                     }
                 }
-                Err(error) => errors.push(format!("{}: {error}", path.display())),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", path.display()));
+                    if !read_failed && checkpoint::is_damaged(&bytes) {
+                        damaged.push(index);
+                    } else {
+                        protected[index] = true;
+                    }
+                }
             }
         }
+        self.protected = protected;
         if let Some((generation, index, trace, runtime)) = best {
             for error in errors {
                 eprintln!("Recovered checkpoint generation {generation}. {error}");
@@ -131,10 +163,18 @@ impl Slot {
             }
             self.record_error = None;
             Ok(Some(runtime))
-        } else if errors.is_empty() {
-            Ok(None)
+        } else if protected.contains(&true) {
+            Err(format!("No compatible save. {}", errors.join(" | ")))
         } else {
-            Err(format!("No valid checkpoint. {}", errors.join(" | ")))
+            if !damaged.is_empty() {
+                let backup = self.publication.backup(&damaged).map_err(|error| {
+                    format!("Could not back up damaged saves: {error}. {}", errors.join(" | "))
+                })?;
+                eprintln!("Damaged saves moved to {}. Starting with empty slots. {}", backup.display(), errors.join(" | "));
+                self.recovered = true;
+                self.last = None;
+            }
+            Ok(None)
         }
     }
 
@@ -153,6 +193,99 @@ mod tests {
     const CHILD_PROJECT: &str = "MIR_CHECKPOINT_TEST_PROJECT";
     const CHILD_TEST: &str =
         "checkpoint::tests::restores_open_door_and_future_events_after_two_failed_publications";
+    const INTERRUPT_DIRECTORY: &str = "MIR_TEST_INTERRUPT_SAVE_DIRECTORY";
+    const INTERRUPT_TEST: &str = "checkpoint::tests::killed_publication_recovers_last_save";
+
+    fn saved_project() -> Project {
+        let mut project = Project::new("Save test".into(), "empty").unwrap();
+        project.settings.save = Some(serde_json::from_str(r#"{"version":1}"#).unwrap());
+        project
+    }
+
+    #[test]
+    fn killed_publication_recovers_last_save() {
+        if let Some(directory) = std::env::var_os(INTERRUPT_DIRECTORY) {
+            let directory = PathBuf::from(directory);
+            let project: Project = serde_json::from_slice(&fs::read(directory.join("project.json")).unwrap()).unwrap();
+            let (slot, restored) = Slot::open(directory, &project).unwrap();
+            assert!(restored.is_some());
+            slot.publication.publish(1, |file| {
+                file.write_all(b"{\"partial\":")?;
+                file.sync_all()?;
+                println!("MIR staging write ready");
+                io::stdout().flush()?;
+                loop {
+                    std::thread::park();
+                }
+            }).unwrap();
+            unreachable!();
+        }
+        use std::{io::BufRead, process::{Command, Stdio}, time::Duration};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let project = saved_project();
+        fs::write(path.join("project.json"), serde_json::to_vec(&project).unwrap()).unwrap();
+        let (mut slot, _) = Slot::open(path.into(), &project).unwrap();
+        for index in 0..360_001 {
+            assert!(!slot.record(Action::Tick(mir_engine::runtime::Input {
+                jump: index % 2 == 0, ..Default::default()
+            })));
+        }
+        slot.save(&Runtime::new(&project).unwrap()).unwrap();
+        let previous = fs::read(slot.path(0)).unwrap();
+        drop(slot);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", INTERRUPT_TEST, "--nocapture"])
+            .env(INTERRUPT_DIRECTORY, path)
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let output = std::thread::spawn(move || {
+            for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("MIR staging write ready") {
+                    let _ = send.send(());
+                    break;
+                }
+            }
+        });
+        let staged = receive.recv_timeout(Duration::from_secs(20));
+        let stopped = child.kill();
+        assert!(!child.wait().unwrap().success());
+        output.join().unwrap();
+        staged.expect("Child did not reach a partial staging write");
+        stopped.unwrap();
+        let (mut slot, restored) = Slot::open(path.into(), &project).unwrap();
+        assert_eq!(slot.last, Some((0, 1)));
+        assert_eq!(fs::read(slot.path(0)).unwrap(), previous);
+        assert!(!slot.path(1).exists());
+        slot.save(&restored.unwrap()).unwrap();
+        assert_eq!(slot.last, Some((1, 2)));
+    }
+
+    #[test]
+    fn unreadable_pair_is_backed_up_and_incompatible_saves_are_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let project = saved_project();
+        fs::write(path.join("checkpoint-a.json"), b"truncated a").unwrap();
+        fs::write(path.join("checkpoint-b.json"), b"truncated b").unwrap();
+        let (mut slot, flipped) = Slot::open(path.into(), &project).unwrap();
+        assert!(flipped.is_none());
+        assert!(slot.take_recovered());
+        let backup = fs::read_dir(path).unwrap().filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("damaged-")).unwrap().path();
+        assert_eq!(fs::read(backup.join("checkpoint-a.json")).unwrap(), b"truncated a");
+        assert_eq!(fs::read(backup.join("checkpoint-b.json")).unwrap(), b"truncated b");
+        slot.save(&Runtime::new(&project).unwrap()).unwrap();
+        drop(slot);
+        let mut older = project.clone();
+        older.settings.save = None;
+        assert!(matches!(Slot::open(path.into(), &older), Err(error) if error.contains("No compatible save")));
+        assert!(path.join("checkpoint-a.json").is_file());
+        let (_, restored) = Slot::open(path.into(), &project).unwrap();
+        assert!(restored.is_some());
+    }
 
     fn add_inventory_rule(project: &mut Project) {
         let definition = |name: &str| ComponentDefinition {

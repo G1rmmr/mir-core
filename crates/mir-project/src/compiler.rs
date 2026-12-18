@@ -46,6 +46,10 @@ impl Inputs for LocalInputs {
         project::read_limited(&project::confined(&self.0, path, false)?, max_bytes)
     }
 
+    fn font(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        project::read_limited(&project::confined(&self.0, path, false)?, max_bytes)
+    }
+
     fn rust_modules(
         &self,
         sources: &BTreeMap<String, String>,

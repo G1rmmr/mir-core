@@ -54,7 +54,16 @@ export class Viewport {
      */
     set_atlas(atlas: string, textures: string): void;
     set_texture(id: string, bytes: Uint8Array): void;
+    /**
+     * Reload the font database from the ordered project paths and encoded package assets.
+     */
+    set_ui_fonts(paths: string, assets: string): void;
 }
+
+/**
+ * Capability for sending user events from scene rules and logic graphs.
+ */
+export function authored_events_profile(): string;
 
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 
@@ -69,6 +78,11 @@ export function script_input_profile(): string;
 export function sprite_styles_profile(): string;
 
 /**
+ * Capability checked before exporting games that access other entities' structured fields.
+ */
+export function structured_component_fields_profile(): string;
+
+/**
  * Capability advertised to the exporter for package atlas pages.
  */
 export function texture_atlas_profile(): string;
@@ -77,6 +91,21 @@ export function texture_atlas_profile(): string;
  * Capability advertised to the exporter for sprite and tile texture regions.
  */
 export function texture_regions_profile(): string;
+
+/**
+ * Capability advertised to the exporter for packages with UI fonts.
+ */
+export function ui_fonts_profile(): string;
+
+/**
+ * Capability for scripts looking up user events by a former name.
+ */
+export function user_event_aliases_profile(): string;
+
+/**
+ * Capability for list payloads in user events.
+ */
+export function user_event_lists_profile(): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 

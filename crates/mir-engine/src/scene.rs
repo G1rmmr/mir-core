@@ -773,6 +773,15 @@ pub enum UiKind {
     Label,
     /// Clickable button.
     Button,
+    /// Script-managed caption that takes keyboard and IME focus.
+    TextField,
+}
+
+impl UiKind {
+    /// Whether this control can be focused by a player.
+    pub fn focusable(self) -> bool {
+        matches!(self, Self::Button | Self::TextField)
+    }
 }
 
 /// UI control drawn as an untextured sprite.
@@ -922,6 +931,7 @@ impl Entity {
             UiKind::Panel => ("Panel", [0.06, 0.08, 0.10, 0.80]),
             UiKind::Label => ("Label", [1.; 4]),
             UiKind::Button => ("Button", [0.16, 0.32, 0.55, 1.]),
+            UiKind::TextField => ("Text field", [0.08, 0.12, 0.18, 1.]),
         };
         let mut entity = Self::sprite_with_id(id, name, position, [2.8, 0.7, 1.], color);
         entity.ui = Some(UiControl {
@@ -931,7 +941,7 @@ impl Entity {
             pinned_gear: None,
             toggle_effect: None,
             kind,
-            caption: name.into(),
+            caption: if kind == UiKind::TextField { String::new() } else { name.into() },
         });
         entity
     }
@@ -1201,7 +1211,7 @@ pub struct Project {
     /// Custom systems that run scripts over component queries.
     #[serde(default)]
     pub systems: Vec<SystemDefinition>,
-    /// User event declarations keyed by name; scripts emit them and rules listen for them.
+    /// User event declarations keyed by name; scripts, scene rules and logic graphs use them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, EventDefinition>,
     /// Timer definitions (see [`crate::time`]); scripts, rules and logic graphs start them
@@ -1265,6 +1275,12 @@ pub struct ProjectSettings {
     /// Persists game progress between play sessions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save_game_progress: bool,
+    /// Opt-in, versioned game progress slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save: Option<crate::save::Schema>,
+    /// Project-relative TrueType or OpenType files for UI text. First font is preferred.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ui_fonts: Vec<String>,
     /// Translation catalog.
     #[serde(
         default,
@@ -1469,6 +1485,8 @@ impl Default for ProjectSettings {
             materials: BTreeMap::new(),
             state_tables: BTreeMap::new(),
             save_game_progress: false,
+            save: None,
+            ui_fonts: Vec::new(),
             localization: Default::default(),
             bindings: Default::default(),
             game_title: String::new(),
@@ -1720,9 +1738,8 @@ pub const MAX_EVENT_FIELDS: usize = 16;
 pub const MAX_EVENT_TEXT_BYTES: usize = 256;
 /// Most user events emitted in one fixed tick; further emits are dropped.
 pub const MAX_USER_EVENTS_PER_TICK: usize = 256;
-/// Payload budget of one fixed tick in bytes: each field slot counts the size of
-/// [`crate::runtime::events::UserValue`] and each text value counts its bytes. Further emits
-/// are dropped.
+/// Payload budget of one fixed tick in bytes. Each field and list entry counts the size of
+/// [`crate::runtime::events::UserValue`], and each text value adds its bytes. Further emits are dropped.
 pub const MAX_USER_PAYLOAD_BYTES_PER_TICK: usize = 32 * 1024;
 /// Serialized `type` names of the custom field types, in declaration order.
 pub const FIELD_TYPE_NAMES: [&str; 9] = [
@@ -1914,15 +1931,118 @@ pub struct ComponentDefinition {
     pub fields: BTreeMap<String, FieldDefinition>,
 }
 
-/// Declared user event: the payload fields scripts set when they emit it.
+/// Declared user event: the payload fields available to senders and receivers.
 ///
-/// Fields use the component field types except `list`; defaults fill fields an emit leaves
-/// unset. Strings, enum options and sound paths hold at most [`MAX_EVENT_TEXT_BYTES`].
+/// Fields use the component field types. Defaults fill fields an emit leaves unset.
+/// Strings and sound paths, including list entries, hold at most [`MAX_EVENT_TEXT_BYTES`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventDefinition {
     /// Payload fields keyed by name; at most [`MAX_EVENT_FIELDS`].
     pub fields: BTreeMap<String, FieldDefinition>,
+    /// Former names accepted by script lookups. Authored references use the canonical name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub aliases: BTreeSet<String>,
+}
+
+/// A scene rule or logic graph sending a declared user event with literal payload fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventEmission {
+    /// Name of a user event declared by the project.
+    pub event: String,
+    /// A scene entity to address, or `None` to broadcast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Uuid>,
+    /// Values to override. Omitted fields keep the defaults from the declaration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "read_event_payload")]
+    pub payload: BTreeMap<String, serde_json::Value>,
+}
+
+fn read_event_payload<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+    let mut payload = BTreeMap::deserialize(deserializer)?;
+    payload.values_mut().for_each(canonical_number);
+    Ok(payload)
+}
+
+impl EventEmission {
+    pub(crate) fn validate(&self, scene: &Scene, project: &Project) -> Result<(), String> {
+        let definition = project.events.get(&self.event)
+            .ok_or_else(|| format!("User event {:?} is not declared", self.event))?;
+        if let Some(target) = self.target
+            && !scene.entities.iter().any(|entity| entity.id == target)
+        {
+            return Err(format!("User event {:?} targets an entity outside the scene: {target}", self.event));
+        }
+        for (name, value) in &self.payload {
+            let field = definition.fields.get(name)
+                .ok_or_else(|| format!("User event {} has no field {name:?}", self.event))?;
+            field.validate_value(value)
+                .map_err(|error| format!("User event {}.{name}: {error}", self.event))?;
+            if !event_text_fits(value) {
+                return Err(format!("User event {}.{name}: text holds at most {MAX_EVENT_TEXT_BYTES} bytes", self.event));
+            }
+            let mut missing_texture = None;
+            field.kind.references(value, &mut |kind, text| {
+                if kind == Some(AssetKind::Texture)
+                    && let Ok(id) = Uuid::parse_str(text)
+                    && !project.textures.contains_key(&id)
+                {
+                    missing_texture.get_or_insert(id);
+                }
+            });
+            if let Some(id) = missing_texture {
+                return Err(format!("User event {}.{name} references an unknown texture {id}", self.event));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn event_text_fits(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.len() <= MAX_EVENT_TEXT_BYTES,
+        serde_json::Value::Array(entries) => entries.iter().all(event_text_fits),
+        _ => true,
+    }
+}
+
+impl Scene {
+    /// User events the scene's rules and logic graphs send, in authored order.
+    pub fn event_emissions(&self) -> impl Iterator<Item = &EventEmission> {
+        let rules = self.sequences.iter().flat_map(|rule| &rule.cues).filter_map(|cue| {
+            match &cue.action {
+                crate::direction::Action::EmitUserEvent(emission) => Some(emission),
+                _ => None,
+            }
+        });
+        let graphs = self.logic_graphs.iter().flat_map(|graph| &graph.nodes).filter_map(|node| {
+            match &node.operation {
+                crate::logic_graph::Operation::EmitUserEvent(emission) => Some(emission),
+                _ => None,
+            }
+        });
+        rules.chain(graphs)
+    }
+
+    /// Calls `visit` with each texture ID or sound path in an authored event payload.
+    pub fn visit_event_assets<'a>(&'a self, project: &Project, mut visit: impl FnMut(AssetKind, &'a str)) {
+        for emission in self.event_emissions() {
+            if let Some(definition) = project.events.get(&emission.event) {
+                for (name, value) in &emission.payload {
+                    if let Some(field) = definition.fields.get(name) {
+                        field.kind.references(value, &mut |kind, text| {
+                            if let Some(kind) = kind {
+                                visit(kind, text);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Custom system that runs a script for entities with all queried components.
@@ -2293,16 +2413,29 @@ pub(crate) fn validate_component_values(
 
 
 impl Project {
-    /// Rewrites every custom component value and default, and every user event default, in
+    /// Rewrites every custom component value and default, and every authored user event value, in
     /// canonical number spelling, so the same value gives the same file, game ID, package
     /// and state hash whether it was written as `1` or `1.0`.
     ///
     /// Parsing a project, scene, prefab, entity or field definition already does this; call
     /// it after building or editing values in Rust without going through serde.
     pub fn canonicalize_numbers(&mut self) {
-        let scenes = std::iter::once(&mut self.scene).chain(&mut self.flow.scenes);
-        let prefabs = self.prefabs.values_mut().flat_map(|p| &mut p.entities);
-        for entity in scenes.flat_map(|scene| &mut scene.entities).chain(prefabs) {
+        for scene in std::iter::once(&mut self.scene).chain(&mut self.flow.scenes) {
+            for entity in &mut scene.entities {
+                canonicalize_component_values(&mut entity.components);
+            }
+            for cue in scene.sequences.iter_mut().flat_map(|rule| &mut rule.cues) {
+                if let crate::direction::Action::EmitUserEvent(emission) = &mut cue.action {
+                    emission.payload.values_mut().for_each(canonical_number);
+                }
+            }
+            for node in scene.logic_graphs.iter_mut().flat_map(|graph| &mut graph.nodes) {
+                if let crate::logic_graph::Operation::EmitUserEvent(emission) = &mut node.operation {
+                    emission.payload.values_mut().for_each(canonical_number);
+                }
+            }
+        }
+        for entity in self.prefabs.values_mut().flat_map(|prefab| &mut prefab.entities) {
             canonicalize_component_values(&mut entity.components);
         }
         let components = self.components.values_mut().flat_map(|c| c.fields.values_mut());
@@ -2506,6 +2639,10 @@ impl Project {
         crate::scene_graph::validate(self)?;
         crate::gameplay::validate_variables(&self.settings.game_variables)?;
         crate::game_state::validate(&self.settings.state_tables)?;
+        if let Some(save) = &self.settings.save {
+            save.validate(self)?;
+        }
+        crate::ui_font::validate_paths(&self.settings.ui_fonts)?;
         if !self.flow.scenes.is_empty() {
             let mut single = self.clone();
             let others = std::mem::take(&mut single.flow).scenes;
@@ -2530,8 +2667,15 @@ impl Project {
                 "A project may declare at most {MAX_EVENTS} user events"
             ));
         }
+        let mut aliases = BTreeSet::new();
         for (name, definition) in &self.events {
             validate_identifier(name)?;
+            for alias in &definition.aliases {
+                validate_identifier(alias)?;
+                if self.events.contains_key(alias) || !aliases.insert(alias) {
+                    return Err(format!("User event alias {alias:?} conflicts with another event name or alias"));
+                }
+            }
             if definition.fields.len() > MAX_EVENT_FIELDS {
                 return Err(format!(
                     "User event {name} may declare at most {MAX_EVENT_FIELDS} fields"
@@ -2539,18 +2683,9 @@ impl Project {
             }
             for (field, spec) in &definition.fields {
                 validate_identifier(field)?;
-                if matches!(spec.kind, FieldType::List { .. }) {
-                    return Err(format!(
-                        "User event {name}.{field}: list fields are not supported"
-                    ));
-                }
                 spec.validate_definition()
                     .map_err(|error| format!("User event {name}.{field}: {error}"))?;
-                if spec
-                    .default
-                    .as_str()
-                    .is_some_and(|text| text.len() > MAX_EVENT_TEXT_BYTES)
-                {
+                if !event_text_fits(&spec.default) {
                     return Err(format!(
                         "User event {name}.{field}: text defaults hold at most {MAX_EVENT_TEXT_BYTES} bytes"
                     ));
@@ -4453,6 +4588,7 @@ mod field_type_tests {
                         .into_iter()
                         .map(|(name, field)| (name.to_owned(), field))
                         .collect(),
+                    ..Default::default()
                 },
             );
             project.validate()
@@ -4493,17 +4629,24 @@ mod field_type_tests {
             )
             .is_ok()
         );
+        assert!(with("ping", vec![("items", field(serde_json::json!({
+            "type": "list", "item": {"type": "number"}, "max": 2, "default": [1, 2],
+        })))]).is_ok());
         for invalid in [
             with(
                 "ping",
                 vec![(
                     "items",
                     field(
-                        serde_json::json!({"type": "list", "item": {"type": "number"}, "max": 2}),
+                        serde_json::json!({"type": "list", "item": {"type": "number"}, "max": 2, "default": [1, 2, 3]}),
                     ),
                 )],
             ),
             with("1ping", vec![]),
+            with("ping", vec![("labels", field(serde_json::json!({
+                "type": "list", "item": {"type": "string"}, "max": 2,
+                "default": ["a".repeat(MAX_EVENT_TEXT_BYTES + 1)],
+            })))]),
             with("ping", vec![("bad name", number())]),
             with(
                 "ping",

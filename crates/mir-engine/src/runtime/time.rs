@@ -177,11 +177,11 @@ impl Time {
     }
 
     /// An empty time state that holds what [`Time::carry_into`] moves out of this world
-    /// while the world itself is rewound: its timers are swapped in, and it has room for
-    /// the time scale tween.
+    /// while the world itself is rewound. Its timers are swapped in, and it has room for
+    /// every tween that can survive a scene change.
     pub(super) fn scratch(&self) -> Self {
         Self {
-            tweens: Vec::with_capacity(1),
+            tweens: Vec::with_capacity(self.tween_capacity),
             ..Self::default()
         }
     }
@@ -204,27 +204,23 @@ impl Time {
 
     /// Moves the state the session owns into `next`, the world entered by a replacing
     /// scene change: the scale and a pending one, both clocks, the timers without a target
-    /// or addressed to an entity in `persistent` (sorted), and a time scale tween. Other
-    /// timers and every entity tween end with the world they ran in.
-    pub(super) fn carry_into(&mut self, next: &mut Time, persistent: &[Uuid]) {
+    /// or addressed to a persistent entity, plus time scale and persistent-field tweens.
+    /// Entity handles are rebound after the entities enter the destination world.
+    pub(super) fn carry_into(&mut self, next: &mut Time, persistent: impl Fn(Uuid) -> bool) {
         next.scale_milli = self.scale_milli;
         next.pending = self.pending;
         next.game_milli = self.game_milli;
         next.real_milli = self.real_milli;
         next.touched = self.touched;
-        self.timers.retain(|timer| {
-            timer.target.is_nil() || persistent.binary_search(&timer.target).is_ok()
-        });
+        self.timers.retain(|timer| timer.target.is_nil() || persistent(timer.target));
         next.timers.clear();
         std::mem::swap(&mut self.timers, &mut next.timers);
         next.tweens.clear();
-        if let Some(tween) = self
-            .tweens
-            .iter()
-            .find(|tween| tween.spec.target == TweenTarget::TimeScale)
-        {
-            next.tweens.push(*tween);
-        }
+        next.tweens.extend(self.tweens.iter().copied().filter(|tween| match tween.spec.target {
+            TweenTarget::TimeScale => true,
+            TweenTarget::Field { entity, .. } => persistent(entity),
+            _ => false,
+        }));
     }
 
     /// Applies a pending scale and advances both clocks by one tick. While the game is
@@ -508,6 +504,18 @@ impl Time {
 }
 
 impl Runtime {
+    pub(super) fn rebind_carried_tweens(&mut self) {
+        let mut tweens = std::mem::take(&mut self.time.tweens);
+        tweens.retain_mut(|tween| {
+            let TweenTarget::Field { entity, component, .. } = tween.spec.target else {
+                return true;
+            };
+            tween.handle = self.resolve(entity).filter(|&handle| self.components.has(handle, component.as_str()));
+            tween.handle.is_some()
+        });
+        self.time.tweens = tweens;
+    }
+
     /// The time scale this tick runs at: 0 while game time is paused, 1 at normal speed.
     pub fn time_scale(&self) -> f32 {
         f32::from(self.time.scale_milli) / 1000.
@@ -526,6 +534,7 @@ impl Runtime {
         if self.time.rejected && !self.time.reported {
             self.time.reported = true;
             self.diagnostics.push(Diagnostic {
+                severity: crate::runtime::DiagnosticSeverity::Notice,
                 entity: None,
                 file: "time".into(),
                 message: format!(

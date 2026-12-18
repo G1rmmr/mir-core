@@ -165,6 +165,8 @@ impl LiveTable {
 #[derive(Clone, Default)]
 pub(crate) struct State(BTreeMap<Uuid, LiveTable>);
 
+pub(crate) type SavedRows = BTreeMap<Uuid, BTreeMap<Uuid, Value>>;
+
 impl State {
     pub(crate) fn new(tables: &BTreeMap<Uuid, Table>) -> Self {
         Self(
@@ -265,6 +267,57 @@ impl State {
                 ));
             }
             table.rows = rows;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_table(&self, id: Uuid) -> SavedRows {
+        let table = &self.0[&id];
+        table
+            .rows
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !id.is_nil())
+            .map(|(row, &id)| {
+                let fields = table
+                    .schema
+                    .fields
+                    .iter()
+                    .zip(&table.rows.cells[table.range(row)])
+                    .map(|(field, &value)| (field.id, value))
+                    .collect();
+                (id, fields)
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_table(&mut self, id: Uuid, rows: SavedRows) -> Result<(), String> {
+        let table = self.0.get_mut(&id).ok_or("Missing saved table")?;
+        if rows.len() > table.rows.keys.len() || rows.contains_key(&Uuid::nil()) {
+            return Err(format!(
+                "Invalid row IDs or capacity for saved table {}",
+                table.schema.name
+            ));
+        }
+        table.rows.keys.fill(Uuid::nil());
+        for row in 0..table.rows.keys.len() {
+            table.reset(row);
+        }
+        for (row, (key, fields)) in rows.into_iter().enumerate() {
+            table.rows.keys[row] = key;
+            let start = table.range(row).start;
+            for (column, field) in table.schema.fields.iter().enumerate() {
+                if let Some(&value) = fields.get(&field.id) {
+                    if !field.default.accepts(value) {
+                        return Err(format!(
+                            "Wrong saved cell type for {}.{}",
+                            table.schema.name, field.name
+                        ));
+                    }
+                    table.rows.cells[start + column] = value;
+                }
+            }
         }
         Ok(())
     }

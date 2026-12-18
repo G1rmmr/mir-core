@@ -101,6 +101,7 @@ pub(crate) struct SpawnPrefab {
     pub id: Uuid,
     pub name: String,
     pub nodes: u16,
+    pub persistent: bool,
     /// Parent of each node as a node index; `None` for the root.
     pub parents: Vec<Option<u16>>,
 }
@@ -197,6 +198,7 @@ impl Spawner {
                 id: prefab.id,
                 name: prefab.name.clone(),
                 nodes,
+                persistent: project.settings.save.as_ref().is_some_and(|s| s.prefabs.contains(&prefab.id)),
                 parents,
             });
             let mut stack = Vec::with_capacity(usize::from(prefab.max_instances));
@@ -275,6 +277,7 @@ impl Spawner {
                 id: key,
                 name: String::new(),
                 nodes,
+                persistent: false,
                 parents,
             });
             row += u32::from(nodes);
@@ -556,6 +559,47 @@ impl Spawner {
         (node < u64::from(entry.rows)).then_some((slot, node as u16))
     }
 
+    pub(super) fn persistent_slots(&self) -> impl Iterator<Item = InstanceSlot> + '_ {
+        self.index.iter().filter_map(|&(_, slot)| {
+            let slot = self.slots[slot as usize];
+            (slot.state == SlotState::Live && self.prefabs[usize::from(slot.prefab)].persistent)
+                .then_some(slot)
+        })
+    }
+
+    pub(super) fn is_persistent_spawn(&self, id: Uuid) -> bool {
+        self.find(id).is_some_and(|(slot, _)| {
+            let slot = self.slots[slot as usize];
+            slot.state == SlotState::Live && self.prefabs[usize::from(slot.prefab)].persistent
+        })
+    }
+
+    fn reserve_restored(&mut self, prefab: Uuid, serial: u64, rows: usize) -> Result<u32, String> {
+        let index = self.prefab_index(prefab).ok_or("Missing saved prefab")?;
+        let definition = &self.prefabs[usize::from(index)];
+        if !definition.persistent || usize::from(definition.nodes) != rows || serial == 0 {
+            return Err("Saved prefab does not match its persistent declaration".into());
+        }
+        let last = serial
+            .checked_add(u64::from(definition.nodes) - 1)
+            .ok_or("Saved prefab IDs overflow")?;
+        let start = PREFAB_SPAWN_PREFIX | u128::from(serial);
+        let end = PREFAB_SPAWN_PREFIX | u128::from(last);
+        let at = self.authored_ids.partition_point(|&id| id < start);
+        let overlapping = self.index.last().is_some_and(|&(previous, slot)| {
+            serial <= previous + u64::from(self.slots[slot as usize].rows) - 1
+        });
+        if overlapping || self.authored_ids.get(at).is_some_and(|&id| id <= end) {
+            return Err("Saved prefab IDs overlap".into());
+        }
+        let slot = self.free[usize::from(index)]
+            .pop()
+            .ok_or("Saved prefab exceeds its capacity")?;
+        self.slots[slot as usize].serial = serial;
+        self.index.push((serial, slot));
+        Ok(slot)
+    }
+
     /// Queues the despawn of the instance holding `id`. Returns `false` for an entity that
     /// is not a reserved or live spawned instance, or one already leaving.
     pub fn request_despawn(&mut self, id: Uuid) -> bool {
@@ -833,7 +877,7 @@ impl Runtime {
             if self.spawner.as_ref().unwrap().slots[pending.slot as usize].state
                 == SlotState::Reserved
             {
-                self.activate(pending);
+                self.activate(pending, true);
             }
         }
         if fixed > 0 {
@@ -995,7 +1039,30 @@ impl Runtime {
     }
 
     /// Puts a reserved instance into the world.
-    fn activate(&mut self, pending: PendingSpawn) {
+    pub(super) fn admit_spawn(
+        &mut self,
+        prefab: Uuid,
+        serial: u64,
+        rows: usize,
+    ) -> Result<InstanceSlot, String> {
+        let spawner = self
+            .spawner
+            .as_mut()
+            .ok_or("Missing saved prefab spawner")?;
+        let slot = spawner.reserve_restored(prefab, serial, rows)?;
+        self.activate(
+            PendingSpawn {
+                slot,
+                position: [0.; 2],
+                rotation: 0.,
+                velocity: None,
+            },
+            false,
+        );
+        Ok(self.spawner.as_ref().unwrap().slots[slot as usize])
+    }
+
+    fn activate(&mut self, pending: PendingSpawn, emit: bool) {
         let spawner = self.spawner.as_mut().unwrap();
         let entry = &mut spawner.slots[pending.slot as usize];
         entry.state = SlotState::Live;
@@ -1070,10 +1137,12 @@ impl Runtime {
             }
             self.activate_spawn_row(row, id);
         }
-        self.events.gameplay(Event::Spawned {
-            prototype,
-            entity: entry.id(0),
-        });
+        if emit {
+            self.events.gameplay(Event::Spawned {
+                prototype,
+                entity: entry.id(0),
+            });
+        }
     }
 
     /// Puts the fixed set in `slot` (a persistent subtree or an additive scene) into the
@@ -1179,6 +1248,7 @@ impl Runtime {
         self.scene_refusal_reported = true;
         let base = self.authored.id;
         self.diagnostics.push(Diagnostic {
+            severity: crate::runtime::DiagnosticSeverity::Error,
             entity: None,
             file: "scene graph".into(),
             message: format!("Scene {scene} is not declared additive for base scene {base}; the request was ignored."),
@@ -1193,6 +1263,7 @@ impl Runtime {
         } else if !self.parent_overflow {
             self.parent_overflow = true;
             self.diagnostics.push(Diagnostic {
+                severity: crate::runtime::DiagnosticSeverity::Notice,
                 entity: Some(entity),
                 file: "set_parent".into(),
                 message: format!(
@@ -1204,7 +1275,7 @@ impl Runtime {
     }
 
     /// Applies a queued parent change; refused changes do nothing.
-    fn change_parent(&mut self, entity: Uuid, parent: Option<Uuid>) {
+    pub(super) fn change_parent(&mut self, entity: Uuid, parent: Option<Uuid>) {
         let Some(handle) = self.resolve(entity) else {
             return;
         };

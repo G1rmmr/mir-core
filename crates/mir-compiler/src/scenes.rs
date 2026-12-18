@@ -161,13 +161,17 @@ impl SceneBuild {
             .filter_map(|entity| entity.visual.as_ref()?.material_asset)
             .filter_map(|id| document.settings.materials.get(&id))
             .collect();
-        // Component definitions decide which field values are texture and sound references.
+        let event_definitions: BTreeMap<_, _> = source.event_emissions()
+            .filter_map(|emission| Some((&emission.event, document.events.get(&emission.event)?)))
+            .collect();
+        // Component and event definitions decide which values are texture and sound references.
         let input_sha256 = hash_value(&(
-            "mir.scene-bake.v3",
+            "mir.scene-bake.v4",
             source,
             dependencies,
             materials,
             &document.components,
+            event_definitions,
         ))?;
         let old = previous.scenes.get(&source.id);
         if let Some(artifact) = old.filter(|artifact| artifact.input_sha256 == input_sha256) {
@@ -183,7 +187,7 @@ impl SceneBuild {
         scene.bake_materials(&document.settings.materials)?;
         let textures = scene.render_texture_ids(document);
         let mut sounds = BTreeSet::new();
-        mir_engine::package::visit_sound_paths(document, &scene.entities, |path| {
+        mir_engine::package::visit_scene_sound_paths(document, &scene, |path| {
             sounds.insert(path.to_owned());
         });
         let clips = Self::plan_clips(&scene, previous)?;

@@ -140,17 +140,24 @@ pub struct AssetId(pub u128);
 /// Stable table, row and field keys for structured game state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateAddress {
+    /// UUID of the table declared in the project.
     pub table: EntityId,
+    /// Nonzero UUID of the record within that table.
     pub row: EntityId,
+    /// UUID of the table's field.
     pub field: EntityId,
 }
 
 /// A cell in a game state record.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StateValue {
+    /// Finite number in the range from −1,000,000,000 to 1,000,000,000.
     Number(f64),
+    /// Signed 32-bit integer.
     Integer(i32),
+    /// Boolean flag.
     Boolean(bool),
+    /// UUID reference. A zero UUID represents an empty reference.
     Reference(EntityId),
 }
 
@@ -236,6 +243,11 @@ mod host {
         pub fn user_event_color(f: *const u8, m: usize, r: f32, g: f32, b: f32, a: f32);
         pub fn user_event_id(f: *const u8, m: usize, lo: u64, hi: u64);
         pub fn user_event_text(f: *const u8, m: usize, p: *const u8, len: usize);
+        pub fn user_event_list_resize(f: *const u8, m: usize, len: u32);
+        pub fn user_event_list_set_number(f: *const u8, m: usize, k: u32, value: f64);
+        pub fn user_event_list_set_boolean(f: *const u8, m: usize, k: u32, value: i32);
+        pub fn user_event_list_set_id(f: *const u8, m: usize, k: u32, kind: u32, lo: u64, hi: u64);
+        pub fn user_event_list_set_text(f: *const u8, m: usize, k: u32, p: *const u8, len: usize);
         pub fn user_event_send() -> i32;
         pub fn event_user_is(index: usize, p: *const u8, n: usize) -> i32;
         pub fn event_user_number(index: usize, f: *const u8, m: usize) -> f64;
@@ -257,6 +269,11 @@ mod host {
             cap: usize,
         ) -> i32;
         pub fn event_user_party_part(index: usize, which: i32, half: i32) -> u64;
+        pub fn event_user_list_len(index: usize, f: *const u8, m: usize) -> i32;
+        pub fn event_user_list_number(index: usize, f: *const u8, m: usize, k: u32) -> f64;
+        pub fn event_user_list_boolean(index: usize, f: *const u8, m: usize, k: u32) -> i32;
+        pub fn event_user_list_id_part(index: usize, f: *const u8, m: usize, k: u32, kind: u32, half: i32) -> u64;
+        pub fn event_user_list_text(index: usize, f: *const u8, m: usize, k: u32, out: *mut u8, cap: usize) -> i32;
         pub fn game_position(lo: u64, hi: u64, axis: u32) -> f32;
         pub fn game_find(x: f32, y: f32, radius: f32, mask: u32);
         pub fn game_find_component(x: f32, y: f32, radius: f32, mask: u32, name: *const u8, len: usize);
@@ -360,6 +377,116 @@ mod host_v2 {
         pub fn query_begin(p: *const u8, n: usize) -> i32;
         pub fn query_entity(index: u32, half: i32) -> u64;
         pub fn has_field(lo: u64, hi: u64, c: *const u8, n: usize, f: *const u8, m: usize) -> i32;
+        pub fn field_text(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: i32,
+            out: *mut u8,
+            cap: usize,
+        ) -> i32;
+        pub fn field_reference_part(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: i32,
+            texture: i32,
+            half: i32,
+        ) -> u64;
+        pub fn field_list_len(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+        ) -> i32;
+        pub fn field_list_number(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: u32,
+        ) -> f64;
+        pub fn field_list_boolean(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: u32,
+        ) -> i32;
+        pub fn set_field_text(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: i32,
+            value: *const u8,
+            len: usize,
+        );
+        pub fn set_field_entity(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: i32,
+            value_lo: u64,
+            value_hi: u64,
+        );
+        pub fn set_field_texture(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: i32,
+            value_lo: u64,
+            value_hi: u64,
+        );
+        pub fn set_field_list_len(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            len: u32,
+        );
+        pub fn set_field_list_number(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: u32,
+            value: f64,
+        );
+        pub fn set_field_list_boolean(
+            lo: u64,
+            hi: u64,
+            c: *const u8,
+            n: usize,
+            f: *const u8,
+            m: usize,
+            index: u32,
+            value: i32,
+        );
         pub fn field_number(
             lo: u64,
             hi: u64,
@@ -1265,6 +1392,418 @@ impl Game {
                 hi,
             )
         }
+    }
+}
+
+/// Structured fields of another entity's component.
+///
+/// Reads observe committed state. Writes apply in order when the callback succeeds.
+/// An invalid target, type, value or index rejects all writes from that callback.
+/// Component text writes share a 16 KiB budget per callback.
+impl Game {
+    /// Read a text, enum or sound asset field on `entity`. Sound assets return their
+    /// relative path. A missing, empty sound reference or differently typed field returns `None`.
+    pub fn field_text(&self, entity: EntityId, component: &str, field: &str) -> Option<Text> {
+        self.read_field_text(entity, component, field, -1)
+    }
+
+    /// Queue a text, enum or sound asset field write. Text is at most 4096 UTF-8 bytes.
+    /// A sound path must be project-relative. An empty path clears just the sound reference.
+    pub fn set_field_text(&mut self, entity: EntityId, component: &str, field: &str, value: &str) {
+        self.write_field_text(entity, component, field, -1, value);
+    }
+
+    /// Read the stored ID in an entity field. A stored ID may outlive the entity it refers to.
+    pub fn field_entity(&self, entity: EntityId, component: &str, field: &str) -> Option<EntityId> {
+        self.field_reference(entity, component, field, -1, false)
+            .map(EntityId)
+    }
+
+    /// Queue a write to an entity field, or clear it with `None`.
+    pub fn set_field_entity(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        value: Option<EntityId>,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        let (value_lo, value_hi) = id_halves(value.unwrap_or(EntityId(0)));
+        unsafe {
+            host_v2::set_field_entity(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                -1,
+                value_lo,
+                value_hi,
+            )
+        }
+    }
+
+    /// Read the texture ID in an asset field. For sound assets use [`Game::field_text`].
+    pub fn field_asset(&self, entity: EntityId, component: &str, field: &str) -> Option<AssetId> {
+        self.field_reference(entity, component, field, -1, true)
+            .map(AssetId)
+    }
+
+    /// Queue a texture asset field write, or clear it with `None`. The texture must belong
+    /// to the project. For sound assets use [`Game::set_field_text`].
+    pub fn set_field_asset(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        value: Option<AssetId>,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        let (value_lo, value_hi) = id_halves(EntityId(value.map_or(0, |id| id.0)));
+        unsafe {
+            host_v2::set_field_texture(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                -1,
+                value_lo,
+                value_hi,
+            )
+        }
+    }
+
+    /// Return the committed length of a list field, or `None` for a missing or non-list field.
+    pub fn field_len(&self, entity: EntityId, component: &str, field: &str) -> Option<usize> {
+        let (lo, hi) = id_halves(entity);
+        let len = unsafe {
+            host_v2::field_list_len(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+            )
+        };
+        usize::try_from(len).ok()
+    }
+
+    /// Queue a resize of a list field. New entries get their type's default. Exceeding the
+    /// field's declared maximum rejects the callback. Later writes in the same callback can
+    /// address the new entries.
+    pub fn set_field_len(&mut self, entity: EntityId, component: &str, field: &str, len: usize) {
+        let (lo, hi) = id_halves(entity);
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        unsafe {
+            host_v2::set_field_list_len(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                len,
+            )
+        }
+    }
+
+    /// Read a numeric list entry, or `None` when it is absent or of another type.
+    pub fn field_number_at(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+    ) -> Option<f64> {
+        let (lo, hi) = id_halves(entity);
+        let value = unsafe {
+            host_v2::field_list_number(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index32(index),
+            )
+        };
+        value.is_finite().then_some(value)
+    }
+
+    /// Queue a write to a numeric list entry. The number must be finite and within ±1e9.
+    pub fn set_field_number_at(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+        value: f64,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        unsafe {
+            host_v2::set_field_list_number(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index32(index),
+                value,
+            )
+        }
+    }
+
+    /// Read a boolean list entry, or `None` when it is absent or of another type.
+    pub fn field_boolean_at(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+    ) -> Option<bool> {
+        let (lo, hi) = id_halves(entity);
+        optional_bool(unsafe {
+            host_v2::field_list_boolean(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index32(index),
+            )
+        })
+    }
+
+    /// Queue a write to a boolean list entry.
+    pub fn set_field_boolean_at(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+        value: bool,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        unsafe {
+            host_v2::set_field_list_boolean(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index32(index),
+                i32::from(value),
+            )
+        }
+    }
+
+    /// Read a text, enum or sound asset list entry, or `None` when it is absent or of another type.
+    pub fn field_text_at(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+    ) -> Option<Text> {
+        self.read_field_text(
+            entity,
+            component,
+            field,
+            i32::try_from(index).unwrap_or(i32::MAX),
+        )
+    }
+
+    /// Queue a write to a text, enum or sound asset list entry. An empty path clears a sound entry.
+    pub fn set_field_text_at(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+        value: &str,
+    ) {
+        self.write_field_text(
+            entity,
+            component,
+            field,
+            i32::try_from(index).unwrap_or(i32::MAX),
+            value,
+        );
+    }
+
+    /// Read an entity ID in a list entry, or `None` for an absent, empty or differently typed entry.
+    pub fn field_entity_at(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+    ) -> Option<EntityId> {
+        self.field_reference(
+            entity,
+            component,
+            field,
+            i32::try_from(index).unwrap_or(i32::MAX),
+            false,
+        )
+        .map(EntityId)
+    }
+
+    /// Queue a write to an entity list entry, or clear it with `None`.
+    pub fn set_field_entity_at(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+        value: Option<EntityId>,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        let index = i32::try_from(index).unwrap_or(i32::MAX);
+        let (value_lo, value_hi) = id_halves(value.unwrap_or(EntityId(0)));
+        unsafe {
+            host_v2::set_field_entity(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index,
+                value_lo,
+                value_hi,
+            )
+        }
+    }
+
+    /// Read a texture ID in a list entry, or `None` for an absent, empty or differently typed entry.
+    pub fn field_asset_at(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+    ) -> Option<AssetId> {
+        self.field_reference(
+            entity,
+            component,
+            field,
+            i32::try_from(index).unwrap_or(i32::MAX),
+            true,
+        )
+        .map(AssetId)
+    }
+
+    /// Queue a write to a texture asset list entry, or clear it with `None`.
+    pub fn set_field_asset_at(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: usize,
+        value: Option<AssetId>,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        let index = i32::try_from(index).unwrap_or(i32::MAX);
+        let (value_lo, value_hi) = id_halves(EntityId(value.map_or(0, |id| id.0)));
+        unsafe {
+            host_v2::set_field_texture(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index,
+                value_lo,
+                value_hi,
+            )
+        }
+    }
+
+    fn read_field_text(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: i32,
+    ) -> Option<Text> {
+        let (lo, hi) = id_halves(entity);
+        let mut text = Text {
+            bytes: [0; 4096],
+            len: 0,
+        };
+        let len = unsafe {
+            host_v2::field_text(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index,
+                text.bytes.as_mut_ptr(),
+                text.bytes.len(),
+            )
+        };
+        text.len = usize::try_from(len).ok()?;
+        (text.len <= text.bytes.len()).then_some(text)
+    }
+
+    fn write_field_text(
+        &mut self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: i32,
+        value: &str,
+    ) {
+        let (lo, hi) = id_halves(entity);
+        unsafe {
+            host_v2::set_field_text(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index,
+                value.as_ptr(),
+                value.len(),
+            )
+        }
+    }
+
+    fn field_reference(
+        &self,
+        entity: EntityId,
+        component: &str,
+        field: &str,
+        index: i32,
+        texture: bool,
+    ) -> Option<u128> {
+        let (lo, hi) = id_halves(entity);
+        let part = |half| unsafe {
+            host_v2::field_reference_part(
+                lo,
+                hi,
+                component.as_ptr(),
+                component.len(),
+                field.as_ptr(),
+                field.len(),
+                index,
+                i32::from(texture),
+                half,
+            )
+        };
+        optional_id(part(0), part(1)).map(|id| id.0)
     }
 }
 
@@ -2274,6 +2813,50 @@ impl UserEvent<'_> {
         self
     }
 
+    /// Resize the list in `field` up to its declared maximum. Retained entries keep their
+    /// values. New entries start at zero, false, empty, null, or the first enum option.
+    pub fn resize_list(self, field: &str, len: usize) -> Self {
+        unsafe { host::user_event_list_resize(field.as_ptr(), field.len(), index32(len)) };
+        self
+    }
+
+    /// Set an existing entry in a list of numbers; finite and within ±1e9.
+    pub fn number_at(self, field: &str, index: usize, value: f64) -> Self {
+        unsafe { host::user_event_list_set_number(field.as_ptr(), field.len(), index32(index), value) };
+        self
+    }
+
+    /// Set an existing entry in a list of booleans.
+    pub fn boolean_at(self, field: &str, index: usize, value: bool) -> Self {
+        unsafe { host::user_event_list_set_boolean(field.as_ptr(), field.len(), index32(index), i32::from(value)) };
+        self
+    }
+
+    /// Set an existing entry in a list of entities, with `None` for a null entry.
+    pub fn entity_at(self, field: &str, index: usize, value: Option<EntityId>) -> Self {
+        self.set_list_id(field, index, 0, value.map_or(0, |id| id.0))
+    }
+
+    /// Set an existing entry in a list of texture assets, with `None` for a null entry.
+    pub fn asset_at(self, field: &str, index: usize, value: Option<AssetId>) -> Self {
+        self.set_list_id(field, index, 1, value.map_or(0, |id| id.0))
+    }
+
+    fn set_list_id(self, field: &str, index: usize, kind: u32, id: u128) -> Self {
+        let (lo, hi) = id_halves(EntityId(id));
+        unsafe { host::user_event_list_set_id(field.as_ptr(), field.len(), index32(index), kind, lo, hi) };
+        self
+    }
+
+    /// Set an existing string, enum option or sound path entry. The value takes at most
+    /// 256 UTF-8 bytes. An empty sound path clears the entry.
+    pub fn text_at(self, field: &str, index: usize, value: &str) -> Self {
+        unsafe {
+            host::user_event_list_set_text(field.as_ptr(), field.len(), index32(index), value.as_ptr(), value.len())
+        };
+        self
+    }
+
     /// Queue the event for delivery on the next tick. Returns `false`, dropping the event,
     /// when this tick already holds 256 user events or 32 KiB of payload.
     pub fn send(self) -> bool {
@@ -2535,6 +3118,50 @@ impl Event {
                 out.bytes.as_mut_ptr(),
                 out.bytes.len(),
             )
+        };
+        out.len = usize::try_from(n).ok()?;
+        (out.len <= out.bytes.len()).then_some(out)
+    }
+
+    /// Return the length of a list in a user event delivered to this entity.
+    pub fn user_list_len(self, field: &str) -> Option<usize> {
+        usize::try_from(unsafe { host::event_user_list_len(self.0, field.as_ptr(), field.len()) }).ok()
+    }
+
+    /// Return a number in a delivered user event's list, or `None` if absent.
+    pub fn user_number_at(self, field: &str, index: usize) -> Option<f64> {
+        let value = unsafe { host::event_user_list_number(self.0, field.as_ptr(), field.len(), index32(index)) };
+        (!value.is_nan()).then_some(value)
+    }
+
+    /// Return a boolean in a delivered user event's list, or `None` if absent.
+    pub fn user_boolean_at(self, field: &str, index: usize) -> Option<bool> {
+        optional_bool(unsafe { host::event_user_list_boolean(self.0, field.as_ptr(), field.len(), index32(index)) })
+    }
+
+    /// Return an entity in a delivered user event's list, or `None` if empty or absent.
+    pub fn user_entity_at(self, field: &str, index: usize) -> Option<EntityId> {
+        self.user_list_id(field, index, 0)
+    }
+
+    /// Return a texture in a delivered user event's list, or `None` if empty or absent.
+    pub fn user_asset_at(self, field: &str, index: usize) -> Option<AssetId> {
+        self.user_list_id(field, index, 1).map(|id| AssetId(id.0))
+    }
+
+    fn user_list_id(self, field: &str, index: usize, kind: u32) -> Option<EntityId> {
+        let part = |half| unsafe {
+            host::event_user_list_id_part(self.0, field.as_ptr(), field.len(), index32(index), kind, half)
+        };
+        optional_id(part(0), part(1))
+    }
+
+    /// Return a string, enum option or sound path from a delivered user event's list.
+    /// Empty sound paths, inaccessible events and absent entries return `None`.
+    pub fn user_text_at(self, field: &str, index: usize) -> Option<Text> {
+        let mut out = Text { bytes: [0; 4096], len: 0 };
+        let n = unsafe {
+            host::event_user_list_text(self.0, field.as_ptr(), field.len(), index32(index), out.bytes.as_mut_ptr(), out.bytes.len())
         };
         out.len = usize::try_from(n).ok()?;
         (out.len <= out.bytes.len()).then_some(out)

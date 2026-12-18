@@ -170,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             let deadline = Instant::now() + Duration::from_secs(60);
             let mut out = BufWriter::new(io::stdout().lock());
+            exposure_trace::check_diagnostics(&server, 0, "mir-server")?;
             serde_json::to_writer(&mut out, &AuthorityTick::view(&server, 0))?;
             out.write_all(b"\n")?;
             for (index, input) in inputs.iter().enumerate() {
@@ -178,6 +179,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // read_replay validated all frame slots before the first output.
                 server.step_frame(1. / 60., input);
+                for notice in server.tick_diagnostics().iter().filter(|diagnostic| !diagnostic.is_error()) {
+                    eprintln!("mir-server notice at tick {}: {notice}", index + 1);
+                }
+                exposure_trace::check_diagnostics(&server, index + 1, "mir-server")?;
                 serde_json::to_writer(&mut out, &AuthorityTick::view(&server, index + 1))?;
                 out.write_all(b"\n")?;
             }

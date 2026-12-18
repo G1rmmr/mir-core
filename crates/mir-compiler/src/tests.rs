@@ -507,6 +507,35 @@ fn sounds_named_only_by_component_fields_are_packaged_and_retyping_a_field_rebak
 }
 
 #[test]
+fn textures_selected_only_by_scripts_survive_compilation() {
+    let mut inputs = MemoryInputs::load();
+    let mut project = Project::new("Runtime texture selection".into(), "empty").unwrap();
+    let id = Uuid::from_u128(111);
+    project.textures.insert(id, inputs.legacy.project.textures[&id].clone());
+    let path = "scripts/textures.rs";
+    project.scripts.insert(path.into(), "pub fn on_start(_: &mut Game) {}".into());
+    let build = |inputs: &MemoryInputs, cache: &PackageCache| {
+        PackagePlan::new(&project, Target::portable(Entry::Export))
+            .unwrap()
+            .build(inputs, cache, &Cancellation::default())
+            .unwrap()
+    };
+    inputs.guest = Some(wat::parse_str(r#"(module
+        (func (export "mir_start") (param f32 f32 f32 i32 i32)))"#).unwrap());
+    let (unused, report, cache) = build(&inputs, &PackageCache::default());
+    assert!(!unused.project.textures.contains_key(&id));
+    assert_eq!(report.unused_textures, [id]);
+    inputs.guest = Some(wat::parse_str(r#"(module
+        (import "mir_v2" "set_field_texture"
+            (func (param i64 i64 i32 i32 i32 i32 i32 i64 i64)))
+        (func (export "mir_start") (param f32 f32 f32 i32 i32)))"#).unwrap());
+    let (used, report, cache) = build(&inputs, &cache);
+    assert!(report.unused_textures.is_empty());
+    assert_eq!(used.texture_bytes(id).unwrap(), inputs.legacy.texture_bytes(id).unwrap());
+    assert_eq!(build(&inputs, &cache).0.to_json().unwrap(), used.to_json().unwrap());
+}
+
+#[test]
 fn sheet_regions_follow_used_textures_through_incremental_play_and_export() {
     use mir_engine::{
         Entity,

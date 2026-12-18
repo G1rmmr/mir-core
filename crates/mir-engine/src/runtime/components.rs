@@ -585,19 +585,7 @@ impl Components {
                 return Err(CapacityError);
             }
         }
-        let mut changed = false;
-        for (name, t) in &mut self.tables {
-            if !values.contains_key(name)
-                && let Some(row) = t.members.index_of(handle)
-            {
-                t.members.remove(handle);
-                let live = t.members.len();
-                for column in t.fields.values_mut() {
-                    column.remove(row, live);
-                }
-                changed = true;
-            }
-        }
+        let mut changed = self.retain_members(handle, |name| values.contains_key(name));
         for (name, fields) in values {
             let table = self
                 .tables
@@ -619,6 +607,23 @@ impl Components {
             }
         }
         Ok(changed)
+    }
+
+    pub(super) fn retain_members(&mut self, handle: EntityId, retain: impl Fn(&str) -> bool) -> bool {
+        let mut changed = false;
+        for (name, t) in &mut self.tables {
+            if !retain(name)
+                && let Some(row) = t.members.index_of(handle)
+            {
+                t.members.remove(handle);
+                let live = t.members.len();
+                for column in t.fields.values_mut() {
+                    column.remove(row, live);
+                }
+                changed = true;
+            }
+        }
+        changed
     }
     /// Removes from `values` the components `handle` no longer has, parking them in
     /// `spares`.
@@ -683,6 +688,13 @@ impl Components {
         }
     }
 
+    pub(crate) fn text(&self, handle: EntityId, component: &str, field: &str) -> Option<&str> {
+        match self.column(handle, component, field)? {
+            (Column::Text(values), row) => Some(&values[row]),
+            _ => None,
+        }
+    }
+
     /// The committed structured value in `component.field` of `handle`.
     pub(crate) fn json(&self, handle: EntityId, component: &str, field: &str) -> Option<&Value> {
         match self.column(handle, component, field)? {
@@ -741,6 +753,78 @@ impl Components {
         true
     }
 
+    /// Apply a validated structured edit, reusing the row's string and list buffers.
+    pub(crate) fn set_structured_field(
+        &mut self,
+        handle: EntityId,
+        component: &str,
+        field: &str,
+        kind: &FieldType,
+        value: crate::script_vm::FieldValue,
+        text: &[u8],
+    ) {
+        use crate::script_vm::{FieldItem, FieldValue};
+        let table = self.tables.get_mut(component).expect("validated component");
+        let row = table.members.index_of(handle).expect("validated member");
+        let column = table.fields.get_mut(field).expect("validated field");
+        let read_text = |start: u32, len: u16| {
+            let start = start as usize;
+            std::str::from_utf8(&text[start..start + usize::from(len)]).expect("validated text")
+        };
+        fn put_text(slot: &mut Value, value: &str, kind: &FieldType) {
+            if value.is_empty() && *kind == FieldType::Asset(crate::AssetKind::Sound) {
+                *slot = Value::Null;
+            } else if let Value::String(current) = slot {
+                current.clear();
+                current.push_str(value);
+            } else {
+                *slot = Value::String(value.to_owned());
+            }
+        }
+        fn put_id(slot: &mut Value, id: uuid::Uuid) {
+            if id.is_nil() {
+                *slot = Value::Null;
+            } else {
+                put_text(
+                    slot,
+                    id.hyphenated()
+                        .encode_lower(&mut uuid::Uuid::encode_buffer()),
+                    &FieldType::Entity,
+                );
+            }
+        }
+        match (column, value, kind) {
+            (Column::Text(values), FieldValue::Text { start, len }, _) => {
+                values[row].clear();
+                values[row].push_str(read_text(start, len));
+            }
+            (Column::Json(values), FieldValue::Text { start, len }, _) => {
+                put_text(&mut values[row], read_text(start, len), kind);
+            }
+            (Column::Json(values), FieldValue::Reference(id), _) => put_id(&mut values[row], id),
+            (Column::Json(values), FieldValue::ListLength(len), FieldType::List { item, .. }) => {
+                item.resize_list_entries(
+                    values[row].as_array_mut().expect("validated list"),
+                    usize::from(len),
+                );
+            }
+            (
+                Column::Json(values),
+                FieldValue::ListItem { index, value },
+                FieldType::List { item, .. },
+            ) => {
+                let slot =
+                    &mut values[row].as_array_mut().expect("validated list")[usize::from(index)];
+                match value {
+                    FieldItem::Number(number) => *slot = Value::from(number),
+                    FieldItem::Boolean(boolean) => *slot = Value::Bool(boolean),
+                    FieldItem::Text { start, len } => put_text(slot, read_text(start, len), item),
+                    FieldItem::Reference(id) => put_id(slot, id),
+                }
+            }
+            _ => unreachable!("validated field edit"),
+        }
+    }
     /// Writes every member's values into its entity, taking missing entries from `spares`.
     pub(crate) fn write_snapshot(&self, entities: &mut [Entity], spares: &mut ComponentSpares) {
         for (name, table) in &self.tables {

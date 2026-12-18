@@ -51,6 +51,10 @@ pub enum Entry {
 pub trait Inputs {
     fn png(&self, texture: &TextureAsset) -> Result<Vec<u8>, String>;
     fn sound(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, String>;
+    /// Reads a UI font asset with the given byte limit.
+    fn font(&self, path: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+        Err(format!("No UI font source available for {path}"))
+    }
     fn rust_modules(
         &self,
         sources: &BTreeMap<String, String>,
@@ -142,6 +146,9 @@ enum TextureUse {
     GameIcon(u32),
     /// A spawnable prefab draws the texture.
     Prefab(Uuid),
+    /// A script can select any project texture at runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    ComponentScript,
 }
 
 #[derive(Serialize)]
@@ -284,6 +291,33 @@ impl<'a> PackagePlan<'a> {
                     .insert(TextureUse::Prefab(id));
             }
         }
+        let mut guests = BTreeMap::new();
+        let mut rust_modules = BTreeMap::new();
+        if document.scripts.keys().any(|path| path.ends_with(".rs")) {
+            cancellation.checkpoint()?;
+            for (path, bytes) in inputs.rust_modules(&document.scripts)? {
+                let source = document.scripts.get(&path)
+                    .ok_or_else(|| format!("Unknown Rust module: {path}"))?;
+                if bytes.is_empty() || bytes.len() > mir_engine::MAX_RUST_MODULE_BYTES {
+                    return Err(format!("Invalid compiled Rust script: {path}"));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if mir_engine::package::script_writes_texture_fields(&bytes) {
+                    for &texture in document.textures.keys() {
+                        scene_build.textures.entry(texture).or_default().insert(TextureUse::ComponentScript);
+                    }
+                }
+                guests.insert(
+                    path.clone(),
+                    GuestRecord {
+                        source_sha256: sha256(source.as_bytes()),
+                        sha256: sha256(&bytes),
+                        bytes: bytes.len(),
+                    },
+                );
+                rust_modules.insert(path, STANDARD.encode(&bytes));
+            }
+        }
         let mut unused_textures = Vec::new();
         let mut used_textures = BTreeMap::new();
         for (&id, texture) in &document.textures {
@@ -311,7 +345,7 @@ impl<'a> PackagePlan<'a> {
             },
             scene,
             scripts: document.scripts.clone(),
-            rust_modules: BTreeMap::new(),
+            rust_modules,
             components: document.components.clone(),
             systems: document.systems.clone(),
             events: document.events.clone(),
@@ -331,36 +365,6 @@ impl<'a> PackagePlan<'a> {
         baked.canonicalize_numbers();
         let mut game = GamePackage::from_baked_project(baked)?;
 
-        let mut guests = BTreeMap::new();
-        if game
-            .project
-            .scripts
-            .keys()
-            .any(|path| path.ends_with(".rs"))
-        {
-            cancellation.checkpoint()?;
-            for (path, bytes) in inputs.rust_modules(&game.project.scripts)? {
-                let source = game
-                    .project
-                    .scripts
-                    .get(&path)
-                    .ok_or_else(|| format!("Unknown Rust module: {path}"))?;
-                if bytes.is_empty() || bytes.len() > mir_engine::MAX_RUST_MODULE_BYTES {
-                    return Err(format!("Invalid compiled Rust script: {path}"));
-                }
-                guests.insert(
-                    path.clone(),
-                    GuestRecord {
-                        source_sha256: sha256(source.as_bytes()),
-                        sha256: sha256(&bytes),
-                        bytes: bytes.len(),
-                    },
-                );
-                game.project
-                    .rust_modules
-                    .insert(path, STANDARD.encode(&bytes));
-            }
-        }
         game.project.validate()?;
         self.target.check(&game.project)?;
         if !game.project.rust_modules.is_empty()
@@ -433,6 +437,15 @@ impl<'a> PackagePlan<'a> {
                     prefabs: uses.prefabs,
                 },
             );
+        }
+        let mut remaining_fonts = mir_engine::ui_font::MAX_UI_FONT_BYTES;
+        for path in &game.project.settings.ui_fonts {
+            cancellation.checkpoint()?;
+            let limit = remaining_fonts.min(mir_engine::ui_font::MAX_FONT_BYTES);
+            let bytes = inputs.font(path, limit as u64)?;
+            remaining_fonts = remaining_fonts.checked_sub(bytes.len()).ok_or("Packaged UI fonts exceed 24 MiB")?;
+            mir_engine::ui_font::validate_bytes(&bytes).map_err(|error| format!("{path}: {error}"))?;
+            game.ui_fonts.insert(path.clone(), STANDARD.encode(bytes));
         }
         let (atlas, atlas_cache) = if self.target.atlas {
             cancellation.checkpoint()?;

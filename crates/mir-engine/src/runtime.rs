@@ -18,6 +18,7 @@ mod direction;
 mod logic_graph;
 pub mod exposure_trace;
 pub mod checkpoint;
+mod progress;
 mod scripts;
 pub(crate) mod spawn;
 pub(crate) mod gameplay;
@@ -58,15 +59,45 @@ pub struct Input {
     #[serde(skip)]
     pub frame: Option<Box<InputFrame>>,
 }
-/// Script loading or runtime error reported to the author.
+/// Importance of a diagnostic returned by the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    /// A bounded operation was refused or degraded and the run can be validated.
+    Notice,
+    /// A script, scene or other required part of the run failed validation.
+    #[default]
+    Error,
+}
+
+/// A script, scene or runtime diagnostic reported to the author.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Diagnostic {
-    /// Entity whose script failed, or `None` for project-level scripts and scene changes.
+    /// Severity. Diagnostics from before severity was serialized default to errors.
+    #[serde(default)]
+    pub severity: DiagnosticSeverity,
+    /// Affected entity, or `None` for world-level diagnostics.
     pub entity: Option<Uuid>,
-    /// Script module path, or a short label such as `scene graph` for non-script errors.
+    /// Script module path or a short label such as `scene graph`.
     pub file: String,
-    /// Error text.
+    /// Human-readable explanation.
     pub message: String,
+}
+impl Diagnostic {
+    /// Whether this diagnostic fails an automated validation run.
+    pub fn is_error(&self) -> bool {
+        self.severity == DiagnosticSeverity::Error
+    }
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.file)?;
+        if let Some(entity) = self.entity {
+            write!(f, " [{entity}]")?;
+        }
+        write!(f, ": {}", self.message)
+    }
 }
 struct Instance {
     script: ScriptVm,
@@ -162,6 +193,7 @@ pub fn validate_scripts(project: &Project) -> Vec<Diagnostic> {
             spawn_scripts.contains(path),
         ) {
             diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Error,
                 entity: None,
                 file: path.clone(),
                 message,
@@ -358,6 +390,7 @@ pub(crate) struct CachedScene {
 
 /// Owns component storage for one running game.
 pub struct Runtime {
+    project_id: Uuid,
     /// State the play session carries from one scene world to the next.
     session: session::Session,
     /// IDs of every persistent node of the project, sorted.
@@ -432,7 +465,7 @@ pub struct Runtime {
     instances: Vec<(EntityId, Uuid, Instance)>,
     systems: Vec<SystemInstance>,
     component_definitions: BTreeMap<String, ComponentDefinition>,
-    /// Script and scene errors reported since the scene started.
+    /// Errors and notices reported since the scene started.
     pub diagnostics: Vec<Diagnostic>,
     elapsed: f32,
     /// Presentation values `mir_v2` scripts set.
@@ -608,7 +641,8 @@ impl Runtime {
     /// Prepares the worlds of every other scene before play, for a native player or server.
     /// A scene change then takes the entered scene's world from this cache and returns the
     /// world it leaves to it; a world entered again, or a restarted room, is rewound to its
-    /// freshly built state in place, so scene changes do not allocate. Worlds whose scripts
+    /// freshly built state in place. Moving an opted-in persistent spawn can allocate
+    /// carry state. Worlds whose scripts
     /// cannot be reset (a module that keeps state it does not export, changes a table or
     /// drops a data segment), or that loaded with diagnostics, are built anew at each entry
     /// instead; [`Runtime::reusable`] reports it.
@@ -782,6 +816,7 @@ impl Runtime {
             if let Err(message) = instance.script.reset() {
                 instance.enabled = false;
                 self.diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
                     entity: Some(*id),
                     file: instance.path.clone(),
                     message: format!("The script could not be reset for reuse: {message}"),
@@ -797,6 +832,7 @@ impl Runtime {
             if let Err(message) = system.script.reset() {
                 system.enabled = false;
                 self.diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
                     entity: None,
                     file: system.definition.script.clone(),
                     message: format!("The script could not be reset for reuse: {message}"),
@@ -864,6 +900,8 @@ impl Runtime {
             // The same world starts over in place, as a newly built one would.
             let visit = self.session.enter(index, restart);
             let stopped = self.run_stop_pass(restart);
+            self.finish_event_budgets();
+            let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
             self.extract_persistent(&mut carried, restart);
             let mut kept = carry.then(|| {
@@ -873,7 +911,7 @@ impl Runtime {
                     .unwrap_or_else(|| Box::new((self.time.scratch(), Default::default())))
             });
             if let Some(kept) = &mut kept {
-                self.time.carry_into(&mut kept.0, &self.persistent);
+                self.carry_scene_time(&mut kept.0);
                 self.events.carry_into(&mut kept.1);
                 if link {
                     self.events.swap_tick(&mut kept.1);
@@ -889,7 +927,9 @@ impl Runtime {
             self.diagnostics.extend(recorded);
             self.diagnostics.extend(stopped);
             if let Some(mut kept) = kept {
-                kept.0.carry_into(&mut self.time, &self.persistent);
+                // The first carry already selected the surviving targets, and the rewind
+                // has cleared the spawned rows they will occupy after admission.
+                kept.0.carry_into(&mut self.time, |_| true);
                 kept.1.carry_into(&mut self.events);
                 if link {
                     // The rewound world's tick events are empty; take the held ones back.
@@ -902,6 +942,7 @@ impl Runtime {
                 self.reseed_scripts(visit);
             }
             self.admit_persistent(&mut carried);
+            self.admit_persistent_spawns(spawned)?;
             self.session.persist = carried;
         } else {
             let cached = self.session.cached_scenes.as_mut().and_then(|scenes| {
@@ -920,10 +961,12 @@ impl Runtime {
             };
             let visit = self.session.enter(index, restart);
             let stopped = self.run_stop_pass(restart);
+            self.finish_event_budgets();
+            let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
             self.extract_persistent(&mut carried, restart);
             if carry {
-                self.time.carry_into(&mut next.time, &self.persistent);
+                self.carry_scene_time(&mut next.time);
                 self.events.carry_into(&mut next.events);
             }
             if link {
@@ -943,6 +986,7 @@ impl Runtime {
                 self.reseed_scripts(visit);
             }
             self.admit_persistent(&mut carried);
+            self.admit_persistent_spawns(spawned)?;
             self.session.persist = carried;
             if let Some(cache) = &mut self.session.cached_scenes
                 && old.reusable
@@ -953,6 +997,9 @@ impl Runtime {
                     visited: true,
                 });
             }
+        }
+        if carry {
+            self.rebind_carried_tweens();
         }
         self.session.pending_scene = pending;
         self.graphics = self.authored.graphics;
@@ -1003,6 +1050,7 @@ impl Runtime {
         };
         let device_reads = loader.device_reads(project);
         let mut runtime = Self {
+            project_id: project.id,
             session: Default::default(),
             persistent: {
                 let mut ids: Vec<Uuid> = crate::scene_graph::persistent_sets(project)
@@ -1090,7 +1138,7 @@ impl Runtime {
             field_world: Vec::new(),
             followed: None,
             door_sequences: door_sequence::DoorSequences::new(&project.scene, &project.settings.bindings),
-            direction: direction::Direction::new(&project.scene, project, &all_entities),
+            direction: direction::Direction::new(&project.scene, project, &all_entities)?,
             logic: logic_graph::Logic::new(project)?,
             time: time::Time::new(project),
             rapier: None,
@@ -1327,6 +1375,7 @@ impl Runtime {
                         ));
                     }
                     Err(e) => runtime.diagnostics.push(Diagnostic {
+                        severity: DiagnosticSeverity::Error,
                         entity: Some(entity.id),
                         file: path.clone(),
                         message: e.to_string(),
@@ -1358,6 +1407,7 @@ impl Runtime {
                     started: false,
                 }),
                 Err(error) => runtime.diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Error,
                     entity: None,
                     file: definition.script.clone(),
                     message: error.to_string(),
@@ -1456,7 +1506,10 @@ impl Runtime {
         runtime.prepare_physics_v2();
         runtime.authored_components = runtime.components.clone();
         let writable = runtime.systems.iter().any(|s| s.script.inputs().component_writes);
-        runtime.components.prepare_columns(&project.components, &spawn_rows, writable);
+        let structured_writes = runtime.systems.iter().map(|system| &system.script)
+            .chain(runtime.instances.iter().map(|(_, _, instance)| &instance.script))
+            .any(|script| script.inputs().structured_field_writes);
+        runtime.components.prepare_columns(&project.components, &spawn_rows, writable || structured_writes);
         if writable {
             runtime.component_spares = runtime.components.prepare_maps(
                 &project.components,
@@ -1487,6 +1540,16 @@ impl Runtime {
 
     /// Number of declared custom input actions.
     pub fn action_count(&self) -> usize { self.events.names.len() }
+
+    /// The earliest error still reported by the active runtime.
+    pub fn first_error(&self) -> Option<&Diagnostic> {
+        self.diagnostics.iter().find(|diagnostic| diagnostic.is_error())
+    }
+
+    /// Diagnostics added by the last valid tick, including any carried into a new scene.
+    pub fn tick_diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics[self.tick_diagnostics.min(self.diagnostics.len())..]
+    }
 
     /// Bounded samples consumed by the most recent tick.
     pub fn last_input(&self) -> &InputFrame { &self.last_input }

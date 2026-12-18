@@ -396,9 +396,9 @@ pub fn step(runtime: &mut Runtime, inputs: &[Input], index: usize) {
     runtime.step_frame(FrameClip::EXPOSURE_TICK_SECONDS, &frame);
 }
 
-/// Fails with the runtime's first diagnostic, naming `entry`, the tick and the file.
+/// Fails with the runtime's first error, naming `entry`, the tick and the file.
 pub fn check_diagnostics(runtime: &Runtime, tick: usize, entry: &str) -> Result<(), String> {
-    if let Some(error) = runtime.diagnostics.first() {
+    if let Some(error) = runtime.first_error() {
         return Err(format!(
             "{entry} failed at tick {tick} ({}): {}",
             error.file, error.message

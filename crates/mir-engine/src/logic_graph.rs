@@ -54,7 +54,7 @@ impl Graph {
 }
 
 /// One step of a [`Graph`] and its outgoing links.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     /// Non-nil identifier, unique within the graph.
@@ -158,7 +158,7 @@ pub enum Math {
 }
 
 /// The action a [`Node`] performs when a run reaches it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     /// Applies a gameplay command.
@@ -166,6 +166,8 @@ pub enum Operation {
         /// Command to apply; validated against the scene and project.
         command: Command,
     },
+    /// Sends a declared user event for delivery on the next tick, then follows `next`.
+    EmitUserEvent(crate::EventEmission),
     /// Copies a value into a local slot.
     StoreLocal {
         /// Destination local slot; its default must accept the value's type.
@@ -225,9 +227,8 @@ pub enum Operation {
     },
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Instruction {
-    pub operation: Operation,
+    pub emission: Option<crate::runtime::events::CompiledEmission>,
     pub next: Option<usize>,
     pub otherwise: Option<usize>,
 }
@@ -296,9 +297,15 @@ impl Graph {
         let number = |initial: Operand| operand(initial).and_then(Value::number).is_some();
         let mut instructions = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
+            let mut emission = None;
             let valid = match node.operation {
                 Operation::Command { command } => {
                     crate::gameplay::validate_command(command, scene, project)
+                }
+                Operation::EmitUserEvent(ref event) => {
+                    emission = Some(crate::runtime::events::CompiledEmission::new(event, scene, project)
+                        .map_err(|detail| error(&format!("Node {}: {detail}", node.id)))?);
+                    true
                 }
                 Operation::StoreLocal { slot, value } => {
                     copy(self.locals.get(usize::from(slot)).copied(), value)
@@ -346,31 +353,31 @@ impl Graph {
                 )));
             }
             instructions.push(Instruction {
-                operation: node.operation,
+                emission,
                 next: node.next.map(resolve).transpose()?,
                 otherwise: node.otherwise.map(resolve).transpose()?,
             });
         }
         // Strip the outgoing edges of wait nodes. Any cycle remaining can
         // consume an unbounded amount of work before the next simulation tick.
-        fn visit(index: usize, instructions: &[Instruction], marks: &mut [u8]) -> bool {
+        fn visit(index: usize, nodes: &[Node], instructions: &[Instruction], marks: &mut [u8]) -> bool {
             match marks[index] {
                 1 => return false,
                 2 => return true,
                 _ => {}
             }
             marks[index] = 1;
-            let node = instructions[index];
-            let valid = matches!(node.operation, Operation::Wait { .. })
-                || [node.next, node.otherwise]
+            let instruction = &instructions[index];
+            let valid = matches!(nodes[index].operation, Operation::Wait { .. })
+                || [instruction.next, instruction.otherwise]
                     .into_iter()
                     .flatten()
-                    .all(|i| visit(i, instructions, marks));
+                    .all(|i| visit(i, nodes, instructions, marks));
             marks[index] = 2;
             valid
         }
         let mut marks = vec![0; instructions.len()];
-        if !(0..instructions.len()).all(|index| visit(index, &instructions, &mut marks)) {
+        if !(0..instructions.len()).all(|index| visit(index, &self.nodes, &instructions, &mut marks)) {
             return Err(error("Every cycle needs a Wait node"));
         }
         Ok(Program {

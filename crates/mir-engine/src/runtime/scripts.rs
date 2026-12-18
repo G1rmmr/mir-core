@@ -393,11 +393,16 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
                 field,
                 value,
             } => {
-                if let Some((component, field)) = sinks
+                let (component, field, kind) = sinks
                     .scene
-                    .and_then(|scene| field_names(scene, component, field))
-                {
-                    sinks.components.set_field(entity, component, field, value);
+                    .and_then(|scene| field_spec(scene, component, field))
+                    .expect("validated field command");
+                match value {
+                    crate::script_vm::FieldValue::Number(_) | crate::script_vm::FieldValue::Boolean(_)
+                    | crate::script_vm::FieldValue::Vec2(_) | crate::script_vm::FieldValue::Color(_) => {
+                        sinks.components.set_field(entity, component, field, value);
+                    }
+                    _ => sinks.components.set_structured_field(entity, component, field, kind, value, &frame.field_text),
                 }
             }
             Command::SetVisible { entity, visible } => {
@@ -471,6 +476,7 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
         }
     }
     frame.text.clear();
+    frame.field_text.clear();
     *sinks.sounds_left = frame.sounds_left;
 }
 
@@ -483,19 +489,23 @@ fn world_position(sinks: &Sinks, handle: EntityId) -> glam::Vec2 {
         .truncate()
 }
 
-/// Component and field names of the indices a `SetField` command carries.
-fn field_names(scene: &ScriptScene, component: u16, field: u16) -> Option<(&str, &str)> {
+/// Component and field names and type for a `SetField` command.
+fn field_spec(scene: &ScriptScene, component: u16, field: u16) -> Option<(&str, &str, &FieldType)> {
     let (name, definition) = scene.definitions.iter().nth(usize::from(component))?;
-    let (field, _) = definition.fields.iter().nth(usize::from(field))?;
-    Some((name.as_str(), field.as_str()))
+    let (field, definition) = definition.fields.iter().nth(usize::from(field))?;
+    Some((name.as_str(), field.as_str(), &definition.kind))
 }
 
 /// Checks the queued commands of a successful `mir_v2` call against the current world.
-fn validate_commands(sinks: &Sinks, commands: &[Command]) -> Result<(), String> {
-    for command in commands {
+fn validate_commands(sinks: &Sinks, frame: &Frame, writes_own: bool) -> Result<(), String> {
+    use crate::script_vm::FieldValue;
+    for (position, command) in frame.commands.iter().enumerate() {
         // Validate the entire callback before changing any body's pending motion.
         if let Command::ApplyForce { entity, .. } | Command::ApplyImpulse { entity, .. } = *command
-            && !sinks.physics.as_deref().is_some_and(|physics| physics.accepts_force(entity))
+            && !sinks
+                .physics
+                .as_deref()
+                .is_some_and(|physics| physics.accepts_force(entity))
         {
             let id = sinks.live_id(entity).unwrap_or_default();
             let name = if matches!(command, Command::ApplyForce { .. }) {
@@ -509,21 +519,58 @@ fn validate_commands(sinks: &Sinks, commands: &[Command]) -> Result<(), String> 
         }
         if let Command::SetField {
             entity,
-            component,
-            field,
-            ..
+            component: component_index,
+            field: field_index,
+            value,
         } = *command
         {
             let scene = sinks
                 .scene
                 .ok_or("Command rejected: the scene has no script data")?;
-            let (component, field) = field_names(scene, component, field)
+            let (component, field, _) = field_spec(scene, component_index, field_index)
                 .ok_or("Command rejected: unknown component field")?;
-            if !sinks.components.has(entity, component) {
-                let id = scene.slots[entity.slot()].id;
+            let id = sinks.live_id(entity).unwrap_or_default();
+            // A system's direct component edits commit before its cross-entity commands.
+            let draft = (writes_own && id == frame.entity).then_some(&frame.components);
+            let has_component = match draft {
+                Some(draft) => draft.contains_key(component),
+                None => sinks.components.has(entity, component),
+            };
+            if !has_component {
                 return Err(format!(
                     "Command rejected: entity {id} has no component {component} to set {field} on"
                 ));
+            }
+            if let FieldValue::ListItem { index, .. } = value {
+                let staged =
+                    frame.commands[..position]
+                        .iter()
+                        .rev()
+                        .find_map(|earlier| match *earlier {
+                            Command::SetField {
+                                entity: other,
+                                component,
+                                field,
+                                value: FieldValue::ListLength(len),
+                            } if (entity, component_index, field_index)
+                                == (other, component, field) =>
+                            {
+                                Some(usize::from(len))
+                            }
+                            _ => None,
+                        });
+                let len = staged.or_else(|| {
+                    let list = match draft {
+                        Some(draft) => draft.get(component)?.get(field),
+                        None => sinks.components.json(entity, component, field),
+                    };
+                    Some(list?.as_array()?.len())
+                });
+                if len.is_none_or(|len| usize::from(index) >= len) {
+                    return Err(format!(
+                        "Command rejected: {component}.{field} on entity {id} has no list entry at {index}"
+                    ));
+                }
             }
         }
     }
@@ -629,7 +676,7 @@ impl Tick<'_> {
                 return Err("Game command capacity exceeded for this tick".into());
             }
             if v2 {
-                validate_commands(sinks, &frame.commands)?;
+                validate_commands(sinks, frame, inputs.component_writes && matches!(invoke, Invoke::Update(Callback::System)))?;
             }
             Ok(())
         });
@@ -767,6 +814,7 @@ fn record_trap(
             ""
         };
         diagnostics.push(Diagnostic {
+            severity: crate::runtime::DiagnosticSeverity::Error,
             entity,
             file: failure.path.to_owned(),
             message: format!(
@@ -782,6 +830,7 @@ fn record_trap(
     if count >= limit {
         *enabled = false;
         diagnostics.push(Diagnostic {
+            severity: crate::runtime::DiagnosticSeverity::Error,
             entity,
             file: failure.path.to_owned(),
             message: format!(
@@ -937,6 +986,7 @@ impl Runtime {
             definitions: loader.component_definitions(project),
             prefabs: self.prefab_ids.clone(),
             persistent: self.persistent.clone(),
+            textures: project.textures.keys().copied().collect(),
         });
         let seed = self.script_seed;
         // Every row of the world, reserved spawn rows included: a query may collect them.
@@ -1170,18 +1220,6 @@ impl Runtime {
             self.run_instance(index, Invoke::Update(Callback::Entity), dt, input);
         }
         self.events.publish_user();
-        if self.events.take_user_overflow() {
-            self.diagnostics.push(Diagnostic {
-                entity: None,
-                file: "user events".into(),
-                message: format!(
-                    "User event buffer full: events beyond {} or {} payload bytes per tick are dropped ({} so far in this scene).",
-                    crate::MAX_USER_EVENTS_PER_TICK,
-                    crate::MAX_USER_PAYLOAD_BYTES_PER_TICK,
-                    self.events.dropped_user_events()
-                ),
-            });
-        }
     }
 
     /// Calls each `mir_event`, `mir_collision` and `mir_sensor` export for the events the
@@ -1263,6 +1301,7 @@ impl Runtime {
             Err(message) => {
                 instance.enabled = false;
                 self.diagnostics.push(Diagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Error,
                     entity: Some(*id),
                     file: instance.path.clone(),
                     message,
@@ -1385,11 +1424,10 @@ impl Runtime {
                 continue;
             }
             // Persistent entities leave with the session; their scripts do not stop.
-            if (!restart || row >= self.authored_count)
-                && failure
-                    .entity
-                    .is_some_and(|(_, id)| self.persistent.binary_search(&id).is_ok())
-            {
+            if failure.entity.is_some_and(|(_, id)| {
+                ((!restart || row >= self.authored_count) && self.persistent.binary_search(&id).is_ok())
+                    || sinks.spawner.as_ref().is_some_and(|spawner| spawner.is_persistent_spawn(id))
+            }) {
                 continue;
             }
             let role = if failure.system.is_some() {
@@ -1409,6 +1447,7 @@ impl Runtime {
                 Err(error) => {
                     commands.clear();
                     diagnostics.push(Diagnostic {
+                        severity: crate::runtime::DiagnosticSeverity::Error,
                         entity: failure.entity.map(|(_, id)| id),
                         file: failure.path.to_owned(),
                         message: format!(
@@ -1480,6 +1519,7 @@ impl Runtime {
                 Err(message) => {
                     if failed.insert(path.clone()) {
                         self.diagnostics.push(Diagnostic {
+                            severity: crate::runtime::DiagnosticSeverity::Error,
                             entity: None,
                             file: path.clone(),
                             message: format!("Prefab node {}: {message}", entity.name),
@@ -1552,6 +1592,7 @@ impl Runtime {
         if let Err(message) = instance.script.reset() {
             instance.enabled = false;
             self.diagnostics.push(Diagnostic {
+                severity: crate::runtime::DiagnosticSeverity::Error,
                 entity: Some(was),
                 file: instance.path.clone(),
                 message: format!("The script could not be reset for reuse: {message}"),
@@ -1693,6 +1734,7 @@ impl Runtime {
                         }
                         system.enabled = false;
                         self.diagnostics.push(Diagnostic {
+                            severity: crate::runtime::DiagnosticSeverity::Error,
                             entity: Some(id),
                             file: system.definition.script.clone(),
                             message: format!("System {}: {message}", system.definition.name),
@@ -1718,6 +1760,56 @@ pub(super) mod tests {
         project
             .rust_modules
             .insert(PATH.into(), STANDARD.encode(wat::parse_str(wat).unwrap()));
+    }
+
+    #[test]
+    fn structured_field_writes_apply_in_order_or_roll_back_together() {
+        let mut project = Project::new("Component fields".into(), "empty").unwrap();
+        project.components.insert("Data".into(), serde_json::from_value(serde_json::json!({
+            "fields": {
+                "text": {"type": "string", "default": ""},
+                "items": {"type": "list", "item": {"type": "number"}, "max": 3}
+            }
+        })).unwrap());
+        let mut actor = Entity::empty("Actor", [0.; 3]);
+        actor.script = Some(PATH.into());
+        let mut target = Entity::empty("Target", [0.; 3]);
+        target.id = Uuid::from_u128(42);
+        target.components = serde_json::from_value(serde_json::json!({
+            "Data": {"text": "old", "items": []}
+        })).unwrap();
+        project.scene.entities = vec![actor, target];
+        install(&mut project, r#"(module
+            (import "mir_v2" "set_field_text" (func $text (param i64 i64 i32 i32 i32 i32 i32 i32 i32)))
+            (import "mir_v2" "set_field_list_len" (func $resize (param i64 i64 i32 i32 i32 i32 i32)))
+            (import "mir_v2" "set_field_list_number" (func $number (param i64 i64 i32 i32 i32 i32 i32 f64)))
+            (import "mir_v2" "field_list_len" (func $len (param i64 i64 i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "Datatextitemsnewbad")
+            (func (export "mir_fixed_update") (param f32 f32 f32 i32)
+                (if (i32.and (local.get 3) (i32.const 1))
+                    (then
+                        (call $text (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 4) (i32.const 4) (i32.const -1) (i32.const 16) (i32.const 3))
+                        (call $resize (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 8) (i32.const 5) (i32.const 1))
+                        (call $number (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 8) (i32.const 5) (i32.const 1) (f64.const 99)))
+                    (else
+                        (call $text (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 4) (i32.const 4) (i32.const -1) (i32.const 13) (i32.const 3))
+                        (call $resize (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 8) (i32.const 5) (i32.const 2))
+                        (if (i32.ne (call $len (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 8) (i32.const 5)) (i32.const 0))
+                            (then unreachable))
+                        (call $number (i64.const 42) (i64.const 0) (i32.const 0) (i32.const 4) (i32.const 8) (i32.const 5) (i32.const 1) (f64.const 7)))))
+        )"#);
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.step(1. / 60., Input::default());
+        assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
+        let frame = runtime.snapshot();
+        let data = &frame.entities[1].components["Data"];
+        assert_eq!(data["text"], "new");
+        assert_eq!(data["items"], serde_json::json!([0.0, 7.0]));
+
+        runtime.step(1. / 60., Input { jump: true, ..Default::default() });
+        assert_eq!(&runtime.snapshot().entities[1].components["Data"], data);
+        assert!(runtime.diagnostics.iter().any(|d| d.message.contains("no list entry at 1")));
     }
 
     const ACTOR: &str = r#"(module

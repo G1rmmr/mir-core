@@ -28,6 +28,12 @@ pub fn sprite_styles_profile() -> String {
     mir_engine::package::PLAYER_SPRITE_STYLES.into()
 }
 
+/// Capability advertised to the exporter for packages with UI fonts.
+#[wasm_bindgen]
+pub fn ui_fonts_profile() -> String {
+    mir_engine::package::PLAYER_UI_FONTS.into()
+}
+
 /// Capability advertised to the exporter for package atlas pages.
 #[wasm_bindgen]
 pub fn texture_atlas_profile() -> String {
@@ -38,6 +44,30 @@ pub fn texture_atlas_profile() -> String {
 #[wasm_bindgen]
 pub fn script_input_profile() -> String {
     mir_engine::package::PLAYER_SCRIPT_INPUT.into()
+}
+
+/// Capability for sending user events from scene rules and logic graphs.
+#[wasm_bindgen]
+pub fn authored_events_profile() -> String {
+    mir_engine::package::PLAYER_AUTHORED_EVENTS.into()
+}
+
+/// Capability for list payloads in user events.
+#[wasm_bindgen]
+pub fn user_event_lists_profile() -> String {
+    mir_engine::package::PLAYER_USER_EVENT_LISTS.into()
+}
+
+/// Capability for scripts looking up user events by a former name.
+#[wasm_bindgen]
+pub fn user_event_aliases_profile() -> String {
+    mir_engine::package::PLAYER_USER_EVENT_ALIASES.into()
+}
+
+/// Capability checked before exporting games that access other entities' structured fields.
+#[wasm_bindgen]
+pub fn structured_component_fields_profile() -> String {
+    mir_engine::package::PLAYER_STRUCTURED_COMPONENT_FIELDS.into()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -59,6 +89,13 @@ impl Viewport {
         let atlas = serde_json::from_str(atlas).map_err(js_error)?;
         let textures = serde_json::from_str(textures).map_err(js_error)?;
         self.renderer.set_atlas(&atlas, &textures).map_err(js_error)
+    }
+    /// Reload the font database from the ordered project paths and encoded package assets.
+    pub fn set_ui_fonts(&mut self, paths: &str, assets: &str) -> Result<(), JsValue> {
+        let paths: Vec<String> = serde_json::from_str(paths).map_err(js_error)?;
+        let assets = serde_json::from_str(assets).map_err(js_error)?;
+        let fonts = mir_engine::package::decode_ui_fonts(&paths, &assets).map_err(js_error)?;
+        self.renderer.set_ui_fonts(fonts).map_err(js_error)
     }
     pub fn is_debug_header(&self, id: &str) -> bool {
         id.parse()

@@ -51,6 +51,22 @@ impl Publication {
         &self.slots[index].path
     }
 
+    pub fn backup(&self, indices: &[usize]) -> io::Result<PathBuf> {
+        let directory = self.path(0).parent().expect("absolute slot path");
+        let backup = directory.join(format!("damaged-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&backup)?;
+        for &index in indices {
+            let path = self.path(index);
+            fs::rename(path, backup.join(path.file_name().expect("slot filename")))?;
+        }
+        #[cfg(unix)]
+        {
+            File::open(&backup)?.sync_all()?;
+            self.directory.sync_all()?;
+        }
+        Ok(backup)
+    }
+
     pub fn publish(
         &self,
         index: usize,

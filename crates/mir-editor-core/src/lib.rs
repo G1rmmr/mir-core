@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod exposure;
 pub mod merge;
+mod script_names;
 pub mod tile_patch;
 use mir_engine::{ComponentDefinition, Entity, Project, ProjectSettings, SystemDefinition};
 use serde::{Deserialize, Serialize};
@@ -140,7 +141,12 @@ pub enum Edit {
         name: String,
         definition: mir_engine::EventDefinition,
     },
-    /// Removes the user event `name`; refused while a scene rule or logic graph listens for it.
+    /// Changes a user event's canonical name and updates authored and resolvable script references.
+    RenameEvent {
+        name: String,
+        new_name: String,
+    },
+    /// Removes the user event `name`; refused while a rule, graph or timer references it.
     DeleteEvent {
         name: String,
     },
@@ -148,8 +154,7 @@ pub enum Edit {
     DefineTimer {
         timer: mir_engine::time::TimerDefinition,
     },
-    /// Removes the timer `id`; refused while a scene rule or logic graph starts or cancels
-    /// it.
+    /// Removes the timer `id`; refused when an authored rule or a script still references it.
     DeleteTimer {
         id: Uuid,
     },
@@ -338,6 +343,77 @@ fn time_users(
 /// Rules and graphs that start or cancel the timer `id`.
 fn timer_users(project: &Project, id: Uuid) -> Vec<String> {
     time_users(project, |command| command.timer() == Some(id), |_| false)
+}
+
+fn validate_removed_script_timers(before: &Project, after: &Project) -> Result<(), String> {
+    for old in &before.timers {
+        if after.timers.iter().any(|timer| timer.name == old.name) {
+            continue;
+        }
+        let users = script_names::timer_users(after, &old.name);
+        if !users.is_empty() {
+            return Err(format!(
+                "Change the scripts that use timer {:?} before removing its name: {}",
+                old.name, users.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn rename_event(project: &mut Project, from: &str, to: &str) -> Result<(), String> {
+    use mir_engine::{direction::{Action, Trigger}, logic_graph::Operation};
+
+    mir_engine::validate_identifier(to)?;
+    if !project.events.contains_key(from) {
+        return Err(format!("User event {from:?} not found"));
+    }
+    if from == to {
+        return Ok(());
+    }
+    if project.events.iter().any(|(name, event)| name != from && (name == to || event.aliases.contains(to))) {
+        return Err(format!("User event name {to:?} is already in use"));
+    }
+    let mut definition = project.events.remove(from).expect("checked event exists");
+    definition.aliases.remove(to);
+    definition.aliases.insert(from.into());
+    project.events.insert(to.into(), definition);
+
+    let rename = |name: &mut String| {
+        if name == from {
+            to.clone_into(name);
+        }
+    };
+    let rename_trigger = |trigger: &mut Trigger| {
+        if let Trigger::UserEvent { event, .. } = trigger {
+            rename(event);
+        }
+    };
+    for scene in std::iter::once(&mut project.scene).chain(&mut project.flow.scenes) {
+        for sequence in &mut scene.sequences {
+            rename_trigger(&mut sequence.trigger);
+            for cue in &mut sequence.cues {
+                if let Action::EmitUserEvent(emission) = &mut cue.action {
+                    rename(&mut emission.event);
+                }
+            }
+        }
+        for graph in &mut scene.logic_graphs {
+            rename_trigger(&mut graph.trigger);
+            for node in &mut graph.nodes {
+                if let Operation::EmitUserEvent(emission) = &mut node.operation {
+                    rename(&mut emission.event);
+                }
+            }
+        }
+    }
+    for timer in &mut project.timers {
+        rename(&mut timer.event);
+    }
+    for source in project.scripts.values_mut() {
+        script_names::rename_events(source, from, to);
+    }
+    Ok(())
 }
 
 /// Refuses removing component `component` (or only its `field`) while a tween cue or node
@@ -1022,8 +1098,13 @@ impl Editor {
                 }
                 Edit::DefineEvent { name, definition } => {
                     mir_engine::validate_identifier(name)?;
-                    draft.events.insert(name.clone(), definition.clone());
+                    let mut next = definition.clone();
+                    if let Some(old) = draft.events.get(name) {
+                        next.aliases.extend(old.aliases.iter().cloned());
+                    }
+                    draft.events.insert(name.clone(), next);
                 }
+                Edit::RenameEvent { name, new_name } => rename_event(&mut draft, name, new_name)?,
                 Edit::DeleteEvent { name } => {
                     use mir_engine::direction::Trigger;
                     let listens = |trigger: &Trigger| matches!(trigger, Trigger::UserEvent { event, .. } if event == name);
@@ -1047,6 +1128,14 @@ impl Editor {
                         return Err(format!(
                             "Change the rules that listen for user event {name} before deleting it: {}",
                             listeners.join(", ")
+                        ));
+                    }
+                    if let Some(scene) = draft.scenes().find(|scene| {
+                        scene.event_emissions().any(|emission| emission.event == *name)
+                    }) {
+                        return Err(format!(
+                            "Change the rules or graphs that send user event {name} in {} before deleting it",
+                            scene.name
                         ));
                     }
                     let timers: Vec<&str> = draft
@@ -1159,6 +1248,7 @@ impl Editor {
         // Edits built in Rust (editor tools, MCP) skip serde's number canonicalization.
         draft.canonicalize_numbers();
         draft.validate()?;
+        validate_removed_script_timers(&self.project, &draft)?;
         self.undo.push_back(History {
             id,
             project: std::mem::replace(&mut self.project, draft),
@@ -2168,14 +2258,15 @@ mod tests {
             )
             .unwrap(),
         );
-        let invalid = event_transaction(
+        let tx = event_transaction(
             &editor,
             vec![Edit::DefineEvent {
                 name: "door_bell".into(),
-                definition: list,
+                definition: list.clone(),
             }],
         );
-        assert!(editor.apply(&invalid).is_err());
+        editor.apply(&tx).unwrap();
+        assert_eq!(editor.project.events["door_bell"], list);
         let tx = event_transaction(
             &editor,
             vec![Edit::DeleteEvent {
@@ -2185,7 +2276,114 @@ mod tests {
         editor.apply(&tx).unwrap();
         assert!(editor.project.events.is_empty());
         editor.undo(editor.revision).unwrap();
-        assert_eq!(editor.project.events["door_bell"], door_bell());
+        assert_eq!(editor.project.events["door_bell"], list);
+    }
+
+    #[test]
+    fn rename_event_rewrites_all_scenes_timers_and_rust_in_one_undo_step() {
+        use serde_json::json;
+        let mut project = Project::new("Event rename".into(), "empty").unwrap();
+        project.events.insert("door_bell".into(), door_bell());
+        project.events.insert("occupied".into(), Default::default());
+        let path = "scripts/relay.rs";
+        project.scripts.insert(path.into(), r#"
+            use mir_script::prelude::*;
+            const NAME: &str = "door_bell";
+            pub fn on_event(game: &mut Game, event: Event) {
+                if event.user(NAME) { game.emit("door_bell").send(); }
+            }
+        "#.into());
+        let rule = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": "Relay",
+            "trigger": {"kind": "user_event", "event": "door_bell"},
+            "cues": [{"id": Uuid::new_v4(), "tick": 0, "action": {
+                "kind": "emit_user_event", "event": "door_bell", "payload": {"volume": 0.5}
+            }}],
+        })).unwrap();
+        let entry = Uuid::new_v4();
+        let graph = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": "Forward", "entry": entry, "repeat": false,
+            "locals": vec![json!({"type": "number", "value": 0}); mir_engine::logic_graph::LOCALS],
+            "trigger": {"kind": "user_event", "event": "door_bell"},
+            "nodes": [{"id": entry, "position": [0, 0], "next": null, "otherwise": null,
+                "operation": {"kind": "emit_user_event", "event": "door_bell"}}],
+        })).unwrap();
+        project.scene.sequences.push(rule);
+        project.scene.logic_graphs.push(graph);
+        let mut other = project.scene.clone();
+        other.id = Uuid::new_v4();
+        other.name = "Another scene".into();
+        project.flow.start = Some(project.scene.id);
+        project.flow.scenes.push(other);
+        project.timers.push(serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": "bell_timer", "ticks": 2, "event": "door_bell",
+        })).unwrap());
+
+        let mut editor = Editor::new(project).unwrap();
+        let before = editor.project.clone();
+        let rename = |editor: &Editor, from: &str, to: &str| event_transaction(editor, vec![Edit::RenameEvent {
+            name: from.into(), new_name: to.into(),
+        }]);
+        assert!(editor.apply(&rename(&editor, "door_bell", "occupied")).is_err());
+        assert_eq!(editor.project, before);
+        editor.apply(&rename(&editor, "door_bell", "door_chime")).unwrap();
+        let renamed = &editor.project;
+        assert!(!renamed.events.contains_key("door_bell"));
+        assert_eq!(renamed.events["door_chime"].aliases, BTreeSet::from(["door_bell".into()]));
+        assert_eq!(renamed.timers[0].event, "door_chime");
+        for scene in renamed.scenes() {
+            let name = |trigger: &mir_engine::direction::Trigger| match trigger {
+                mir_engine::direction::Trigger::UserEvent { event, .. } => event.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(name(&scene.sequences[0].trigger), "door_chime");
+            assert_eq!(name(&scene.logic_graphs[0].trigger), "door_chime");
+            assert_eq!(scene.event_emissions().map(|emit| emit.event.as_str()).collect::<Vec<_>>(), ["door_chime", "door_chime"]);
+        }
+        assert!(renamed.scripts[path].contains("event.user(\"door_chime\")"));
+        assert!(renamed.scripts[path].contains("game.emit(\"door_chime\")"));
+        assert!(renamed.scripts[path].contains("const NAME: &str = \"door_bell\""));
+        let after = renamed.clone();
+        editor.undo(editor.revision).unwrap();
+        assert_eq!(editor.project, before);
+        editor.redo(editor.revision).unwrap();
+        assert_eq!(editor.project, after);
+        editor.apply(&rename(&editor, "door_chime", "door_bell")).unwrap();
+        assert_eq!(editor.project.events["door_bell"].aliases, BTreeSet::from(["door_chime".into()]));
+        assert!(editor.project.scripts[path].contains("event.user(\"door_bell\")"));
+    }
+
+    #[test]
+    fn timer_deletion_detects_script_only_uses_and_checks_the_final_transaction() {
+        use serde_json::json;
+        let mut project = Project::new("Timer removal".into(), "empty").unwrap();
+        project.events.insert("alarm".into(), Default::default());
+        let id = Uuid::new_v4();
+        project.timers.push(serde_json::from_value(json!({
+            "id": id, "name": "wake", "ticks": 2, "event": "alarm",
+        })).unwrap());
+        let path = "scripts/alarm.rs";
+        project.scripts.insert(path.into(), r##"use mir_script::prelude::*;
+const TIMER: &str = r#"wake"#;
+pub fn on_start(game: &mut Game) {
+    let name = TIMER;
+    let _ = game.start_timer(name);
+}"##.into());
+        let mut editor = Editor::new(project).unwrap();
+        let error = editor.apply(&event_transaction(&editor, vec![Edit::DeleteTimer { id }])).unwrap_err();
+        assert!(error.contains("scripts/alarm.rs:5"), "{error}");
+        assert_eq!(editor.project.timers.len(), 1);
+        let mut timer = editor.project.timers[0].clone();
+        timer.name = "changed".into();
+        assert!(editor.apply(&event_transaction(&editor, vec![Edit::DefineTimer { timer }])).is_err());
+        editor.apply(&event_transaction(&editor, vec![
+            Edit::DeleteTimer { id },
+            Edit::WriteScript { path: path.into(), source: "// wake".into() },
+        ])).unwrap();
+        assert!(editor.project.timers.is_empty());
+        editor.undo(editor.revision).unwrap();
+        assert_eq!(editor.project.timers[0].name, "wake");
+        assert!(editor.project.scripts[path].contains("start_timer(name)"));
     }
 
     #[test]

@@ -233,7 +233,7 @@ mod tests {
 
         let scene = crate::menu::scene(&mut frame, &runtime, &view, &preferences);
         let mut focus = Vec::new();
-        crate::menu::button_order(scene, &runtime.options, &mut focus);
+        crate::menu::focus_order(scene, &runtime.options, &mut focus);
         let choices: Vec<_> = focus
             .into_iter()
             .filter_map(GraphicsApi::from_control)

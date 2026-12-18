@@ -123,7 +123,7 @@ fn overview() -> Value {
             "entity": "entity fields, templates and standard components. Supply entity_id to fit a collider to the entity.",
             "edits": "every apply_edits operation with its fields and examples",
             "components": "the project's own component and system definitions",
-            "events": "the project's user events: declarations, field types, limits and how rules listen for them",
+            "events": "the project's user events: declarations, field types, limits and how rules send and receive them",
             "time": "time scale, project timers and tweens: limits, easings, tween targets and how rules and scripts use them",
             "physics": "physics versions, gravity, body properties, colliders, character tuning, joints and force or impulse commands",
             "scenes": "scene graph, persistent entities, additive scenes, each world's row capacity, scene commands and pausing the game",
@@ -248,7 +248,7 @@ fn edits(project: &Project) -> Value {
             "To set world gravity, read /settings, change physics.gravity to [x, y] and submit all settings with update_settings. Within one transaction, switch to v2 before setting custom gravity or reset gravity to [0, -9.8] before switching to v1.",
             "For apply_force and apply_impulse without a script, see command_examples in the physics topic. set_sequences and set_logic_graphs each replace the complete list for that scene. Keep existing sequences and graphs when adding a new one.",
             "update_settings replaces every project setting except physics.version. settings.script_limits (fuel_per_callback, memory_bytes, commands_per_callback, consecutive_traps) can raise each script callback's budget up to the engine caps but not lower it below the defaults; out-of-range values reject the transaction.",
-            "Timers: define_timer declares or replaces a timer by id; delete_timer refuses while a scene rule or logic graph starts or cancels it. Tween cues and nodes keep the components and fields they animate from being deleted. See the time topic.",
+            "Timers: define_timer declares or replaces a timer by id; delete_timer checks rules, graphs and statically known Rust timer names. Tween cues and nodes keep the components and fields they animate from being deleted. See the time topic.",
             "A rejected operation names the fields it accepts, and nothing in the transaction is applied.",
         ],
     })
@@ -275,23 +275,28 @@ fn components(project: &Project) -> Value {
 fn events(project: &Project) -> Value {
     json!({
         "events": project.events,
-        "field_types": mir_engine::FIELD_TYPE_NAMES.iter().filter(|name| **name != "list").collect::<Vec<_>>(),
+        "field_types": mir_engine::FIELD_TYPE_NAMES,
         "limits": {
             "events": mir_engine::MAX_EVENTS,
             "fields_per_event": mir_engine::MAX_EVENT_FIELDS,
             "text_bytes": mir_engine::MAX_EVENT_TEXT_BYTES,
+            "max_list_entries": mir_engine::MAX_LIST_LENGTH,
             "events_per_tick": mir_engine::MAX_USER_EVENTS_PER_TICK,
             "payload_bytes_per_tick": mir_engine::MAX_USER_PAYLOAD_BYTES_PER_TICK,
         },
         "notes": [
-            "Declare or replace an event with the define_event operation; delete_event refuses while a scene rule or logic graph listens for it, or a timer sends it.",
+            "Use define_event to declare or replace an event. delete_event refuses while a scene rule, logic graph or timer references it.",
+            "rename_event changes the canonical name in rules, graphs, timers and statically resolved Rust calls. Former names remain reserved for dynamic script lookups. The operation uses the scripts permission.",
             "Project timers send a declared event when they run out; see the time topic.",
-            "Fields take the component field types except list. Fields an emit leaves unset keep their defaults.",
+            "Fields use component field types, including bounded lists of numbers, booleans, strings, enum options, entities and assets. Fields an emit leaves unset keep their defaults. Each list entry and its text counts toward the same tick payload budget.",
             "Rust scripts emit with game.emit(name) or game.emit_to(name, target), set fields, then send(). Listeners receive the event on the next tick, ordered by sender entity and then emit order.",
+            "Use emit_user_event as a rule cue's action or a logic node's operation. The optional target must name an entity in the same scene. Omit it to broadcast. The optional payload sets literal fields using their declared types.",
             "A scene rule or logic graph listens with the trigger {\"kind\": \"user_event\", \"event\": name}; add \"entity\" to take only events broadcast or addressed to that entity.",
             "Emits beyond the per-tick limits are dropped and send() returns false; the first drop of a run reports one diagnostic.",
             "The debug tool reports user events under the name user, with the event name and payload.",
         ],
+        "emit_example": {"kind": "emit_user_event", "event": "door_bell", "payload": {"volume": 0.5}},
+        "rename_example": Edit::RenameEvent { name: "door_bell".into(), new_name: "door_chime".into() },
         "example": Edit::DefineEvent {
             name: "door_bell".into(),
             definition: serde_json::from_value(json!({"fields": {

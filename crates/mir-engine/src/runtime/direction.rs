@@ -8,6 +8,20 @@ use crate::{
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedDirection {
+    tick: u64,
+    real_tick: u64,
+    sequences: BTreeMap<Uuid, SavedSequence>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSequence {
+    start: Option<u64>,
+    next: Option<Uuid>,
+    sensor_target: Option<Uuid>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Cursor {
     start: Option<u64>,
@@ -42,6 +56,7 @@ pub(super) struct Direction {
     signal_rules: u64,
     /// Rule bit, user event index and target filter of each `user_event` rule.
     user_rules: Vec<(u64, u16, Option<Uuid>)>,
+    emissions: BTreeMap<(usize, usize), events::CompiledEmission>,
     active: u64,
     completed: u64,
     reset_repeats: u64,
@@ -71,8 +86,63 @@ fn rule_indices(mut rules: u64) -> impl Iterator<Item = usize> {
 }
 
 impl Direction {
+    pub(super) fn save(&self, scene: &Scene) -> SavedDirection {
+        let sequences = rule_indices(self.active | self.completed)
+            .map(|index| {
+                let sequence = &scene.sequences[index];
+                let cursor = self.cursors[index];
+                (
+                    sequence.id,
+                    SavedSequence {
+                        start: (self.active & (1 << index) != 0)
+                            .then_some(cursor.start)
+                            .flatten(),
+                        next: sequence.cues.get(cursor.next).map(|cue| cue.id),
+                        sensor_target: cursor.sensor_target,
+                    },
+                )
+            })
+            .collect();
+        SavedDirection {
+            tick: self.tick,
+            real_tick: self.real_tick,
+            sequences,
+        }
+    }
+
+    pub(super) fn restore(&mut self, scene: &Scene, saved: SavedDirection) {
+        self.tick = saved.tick;
+        self.real_tick = saved.real_tick;
+        for (index, sequence) in scene.sequences.iter().enumerate() {
+            let Some(state) = saved.sequences.get(&sequence.id) else {
+                continue;
+            };
+            let bit = 1 << index;
+            let clock = match sequence.clock {
+                crate::time::Clock::Game => saved.tick,
+                crate::time::Clock::Real => saved.real_tick,
+            };
+            if let Some((start, next)) = state.start.filter(|&start| start <= clock).zip(
+                sequence
+                    .cues
+                    .iter()
+                    .position(|cue| Some(cue.id) == state.next),
+            ) {
+                self.cursors[index] = Cursor {
+                    start: Some(start),
+                    next,
+                    sensor_target: state.sensor_target,
+                };
+                self.active |= bit;
+            } else {
+                self.cursors[index].next = sequence.cues.len();
+                self.completed |= bit;
+            }
+        }
+    }
+
     /// `rows` are the world's entity rows: the scene's entities, then the reserved spawn rows.
-    pub(super) fn new(scene: &Scene, project: &crate::Project, rows: &[crate::Entity]) -> Self {
+    pub(super) fn new(scene: &Scene, project: &crate::Project, rows: &[crate::Entity]) -> Result<Self, String> {
         // Light cues and light tweens (from cues, graphs or scripts) set opacity overrides.
         // Spawnable prefab nodes cannot hold lights, so only authored rows ever get one;
         // the overrides still cover every row so slots index them directly.
@@ -105,6 +175,13 @@ impl Direction {
             ..Default::default()
         };
         for (index, sequence) in scene.sequences.iter().enumerate() {
+            for (cue_index, cue) in sequence.cues.iter().enumerate() {
+                if let Action::EmitUserEvent(emission) = &cue.action {
+                    let emission = events::CompiledEmission::new(emission, scene, project)
+                        .map_err(|detail| format!("{} / {}: {detail}", scene.name, sequence.name))?;
+                    direction.emissions.insert((index, cue_index), emission);
+                }
+            }
             let bit = 1_u64 << index;
             let event = match &sequence.trigger {
                 Trigger::SceneStarted => {
@@ -143,7 +220,7 @@ impl Direction {
             };
             *direction.event_subscriptions.entry(event).or_default() |= bit;
         }
-        direction
+        Ok(direction)
     }
 
     pub(super) fn reset(&mut self) {
@@ -321,14 +398,16 @@ impl Runtime {
                 .start
                 .expect("active rule has a start tick");
             let age = tick - start;
-            while let Some(cue) = self.authored.sequences[index]
-                .cues
-                .get(self.direction.cursors[index].next)
-                .copied()
-                .filter(|cue| u64::from(cue.tick) <= age)
-            {
+            loop {
+                let next = self.direction.cursors[index].next;
+                let Some(cue) = self.authored.sequences[index].cues.get(next)
+                    .filter(|cue| u64::from(cue.tick) <= age) else { break };
                 self.direction.cursors[index].next += 1;
-                self.apply_cue(cue.action, self.direction.cursors[index].sensor_target);
+                if let Action::EmitUserEvent(_) = cue.action {
+                    self.events.emit_authored(&self.direction.emissions[&(index, next)]);
+                } else {
+                    self.apply_cue(cue.action.clone(), self.direction.cursors[index].sensor_target);
+                }
             }
             let sequence = &self.authored.sequences[index];
             if self.direction.cursors[index].next == sequence.cues.len() {
@@ -348,6 +427,7 @@ impl Runtime {
     fn apply_cue(&mut self, action: Action, target: Option<Uuid>) {
         match action {
             Action::Gameplay { command } => self.apply_gameplay_command(command),
+            Action::EmitUserEvent(_) => unreachable!("event cues use their compiled payload"),
             Action::DespawnSensorTarget => {
                 if let Some(entity) = target {
                     self.apply_gameplay_command(crate::gameplay::Command::Despawn { entity });
@@ -663,7 +743,7 @@ pub(super) mod tests {
             (ping(Some(USER_BYSTANDER)), 10.),
             (ping(None), 100.),
         ]);
-        let mut direction = Direction::new(&project.scene, &project, &project.scene.entities);
+        let mut direction = Direction::new(&project.scene, &project, &project.scene.entities).unwrap();
         let mut events = events::TickEvents::default();
         let user = |event, target: Option<u128>| events::Event::User {
             event,

@@ -1,7 +1,6 @@
-//! Shape captions with the system fonts once per caption/color change.
+//! Shape captions once per caption/color change, using packaged fonts when supplied.
 use crate::{UiControl, UiKind, texture::DecodedTexture};
-#[cfg(not(target_arch = "wasm32"))]
-use cosmic_text::{Align, Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Wrap};
+use cosmic_text::{Align, Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Wrap, fontdb};
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 
@@ -14,6 +13,34 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_fonts() {
     FONTS.with(|_| {});
+}
+
+pub(crate) struct GameFonts(FontSystem, SwashCache);
+
+impl GameFonts {
+    pub(crate) fn new(fonts: Vec<Vec<u8>>) -> Result<Option<Self>, String> {
+        if fonts.is_empty() {
+            return Ok(None);
+        }
+        let mut combined = fontdb::Database::new();
+        for (index, bytes) in fonts.into_iter().enumerate() {
+            let mut file = fontdb::Database::new();
+            file.load_font_data(bytes);
+            let mut face = file.faces().next().cloned().ok_or_else(|| {
+                format!("UI font {} has no usable font face", index + 1)
+            })?;
+            // Do not match platform-specific names from the shaper's fallback lists.
+            // Use the same family identifiers and locale on native and web.
+            face.families.truncate(1);
+            face.families[0].0 = format!("MIR packaged UI font {index}");
+            combined.push_face_info(face);
+        }
+        combined.set_sans_serif_family("MIR packaged UI font 0");
+        Ok(Some(Self(
+            FontSystem::new_with_locale_and_db("en-US".into(), combined),
+            SwashCache::new(),
+        )))
+    }
 }
 
 /// Choose a stable glyph resolution while preserving the projected control aspect ratio.
@@ -46,19 +73,21 @@ pub fn rasterize(ui: &UiControl, tint: [f32; 4]) -> DecodedTexture {
 
 #[cfg(test)]
 pub fn rasterize_at(ui: &UiControl, tint: [f32; 4], size: [u32; 2]) -> DecodedTexture {
-    rasterize_control(ui, tint, size, false)
+    rasterize_control(ui, tint, size, false, None)
 }
 pub(crate) fn rasterize_entity(
     id: uuid::Uuid,
     ui: &UiControl,
     tint: [f32; 4],
     size: [u32; 2],
+    fonts: Option<&mut GameFonts>,
 ) -> DecodedTexture {
     rasterize_control(
         ui,
         tint,
         size,
-        crate::runtime::debug::is_overlay(id) && ui.kind == UiKind::Label,
+        ui.kind == UiKind::TextField || crate::runtime::debug::is_overlay(id) && ui.kind == UiKind::Label,
+        fonts,
     )
 }
 fn rasterize_control(
@@ -66,6 +95,7 @@ fn rasterize_control(
     tint: [f32; 4],
     size: [u32; 2],
     left_align: bool,
+    fonts: Option<&mut GameFonts>,
 ) -> DecodedTexture {
     if ui.is_settings_gear() {
         // Rasterize an eight-tooth silhouette directly, including its central bore.
@@ -110,19 +140,34 @@ fn rasterize_control(
             rgba: vec![r, g, b, 255],
         };
     }
-    draw_caption(ui, tint, size.map(|v| v.clamp(1, 2048)), left_align)
+    let size = size.map(|v| v.clamp(1, 2048));
+    match fonts {
+        Some(GameFonts(fonts, cache)) => draw_shaped_caption(ui, tint, size, left_align, fonts, cache),
+        None => draw_caption(ui, tint, size, left_align),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_caption(
     ui: &UiControl,
     tint: [f32; 4],
+    size: [u32; 2],
+    left_align: bool,
+) -> DecodedTexture {
+    FONTS.with_borrow_mut(|(fonts, cache)| draw_shaped_caption(ui, tint, size, left_align, fonts, cache))
+}
+
+fn draw_shaped_caption(
+    ui: &UiControl,
+    tint: [f32; 4],
     [width, height]: [u32; 2],
     left_align: bool,
+    fonts: &mut FontSystem,
+    cache: &mut SwashCache,
 ) -> DecodedTexture {
     let (w, h) = (width as usize, height as usize);
     let rgb = tint.map(|v| (255. * v.clamp(0., 1.)).round() as u8);
-    let button = ui.kind == UiKind::Button;
+    let button = ui.kind.focusable();
     let background = if button {
         [rgb[0], rgb[1], rgb[2], 255]
     } else {
@@ -136,7 +181,7 @@ fn draw_caption(
     } else {
         [255; 3]
     };
-    FONTS.with_borrow_mut(|(fonts, cache)| {
+    {
         let font_size = height as f32 * 0.62;
         let line_height = height as f32 * 0.83;
         let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
@@ -171,7 +216,7 @@ fn draw_caption(
                 buffer.set_metrics(fonts, Metrics::new(font_size * scale, line_height * scale));
             }
             if left_align {
-                0
+                if ui.kind == UiKind::TextField { (width as f32 * 0.03).round() as i32 } else { 0 }
             } else {
                 ((width as f32 - text_width * scale) * 0.5).round() as i32
             }
@@ -210,7 +255,7 @@ fn draw_caption(
                 }
             },
         );
-    });
+    }
     DecodedTexture {
         width,
         height,
@@ -244,7 +289,7 @@ fn draw_caption(
         let [r, g, b, _] = tint.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
         let color = format!("rgb({r},{g},{b})");
         context.set_fill_style_str(&color);
-        if ui.kind == UiKind::Button {
+        if ui.kind.focusable() {
             context.fill_rect(0., 0., width as f64, height as f64);
             context.set_fill_style_str(
                 if tint[0] * 0.299 + tint[1] * 0.587 + tint[2] * 0.114 > 0.6 {
@@ -264,7 +309,7 @@ fn draw_caption(
         context
             .fill_text(
                 &ui.caption,
-                if left_align { 0. } else { width as f64 * 0.5 },
+                if ui.kind == UiKind::TextField { width as f64 * 0.03 } else if left_align { 0. } else { width as f64 * 0.5 },
                 height as f64 * 0.5,
             )
             .ok()?;

@@ -498,25 +498,46 @@ impl GameAudio {
         scene: &Scene,
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Vec<Diagnostic> {
+        self.enter_world(scene, read, false)
+    }
+
+    /// Resume ambient loops from a saved world and suppress entry one-shots.
+    pub fn enter_restored(
+        &mut self,
+        scene: &Scene,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Vec<Diagnostic> {
+        self.enter_world(scene, read, true)
+    }
+
+    fn enter_world(
+        &mut self,
+        scene: &Scene,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        resuming: bool,
+    ) -> Vec<Diagnostic> {
         self.mixer.stop();
         self.decoder_player = None;
         let Some(prepared) = self.scenes.get_mut(&scene.id) else {
             let authored = self.decoder_authored_rows.get(&scene.id).copied()
                 .unwrap_or(scene.entities.len());
             let (player, warnings) = SceneAudio::prepare(
-                scene, authored, std::iter::empty(), self.script_sounds, false, read,
+                scene, authored, std::iter::empty(), self.script_sounds, false, resuming, read,
             );
             self.decoder_player = Some(player);
             return warnings;
         };
         for entry in &mut prepared.spawn_autoplay {
             entry.live = Uuid::nil();
+            if resuming {
+                entry.resume(scene);
+            }
         }
         for (row, entity) in scene.entities.iter().enumerate() {
             if let Some(track) = prepared
                 .tracks
                 .get(&row)
-                .filter(|track| track.autoplay)
+                .filter(|track| track.autoplay && (!resuming || track.looping))
             {
                 self.mixer.play(
                     entity.id,

@@ -1,5 +1,6 @@
 //! A bounded WebAssembly VM for game scripts. Programs share compiled code, while each
 //! instance keeps its own linear memory, state slots and reusable callback frame.
+mod component_fields;
 pub(crate) mod input;
 
 use crate::{
@@ -86,6 +87,26 @@ pub(crate) fn requires_queries_host(bytes: &[u8]) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn requires_input_host(bytes: &[u8]) -> bool {
     imports_host(bytes, input::is_import)
+}
+
+/// Whether the guest uses the list extensions of the user-event ABI.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_list_events_host(bytes: &[u8]) -> bool {
+    imports_host(bytes, |name| {
+        name.starts_with("user_event_list_") || name.starts_with("event_user_list_")
+    })
+}
+
+/// Whether the guest imports typed cross-entity text, reference or list access.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_component_fields_host(bytes: &[u8]) -> bool {
+    imports_host(bytes, component_fields::is_import)
+}
+
+/// Whether the guest can assign a texture to a cross-entity component field.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn writes_texture_fields(bytes: &[u8]) -> bool {
+    imports_host(bytes, |name| name == "set_field_texture")
 }
 
 /// Existing raycasts switch from bounding boxes to exact shapes in physics v2.
@@ -299,6 +320,18 @@ pub(crate) enum FieldValue {
     Boolean(bool),
     Vec2([f64; 2]),
     Color([f64; 4]),
+    Text { start: u32, len: u16 },
+    Reference(Uuid),
+    ListLength(u16),
+    ListItem { index: u16, value: FieldItem },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FieldItem {
+    Number(f64),
+    Boolean(bool),
+    Text { start: u32, len: u16 },
+    Reference(Uuid),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -412,6 +445,7 @@ pub(crate) struct ScriptScene {
     pub prefabs: Vec<Uuid>,
     /// Sorted IDs of every persistent node of the project.
     pub persistent: Rc<[Uuid]>,
+    pub textures: Vec<Uuid>,
 }
 
 /// One authored entity as `mir_v2` calls see it, in scene slot order.
@@ -518,6 +552,8 @@ pub struct Frame {
     pub(crate) lent: LentWorld,
     /// UI caption bytes the call's `SetUiText` commands point into.
     pub(crate) text: Vec<u8>,
+    /// Bounded storage for text written to other entities' component fields.
+    pub(crate) field_text: Vec<u8>,
     /// Session tick count of the running tick.
     pub(crate) tick: u64,
     /// Seconds since the scene world started.
@@ -566,6 +602,8 @@ pub(crate) struct FrameInputs {
     pub sound: bool,
     /// Queues UI text.
     pub text_commands: bool,
+    pub field_text_commands: bool,
+    pub structured_field_writes: bool,
     /// Spawns prefabs, despawns or reparents entities through `mir_v2`.
     pub spawn: bool,
     /// Reads or changes the time scale, timers or tweens.
@@ -593,6 +631,11 @@ impl FrameInputs {
                     "field_number" | "field_boolean" | "field_vec2" | "field_color"
                     | "has_field" | "set_field_number" | "set_field_boolean" | "set_field_vec2"
                     | "set_field_color" => inputs.world_store = true,
+                    name if component_fields::is_import(name) => {
+                        inputs.world_store = true;
+                        inputs.field_text_commands |= name == "set_field_text";
+                        inputs.structured_field_writes |= name.starts_with("set_");
+                    }
                     // Forces resolve an entity here but access physics only at commit.
                     "tick" | "scene_time" | "apply_force" | "apply_impulse" => {}
                     name if is_physics_query(name) => {
@@ -655,6 +698,7 @@ impl FrameInputs {
                 "user_event_begin" | "user_event_number" | "user_event_boolean"
                 | "user_event_vec2" | "user_event_color" | "user_event_id" | "user_event_text"
                 | "user_event_send" => inputs.user_out = true,
+                name if name.starts_with("user_event_list_") => inputs.user_out = true,
                 "event_user_is"
                 | "event_user_number"
                 | "event_user_boolean"
@@ -662,6 +706,10 @@ impl FrameInputs {
                 | "event_user_id_part"
                 | "event_user_text"
                 | "event_user_party_part" => {
+                    inputs.events = true;
+                    inputs.user_in = true;
+                }
+                name if name.starts_with("event_user_list_") => {
                     inputs.events = true;
                     inputs.user_in = true;
                 }
@@ -694,6 +742,8 @@ impl FrameInputs {
                         presentation: true,
                         sound: true,
                         text_commands: true,
+                        field_text_commands: true,
+                        structured_field_writes: true,
                         spawn: true,
                         time: true,
                     };
@@ -896,6 +946,9 @@ impl Program {
         }
         if self.inputs.text_commands {
             store.data_mut().frame.text.reserve_exact(TEXT_ARENA_BYTES);
+        }
+        if self.inputs.field_text_commands {
+            store.data_mut().frame.field_text.reserve_exact(component_fields::TEXT_BYTES);
         }
         if self.inputs.spawn {
             store
@@ -1141,6 +1194,7 @@ impl ScriptVm {
         let host = self.store.data_mut();
         host.frame.commands.clear();
         host.frame.text.clear();
+        host.frame.field_text.clear();
         host.role = role;
         let fuel = host.fuel;
         if self.is_v2 {
@@ -1974,6 +2028,55 @@ fn delivered_field<'a>(
         .and_then(|(slot, field)| Some((frame.user_in.value(&event, slot)?, &field.kind))))
 }
 
+fn checked_event_number(value: f64) -> Result<UserValue, Error> {
+    if !value.is_finite() || value.abs() > 1_000_000_000. {
+        return Err(host_error("User event numbers must be finite and within ±1000000000."));
+    }
+    Ok(UserValue::Number(value))
+}
+
+fn event_text_value(kind: &FieldType, text: &str) -> Result<Option<UserValue>, Error> {
+    match kind {
+        FieldType::Enum(options) => options.iter().position(|option| option == text)
+            .map(|option| Some(UserValue::Option(option as u8)))
+            .ok_or_else(|| host_error(format!("{text} is not an option of this enum field."))),
+        FieldType::Asset(AssetKind::Sound) => {
+            if !text.is_empty() {
+                crate::validate_sound_path(text).map_err(host_error)?;
+            }
+            Ok(None)
+        }
+        FieldType::String => Ok(None),
+        _ => Err(field_type_error()),
+    }
+}
+
+fn event_text<'a>(payload: &'a UserPayloads, value: UserValue, kind: &'a FieldType) -> Option<&'a str> {
+    match (value, kind) {
+        (UserValue::Option(option), FieldType::Enum(options)) => {
+            options.get(usize::from(option)).map(String::as_str)
+        }
+        (UserValue::Text { .. }, kind) => payload.text(value)
+            .filter(|text| !text.is_empty() || !matches!(kind, FieldType::Asset(_))),
+        _ => None,
+    }
+}
+
+fn write_event_text(memory: &mut [u8], p: u32, cap: u32, text: Option<&str>) -> Result<i32, Error> {
+    let Some(text) = text else {
+        return Ok(-1);
+    };
+    if text.len() > cap as usize {
+        return Err(host_error("Guest text buffer is too small."));
+    }
+    let start = p as usize;
+    let out = memory.get_mut(start..start.saturating_add(text.len()))
+        .filter(|b| b.len() == text.len())
+        .ok_or_else(|| host_error("Guest text buffer exceeds memory."))?;
+    out.copy_from_slice(text.as_bytes());
+    Ok(text.len() as i32)
+}
+
 fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
     let module = IMPORT_MODULE;
     let id = |low: u64, high: u64| Uuid::from_u128(u128::from(low) | u128::from(high) << 64);
@@ -2007,12 +2110,7 @@ fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
             if !matches!(kind, FieldType::Number) {
                 return Err(field_type_error());
             }
-            if !v.is_finite() || v.abs() > 1_000_000_000. {
-                return Err(host_error(
-                    "User event numbers must be finite and within ±1000000000.",
-                ));
-            }
-            host.frame.user_out.stage(index, UserValue::Number(v));
+            host.frame.user_out.stage(index, checked_event_number(v)?);
             Ok(())
         },
     )?;
@@ -2099,26 +2197,9 @@ fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
             let (mem, host) = parts(&mut caller)?;
             let text = guest_text(mem, p, len, crate::MAX_EVENT_TEXT_BYTES)?;
             let (index, kind) = staged_field(&host.frame, mem, f, m)?;
-            match kind {
-                FieldType::Enum(options) => {
-                    let option = options
-                        .iter()
-                        .position(|option| option == text)
-                        .ok_or_else(|| {
-                            host_error(format!("{text} is not an option of this enum field."))
-                        })?;
-                    host.frame
-                        .user_out
-                        .stage(index, UserValue::Option(option as u8));
-                }
-                FieldType::Asset(AssetKind::Sound) => {
-                    if !text.is_empty() {
-                        crate::validate_sound_path(text).map_err(host_error)?;
-                    }
-                    host.frame.user_out.stage_text(index, text);
-                }
-                FieldType::String => host.frame.user_out.stage_text(index, text),
-                _ => return Err(field_type_error()),
+            match event_text_value(kind, text)? {
+                Some(value) => host.frame.user_out.stage(index, value),
+                None => host.frame.user_out.stage_text(index, text),
             }
             Ok(())
         },
@@ -2224,29 +2305,9 @@ fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
          -> Result<i32, Error> {
             let (mem, host) = parts(&mut caller)?;
             let frame = &host.frame;
-            let text = match delivered_field(frame, mem, index, f, m)? {
-                Some((UserValue::Option(option), FieldType::Enum(options))) => {
-                    options.get(usize::from(option)).map(String::as_str)
-                }
-                Some((value @ UserValue::Text { .. }, kind)) => frame
-                    .user_in
-                    .text(value)
-                    .filter(|text| !text.is_empty() || !matches!(kind, FieldType::Asset(_))),
-                _ => None,
-            };
-            let Some(text) = text else {
-                return Ok(-1);
-            };
-            if text.len() > cap as usize {
-                return Err(host_error("Guest text buffer is too small."));
-            }
-            let start = p as usize;
-            let out = mem
-                .get_mut(start..start.saturating_add(text.len()))
-                .filter(|b| b.len() == text.len())
-                .ok_or_else(|| host_error("Guest text buffer exceeds memory."))?;
-            out.copy_from_slice(text.as_bytes());
-            Ok(text.len() as i32)
+            let text = delivered_field(frame, mem, index, f, m)?
+                .and_then(|(value, kind)| event_text(&frame.user_in, value, kind));
+            write_event_text(mem, p, cap, text)
         },
     )?;
     linker.func_wrap(
@@ -2259,6 +2320,138 @@ fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 _ => None,
             };
             Ok(id_part(party, half))
+        },
+    )?;
+    register_user_event_list_imports(linker)
+}
+
+fn staged_list_entry<'a>(frame: &'a Frame, mem: &[u8], f: u32, m: u32, index: u32)
+    -> Result<(usize, &'a FieldType), Error>
+{
+    let (field, kind) = staged_field(frame, mem, f, m)?;
+    let FieldType::List { item, .. } = kind else {
+        return Err(field_type_error());
+    };
+    let slot = frame.user_out.list_slot(field, index)
+        .ok_or_else(|| host_error("User event list index exceeds its current length."))?;
+    Ok((slot, item))
+}
+
+fn delivered_list<'a>(frame: &'a Frame, mem: &[u8], event: u32, f: u32, m: u32)
+    -> Result<Option<(&'a [UserValue], &'a FieldType)>, Error>
+{
+    let Some((value, FieldType::List { item, .. })) = delivered_field(frame, mem, event, f, m)? else {
+        return Ok(None);
+    };
+    Ok(frame.user_in.list(value).map(|items| (items, item.as_ref())))
+}
+
+fn delivered_list_entry<'a>(frame: &'a Frame, mem: &[u8], event: u32, f: u32, m: u32, index: u32)
+    -> Result<Option<(UserValue, &'a FieldType)>, Error>
+{
+    Ok(delivered_list(frame, mem, event, f, m)?
+        .and_then(|(items, kind)| Some((*items.get(index as usize)?, kind))))
+}
+
+fn register_user_event_list_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
+    let module = IMPORT_MODULE;
+    linker.func_wrap(module, "user_event_list_resize",
+        |mut caller: Caller<Host>, f: u32, m: u32, len: u32| -> Result<(), Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let frame = &mut host.frame;
+            let (slot, kind) = staged_field(frame, mem, f, m)?;
+            let FieldType::List { item, max } = kind else { return Err(field_type_error()); };
+            if len > u32::from(*max) {
+                return Err(host_error("User event list exceeds its declared maximum length."));
+            }
+            let fill = UserValue::empty_entry(item);
+            frame.user_out.resize_list(slot, len as u16, fill);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(module, "user_event_list_set_number",
+        |mut caller: Caller<Host>, f: u32, m: u32, index: u32, value: f64| -> Result<(), Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let (slot, kind) = staged_list_entry(&host.frame, mem, f, m, index)?;
+            if !matches!(kind, FieldType::Number) { return Err(field_type_error()); }
+            host.frame.user_out.stage(slot, checked_event_number(value)?);
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(module, "user_event_list_set_boolean",
+        |mut caller: Caller<Host>, f: u32, m: u32, index: u32, value: i32| -> Result<(), Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let (slot, kind) = staged_list_entry(&host.frame, mem, f, m, index)?;
+            if !matches!(kind, FieldType::Boolean) || !(0..=1).contains(&value) {
+                return Err(field_type_error());
+            }
+            host.frame.user_out.stage(slot, UserValue::Boolean(value != 0));
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(module, "user_event_list_set_id",
+        |mut caller: Caller<Host>, f: u32, m: u32, index: u32, kind: u32, lo: u64, hi: u64| -> Result<(), Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let (slot, item) = staged_list_entry(&host.frame, mem, f, m, index)?;
+            if !matches!((item, kind), (FieldType::Entity, 0) | (FieldType::Asset(AssetKind::Texture), 1)) {
+                return Err(field_type_error());
+            }
+            host.frame.user_out.stage(slot, UserValue::Id(uuid(lo, hi)));
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(module, "user_event_list_set_text",
+        |mut caller: Caller<Host>, f: u32, m: u32, index: u32, p: u32, len: u32| -> Result<(), Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let text = guest_text(mem, p, len, crate::MAX_EVENT_TEXT_BYTES)?;
+            let (slot, kind) = staged_list_entry(&host.frame, mem, f, m, index)?;
+            match event_text_value(kind, text)? {
+                Some(value) => host.frame.user_out.stage(slot, value),
+                None => host.frame.user_out.stage_text(slot, text),
+            }
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(module, "event_user_list_len",
+        |mut caller: Caller<Host>, event: u32, f: u32, m: u32| -> Result<i32, Error> {
+            let (mem, host) = parts(&mut caller)?;
+            Ok(delivered_list(&host.frame, mem, event, f, m)?.map_or(-1, |(items, _)| items.len() as i32))
+        },
+    )?;
+    linker.func_wrap(module, "event_user_list_number",
+        |mut caller: Caller<Host>, event: u32, f: u32, m: u32, index: u32| -> Result<f64, Error> {
+            let (mem, host) = parts(&mut caller)?;
+            Ok(match delivered_list_entry(&host.frame, mem, event, f, m, index)? {
+                Some((UserValue::Number(value), _)) => value,
+                _ => f64::NAN,
+            })
+        },
+    )?;
+    linker.func_wrap(module, "event_user_list_boolean",
+        |mut caller: Caller<Host>, event: u32, f: u32, m: u32, index: u32| -> Result<i32, Error> {
+            let (mem, host) = parts(&mut caller)?;
+            Ok(match delivered_list_entry(&host.frame, mem, event, f, m, index)? {
+                Some((UserValue::Boolean(value), _)) => i32::from(value),
+                _ => -1,
+            })
+        },
+    )?;
+    linker.func_wrap(module, "event_user_list_id_part",
+        |mut caller: Caller<Host>, event: u32, f: u32, m: u32, index: u32, kind: u32, half: i32| -> Result<u64, Error> {
+            let (mem, host) = parts(&mut caller)?;
+            Ok(match (delivered_list_entry(&host.frame, mem, event, f, m, index)?, kind) {
+                (Some((UserValue::Id(id), FieldType::Entity)), 0)
+                | (Some((UserValue::Id(id), FieldType::Asset(AssetKind::Texture))), 1) => id_part(Some(id), half),
+                _ => 0,
+            })
+        },
+    )?;
+    linker.func_wrap(module, "event_user_list_text",
+        |mut caller: Caller<Host>, event: u32, f: u32, m: u32, index: u32, p: u32, cap: u32| -> Result<i32, Error> {
+            let (mem, host) = parts(&mut caller)?;
+            let text = delivered_list_entry(&host.frame, mem, event, f, m, index)?
+                .and_then(|(value, kind)| event_text(&host.frame.user_in, value, kind));
+            write_event_text(mem, p, cap, text)
         },
     )?;
     Ok(())
@@ -2443,6 +2636,7 @@ fn register_v2_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
     register_v2_physics_imports(linker)?;
     register_physics_queries(linker)?;
     register_v2_entity_imports(linker)?;
+    component_fields::register(linker)?;
     register_v2_time_imports(linker)?;
     register_v2_timer_imports(linker)?;
     register_v2_tween_imports(linker)?;
@@ -4260,6 +4454,7 @@ mod tests {
             definitions: Rc::default(),
             prefabs: Vec::new(),
             persistent: Rc::from([]),
+            textures: Vec::new(),
         }));
         vm.call(Callback::Entity, 0., 0., 0., 0).unwrap();
         // 4096 bytes hold sixteen 256-byte captions; the seventeenth returns 0.

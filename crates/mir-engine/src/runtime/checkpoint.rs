@@ -15,6 +15,7 @@ const VERSION: u32 = 2;
 const FRAME_VERSION: u32 = 5;
 const PROGRESS_VERSION: u32 = 3;
 const STRUCTURED_PROGRESS_VERSION: u32 = 4;
+const SAVE_VERSION: u32 = 6;
 
 /// One recorded player action, replayed in order to rebuild a session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -429,6 +430,7 @@ fn seal(payload: &[u8], output: &mut Vec<u8>, hex: &mut [u8; 64]) -> Result<(), 
 /// The native save slot keeps a serialization scene per authored world. Hidden visuals are
 /// returned after hashing so a closed door or restored label can reuse its owned data.
 pub struct Encoder {
+    progress: Option<ProgressSource>,
     scenes: Vec<crate::Scene>,
     material_error: Option<String>,
     hidden: Vec<super::HiddenPresentation>,
@@ -436,13 +438,25 @@ pub struct Encoder {
     output: Vec<u8>,
 }
 
+struct ProgressSource {
+    project: Uuid,
+    schema: crate::save::Schema,
+    layouts: BTreeMap<Uuid, Vec<Uuid>>,
+}
+
 impl Encoder {
     /// Prepares baked copies of every project scene and preallocates the output buffers.
     ///
     /// The first material bake error is kept and returned by every replay-mode [`Encoder::encode`] call.
     pub fn new(project: &Project) -> Self {
+        let progress = project.settings.save.as_ref().map(|schema| ProgressSource {
+            project: project.id,
+            schema: schema.clone(),
+            layouts: schema.prefabs.iter().filter_map(|id| project.prefabs.get(id)
+                .map(|prefab| (*id, prefab.entities.iter().map(|entity| entity.id).collect()))).collect(),
+        });
         let mut material_error = None;
-        let scenes = project.scenes().cloned().map(|mut scene| {
+        let scenes = project.scenes().filter(|_| progress.is_none()).cloned().map(|mut scene| {
             scene.bake_animations(&project.animation_assets);
             if let Err(error) = scene.bake_materials(&project.settings.materials) {
                 material_error.get_or_insert(error);
@@ -451,6 +465,7 @@ impl Encoder {
         }).collect::<Vec<_>>();
         let hidden = Vec::with_capacity(scenes.iter().map(|s| s.entities.len()).max().unwrap_or(0));
         Self {
+            progress,
             scenes,
             material_error,
             hidden,
@@ -465,6 +480,18 @@ impl Encoder {
     /// records instead of the trace. Otherwise fails on a material error or a scene outside
     /// the project; both modes fail on output over [`MAX_CHECKPOINT_BYTES`].
     pub fn encode(&mut self, game: &str, generation: u64, trace: &Trace, runtime: &Runtime) -> Result<&[u8], String> {
+        if let Some(source) = &self.progress {
+            if runtime.project_id != source.project {
+                return Err("Cannot save the runtime of another project".into());
+            }
+            self.payload.clear();
+            let progress = super::progress::Progress::capture(
+                SAVE_VERSION, generation, source.project, &source.schema, &source.layouts, runtime,
+            );
+            serde_json::to_writer(Limited(&mut self.payload), &progress).map_err(|error| error.to_string())?;
+            seal(&self.payload, &mut self.output, &mut [0; 64])?;
+            return Ok(&self.output);
+        }
         if runtime.gameplay.save_game_progress {
             self.payload.clear();
             serde_json::to_writer(Limited(&mut self.payload), &Progress {
@@ -533,6 +560,23 @@ pub fn restore(
     game: &str,
     bytes: &[u8],
 ) -> Result<(u64, Trace, Runtime), String> {
+    let envelope = read_envelope(bytes)?;
+    let parse = |error: serde_json::Error| error.to_string();
+    let header: Header = serde_json::from_str(&envelope.payload).map_err(parse)?;
+    if header.version == SAVE_VERSION {
+        let progress: super::progress::Progress = serde_json::from_str(&envelope.payload).map_err(parse)?;
+        return Ok((progress.generation, Trace::default(), progress.restore(project)?));
+    }
+    restore_legacy(project, game, &envelope.payload, header.version)
+}
+
+/// Whether a slot is unreadable or fails its integrity check. A valid envelope with an
+/// unsupported schema still belongs to its owner and must be kept.
+pub fn is_damaged(bytes: &[u8]) -> bool {
+    read_envelope(bytes).is_err()
+}
+
+fn read_envelope(bytes: &[u8]) -> Result<Envelope, String> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return Err("Checkpoint exceeds the file size limit".into());
     }
@@ -540,14 +584,19 @@ pub fn restore(
     if sha(envelope.payload.as_bytes()) != envelope.sha256 {
         return Err("Checkpoint contains damaged data".into());
     }
+    Ok(envelope)
+}
+
+fn restore_legacy(
+    project: &Project, game: &str, payload: &str, version: u32,
+) -> Result<(u64, Trace, Runtime), String> {
     let parse = |error: serde_json::Error| error.to_string();
-    let header: Header = serde_json::from_str(&envelope.payload).map_err(parse)?;
-    if matches!(header.version, PROGRESS_VERSION | STRUCTURED_PROGRESS_VERSION) {
-        let progress: Progress = serde_json::from_str(&envelope.payload).map_err(parse)?;
+    if matches!(version, PROGRESS_VERSION | STRUCTURED_PROGRESS_VERSION) {
+        let progress: Progress = serde_json::from_str(payload).map_err(parse)?;
         if !project.settings.save_game_progress || progress.game != game || progress.generation == 0
             || !progress.values.keys().eq(project.settings.game_variables.keys())
             || progress.values.values().any(|&value| !crate::gameplay::valid_value(value))
-            || (header.version == STRUCTURED_PROGRESS_VERSION) != progress.records.is_some()
+            || (version == STRUCTURED_PROGRESS_VERSION) != progress.records.is_some()
         {
             return Err("Progress save does not match this game and its variable schema".into());
         }
@@ -562,9 +611,9 @@ pub fn restore(
         }
         return Ok((progress.generation, Trace::default(), runtime));
     }
-    let (generation, project_id, trace, expected) = match header.version {
+    let (generation, project_id, trace, expected) = match version {
         1 => {
-            let old: Legacy = serde_json::from_str(&envelope.payload).map_err(parse)?;
+            let old: Legacy = serde_json::from_str(payload).map_err(parse)?;
             debug_assert_eq!(old.version, 1);
             let mut trace = Trace::default();
             for input in old.inputs {
@@ -573,7 +622,7 @@ pub fn restore(
             (old.generation, old.game, trace, None)
         }
         VERSION | FRAME_VERSION => {
-            let record: Checkpoint = serde_json::from_str(&envelope.payload).map_err(parse)?;
+            let record: Checkpoint = serde_json::from_str(payload).map_err(parse)?;
             if record.version == VERSION && record.trace.runs.iter().any(|r| matches!(r.action, Action::Frame(_))) {
                 return Err("Indexed input requires a version 5 checkpoint".into());
             }

@@ -209,6 +209,7 @@ impl Session {
             "paused": self.runtime.game_paused(),
             "loaded_scenes": self.runtime.loaded_scenes(),
             "dropped_user_events": self.runtime.events.dropped_user_events(),
+            "dropped_gameplay_events": self.runtime.events.dropped_gameplay_events(),
             "revision": self.revision,
             // The running game keeps the document it was started from.
             "document_changed": document.revision != self.revision,
@@ -219,15 +220,18 @@ impl Session {
     }
 
     fn new_diagnostics(&mut self) -> (Vec<Value>, usize) {
+        let (mut diagnostics, mut omitted) = (Vec::new(), 0);
+        self.collect_diagnostics(&mut diagnostics, &mut omitted);
+        (diagnostics, omitted)
+    }
+
+    fn collect_diagnostics(&mut self, diagnostics: &mut Vec<Value>, omitted: &mut usize) -> bool {
         let fresh = &self.runtime.diagnostics[self.reported.min(self.runtime.diagnostics.len())..];
-        let reported = fresh
-            .iter()
-            .take(MAX_REPORTED)
-            .map(|d| json!({"file": d.file, "entity": d.entity, "message": d.message}))
-            .collect();
-        let omitted = fresh.len().saturating_sub(MAX_REPORTED);
+        let room = MAX_REPORTED - diagnostics.len();
+        diagnostics.extend(fresh.iter().take(room).map(|diagnostic| json!(diagnostic)));
+        *omitted += fresh.len().saturating_sub(room);
         self.reported = self.runtime.diagnostics.len();
-        (reported, omitted)
+        fresh.iter().any(mir_engine::runtime::Diagnostic::is_error)
     }
 
     fn inspect(&self, ids: &[Uuid]) -> Result<Value, String> {
@@ -313,6 +317,7 @@ impl Session {
         let mut scene_changed = false;
         let mut generation = self.runtime.scene_generation;
         let (mut events, mut events_omitted) = (Vec::new(), 0usize);
+        let (mut diagnostics, mut diagnostics_omitted) = (Vec::new(), 0usize);
         let mut stopped_by = "ticks";
         let mut advanced = 0;
         for _ in 0..ticks {
@@ -353,7 +358,7 @@ impl Session {
                 generation = self.runtime.scene_generation;
                 self.reported = 0;
             }
-            if self.runtime.diagnostics.len() > self.reported {
+            if self.collect_diagnostics(&mut diagnostics, &mut diagnostics_omitted) {
                 stopped_by = "diagnostic";
                 break;
             }
@@ -362,7 +367,6 @@ impl Session {
                 break;
             }
         }
-        let (diagnostics, diagnostics_omitted) = self.new_diagnostics();
         let mut result = json!({
             "advanced": advanced,
             "stopped_by": stopped_by,

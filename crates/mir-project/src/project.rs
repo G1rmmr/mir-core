@@ -1481,6 +1481,31 @@ mod tests {
         );
     }
     #[test]
+    fn save_schema_and_migrations_survive_manifest_and_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("save-schema");
+        let mut project = Project::new("Save schema".into(), "empty").unwrap();
+        let previous = uuid::Uuid::new_v4();
+        let current = uuid::Uuid::new_v4();
+        project.settings.game_variables.insert(current, mir_engine::gameplay::Variable {
+            name: "Progress".into(), initial: 0.,
+        });
+        project.settings.save = Some(serde_json::from_value(serde_json::json!({
+            "version": 2, "variables": [current],
+            "migrations": [{"from": 1, "rename_variables": {previous.to_string(): current}}]
+        })).unwrap());
+        let expected = project.settings.save.clone();
+        drop(ProjectSession::create(&root, project).unwrap());
+        let reopened = ProjectSession::open(&root).unwrap().editor.project;
+        assert_eq!(reopened.settings.save, expected);
+        let package = mir_engine::package::GamePackage::new(reopened);
+        let bytes = serde_json::to_vec(&package).unwrap();
+        let decoded: mir_engine::package::GamePackage = serde_json::from_slice(&bytes).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded.project.settings.save, expected);
+    }
+
+    #[test]
     fn prefabs_save_as_composition_files_and_reopen_with_their_instances() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("prefabs");
@@ -2305,6 +2330,8 @@ mod tests {
             max_component_instances: Default::default(),
             game_variables: Default::default(),
             save_game_progress: false,
+            save: None,
+            ui_fonts: Vec::new(),
             script_limits: mir_engine::ScriptLimits {
                 fuel_per_callback: 400_000,
                 memory_bytes: 4 * 1024 * 1024,

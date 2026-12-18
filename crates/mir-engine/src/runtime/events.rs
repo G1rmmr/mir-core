@@ -159,11 +159,11 @@ pub enum Event {
         /// Why the request was refused.
         reason: SpawnRejection,
     },
-    /// A script emitted a declared user event; listeners receive it the tick after the emit.
+    /// A declared user event; listeners receive it the tick after the emit.
     User {
         /// Index of the declaration in the name order of the project's `events`.
         event: u16,
-        /// Entity whose callback emitted the event.
+        /// Entity whose callback emitted the event, or nil for timers, rules and graphs.
         sender: Uuid,
         /// Entity the event is addressed to, or `None` for a broadcast.
         target: Option<Uuid>,
@@ -211,6 +211,34 @@ pub enum UserValue {
         /// Length in bytes.
         len: u16,
     },
+    /// A list field's entries, stored after the event's field slots.
+    List {
+        /// Offset of the first entry in the tick's value buffer.
+        start: u32,
+        /// Number of entries.
+        len: u16,
+    },
+}
+
+impl UserValue {
+    fn text_len(self) -> usize {
+        match self {
+            Self::Text { len, .. } => usize::from(len),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn empty_entry(kind: &crate::FieldType) -> Self {
+        use crate::{AssetKind, FieldType};
+        match kind {
+            FieldType::Number => Self::Number(0.),
+            FieldType::Boolean => Self::Boolean(false),
+            FieldType::String | FieldType::Asset(AssetKind::Sound) => Self::Text { start: 0, len: 0 },
+            FieldType::Entity | FieldType::Asset(AssetKind::Texture) => Self::Id(Uuid::nil()),
+            FieldType::Enum(_) => Self::Option(0),
+            _ => unreachable!("validated list item type"),
+        }
+    }
 }
 
 /// Where a user event's payload slots start; the declaration gives the field count.
@@ -242,8 +270,7 @@ pub(crate) const MAX_USER_EMITS_PER_CALLBACK: usize = 64;
 pub(crate) struct UserField {
     pub(crate) name: String,
     pub(crate) kind: crate::FieldType,
-    pub(crate) default: UserValue,
-    pub(crate) default_text: String,
+    default: Literal,
 }
 
 /// Declared user events in name order, resolved once per scene.
@@ -251,61 +278,96 @@ pub(crate) struct UserField {
 pub(crate) struct UserSchema {
     pub(crate) names: BTreeMap<String, u16>,
     pub(crate) events: Vec<(String, Vec<UserField>)>,
+    staged_slots: usize,
+}
+
+type Atom = (UserValue, String);
+
+enum Literal {
+    Atom(Atom),
+    List(Vec<Atom>),
+}
+
+impl Literal {
+    fn new(kind: &crate::FieldType, value: &serde_json::Value) -> Self {
+        if let crate::FieldType::List { item, .. } = kind {
+            return Self::List(value.as_array().expect("validated list").iter()
+                .map(|entry| field_atom(item, entry)).collect());
+        }
+        Self::Atom(field_atom(kind, value))
+    }
+}
+
+fn field_atom(kind: &crate::FieldType, value: &serde_json::Value) -> Atom {
+    use crate::{AssetKind, FieldType};
+    let number = |i: usize| value.get(i).and_then(serde_json::Value::as_f64).unwrap_or(0.);
+    let text = value.as_str().unwrap_or_default();
+    let typed = match kind {
+        FieldType::Number => UserValue::Number(value.as_f64().unwrap_or(0.)),
+        FieldType::Boolean => UserValue::Boolean(value.as_bool().unwrap_or(false)),
+        FieldType::Vec2 => UserValue::Vec2([number(0), number(1)]),
+        FieldType::Color => UserValue::Color(std::array::from_fn(|i| number(i) as f32)),
+        FieldType::Entity | FieldType::Asset(AssetKind::Texture) => {
+            UserValue::Id(text.parse().unwrap_or(Uuid::nil()))
+        }
+        FieldType::Enum(options) => {
+            UserValue::Option(options.iter().position(|option| option == text).unwrap_or(0) as u8)
+        }
+        FieldType::String | FieldType::Asset(AssetKind::Sound) => {
+            return (UserValue::Text { start: 0, len: text.len() as u16 }, text.to_owned());
+        }
+        FieldType::List { .. } => unreachable!("list items are scalar"),
+    };
+    (typed, String::new())
+}
+
+/// An authored emit with its names and literal values resolved before the simulation starts.
+pub(crate) struct CompiledEmission {
+    event: u16,
+    target: Option<Uuid>,
+    overrides: Vec<(usize, Literal)>,
+}
+
+impl CompiledEmission {
+    pub(crate) fn new(emission: &crate::EventEmission, scene: &crate::Scene, project: &crate::Project) -> Result<Self, String> {
+        emission.validate(scene, project)?;
+        let definition = &project.events[&emission.event];
+        let overrides = definition.fields.iter().enumerate().filter_map(|(slot, (name, field))| {
+            let value = emission.payload.get(name)?;
+            Some((slot, Literal::new(&field.kind, value)))
+        }).collect();
+        Ok(Self {
+            event: project.event_index(&emission.event).expect("validated user event"),
+            target: emission.target,
+            overrides,
+        })
+    }
 }
 
 impl UserSchema {
     pub(crate) fn new(project: &crate::Project) -> Self {
-        use crate::{AssetKind, FieldType};
         let mut schema = Self::default();
         for (index, (name, definition)) in project.events.iter().enumerate() {
             schema.names.insert(name.clone(), index as u16);
+            for alias in &definition.aliases {
+                schema.names.insert(alias.clone(), index as u16);
+            }
+            let mut slots = crate::MAX_EVENT_FIELDS;
             let fields = definition
                 .fields
                 .iter()
                 .map(|(field, spec)| {
-                    let value = &spec.default;
-                    let number = |i: usize| {
-                        value
-                            .get(i)
-                            .and_then(serde_json::Value::as_f64)
-                            .unwrap_or(0.)
-                    };
-                    let text = value.as_str().unwrap_or_default();
-                    let id = || text.parse().unwrap_or(Uuid::nil());
-                    let default = match &spec.kind {
-                        FieldType::Number => UserValue::Number(value.as_f64().unwrap_or(0.)),
-                        FieldType::Boolean => UserValue::Boolean(value.as_bool().unwrap_or(false)),
-                        FieldType::Vec2 => UserValue::Vec2([number(0), number(1)]),
-                        FieldType::Color => {
-                            UserValue::Color(std::array::from_fn(|i| number(i) as f32))
-                        }
-                        FieldType::Entity | FieldType::Asset(AssetKind::Texture) => {
-                            UserValue::Id(id())
-                        }
-                        FieldType::Enum(options) => UserValue::Option(
-                            options
-                                .iter()
-                                .position(|option| option == text)
-                                .unwrap_or(0) as u8,
-                        ),
-                        _ => UserValue::Text {
-                            start: 0,
-                            len: text.len() as u16,
-                        },
-                    };
-                    let default_text = if matches!(default, UserValue::Text { .. }) {
-                        text.to_owned()
-                    } else {
-                        String::new()
-                    };
+                    if let crate::FieldType::List { max, .. } = spec.kind {
+                        slots += usize::from(max);
+                    }
                     UserField {
                         name: field.clone(),
                         kind: spec.kind.clone(),
-                        default,
-                        default_text,
+                        default: Literal::new(&spec.kind, &spec.default),
                     }
                 })
                 .collect();
+            schema.staged_slots = schema.staged_slots.max(slots);
             schema.events.push((name.clone(), fields));
         }
         schema
@@ -365,6 +427,45 @@ impl UserPayloads {
             .get(start..start + usize::from(len))
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
     }
+
+    pub(crate) fn list(&self, value: UserValue) -> Option<&[UserValue]> {
+        let UserValue::List { start, len } = value else {
+            return None;
+        };
+        let start = start as usize;
+        self.values.get(start..start + usize::from(len))
+    }
+
+    fn own_text(&mut self, value: UserValue, staged_text: &[u8]) -> UserValue {
+        let UserValue::Text { start, len } = value else {
+            return value;
+        };
+        let at = self.text.len() as u32;
+        let start = start as usize;
+        self.text.extend_from_slice(&staged_text[start..start + usize::from(len)]);
+        UserValue::Text { start: at, len }
+    }
+
+    fn json(&self, value: UserValue, kind: &crate::FieldType) -> serde_json::Value {
+        use crate::FieldType;
+        use serde_json::Value;
+        match (value, kind) {
+            (UserValue::Number(n), _) => n.into(),
+            (UserValue::Boolean(b), _) => b.into(),
+            (UserValue::Vec2(v), _) => serde_json::json!(v),
+            (UserValue::Color(c), _) => serde_json::json!(c),
+            (UserValue::Id(id), _) if !id.is_nil() => id.to_string().into(),
+            (UserValue::Option(i), FieldType::Enum(options)) => options
+                .get(usize::from(i))
+                .map_or(Value::Null, |option| option.clone().into()),
+            (UserValue::Text { .. }, FieldType::Asset(_)) if self.text(value) == Some("") => Value::Null,
+            (UserValue::Text { .. }, _) => self.text(value).unwrap_or_default().into(),
+            (UserValue::List { .. }, FieldType::List { item, .. }) => Value::Array(
+                self.list(value).unwrap_or_default().iter().map(|&entry| self.json(entry, item)).collect(),
+            ),
+            _ => Value::Null,
+        }
+    }
 }
 
 /// A user event being filled in by a callback, before `send`.
@@ -396,7 +497,7 @@ pub(crate) struct UserEmitter {
     dropped: u64,
     reported: bool,
     pending: Option<Pending>,
-    staged: [Option<UserValue>; crate::MAX_EVENT_FIELDS],
+    staged: Vec<UserValue>,
     staged_text: Vec<u8>,
     callback_emits: usize,
 }
@@ -440,17 +541,17 @@ impl UserEmitter {
             ));
         }
         let (_, fields) = &schema.events[usize::from(event)];
-        if self.staged_text.len() < crate::MAX_EVENT_FIELDS * crate::MAX_EVENT_TEXT_BYTES {
+        if self.staged.len() < schema.staged_slots {
             return Err("User event buffers were not prepared".into());
         }
         self.callback_emits += 1;
-        self.staged = [None; crate::MAX_EVENT_FIELDS];
+        let mut items = crate::MAX_EVENT_FIELDS;
         for (index, field) in fields.iter().enumerate() {
-            if let UserValue::Text { .. } = field.default {
-                self.stage_text(index, &field.default_text);
-            } else {
-                self.staged[index] = Some(field.default);
+            if let crate::FieldType::List { max, .. } = field.kind {
+                self.staged[index] = UserValue::List { start: items as u32, len: 0 };
+                items += usize::from(max);
             }
+            self.stage_literal(index, &field.default);
         }
         self.pending = Some(Pending {
             event,
@@ -467,17 +568,60 @@ impl UserEmitter {
 
     /// Sets field `index` of the pending event; text goes through [`Self::stage_text`].
     pub(crate) fn stage(&mut self, index: usize, value: UserValue) {
-        self.staged[index] = Some(value);
+        self.staged[index] = value;
     }
 
     /// Sets the text of field `index`; the caller checks the length.
     pub(crate) fn stage_text(&mut self, index: usize, text: &str) {
         let start = index * crate::MAX_EVENT_TEXT_BYTES;
         self.staged_text[start..start + text.len()].copy_from_slice(text.as_bytes());
-        self.staged[index] = Some(UserValue::Text {
+        self.staged[index] = UserValue::Text {
             start: start as u32,
             len: text.len() as u16,
-        });
+        };
+    }
+
+    fn stage_atom(&mut self, index: usize, (value, text): &Atom) {
+        if matches!(value, UserValue::Text { .. }) {
+            self.stage_text(index, text);
+        } else {
+            self.stage(index, *value);
+        }
+    }
+
+    fn stage_literal(&mut self, index: usize, literal: &Literal) {
+        match literal {
+            Literal::Atom(atom) => self.stage_atom(index, atom),
+            Literal::List(items) => {
+                let UserValue::List { start, .. } = self.staged[index] else {
+                    unreachable!("compiled list field has a staging range");
+                };
+                self.staged[index] = UserValue::List { start, len: items.len() as u16 };
+                for (entry, atom) in items.iter().enumerate() {
+                    self.stage_atom(start as usize + entry, atom);
+                }
+            }
+        }
+    }
+
+    /// Changes a pending list's length. The host checks the declared maximum.
+    pub(crate) fn resize_list(&mut self, slot: usize, len: u16, fill: UserValue) {
+        let UserValue::List { start, len: old } = self.staged[slot] else {
+            unreachable!("validated list slot");
+        };
+        if len > old {
+            let start = start as usize;
+            self.staged[start + usize::from(old)..start + usize::from(len)].fill(fill);
+        }
+        self.staged[slot] = UserValue::List { start, len };
+    }
+
+    /// Resolves an entry in the current length of a pending list.
+    pub(crate) fn list_slot(&self, slot: usize, index: u32) -> Option<usize> {
+        match self.staged[slot] {
+            UserValue::List { start, len } if index < u32::from(len) => Some((start + index) as usize),
+            _ => None,
+        }
     }
 
     /// Queues the pending event from `sender`. Returns `false` and counts a drop when the
@@ -485,40 +629,45 @@ impl UserEmitter {
     pub(crate) fn send(&mut self, sender: Uuid) -> Result<bool, String> {
         let pending = self.pending.take().ok_or("No user event was started")?;
         let staged = &self.staged[..pending.fields];
-        let text: usize = staged
-            .iter()
-            .map(|value| match value {
-                Some(UserValue::Text { len, .. }) => usize::from(*len),
-                _ => 0,
-            })
-            .sum();
-        let bytes = pending.fields * std::mem::size_of::<UserValue>() + text;
+        let slot_bytes = std::mem::size_of::<UserValue>();
+        let mut bytes = pending.fields * slot_bytes;
+        for &value in staged {
+            if let UserValue::List { start, len } = value {
+                let start = start as usize;
+                let count = usize::from(len);
+                bytes += count * slot_bytes;
+                bytes += self.staged[start..start + count].iter().map(|entry| entry.text_len()).sum::<usize>();
+            } else {
+                bytes += value.text_len();
+            }
+        }
         if self.events.len() >= crate::MAX_USER_EVENTS_PER_TICK || bytes > self.bytes_left {
             self.dropped += 1;
             return Ok(false);
         }
         self.bytes_left -= bytes;
-        let start = self.payload.values.len() as u32;
-        for value in staged {
-            let value = value.expect("every declared field is staged");
-            self.payload.values.push(match value {
-                UserValue::Text { start, len } => {
-                    let at = self.payload.text.len() as u32;
-                    let start = start as usize;
-                    self.payload
-                        .text
-                        .extend_from_slice(&self.staged_text[start..start + usize::from(len)]);
-                    UserValue::Text { start: at, len }
+        let start = self.payload.values.len();
+        self.payload.values.resize(start + pending.fields, UserValue::Number(0.));
+        for (slot, &value) in staged.iter().enumerate() {
+            let stored = if let UserValue::List { start, len } = value {
+                let first = self.payload.values.len() as u32;
+                let start = start as usize;
+                for &entry in &self.staged[start..start + usize::from(len)] {
+                    let entry = self.payload.own_text(entry, &self.staged_text);
+                    self.payload.values.push(entry);
                 }
-                value => value,
-            });
+                UserValue::List { start: first, len }
+            } else {
+                self.payload.own_text(value, &self.staged_text)
+            };
+            self.payload.values[start + slot] = stored;
         }
         self.events.push(Event::User {
             event: pending.event,
             sender,
             target: pending.target,
             seq: self.next_seq,
-            payload: PayloadSpan { start },
+            payload: PayloadSpan { start: start as u32 },
         });
         self.next_seq += 1;
         Ok(true)
@@ -536,8 +685,10 @@ pub struct TickEvents {
     pub(super) dispatch: Vec<Event>,
     achieved: Vec<Uuid>,
     achievement_set: std::cell::OnceCell<BTreeSet<Uuid>>,
-    gameplay_left: usize,
+    gameplay_left: Option<usize>,
     gameplay_limit: usize,
+    gameplay_dropped: u64,
+    gameplay_reported: bool,
     pub(crate) user: UserEmitter,
     pub(crate) user_delivered: UserPayloads,
     pub(crate) user_schema: Rc<UserSchema>,
@@ -549,7 +700,8 @@ impl TickEvents {
             self.user.events.reserve_exact(max);
             self.user.payload.reserve();
             self.user_delivered.reserve();
-            self.user.staged_text = vec![0; crate::MAX_EVENT_FIELDS * crate::MAX_EVENT_TEXT_BYTES];
+            self.user.staged.resize(schema.staged_slots, UserValue::Number(0.));
+            self.user.staged_text.resize(schema.staged_slots * crate::MAX_EVENT_TEXT_BYTES, 0);
             self.user.bytes_left = crate::MAX_USER_PAYLOAD_BYTES_PER_TICK;
             let count = self.batch.capacity() + max;
             self.batch.reserve_exact(count);
@@ -562,6 +714,20 @@ impl TickEvents {
     /// Adds the user events scripts emitted this tick to [`Self::current`].
     pub(super) fn publish_user(&mut self) {
         self.batch.extend_from_slice(&self.user.events);
+    }
+
+    /// Appends the new event to the current tick's output for tools. Listeners still read it
+    /// from the next tick's dispatch, along with the script and timer sends.
+    pub(super) fn emit_authored(&mut self, emission: &CompiledEmission) {
+        self.user.mark();
+        self.user.begin(&self.user_schema, emission.event, emission.target)
+            .expect("authored event buffers are prepared");
+        for (slot, literal) in &emission.overrides {
+            self.user.stage_literal(*slot, literal);
+        }
+        if self.user.send(Uuid::nil()).expect("authored event is staged") {
+            self.batch.push(*self.user.events.last().expect("accepted authored event"));
+        }
     }
 
     /// Whether the project declares user events, so the state hash covers their payloads.
@@ -598,27 +764,7 @@ impl TickEvents {
         let mut object = serde_json::Map::new();
         for (slot, field) in fields.iter().enumerate() {
             let value = payload.value(event, slot)?;
-            object.insert(
-                field.name.clone(),
-                match (value, &field.kind) {
-                    (UserValue::Number(n), _) => n.into(),
-                    (UserValue::Boolean(b), _) => b.into(),
-                    (UserValue::Vec2(v), _) => serde_json::json!(v),
-                    (UserValue::Color(c), _) => serde_json::json!(c),
-                    (UserValue::Id(id), _) if id.is_nil() => serde_json::Value::Null,
-                    (UserValue::Id(id), _) => id.to_string().into(),
-                    (UserValue::Option(i), crate::FieldType::Enum(options)) => options
-                        .get(usize::from(i))
-                        .map_or(serde_json::Value::Null, |o| o.clone().into()),
-                    (UserValue::Option(_), _) => serde_json::Value::Null,
-                    (UserValue::Text { .. }, crate::FieldType::Asset(_))
-                        if payload.text(value) == Some("") =>
-                    {
-                        serde_json::Value::Null
-                    }
-                    (UserValue::Text { .. }, _) => payload.text(value).unwrap_or_default().into(),
-                },
-            );
+            object.insert(field.name.clone(), payload.json(value, &field.kind));
         }
         Some((name, serde_json::Value::Object(object)))
     }
@@ -704,6 +850,9 @@ impl TickEvents {
         self.user.dropped = 0;
         self.user.reported = false;
         self.user_delivered.clear();
+        self.gameplay_left = None;
+        self.gameplay_dropped = 0;
+        self.gameplay_reported = false;
     }
 
     /// Reserves the gameplay event budget. Each spawn slot can despawn and respawn in one
@@ -727,14 +876,36 @@ impl TickEvents {
     }
 
     pub(super) fn gameplay(&mut self, event: Event) {
-        if self.gameplay_left > 0 {
-            self.gameplay_left -= 1;
+        let Some(left) = &mut self.gameplay_left else { return };
+        if *left > 0 {
+            *left -= 1;
             self.batch.push(event);
+        } else {
+            self.gameplay_dropped = self.gameplay_dropped.saturating_add(1);
         }
+    }
+
+    /// Gameplay events dropped in this scene because the tick's event budget was full.
+    pub fn dropped_gameplay_events(&self) -> u64 {
+        self.gameplay_dropped
+    }
+
+    pub(super) fn finish_gameplay(&mut self) -> Option<(usize, u64)> {
+        if self.gameplay_dropped == 0 || self.gameplay_reported {
+            return None;
+        }
+        self.gameplay_reported = true;
+        Some((self.gameplay_limit, self.gameplay_dropped))
     }
 
     pub(super) fn achievement_ids(&self) -> &[Uuid] {
         &self.achieved
+    }
+
+    pub(super) fn restore_achievements(&mut self, goals: BTreeSet<Uuid>) {
+        self.achieved.clear();
+        self.achieved.extend(goals);
+        self.achievement_set.take();
     }
 
     /// Returns the events produced during the current tick.
@@ -748,7 +919,7 @@ impl TickEvents {
     }
     pub(super) fn begin(&mut self, input: &InputFrame) {
         self.script_input.begin(input);
-        self.gameplay_left = self.gameplay_limit;
+        self.gameplay_left = Some(self.gameplay_limit);
         self.dispatch.clear();
         self.dispatch.extend(
             self.batch
@@ -850,6 +1021,222 @@ fn carried_by_link(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn authored_events() -> (crate::Project, Uuid, Uuid) {
+        let mut project = crate::Project::new("Authored events".into(), "empty").unwrap();
+        let target = crate::Entity::empty("Receiver", [0.; 3]);
+        let other = crate::Entity::empty("Other", [0.; 3]);
+        let (target_id, other_id) = (target.id, other.id);
+        project.scene.entities.extend([target, other]);
+        project.events = serde_json::from_value(json!({
+            "charge": {"fields": {
+                "amount": {"type": "number", "default": 1},
+                "ready": {"type": "boolean", "default": true},
+                "label": {"type": "string", "default": "default"}
+            }},
+            "reply": {"fields": {
+                "label": {"type": "string", "default": "waiting"},
+                "steps": {"type": "list", "item": {"type": "number"}, "max": 3, "default": [0]}
+            }}
+        })).unwrap();
+        let score = Uuid::new_v4();
+        project.settings.game_variables.insert(score, crate::gameplay::Variable {
+            name: "score".into(), initial: 0.,
+        });
+        let rule = |name, trigger, action| json!({
+            "id": Uuid::new_v4(), "name": name, "trigger": trigger,
+            "cues": [{"id": Uuid::new_v4(), "tick": 0, "action": action}]
+        });
+        let score_action = |value| json!({
+            "kind": "gameplay", "command": {"kind": "set_variable", "variable": score, "value": value}
+        });
+        project.scene.sequences = serde_json::from_value(json!([
+            rule("Charge", json!({"kind": "scene_started"}), json!({
+                "kind": "emit_user_event", "event": "charge", "target": target_id,
+                "payload": {"amount": 3, "label": "충전"}
+            })),
+            rule("Wrong recipient", json!({"kind": "user_event", "event": "charge", "entity": other_id}), score_action(99)),
+            rule("Acknowledge", json!({"kind": "user_event", "event": "reply"}), score_action(7)),
+        ])).unwrap();
+        let entry = Uuid::new_v4();
+        let locals = [crate::game_state::Value::Number(0.); crate::logic_graph::LOCALS];
+        project.scene.logic_graphs = serde_json::from_value(json!([{
+            "id": Uuid::new_v4(), "name": "Reply", "entry": entry, "repeat": false,
+            "locals": locals,
+            "trigger": {"kind": "user_event", "event": "charge", "entity": target_id},
+            "nodes": [{
+                "id": entry, "position": [0,0], "next": null, "otherwise": null,
+                "operation": {"kind": "emit_user_event", "event": "reply", "payload": {
+                    "label": "received", "steps": [5, 8]
+                }}
+            }]
+        }])).unwrap();
+        (project, target_id, score)
+    }
+
+    #[test]
+    fn authored_rules_and_graphs_send_typed_events_to_next_tick_listeners() {
+        let (project, target, score) = authored_events();
+        // Authoring and package readers use the same data with no Rust script to generate the events.
+        let project: crate::Project = serde_json::from_value(serde_json::to_value(project).unwrap()).unwrap();
+        let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+        let read = |world: &crate::runtime::Runtime| {
+            world.events.current().iter().filter_map(|event| {
+                let (name, payload) = world.events.user_event_json(event)?;
+                Some((name.to_owned(), payload))
+            }).collect::<Vec<_>>()
+        };
+        runtime.step_frame(1. / 60., &InputFrame::default());
+        assert_eq!(read(&runtime), vec![("charge".into(), json!({"amount": 3., "label": "충전", "ready": true}))]);
+        assert!(runtime.events.current().iter().any(|event| {
+            matches!(event, Event::User { sender, target: Some(id), .. } if sender.is_nil() && *id == target)
+        }));
+        assert_eq!(runtime.game_variable(score), Some(0.));
+        runtime.step_frame(1. / 60., &InputFrame::default());
+        assert_eq!(read(&runtime), vec![("reply".into(), json!({"label": "received", "steps": [5., 8.]}))]);
+        assert_eq!(runtime.game_variable(score), Some(0.));
+        runtime.step_frame(1. / 60., &InputFrame::default());
+        assert_eq!(runtime.game_variable(score), Some(7.));
+        assert!(read(&runtime).is_empty());
+        assert!(runtime.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn authored_events_cross_a_scene_change_once() {
+        let (mut project, _, score) = authored_events();
+        let mut next = crate::Project::new("Entered".into(), "empty").unwrap().scene;
+        let entered = next.id;
+        next.sequences.push(project.scene.sequences[2].clone());
+        next.sequences[0].trigger = crate::direction::Trigger::UserEvent {
+            event: "charge".into(), entity: None,
+        };
+        next.sequences[0].repeat = true;
+        next.sequences[0].cues[0].action = crate::direction::Action::Gameplay {
+            command: crate::gameplay::Command::AddVariable { variable: score, delta: 1. },
+        };
+        project.flow.start = Some(project.scene.id);
+        project.flow.scenes.push(next);
+        for prepared in [false, true] {
+            let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+            if prepared {
+                runtime.prepare_deployment().unwrap();
+            }
+            runtime.step_frame(1. / 60., &InputFrame::default());
+            runtime.enter_scene(entered, None).unwrap();
+            for _ in 0..3 {
+                runtime.step_frame(1. / 60., &InputFrame::default());
+                assert_eq!(runtime.game_variable(score), Some(1.));
+            }
+        }
+    }
+
+    #[test]
+    fn script_lookups_of_former_names_always_report_the_canonical_event() {
+        let mut project = crate::Project::new("Event alias ABI".into(), "empty").unwrap();
+        project.events.insert("chime".into(), crate::EventDefinition {
+            aliases: BTreeSet::from(["bell".into()]),
+            ..Default::default()
+        });
+        let mut entity = crate::Entity::empty("Script", [0.; 3]);
+        entity.script = Some("scripts/alias.rs".into());
+        let id = entity.id;
+        project.scene.entities.push(entity);
+        assert_eq!(project.event_index("bell"), None);
+        for (send_offset, send_length, listen_offset, listen_length) in [(0, 4, 4, 5), (4, 5, 0, 4)] {
+            crate::runtime::tests::install_module(&mut project, "scripts/alias.rs", &format!(r#"(module
+                (import "mir_v1" "user_event_begin" (func $begin (param i32 i32 i64 i64) (result i32)))
+                (import "mir_v1" "user_event_send" (func $send (result i32)))
+                (import "mir_v1" "event_user_is" (func $is (param i32 i32 i32) (result i32)))
+                (import "mir_v1" "move_by" (func $move (param f32 f32 f32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "bellchime")
+                (func (export "mir_start") (param f32 f32 f32 i32 i32)
+                    (drop (call $begin (i32.const {send_offset}) (i32.const {send_length}) (i64.const 0) (i64.const 0)))
+                    (drop (call $send)))
+                (func (export "mir_event") (param f32 f32 f32 i32) (param $event i32)
+                    (if (call $is (local.get $event) (i32.const {listen_offset}) (i32.const {listen_length}))
+                        (then (call $move (f32.const 1) (f32.const 0) (f32.const 0))))))"#));
+            let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+            runtime.step_frame(1. / 60., &InputFrame::default());
+            let event = &runtime.events.current()[0];
+            assert_eq!(runtime.events.user_event_json(event), Some(("chime", json!({}))));
+            runtime.step_frame(1. / 60., &InputFrame::default());
+            assert_eq!(runtime.entity_position_2d(id), Some([1., 0.]));
+            assert!(runtime.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn authored_emits_validate_before_play_and_share_the_tick_budget() {
+        let (project, _, _) = authored_events();
+        for (invalid, expected) in [
+            (json!({"event": "missing"}), "is not declared"),
+            (json!({"event": "charge", "payload": {"missing": 2}}), "has no field"),
+            (json!({"event": "charge", "payload": {"amount": false}}), "invalid type"),
+            (json!({"event": "charge", "target": Uuid::nil()}), "outside the scene"),
+            (json!({"event": "charge", "payload": {"label": "가".repeat(90)}}), "at most 256 bytes"),
+        ] {
+            let mut malformed = project.clone();
+            malformed.scene.sequences[0].cues[0].action =
+                crate::direction::Action::EmitUserEvent(serde_json::from_value(invalid).unwrap());
+            let error = malformed.validate().unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let mut heavy = project;
+        let repeat = heavy.scene.sequences[0].cues[0].action.clone();
+        for _ in 0..crate::MAX_USER_EVENTS_PER_TICK {
+            heavy.scene.sequences[0].cues.push(crate::direction::Cue {
+                id: Uuid::new_v4(), tick: 0, action: repeat.clone(),
+            });
+        }
+        let mut runtime = crate::runtime::Runtime::new(&heavy).unwrap();
+        runtime.step_frame(1. / 60., &InputFrame::default());
+        assert_eq!(runtime.events.current().iter().filter(|e| matches!(e, Event::User { .. })).count(),
+            crate::MAX_USER_EVENTS_PER_TICK);
+        assert_eq!(runtime.events.dropped_user_events(), 1);
+        assert_eq!(runtime.diagnostics.len(), 1);
+        assert!(!runtime.diagnostics[0].is_error());
+    }
+
+    #[test]
+    fn gameplay_budget_keeps_the_first_event_and_reports_drops_once_per_world() {
+        let project = crate::Project::new("Event budget".into(), "empty").unwrap();
+        let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+        runtime.events.gameplay_limit = 1;
+        runtime.events.begin(&InputFrame::default());
+        for channel in 1..=3 {
+            runtime.events.gameplay(Event::Signal { channel });
+        }
+        assert_eq!(runtime.events.current(), &[Event::Signal { channel: 1 }]);
+        assert_eq!(runtime.events.dropped_gameplay_events(), 2);
+        runtime.finish_event_budgets();
+        assert_eq!(runtime.diagnostics.len(), 1);
+        assert_eq!(runtime.diagnostics[0].severity, super::super::DiagnosticSeverity::Notice);
+        super::super::exposure_trace::check_diagnostics(&runtime, 1, "test").unwrap();
+
+        runtime.events.begin(&InputFrame::default());
+        for channel in 4..=5 {
+            runtime.events.gameplay(Event::Signal { channel });
+        }
+        runtime.finish_event_budgets();
+        assert_eq!(runtime.events.dropped_gameplay_events(), 3);
+        assert_eq!(runtime.diagnostics.len(), 1);
+        let legacy_error = serde_json::from_str(r#"{"entity":null,"file":"script","message":"trap"}"#).unwrap();
+        runtime.diagnostics.push(legacy_error);
+        assert!(super::super::exposure_trace::check_diagnostics(&runtime, 2, "test")
+            .unwrap_err().contains("(script): trap"));
+
+        runtime.events.reset();
+        assert_eq!(runtime.events.dropped_gameplay_events(), 0);
+        runtime.events.begin(&InputFrame::default());
+        for _ in 0..2 {
+            runtime.events.gameplay(Event::Signal { channel: 6 });
+        }
+        runtime.finish_event_budgets();
+        assert_eq!(runtime.diagnostics.len(), 3);
+    }
+
     #[test]
     fn outcomes_dispatch_once_and_achievements_survive_repeated_visits() {
         let mut e = TickEvents::default();
@@ -987,6 +1374,115 @@ mod tests {
             .begin(schema, 0, target.map(Uuid::from_u128))
             .unwrap();
         events.user.send(Uuid::from_u128(sender)).unwrap()
+    }
+
+    #[test]
+    fn list_slots_keep_defaults_and_survive_rollback_and_scene_transfer() {
+        let (mut events, schema) = user_events(json!({
+            "labels": {"type": "list", "item": {"type": "string"}, "max": 3, "default": ["기본"]},
+            "score": {"type": "number", "default": 7},
+        }));
+        assert!(emit(&mut events, &schema, 1, None));
+        let keep = events.user.mark();
+        events.user.begin(&schema, 0, None).unwrap();
+        events.user.resize_list(0, 2, UserValue::empty_entry(&crate::FieldType::String));
+        let second = events.user.list_slot(0, 1).unwrap();
+        events.user.stage_text(second, "discard");
+        assert!(events.user.send(Uuid::nil()).unwrap());
+        events.user.rollback(keep);
+
+        events.user.begin(&schema, 0, None).unwrap();
+        let fill = UserValue::empty_entry(&crate::FieldType::String);
+        events.user.resize_list(0, 3, fill);
+        let third = events.user.list_slot(0, 2).unwrap();
+        events.user.stage_text(third, "removed");
+        events.user.resize_list(0, 1, fill);
+        events.user.resize_list(0, 3, fill);
+        let first = events.user.list_slot(0, 0).unwrap();
+        events.user.stage_text(first, "새 값");
+        assert!(events.user.list_slot(0, 3).is_none());
+        assert!(events.user.send(Uuid::from_u128(2)).unwrap());
+        events.publish_user();
+        let mut entered = TickEvents::default();
+        entered.prepare_user(schema);
+        events.carry_into(&mut entered);
+        events.carry_tick_into(&mut entered);
+        let [default, grown] = entered.current() else { panic!("expected both events"); };
+        assert_eq!(entered.user_event_json(default), Some(("ping", json!({"labels": ["기본"], "score": 7.}))));
+        assert_eq!(entered.user_event_json(grown), Some(("ping", json!({"labels": ["새 값", "", ""], "score": 7.}))));
+        entered.begin(&InputFrame::default());
+        let grown = &entered.dispatch[1];
+        let value = entered.user_delivered.value(grown, 0).unwrap();
+        let list = entered.user_delivered.list(value).unwrap();
+        assert_eq!(entered.user_delivered.text(list[0]), Some("새 값"));
+        assert_eq!(entered.user_delivered.text(list[2]), Some(""));
+        assert_eq!(entered.user_delivered.value(grown, 1), Some(UserValue::Number(7.)));
+    }
+
+    #[test]
+    fn list_items_and_text_count_toward_the_shared_tick_budget() {
+        let large = vec!["가".repeat(85); usize::from(crate::MAX_LIST_LENGTH)];
+        let entry_bytes = large[0].len() + std::mem::size_of::<UserValue>();
+        let (mut events, schema) = user_events(json!({
+            "labels": {"type": "list", "item": {"type": "string"}, "max": crate::MAX_LIST_LENGTH, "default": large},
+        }));
+        assert!(emit(&mut events, &schema, 1, None));
+        assert_eq!(events.user.bytes_left,
+            crate::MAX_USER_PAYLOAD_BYTES_PER_TICK - std::mem::size_of::<UserValue>() - 64 * entry_bytes);
+        assert!(!emit(&mut events, &schema, 2, None));
+        assert_eq!(events.dropped_user_events(), 1);
+        assert_eq!(events.user.payload.values.len(), 65);
+        assert_eq!(events.user.payload.text.len(), 64 * 255);
+        events.publish_user();
+        assert_eq!(events.current().len(), 1);
+        assert_eq!(events.user_event_json(&events.current()[0]).unwrap().1["labels"], json!(large));
+    }
+
+    #[test]
+    fn list_script_imports_deliver_entries_and_invalid_writes_roll_back_the_callback() {
+        let mut project = crate::Project::new("List event ABI".into(), "empty").unwrap();
+        project.events.insert("ping".into(), serde_json::from_value(json!({"fields": {
+            "values": {"type": "list", "item": {"type": "number"}, "max": 2, "default": [1]},
+        }})).unwrap());
+        let mut actor = crate::Entity::empty("Actor", [0.; 3]);
+        actor.script = Some("scripts/actor.rs".into());
+        let actor_id = actor.id;
+        project.scene.entities.push(actor);
+        for bad in ["", "(drop (call $begin (i32.const 0) (i32.const 4) (i64.const 0) (i64.const 0))) (call $resize (i32.const 4) (i32.const 6) (i32.const 3))"] {
+            crate::runtime::tests::install_module(&mut project, "scripts/actor.rs", &format!(r#"(module
+                (import "mir_v1" "user_event_begin" (func $begin (param i32 i32 i64 i64) (result i32)))
+                (import "mir_v1" "user_event_list_resize" (func $resize (param i32 i32 i32)))
+                (import "mir_v1" "user_event_list_set_number" (func $set (param i32 i32 i32 f64)))
+                (import "mir_v1" "user_event_send" (func $send (result i32)))
+                (import "mir_v1" "event_user_list_len" (func $len (param i32 i32 i32) (result i32)))
+                (import "mir_v1" "event_user_list_number" (func $number (param i32 i32 i32 i32) (result f64)))
+                (import "mir_v1" "move_by" (func $move (param f32 f32 f32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "pingvalues")
+                (func (export "mir_start") (param f32 f32 f32 i32 i32)
+                    (drop (call $begin (i32.const 0) (i32.const 4) (i64.const 0) (i64.const 0)))
+                    (call $resize (i32.const 4) (i32.const 6) (i32.const 2))
+                    (call $set (i32.const 4) (i32.const 6) (i32.const 1) (f64.const 5))
+                    (drop (call $send))
+                    {bad})
+                (func (export "mir_event") (param f32 f32 f32 i32) (param $event i32)
+                    (if (i32.eq (call $len (local.get $event) (i32.const 4) (i32.const 6)) (i32.const 2))
+                        (then (call $move
+                            (f32.demote_f64 (call $number (local.get $event) (i32.const 4) (i32.const 6) (i32.const 1)))
+                            (f32.const 0) (f32.const 0))))))"#));
+            let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+            runtime.step_frame(1. / 60., &InputFrame::default());
+            if bad.is_empty() {
+                let event = &runtime.events.current()[0];
+                assert_eq!(runtime.events.user_event_json(event), Some(("ping", json!({"values": [1., 5.]}))));
+                runtime.step_frame(1. / 60., &InputFrame::default());
+                assert_eq!(runtime.entity_position_2d(actor_id), Some([5., 0.]));
+                assert!(runtime.diagnostics.is_empty());
+            } else {
+                assert!(runtime.events.current().is_empty());
+                assert!(runtime.diagnostics[0].message.contains("declared maximum length"));
+            }
+        }
     }
 
     #[test]
