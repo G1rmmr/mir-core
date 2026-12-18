@@ -43,6 +43,36 @@ fn player(session: &mut ProjectSession) -> Value {
 }
 
 #[test]
+fn debug_steps_through_notices_and_stops_on_errors() {
+    use mir_engine::runtime::{Diagnostic, DiagnosticSeverity};
+
+    let (_temp, project) = project("empty");
+    let mut debugger = Debugger::default();
+    debug(&mut debugger, &project, json!({"action": "start"}));
+    let inject = |debugger: &mut Debugger, severity, message: &str| {
+        debugger.session.as_mut().unwrap().runtime.diagnostics.push(Diagnostic {
+            severity,
+            entity: None,
+            file: "test".into(),
+            message: message.into(),
+        });
+    };
+    inject(&mut debugger, DiagnosticSeverity::Notice, "budget full");
+    let result = debug(&mut debugger, &project, json!({"action": "step", "ticks": 3}));
+    assert_eq!(result["advanced"], 3);
+    assert_eq!(result["stopped_by"], "ticks");
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["diagnostics"][0]["severity"], "notice");
+
+    inject(&mut debugger, DiagnosticSeverity::Error, "trap");
+    let result = debug(&mut debugger, &project, json!({"action": "step", "ticks": 3}));
+    assert_eq!(result["advanced"], 1);
+    assert_eq!(result["stopped_by"], "diagnostic");
+    assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(result["diagnostics"][0]["severity"], "error");
+}
+
+#[test]
 fn run_and_debug_warn_once_per_unknown_action_without_losing_declared_actions() {
     let (_temp, mut session) = project("platformer-2d");
     let bindings = &mut session.editor.project.settings.bindings;

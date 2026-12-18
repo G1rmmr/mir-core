@@ -461,6 +461,7 @@ mod tests {
         let mut rt = Runtime::new(&p).unwrap();
         rt.toggle_debug();
         rt.diagnostics.push(Diagnostic {
+            severity: crate::runtime::DiagnosticSeverity::Error,
             entity: None,
             file: "sound.wav".into(),
             message: "decode failed".into(),

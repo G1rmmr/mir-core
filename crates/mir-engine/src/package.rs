@@ -48,6 +48,16 @@ pub fn visit_sound_paths<'a>(
     }
 }
 
+/// Visits the sound paths a scene needs, including assets sent in authored event payloads.
+pub fn visit_scene_sound_paths<'a>(project: &Project, scene: &'a crate::Scene, mut visit: impl FnMut(&'a str)) {
+    visit_sound_paths(project, &scene.entities, &mut visit);
+    scene.visit_event_assets(project, |kind, path| {
+        if kind == crate::AssetKind::Sound {
+            visit(path);
+        }
+    });
+}
+
 /// Both native export and the player check the same feature requirements.
 #[derive(Clone, Copy)]
 pub struct PlayerProfile {
@@ -177,8 +187,22 @@ pub const PLAYER_MATERIAL_PROGRAMS: &str = "MIR_PLAYER_MATERIAL_PROGRAMS_1";
 pub const PLAYER_DOOR_SEQUENCES: &str = "MIR_PLAYER_DOOR_SEQUENCES_1";
 /// Player marker for scene director sequences.
 pub const PLAYER_DIRECTOR_SEQUENCES: &str = "MIR_PLAYER_DIRECTOR_SEQUENCES_1";
+/// Player capability for sending user events from scene rules and logic graphs.
+pub const PLAYER_AUTHORED_EVENTS: &str = "MIR_PLAYER_AUTHORED_EVENTS_1";
+/// Player capability for list payloads and the corresponding script imports.
+pub const PLAYER_USER_EVENT_LISTS: &str = "MIR_PLAYER_USER_EVENT_LISTS_1";
+/// Player capability for former event names resolved by script lookups.
+pub const PLAYER_USER_EVENT_ALIASES: &str = "MIR_PLAYER_USER_EVENT_ALIASES_1";
+/// Player capability for scripts accessing structured fields of other entities.
+pub const PLAYER_STRUCTURED_COMPONENT_FIELDS: &str = "MIR_PLAYER_STRUCTURED_COMPONENT_FIELDS_1";
 /// Player marker for gameplay rules and progress, including Rust scripts that import the gameplay host.
 pub const PLAYER_GAMEPLAY_RULES: &str = "MIR_PLAYER_GAMEPLAY_RULES_1";
+/// Native player marker for versioned progress slots.
+pub const PLAYER_SAVE_SLOTS: &str = "MIR_PLAYER_SAVE_SLOTS_1";
+/// Player capability for project-owned UI fonts.
+pub const PLAYER_UI_FONTS: &str = "MIR_PLAYER_UI_FONTS_1";
+/// Native player capability for focusable UI text fields.
+pub const PLAYER_TEXT_FIELDS: &str = "MIR_PLAYER_TEXT_FIELDS_1";
 /// Player marker for structured state tables, logic graphs and runtime compositions, including Rust scripts that import game state.
 pub const PLAYER_LOGIC_GRAPHS: &str = "MIR_PLAYER_LOGIC_GRAPHS_1";
 /// Player marker for authored post effects, audio mix strips, WGSL materials, parameter maps and NPC guards.
@@ -239,6 +263,9 @@ pub struct GamePackage {
     /// Base64 encoded sound files keyed by the source path that entities reference; empty by default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sounds: BTreeMap<String, String>,
+    /// Base64 font bytes indexed by their project-relative asset paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ui_fonts: BTreeMap<String, String>,
     /// Atlas pages holding the textures that are neither inline PNGs nor archived.
     #[serde(default, skip_serializing_if = "TextureAtlas::is_empty")]
     pub atlas: TextureAtlas,
@@ -310,6 +337,7 @@ impl GamePackage {
             project,
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
+            ui_fonts: BTreeMap::new(),
             atlas: TextureAtlas::default(),
             archive: None,
         }
@@ -371,6 +399,14 @@ impl GamePackage {
             .decode(self.sounds.get(path).ok_or("Missing sound data")?)
             .map_err(|e| e.to_string())
     }
+    /// Decode UI fonts in the order declared by the project.
+    pub fn ui_font_bytes(&self) -> Result<Vec<Vec<u8>>, String> {
+        decode_ui_fonts(&self.project.settings.ui_fonts, &self.ui_fonts)
+    }
+
+    fn has_assets(&self) -> bool {
+        !self.textures.is_empty() || !self.sounds.is_empty() || !self.ui_fonts.is_empty() || !self.atlas.is_empty()
+    }
     /// Validates the package for export: version, project, compiled Rust scripts, size budgets, exact texture and sound sets, and protected exposure pixels.
     pub fn validate(&self) -> Result<(), String> {
         self.check(true)
@@ -383,6 +419,7 @@ impl GamePackage {
             return Err("Unsupported game package version".into());
         }
         self.project.validate()?;
+        self.ui_font_bytes()?;
         for path in self.project.scripts.keys().filter(|p| p.ends_with(".rs")) {
             if !self.project.rust_modules.contains_key(path) {
                 return Err(format!("Missing compiled Rust script: {path}"));
@@ -411,12 +448,14 @@ impl GamePackage {
         self.atlas.validate(&self.project.textures)?;
         let mut required = std::collections::BTreeSet::new();
         let mut protected = BTreeMap::<Uuid, Vec<_>>::new();
-        let scenes = self.project.scenes().map(|scene| &scene.entities);
+        for scene in self.project.scenes() {
+            visit_scene_sound_paths(&self.project, scene, |path| { required.insert(path); });
+        }
         let prefabs = self.project.prefabs.values().filter(|p| p.spawnable()).map(|p| &p.entities);
-        for entities in scenes.chain(prefabs) {
-            visit_sound_paths(&self.project, entities, |path| {
-                required.insert(path);
-            });
+        for entities in prefabs.clone() {
+            visit_sound_paths(&self.project, entities, |path| { required.insert(path); });
+        }
+        for entities in self.project.scenes().map(|scene| &scene.entities).chain(prefabs) {
             for entity in entities {
                 for state in entity
                     .animation(&self.project)
@@ -554,10 +593,10 @@ impl GamePackage {
         }
         self.validate()?;
         // Preserve the existing plain JSON export for games without image data.
-        let bytes = if self.textures.is_empty() && self.sounds.is_empty() && self.atlas.is_empty() {
-            serde_json::to_vec(&self.project)
-        } else {
+        let bytes = if self.has_assets() {
             serde_json::to_vec(self)
+        } else {
+            serde_json::to_vec(&self.project)
         }
         .map_err(|e| e.to_string())?;
         if bytes.len() > MAX_PACKAGE_BYTES {
@@ -565,6 +604,26 @@ impl GamePackage {
         }
         Ok(bytes)
     }
+}
+
+/// Decode an exact set of packaged font assets with bounded allocation.
+pub fn decode_ui_fonts(paths: &[String], assets: &BTreeMap<String, String>) -> Result<Vec<Vec<u8>>, String> {
+    use crate::ui_font::{MAX_FONT_BYTES, MAX_UI_FONT_BYTES, validate_bytes, validate_paths};
+    validate_paths(paths)?;
+    if paths.len() != assets.len() {
+        return Err("UI font asset count does not match the project".into());
+    }
+    let mut remaining = MAX_UI_FONT_BYTES;
+    paths.iter().map(|path| {
+        let encoded = assets.get(path).ok_or_else(|| format!("Missing UI font {path}"))?;
+        if encoded.len() > remaining.min(MAX_FONT_BYTES).div_ceil(3) * 4 {
+            return Err(format!("Packaged UI font exceeds its byte budget: {path}"));
+        }
+        let bytes = STANDARD.decode(encoded).map_err(|error| format!("Invalid font {path}: {error}"))?;
+        remaining = remaining.checked_sub(bytes.len()).ok_or("Packaged UI fonts exceed 24 MiB")?;
+        validate_bytes(&bytes).map_err(|error| format!("{path}: {error}"))?;
+        Ok(bytes)
+    }).collect()
 }
 
 /// Build native bundle data when the player understands disk-backed tile resources.
@@ -656,12 +715,23 @@ fn uses_shape_rules(project: &Project) -> bool {
 // action binding nor a method name in a script's source implies an import.
 #[cfg(not(target_arch = "wasm32"))]
 fn input_script(project: &Project) -> Option<&str> {
+    script_with_imports(project, crate::script_vm::requires_input_host)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn script_with_imports(project: &Project, matches: impl Fn(&[u8]) -> bool) -> Option<&str> {
     project.rust_modules.iter().find_map(|(path, encoded)| {
         STANDARD
             .decode(encoded)
-            .is_ok_and(|bytes| crate::script_vm::requires_input_host(&bytes))
+            .is_ok_and(|bytes| matches(&bytes))
             .then_some(path.as_str())
     })
+}
+
+/// Whether a compiled script may assign any project texture to another entity's field.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_writes_texture_fields(bytes: &[u8]) -> bool {
+    crate::script_vm::writes_texture_fields(bytes)
 }
 
 // Like regions, a later scene or a spawned prefab may be the first to use them.
@@ -752,7 +822,62 @@ pub fn check_web_player_features(
             "Sprite mirroring, pivots and drawing styles require {PLAYER_SPRITE_STYLES}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
         ));
     }
+    if !project.settings.ui_fonts.is_empty()
+        && !web_profile(wasm, javascript, PLAYER_UI_FONTS, "ui_fonts_profile")
+    {
+        return Err("Packaged UI fonts require a browser player with ui_fonts_profile. Rebuild the browser player.".into());
+    }
+    if uses_authored_events(project)
+        && !web_profile(wasm, javascript, PLAYER_AUTHORED_EVENTS, "authored_events_profile")
+    {
+        return Err(format!(
+            "Events sent from scene rules or logic graphs require {PLAYER_AUTHORED_EVENTS}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
+    if uses_user_event_lists(project)
+        && !web_profile(wasm, javascript, PLAYER_USER_EVENT_LISTS, "user_event_lists_profile")
+    {
+        return Err(format!(
+            "User event list fields require {PLAYER_USER_EVENT_LISTS}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
+    if uses_event_aliases(project)
+        && !web_profile(wasm, javascript, PLAYER_USER_EVENT_ALIASES, "user_event_aliases_profile")
+    {
+        return Err(format!(
+            "Renamed user events require {PLAYER_USER_EVENT_ALIASES}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
+    if let Some(path) = script_with_imports(project, crate::script_vm::requires_component_fields_host)
+        && !web_profile(wasm, javascript, PLAYER_STRUCTURED_COMPONENT_FIELDS, "structured_component_fields_profile")
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_STRUCTURED_COMPONENT_FIELDS}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
     check_web_script_input(project, wasm, javascript)
+}
+
+fn uses_authored_events(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.event_emissions().next().is_some())
+}
+
+fn uses_event_aliases(project: &Project) -> bool {
+    project.events.values().any(|event| !event.aliases.is_empty())
+}
+
+fn uses_user_event_lists(project: &Project) -> bool {
+    if project.events.values().any(|event| {
+        event.fields.values().any(|field| matches!(field.kind, crate::FieldType::List { .. }))
+    }) {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    return project.rust_modules.values().any(|module| {
+        STANDARD.decode(module).is_ok_and(|bytes| crate::script_vm::requires_list_events_host(&bytes))
+    });
+    #[cfg(target_arch = "wasm32")]
+    false
 }
 
 /// Check the browser template and its generated bindings before exporting a
@@ -896,9 +1021,40 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "director sequences",
         ),
         (
+            uses_authored_events(project),
+            PLAYER_AUTHORED_EVENTS,
+            "events sent from scene rules or logic graphs",
+        ),
+        (
+            uses_user_event_lists(project),
+            PLAYER_USER_EVENT_LISTS,
+            "user event list fields",
+        ),
+        (
+            uses_event_aliases(project),
+            PLAYER_USER_EVENT_ALIASES,
+            "renamed user events",
+        ),
+        (
             crate::gameplay::authored_gameplay(project),
             PLAYER_GAMEPLAY_RULES,
             "gameplay rules and progress",
+        ),
+        (
+            project.settings.save.is_some(),
+            PLAYER_SAVE_SLOTS,
+            "versioned save slots",
+        ),
+        (
+            !project.settings.ui_fonts.is_empty(),
+            PLAYER_UI_FONTS,
+            "packaged UI fonts",
+        ),
+        (
+            project.scenes().flat_map(|scene| &scene.entities)
+                .any(|entity| entity.ui.as_ref().is_some_and(|ui| ui.kind == crate::UiKind::TextField)),
+            PLAYER_TEXT_FIELDS,
+            "UI text fields",
         ),
         (
             !project.settings.materials.is_empty()
@@ -1243,6 +1399,14 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if !includes(PLAYER_STRUCTURED_COMPONENT_FIELDS)
+        && let Some(path) = script_with_imports(project, crate::script_vm::requires_component_fields_host)
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_STRUCTURED_COMPONENT_FIELDS}. Rebuild the player template for structured component fields."
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if !includes(PLAYER_GAMEPLAY_RULES)
         && project.rust_modules.values().any(|encoded| {
             STANDARD.decode(encoded).is_ok_and(|bytes| {
@@ -1323,10 +1487,10 @@ pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, Stri
     result.extend_from_slice(&payload);
     result.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     result.extend_from_slice(&checksum(&payload).to_le_bytes());
-    result.extend_from_slice(if game.textures.is_empty() && game.sounds.is_empty() && game.atlas.is_empty() {
-        MAGIC
-    } else {
+    result.extend_from_slice(if game.has_assets() {
         MAGIC_V2
+    } else {
+        MAGIC
     });
     Ok(result)
 }
@@ -1551,6 +1715,94 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn authored_event_assets_and_templates_cover_the_payload() {
+        use serde_json::json;
+
+        let mut project = Project::new("Authored event assets".into(), "empty").unwrap();
+        let texture = Uuid::from_u128(75);
+        let png = include_bytes!("../tests/fixtures/sprite.png");
+        project.textures.insert(
+            texture,
+            crate::texture::TextureAsset::from_png("sprite.png".into(), png).unwrap(),
+        );
+        project.events.insert("ring".into(), serde_json::from_value(json!({"fields": {
+            "icon": {"type": "asset", "asset": "texture", "default": null},
+            "clip": {"type": "asset", "asset": "sound", "default": null},
+        }})).unwrap());
+        let native = format!("{PLAYER_DIRECTOR_SEQUENCES} {PLAYER_AUTHORING}");
+        check_player_features(&v4(native.as_bytes()), &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+
+        project.scene.sequences.push(serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "name": "Ring", "trigger": {"kind": "scene_started"},
+            "cues": [{"id": Uuid::new_v4(), "tick": 0, "action": {
+                "kind": "emit_user_event", "event": "ring",
+                "payload": {"icon": texture, "clip": "sounds/bell.wav"}
+            }}]
+        })).unwrap());
+        project.validate().unwrap();
+        assert_eq!(project.render_texture_ids().into_iter().collect::<Vec<_>>(), [texture]);
+        let mut sounds = Vec::new();
+        visit_scene_sound_paths(&project, &project.scene, |path| sounds.push(path));
+        assert_eq!(sounds, ["sounds/bell.wav"]);
+        let error = check_player_features(&v4(native.as_bytes()), &project).unwrap_err();
+        assert!(error.contains("events sent from scene rules or logic graphs"), "{error}");
+        check_player_features(&v4(format!("{native} {PLAYER_AUTHORED_EVENTS}").as_bytes()), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_AUTHORED_EVENTS, r#"(func (export "authored_events_profile"))"#,
+            b"export function authored_events_profile() {}", b"legacy",
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_event_list_declarations_and_guest_imports_require_matching_players() {
+        use serde_json::json;
+        let mut project = Project::new("User event lists".into(), "empty").unwrap();
+        check_player_features(&v4(b"legacy"), &project).unwrap();
+        project.events.insert("track".into(), serde_json::from_value(json!({"fields": {
+            "effects": {"type": "list", "max": 4, "item": {"type": "asset", "asset": "sound"}},
+        }})).unwrap());
+        project.validate().unwrap();
+        let error = check_player_features(&v4(b"legacy"), &project).unwrap_err();
+        assert!(error.contains("user event list fields"), "{error}");
+        check_player_features(&v4(PLAYER_USER_EVENT_LISTS.as_bytes()), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_USER_EVENT_LISTS, r#"(func (export "user_event_lists_profile"))"#,
+            b"export function user_event_lists_profile() {}", b"legacy",
+        );
+        let path = "scripts/listener.rs";
+        project.events.clear();
+        let wasm = wat::parse_str(r#"(module
+            (import "mir_v1" "event_user_list_len" (func (param i32 i32 i32) (result i32))))"#).unwrap();
+        project.rust_modules.insert(path.into(), STANDARD.encode(wasm));
+        let error = check_player_features(&v4(PLAYER_RUST_SCRIPTS.as_bytes()), &project).unwrap_err();
+        assert!(error.contains("user event list fields"), "{error}");
+        assert!(check_web_player_features(&project, b"legacy", b"legacy")
+            .unwrap_err().contains(PLAYER_USER_EVENT_LISTS));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn former_user_event_names_require_matching_players() {
+        let mut project = Project::new("Event aliases".into(), "empty").unwrap();
+        project.events.insert("chime".into(), crate::EventDefinition {
+            aliases: ["bell".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        let error = check_player_features(&v4(b"legacy"), &project).unwrap_err();
+        assert!(error.contains("renamed user events"), "{error}");
+        check_player_features(&v4(PLAYER_USER_EVENT_ALIASES.as_bytes()), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_USER_EVENT_ALIASES, r#"(func (export "user_event_aliases_profile"))"#,
+            b"export function user_event_aliases_profile() {}", b"legacy",
+        );
+        project.events.insert("bell".into(), Default::default());
+        assert!(project.validate().unwrap_err().contains("conflicts with another event"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn texture_regions_require_matching_native_and_browser_players_without_scripts() {
         use crate::texture::{SpriteSheet, TextureAsset, TextureRegion};
 
@@ -1735,6 +1987,27 @@ mod tests {
             error.contains(path) && error.contains("build-web.sh"),
             "{error}"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn structured_component_imports_require_matching_player_templates() {
+        let mut project = Project::new("Component fields".into(), "empty").unwrap();
+        let path = "scripts/fields.rs";
+        project.scripts.insert(path.into(), "pub fn on_start(_: &mut Game) {}".into());
+        let module = wat::parse_str(r#"(module
+            (import "mir_v2" "field_list_len" (func (param i64 i64 i32 i32 i32 i32) (result i32))))"#).unwrap();
+        project.rust_modules.insert(path.into(), STANDARD.encode(module));
+        let error = check_player_features(&v4(PLAYER_RUST_SCRIPTS.as_bytes()), &project).unwrap_err();
+        assert!(error.contains(path) && error.contains(PLAYER_STRUCTURED_COMPONENT_FIELDS));
+        let current = format!("{PLAYER_RUST_SCRIPTS} {PLAYER_STRUCTURED_COMPONENT_FIELDS}");
+        check_player_features(&v4(current.as_bytes()), &project).unwrap();
+        let error = check_browser_profile(
+            &project, PLAYER_STRUCTURED_COMPONENT_FIELDS,
+            r#"(func (export "structured_component_fields_profile"))"#,
+            b"export function structured_component_fields_profile() {}", b"legacy",
+        );
+        assert!(error.contains(path) && error.contains(PLAYER_STRUCTURED_COMPONENT_FIELDS));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

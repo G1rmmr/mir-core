@@ -1265,6 +1265,7 @@ impl Runtime {
         if physics.dropped_hits && !physics.reported_hits {
             physics.reported_hits = true;
             self.diagnostics.push(crate::runtime::Diagnostic {
+                severity: crate::runtime::DiagnosticSeverity::Notice,
                 entity: None,
                 file: "physics".into(),
                 message: format!(

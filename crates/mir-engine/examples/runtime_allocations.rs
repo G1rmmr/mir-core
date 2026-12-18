@@ -316,8 +316,10 @@ fn gameplay_fixture(logic: bool) -> Result<(GamePackage, Vec<Replay>), Box<dyn s
 fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use mir_engine::{
+        EventEmission,
         direction::{Action, Cue, Sequence, Trigger},
         gameplay::{Command, Variable},
+        logic_graph::{Graph, Node, Operation},
     };
     use uuid::Uuid;
     let mut project = Project::new("User event allocation fixture".into(), "empty")?;
@@ -327,6 +329,7 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
             "strength": {"type": "number", "default": 1},
             "label": {"type": "string", "default": "pulse"},
             "mode": {"type": "enum", "options": ["soft", "hard"], "default": "soft"},
+            "labels": {"type": "list", "item": {"type": "string"}, "max": 4, "default": ["pulse", "기본"]},
         }}))?,
     );
     let counter = Uuid::from_u128(0x99);
@@ -356,7 +359,7 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
     }
     // "pulse" at 0, "label" at 5, "strength" at 10, "mode" at 18, "hard" at 22,
     // "a longer text payload" at 27.
-    let data = "pulselabelstrengthmodehardaa longer text payload";
+    let data = "pulselabelstrengthmodehardaa longer text payloadlabels";
     let emit = wat::parse_str(format!(
         r#"(module
         (import "mir_v1" "user_event_begin" (func $begin (param i32 i32 i64 i64) (result i32)))
@@ -386,6 +389,8 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
         (import "mir_v1" "event_user_is" (func $is (param i32 i32 i32) (result i32)))
         (import "mir_v1" "event_user_number" (func $number (param i32 i32 i32) (result f64)))
         (import "mir_v1" "event_user_text" (func $text (param i32 i32 i32 i32 i32) (result i32)))
+        (import "mir_v1" "event_user_list_len" (func $len (param i32 i32 i32) (result i32)))
+        (import "mir_v1" "event_user_list_text" (func $entry (param i32 i32 i32 i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
         (data (i32.const 0) "{data}")
         (func (export "mir_fixed_update") (param f32 f32 f32 i32) (local $i i32)
@@ -394,6 +399,10 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
                 (if (call $is (local.get $i) (i32.const 0) (i32.const 5)) (then
                     (if (i32.lt_s (call $text (local.get $i) (i32.const 5) (i32.const 5) (i32.const 1024) (i32.const 256)) (i32.const 1))
                         (then unreachable))
+                    (if (i32.lt_s (call $len (local.get $i) (i32.const 48) (i32.const 6)) (i32.const 1))
+                        (then unreachable))
+                    (if (i32.lt_s (call $entry (local.get $i) (i32.const 48) (i32.const 6) (i32.const 0) (i32.const 1024) (i32.const 256)) (i32.const 1))
+                        (then unreachable))
                     (call $move (f32.demote_f64 (call $number (local.get $i) (i32.const 10) (i32.const 8))) (f32.const 0) (f32.const 0))))
                 (local.set $i (i32.add (local.get $i) (i32.const 1)))
                 (br $next)))))"#
@@ -401,25 +410,48 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
     project
         .rust_modules
         .insert("scripts/listen.rs".into(), STANDARD.encode(&listen));
+    let emission = EventEmission {
+        event: "pulse".into(),
+        target: Some(listener),
+        payload: [
+            ("label".into(), "authored pulse".into()),
+            ("labels".into(), serde_json::json!(["authored"])),
+        ].into_iter().collect(),
+    };
+    let trigger = Trigger::UserEvent { event: "pulse".into(), entity: Some(listener) };
+    let node = Uuid::new_v4();
+    project.scene.logic_graphs.push(Graph {
+        id: Uuid::new_v4(),
+        name: "Graph pulse".into(),
+        trigger: trigger.clone(),
+        repeat: true,
+        entry: node,
+        locals: [mir_engine::game_state::Value::Number(0.); mir_engine::logic_graph::LOCALS],
+        nodes: vec![Node {
+            id: node, position: [0, 0], operation: Operation::EmitUserEvent(emission.clone()),
+            next: None, otherwise: None,
+        }],
+        clock: Default::default(),
+    });
     project.scene.sequences.push(Sequence {
         id: Uuid::new_v4(),
         name: "Count deliveries".into(),
-        trigger: Trigger::UserEvent {
-            event: "pulse".into(),
-            entity: Some(listener),
-        },
+        trigger,
         repeat: true,
         condition: None,
-        cues: vec![Cue {
-            id: Uuid::new_v4(),
-            tick: 0,
-            action: Action::Gameplay {
-                command: Command::AddVariable {
-                    variable: counter,
-                    delta: 1.,
+        cues: vec![
+            Cue {
+                id: Uuid::new_v4(),
+                tick: 0,
+                action: Action::Gameplay {
+                    command: Command::AddVariable {
+                        variable: counter,
+                        delta: 1.,
+                    },
                 },
             },
-        }],
+            Cue { id: Uuid::new_v4(), tick: 0, action: Action::EmitUserEvent(emission) },
+        ],
         timing_constraints: Vec::new(),
         clock: Default::default(),
     });
@@ -3780,15 +3812,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .keys()
             .next()
             .expect("fixture counter");
-        if world.game_variable(id) != Some(719.) || !world.diagnostics.is_empty() {
+        let listener = uuid::Uuid::from_u128(0x33 | 0x44 << 64);
+        let position = world.entity_position_2d(listener);
+        if world.game_variable(id) != Some(719.)
+            || position != Some([4312., 0.])
+            || !world.diagnostics.is_empty()
+        {
             return Err(format!(
-                "The user event fixture did not deliver every event: {:?}, {:?}",
+                "The user event fixture did not deliver every event: {:?}, {position:?}, {:?}",
                 world.game_variable(id),
                 world.diagnostics
             )
             .into());
         }
-        println!("user events: 1,438 emitted and read, 719 rule deliveries");
+        println!("user events: 2,874 script, rule and graph events read; 719 rule deliveries");
     }
     if source == "--script-v2-fixture" || source == "--script-v2-traps-fixture" {
         let variable = |n: u128| world.game_variable(uuid::Uuid::from_u128(n)).unwrap_or(0.);

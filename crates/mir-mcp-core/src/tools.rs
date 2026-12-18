@@ -384,7 +384,7 @@ pub fn required_permissions(name: &str, arguments: &Value) -> Vec<Permission> {
                 .is_some_and(|operations| {
                     operations
                         .iter()
-                        .any(|operation| operation["type"] == "write_script")
+                        .any(|operation| matches!(operation["type"].as_str(), Some("write_script" | "rename_event")))
                 }) =>
         {
             vec![Permission::Scripts]
@@ -987,7 +987,7 @@ fn import_texture(session: &mut ProjectSession, import: Import) -> Result<Outcom
 }
 
 fn diagnostic(diagnostic: &Diagnostic) -> Value {
-    json!({"file": diagnostic.file, "entity": diagnostic.entity, "message": diagnostic.message})
+    json!(diagnostic)
 }
 
 fn check(project: &Project, compile_scripts: bool) -> Value {
@@ -1154,20 +1154,22 @@ fn run(document: &Document, run: Run) -> Result<Value, String> {
         Runtime::new(&game.project)?
     };
     let mut completed = 0;
+    let mut diagnostics = runtime.diagnostics.iter().map(diagnostic).collect::<Vec<_>>();
     // Unlike cyclic CLI playback, a short MCP recording ends in neutral input.
     let neutral = InputFrame::default();
     let mut frames = inputs
         .iter()
         .flat_map(|(ticks, frame)| std::iter::repeat_n(frame, *ticks));
     for tick in 0..run.ticks {
+        if runtime.first_error().is_some() {
+            break;
+        }
         runtime.step_frame(
             FrameClip::EXPOSURE_TICK_SECONDS,
             frames.next().unwrap_or(&neutral),
         );
         completed = tick + 1;
-        if !runtime.diagnostics.is_empty() {
-            break;
-        }
+        diagnostics.extend(runtime.tick_diagnostics().iter().map(diagnostic));
     }
     let snapshot = (!run.inspect.is_empty()).then(|| runtime.snapshot());
     let entities: Vec<Value> = run
@@ -1184,10 +1186,10 @@ fn run(document: &Document, run: Run) -> Result<Value, String> {
         "revision": document.revision,
         "scene": runtime.active_scene().id,
         "ticks": completed,
-        "stopped_on_error": completed < run.ticks,
+        "stopped_on_error": runtime.first_error().is_some(),
         "state_hash": state_hash(&runtime)?,
         "won": runtime.room_won(),
-        "diagnostics": runtime.diagnostics.iter().map(diagnostic).collect::<Vec<_>>(),
+        "diagnostics": diagnostics,
         "entities": entities,
     });
     warnings.report(&mut result);

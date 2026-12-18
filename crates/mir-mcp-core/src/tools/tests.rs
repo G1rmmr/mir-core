@@ -624,6 +624,7 @@ fn define_event_through_apply_edits_and_describe_events() {
             {"type": "define_event", "name": "door_bell", "definition": {"fields": {
                 "volume": {"type": "number", "default": 1},
                 "room": {"type": "enum", "options": ["hall", "cellar"], "default": "hall"},
+                "labels": {"type": "list", "item": {"type": "string"}, "max": 3, "default": ["hall"]},
             }}},
             {"type": "set_sequences", "scene": scene, "sequences": [{
                 "id": uuid::Uuid::new_v4(), "name": "Ring", "repeat": true,
@@ -638,17 +639,26 @@ fn define_event_through_apply_edits_and_describe_events() {
         json!(["hall", "cellar"])
     );
     assert_eq!(events["limits"]["events_per_tick"], 256);
+    assert_eq!(events["events"]["door_bell"]["fields"]["labels"]["default"], json!(["hall"]));
     assert!(
-        !events["field_types"]
+        events["field_types"]
             .as_array()
             .unwrap()
             .contains(&json!("list"))
     );
     assert_eq!(events["example"]["type"], "define_event");
+    let rename = json!({ "operations": [
+        {"type": "rename_event", "name": "door_bell", "new_name": "door_chime"},
+    ]});
+    assert_eq!(required_permissions("apply_edits", &rename), [Permission::Scripts]);
+    write_call(&mut session, "apply_edits", rename);
+    let events = call(&mut session, "describe_schema", json!({"topic": "events"}));
+    assert!(events["events"].get("door_bell").is_none());
+    assert_eq!(events["events"]["door_chime"]["aliases"], json!(["door_bell"]));
     let refused = try_write(
         &mut session,
         "apply_edits",
-        json!({"operations": [{"type": "delete_event", "name": "door_bell"}]}),
+        json!({"operations": [{"type": "delete_event", "name": "door_chime"}]}),
     )
     .unwrap_err();
     assert!(refused.contains("Ring"), "{refused}");

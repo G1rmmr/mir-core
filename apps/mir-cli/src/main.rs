@@ -348,6 +348,7 @@ fn check(args: Args) -> Result<()> {
     diagnostics.extend(mir_engine::runtime::validate_scripts(&project));
     if let Err(error) = project.validate() {
         diagnostics.push(mir_engine::runtime::Diagnostic {
+            severity: mir_engine::runtime::DiagnosticSeverity::Error,
             entity: None,
             file: "mir.project.toml".into(),
             message: error,
@@ -437,11 +438,15 @@ fn simulate(
     let ticks = ticks.unwrap_or(frames.len());
     let neutral = InputFrame::default();
     let mut inputs = frames.iter().cycle();
+    exposure_trace::check_diagnostics(&runtime, 0, "mir")?;
     for tick in 0..ticks {
         runtime.step_frame(
             FrameClip::EXPOSURE_TICK_SECONDS,
             inputs.next().unwrap_or(&neutral),
         );
+        for notice in runtime.tick_diagnostics().iter().filter(|diagnostic| !diagnostic.is_error()) {
+            eprintln!("mir notice at tick {}: {notice}", tick + 1);
+        }
         exposure_trace::check_diagnostics(&runtime, tick + 1, "mir")?;
     }
     Ok((ticks, state_hash(&runtime)?))

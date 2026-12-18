@@ -119,6 +119,9 @@ impl Room {
         }
         self.runtime
             .step_player_movement(1. / 60., &movement[..count]);
+        for diagnostic in self.runtime.tick_diagnostics() {
+            eprintln!("room {} at tick {}: {diagnostic}", self.id, self.tick);
+        }
     }
 
     fn snapshot(&self, config: &Config) -> Snapshot {

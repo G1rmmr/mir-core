@@ -36,9 +36,10 @@ async function load(name: string, globals: object, wasm: Record<string, unknown>
   return mod.namespace;
 }
 
-async function browser(legacy = false) {
+async function browser(legacy = false, packageData: object = {scene: {entities: []}}) {
   let now = 0, tick!: () => void, draw!: () => void, ready: unknown;
   const calls: Call[] = [], pads: any[] = [];
+  const fontLoads: unknown[] = [];
   class PlaySession {
     [method: string]: any;
     record_presentation() {}
@@ -91,11 +92,24 @@ async function browser(legacy = false) {
     navigator: {getGamepads: () => pads},
     ResizeObserver: class { observe() {} }, Worker: class { constructor() { return worker; } },
     setInterval() {}, requestAnimationFrame(fn: () => void) { draw = fn; }, devicePixelRatio: 2,
-    fetch: async () => ({ok: true, json: async () => ({scene: {entities: []}})}),
-  }, {create_viewport: async () => ({resize() {}, retain_textures() {}, render() {}, pick: () => null})});
+    fetch: async () => ({ok: true, json: async () => packageData}),
+  }, {create_viewport: async () => ({
+    resize() {}, retain_textures() {}, render() {}, pick: () => null,
+    set_ui_fonts(paths: string, assets: string) { fontLoads.push([JSON.parse(paths), JSON.parse(assets)]); },
+  })});
   worker.onmessage!({data: ready});
-  return {canvas, window, document, calls, pads, preview, draw: () => draw(), step() { now += 17; tick(); }};
+  return {canvas, window, document, calls, pads, preview, fontLoads, draw: () => draw(), step() { now += 17; tick(); }};
 }
+
+test("the renderer receives packaged fonts in project order", async () => {
+  const paths = ["assets/ui.ttf", "assets/hangul.otf"];
+  const assets = {"assets/hangul.otf": "dHdv", "assets/ui.ttf": "b25l"};
+  const {fontLoads} = await browser(false, {
+    project: {scene: {entities: []}, settings: {ui_fonts: paths}},
+    ui_fonts: assets,
+  });
+  assert.deepEqual(fontLoads, [[paths, assets]]);
+});
 
 test("browser samples reach the fixed-step worker with canvas coordinates and committed text", async () => {
   const {canvas, window, calls, step} = await browser();

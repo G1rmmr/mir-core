@@ -648,6 +648,7 @@ pub struct Renderer {
     tile_stream: Option<tile_stream::TileStream>,
     silhouettes: crate::effects::Silhouettes,
     controls: BTreeMap<Uuid, control_texture::ControlTextures>,
+    ui_fonts: Option<crate::ui_raster::GameFonts>,
     draw: DrawList,
     frame_stats: FrameStats,
     world_draws: [draw_bundle::DrawBundle; 2],
@@ -1261,6 +1262,7 @@ impl Renderer {
             tile_stream: None,
             silhouettes: Default::default(),
             controls: BTreeMap::new(),
+            ui_fonts: None,
             draw: DrawList {
                 quads: Vec::with_capacity(capacity),
                 ..Default::default()
@@ -1604,6 +1606,14 @@ impl Renderer {
         Ok(())
     }
 
+    /// Replace the UI font database with decoded package fonts in preference order.
+    /// An empty list restores the platform font stack used by legacy projects.
+    pub fn set_ui_fonts(&mut self, fonts: Vec<Vec<u8>>) -> Result<(), String> {
+        self.ui_fonts = crate::ui_raster::GameFonts::new(fonts)?;
+        self.controls.clear();
+        Ok(())
+    }
+
     /// Prepare native Play and exported games, staging tile-only textures for the visible chunks.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_streamed_textures(
@@ -1657,6 +1667,7 @@ impl Renderer {
         game: &crate::package::GamePackage,
         all_tiles: bool,
     ) -> Result<(), String> {
+        self.set_ui_fonts(game.ui_font_bytes()?)?;
         let extras = Self::EXTRA_RENDER_ROWS;
         let mut quads = 0;
         let mut draws = 0;
@@ -1742,7 +1753,9 @@ impl Renderer {
             .map_err(|e| e.to_string())?;
         #[cfg(not(target_arch = "wasm32"))]
         if has_controls {
-            crate::ui_raster::prepare_fonts();
+            if self.ui_fonts.is_none() {
+                crate::ui_raster::prepare_fonts();
+            }
             if game.project.settings.two_dimensional {
                 self.preload_goal_captions(&game.project.scene);
             }
@@ -1983,7 +1996,7 @@ impl Renderer {
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
                 let bytes = size[0] as usize * size[1] as usize * 4;
-                let focused = (ui.kind == crate::UiKind::Button)
+                let focused = ui.kind.focusable()
                     .then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
                 for color in std::iter::once(visual.color).chain(focused) {
                     if bytes > remaining {
@@ -2424,7 +2437,7 @@ impl Renderer {
         if self.controls.get_mut(&id).is_some_and(|entry| entry.select(ui, color, size, pin)) {
             return;
         }
-        let pixels = crate::ui_raster::rasterize_entity(id, ui, color, size);
+        let pixels = crate::ui_raster::rasterize_entity(id, ui, color, size, self.ui_fonts.as_mut());
         let texture = Self::upload_texture(
             &self.device,
             &self.queue,

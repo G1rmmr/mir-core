@@ -33,8 +33,8 @@ mod graphics;
 mod menu;
 mod recording;
 const SMOKE_PRESENT_TIMEOUT: Duration = Duration::from_secs(10);
-// Keep the first pending clicks in order when input outpaces simulation.
-const MAX_CLICKS: usize = 16;
+// Keep the first pending UI actions in order when input outpaces simulation.
+const MAX_UI_ACTIONS: usize = 16;
 
 struct Player {
     debugger: Option<debugger::Debugger>,
@@ -63,8 +63,11 @@ struct Player {
     capture: VecDeque<(usize, PathBuf)>,
     cursor: Option<winit::dpi::PhysicalPosition<f64>>,
     pressed_button: Option<uuid::Uuid>,
-    clicks: VecDeque<uuid::Uuid>,
+    ui_actions: VecDeque<menu::UiAction>,
     menu_focus: Option<uuid::Uuid>,
+    text_entry: menu::TextEntry,
+    scoped_text_input: bool,
+    composition_caption: String,
     shift: bool,
     gamepad_device: mir_engine::input::gamepad::Device,
     window_focused: bool,
@@ -167,12 +170,52 @@ impl Player {
             &view,
             &self.graphics_preferences,
         );
-        menu::button_order(scene, &self.runtime.options, &mut self.focus_buttons);
+        menu::focus_order(scene, &self.runtime.options, &mut self.focus_buttons);
     }
 
     fn move_focus(&mut self, backwards: bool) {
         self.prepare_menu_buttons();
-        self.menu_focus = menu::move_focus(&self.focus_buttons, self.menu_focus, backwards);
+        self.set_ui_focus(menu::move_focus(&self.focus_buttons, self.menu_focus, backwards));
+    }
+
+    fn set_ui_focus(&mut self, focus: Option<uuid::Uuid>) {
+        let field = focus.filter(|id| {
+            self.runtime.active_scene().entities.iter().any(|entity| {
+                entity.id == *id && entity.ui.as_ref().is_some_and(|ui| ui.kind == mir_engine::UiKind::TextField)
+            })
+        });
+        self.menu_focus = focus;
+        if self.text_entry.select(field) {
+            self.controls.clear();
+            if let Some(id) = field && self.ui_actions.len() < MAX_UI_ACTIONS {
+                self.ui_actions.push_back(menu::UiAction::Click(id));
+            }
+        }
+        self.sync_ime();
+    }
+
+    fn commit_ui_text(&mut self, text: &str) {
+        use mir_engine::input::TEXT_BYTES;
+        let text = &text[..text.floor_char_boundary(TEXT_BYTES)];
+        if text.is_empty() {
+            return;
+        }
+        if let Some(menu::UiAction::Text(pending)) = self.ui_actions.back_mut() {
+            let limit = text.floor_char_boundary(TEXT_BYTES - pending.len());
+            pending.push_str(&text[..limit]);
+        } else if self.ui_actions.len() < MAX_UI_ACTIONS {
+            self.ui_actions.push_back(menu::UiAction::Text(text.into()));
+        }
+    }
+
+    fn sync_ime(&mut self) {
+        let allow = self.text_entry.field.is_some()
+            && self.window_focused && self.replay.is_empty() && !self.runtime.options.opened;
+        if let Some(window) = &self.window
+            && self.text_entry.allow_ime(allow)
+        {
+            window.set_ime_allowed(allow);
+        }
     }
 
     fn activate_focus(&mut self, select_first: bool) -> bool {
@@ -183,10 +226,12 @@ impl Player {
             .filter(|id| buttons.contains(id))
             .or_else(|| select_first.then(|| buttons.first().copied()).flatten());
         if let Some(id) = id
-            && self.clicks.len() < MAX_CLICKS
+            && self.ui_actions.len() < MAX_UI_ACTIONS
         {
-            self.menu_focus = Some(id);
-            self.clicks.push_back(id);
+            self.set_ui_focus(Some(id));
+            if self.text_entry.field != Some(id) {
+                self.ui_actions.push_back(menu::UiAction::Click(id));
+            }
             true
         } else {
             false
@@ -195,10 +240,11 @@ impl Player {
 
     fn toggle_settings(&mut self) {
         self.pressed_button = None;
+        self.ui_actions.clear();
         self.controls.clear();
         self.record_checkpoint(mir_engine::runtime::checkpoint::Action::ToggleSettings);
         self.runtime.toggle_settings();
-        self.menu_focus = self.default_menu_focus();
+        self.set_ui_focus(self.default_menu_focus());
     }
 
     fn default_menu_focus(&self) -> Option<uuid::Uuid> {
@@ -243,11 +289,13 @@ impl Player {
         if pressed & START != 0 || (self.runtime.options.opened && pressed & BACK != 0) {
             self.toggle_settings();
             self.controls.suppress_menu_pad();
-        } else if self.menu_active() {
+        } else if self.menu_active() || self.menu_focus.is_some() {
             if pressed & (DOWN | RIGHT) != 0 {
                 self.move_focus(false);
+                self.controls.suppress_menu_pad();
             } else if pressed & (UP | LEFT) != 0 {
                 self.move_focus(true);
+                self.controls.suppress_menu_pad();
             }
             if pressed & ACCEPT != 0 && self.activate_focus(true) {
                 self.controls.suppress_menu_pad();
@@ -256,9 +304,25 @@ impl Player {
     }
 
     fn record_checkpoint(&mut self, action: mir_engine::runtime::checkpoint::Action) {
-        if let Some(slot) = &mut self.checkpoint {
-            slot.record(action);
+        if self.checkpoint.as_mut().is_some_and(|slot| slot.record(action)) {
+            self.checkpoint_notice(self.runtime.options.language.text(
+                "입력 재생 저장 한도에 도달함",
+                "Replay checkpoint limit reached",
+                "リプレイの保存上限に達しました",
+            ));
         }
+    }
+
+    fn report_damaged_saves(&mut self) -> bool {
+        if !self.checkpoint.as_mut().is_some_and(checkpoint::Slot::take_recovered) {
+            return false;
+        }
+        self.checkpoint_notice(self.runtime.options.language.text(
+            "손상된 저장 파일을 백업하고 슬롯을 비웠습니다",
+            "Damaged saves backed up. Slot is empty.",
+            "壊れたセーブをバックアップし、スロットを空にしました",
+        ));
+        true
     }
 
     fn checkpoint_notice(&mut self, message: &str) {
@@ -322,6 +386,9 @@ impl Player {
         let mut restored = match slot.load(&self.project) {
             Ok(Some(runtime)) => runtime,
             Ok(None) => {
+                if self.report_damaged_saves() {
+                    return;
+                }
                 self.checkpoint_notice(self.runtime.options.language.text(
                     "저장된 체크포인트 없음",
                     "No checkpoint saved",
@@ -355,16 +422,16 @@ impl Player {
         {
             let warnings = self
                 .audio
-                .enter(restored.active_scene(), |path| self.game.sound_bytes(path));
+                .enter_restored(restored.active_scene(), |path| self.game.sound_bytes(path));
             restored.diagnostics.extend(warnings);
         }
         self.runtime = restored;
         self.prepare_scene_frame();
         self.last = Instant::now();
         self.controls.reset();
-        self.clicks.clear();
+        self.ui_actions.clear();
         self.pressed_button = None;
-        self.menu_focus = self.default_menu_focus();
+        self.set_ui_focus(self.default_menu_focus());
         self.accumulator = 0.;
         self.checkpoint_notice(self.runtime.options.language.text(
             "체크포인트 복원됨",
@@ -580,14 +647,14 @@ impl ApplicationHandler for Player {
                 return;
             }
         };
-        // An input method can hold letter keys for composition and withhold their key
-        // events, so only games whose scripts read committed text enable it.
-        window.set_ime_allowed(self.runtime.reads_text_input());
+        window.set_ime_allowed(false);
         match self.initialize_renderer(&window, self.graphics_api, None) {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
                 self.window_focused = window.has_focus();
                 self.window = Some(window);
+                self.sync_ime();
+                self.report_damaged_saves();
                 self.last = Instant::now();
                 self.last_presentation = self.last;
                 if self.verify_no_allocations {
@@ -640,7 +707,15 @@ impl ApplicationHandler for Player {
                     );
                 }
             }
-            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.controls.text(&text),
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if self.text_entry.commit() {
+                    self.commit_ui_text(&text);
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
+                self.text_entry.update_preedit(&text);
+            }
+            WindowEvent::Ime(winit::event::Ime::Disabled) => self.text_entry.preedit.clear(),
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(window) = &self.window {
                     self.controls.pointer(Some(position), window.inner_size());
@@ -691,26 +766,14 @@ impl ApplicationHandler for Player {
                         &view,
                         &self.graphics_preferences,
                     );
-                    let id = view
-                        .pick(
-                            scene,
-                            point.x as f32,
-                            point.y as f32,
-                            size.width as f32,
-                            size.height as f32,
-                        )?
-                        .parse()
-                        .ok()?;
-                    scene
-                        .entities
-                        .iter()
-                        .any(|e| {
-                            e.id == id
-                                && e.ui
-                                    .as_ref()
-                                    .is_some_and(|u| u.kind == mir_engine::UiKind::Button)
-                        })
-                        .then_some(id)
+                    menu::focus_order(scene, &self.runtime.options, &mut self.focus_buttons);
+                    menu::pointer_target(
+                        scene,
+                        &view,
+                        &self.focus_buttons,
+                        [point.x as f32, point.y as f32],
+                        [size.width as f32, size.height as f32],
+                    )
                 });
                 // A press on a game button is a click; anywhere else it is the left mouse
                 // button source.
@@ -719,24 +782,26 @@ impl ApplicationHandler for Player {
                     state == ElementState::Pressed && hit.is_none(),
                 );
                 if state == ElementState::Pressed {
-                    self.menu_focus = None;
+                    self.set_ui_focus(hit.filter(|id| self.focus_buttons.contains(id)));
                     self.pressed_button = hit;
                     if let Some(w) = hit.and_then(mir_engine::hud::DebugWindow::from_header) {
                         self.runtime.move_debug_window(w, [0.; 2]);
                     }
                 } else if let Some(id) = self.pressed_button.take()
                     && mir_engine::hud::DebugWindow::from_header(id).is_none()
+                    && self.text_entry.field != Some(id)
                     && Some(id) == hit
-                    && self.clicks.len() < MAX_CLICKS
+                    && self.ui_actions.len() < MAX_UI_ACTIONS
                 {
-                    self.clicks.push_back(id);
+                    self.ui_actions.push_back(menu::UiAction::Click(id));
                 }
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                self.sync_ime();
                 if !focused {
                     self.pressed_button = None;
-                    self.clicks.clear();
+                    self.ui_actions.clear();
                     self.controls.reset();
                     self.gamepad_device.sample_slots(false, &self.project.settings.bindings);
                     self.shift = false;
@@ -754,10 +819,16 @@ impl ApplicationHandler for Player {
                 // winit sends ordinary typed characters here; IME compositions
                 // arrive separately as Commit. Never record pre-edit or focus synthesis.
                 if event.state == ElementState::Pressed && !is_synthetic
+                    && (self.text_entry.field.is_some() || !self.scoped_text_input)
+                    && self.text_entry.preedit.is_empty()
                     && let Some(text) = event.text.as_deref()
                     && !text.chars().any(char::is_control)
                 {
-                    self.controls.text(text);
+                    if self.text_entry.field.is_some() {
+                        self.commit_ui_text(text);
+                    } else {
+                        self.controls.text(text);
+                    }
                 }
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if event.state == ElementState::Released {
@@ -779,13 +850,17 @@ impl ApplicationHandler for Player {
                         }
                     } else if key == KeyCode::Escape {
                         if !event.repeat {
-                            self.toggle_settings();
+                            if self.text_entry.field.is_some() {
+                                self.set_ui_focus(None);
+                            } else {
+                                self.toggle_settings();
+                            }
                         }
                     } else if key == KeyCode::Tab {
                         if !event.repeat {
                             self.move_focus(self.shift);
                         }
-                    } else if self.menu_active()
+                    } else if (self.menu_active() || (self.menu_focus.is_some() && self.text_entry.field.is_none()))
                         && matches!(
                             key,
                             KeyCode::ArrowUp
@@ -803,7 +878,9 @@ impl ApplicationHandler for Player {
                         if !event.repeat {
                             self.activate_focus(self.menu_active());
                         }
-                    } else {
+                    } else if self.text_entry.field.is_none()
+                        || (self.text_entry.preedit.is_empty() && matches!(key, KeyCode::Backspace | KeyCode::Delete))
+                    {
                         self.controls.key(&self.project.settings.bindings, self.menu_active(), key, true);
                     }
                 }
@@ -842,7 +919,9 @@ impl ApplicationHandler for Player {
                     self.redraw_dirty = true;
                     let input = if self.replay.is_empty() {
                         let mut input = self.controls.tick(&self.project.settings.bindings, self.menu_active());
-                        input.clicked_button = self.clicks.pop_front();
+                        if let Some(action) = self.ui_actions.pop_front() {
+                            action.apply(&mut input);
+                        }
                         input
                     } else {
                         let input = self.replay[self.replay_tick % self.replay.len()];
@@ -890,14 +969,15 @@ impl ApplicationHandler for Player {
                     }
                     if options_open != self.runtime.options.opened || won != self.runtime.room_won()
                     {
-                        self.menu_focus = self.default_menu_focus();
+                        self.set_ui_focus(self.default_menu_focus());
                         self.controls.clear();
                     }
                     if let (Some(debugger), Some(started)) = (&mut self.debugger, started) {
                         debugger.advanced(started.elapsed());
                     }
                     if generation != self.runtime.scene_generation {
-                        self.menu_focus = None;
+                        self.ui_actions.clear();
+                        self.set_ui_focus(None);
                         self.prepare_scene_frame();
                         #[cfg(feature = "audio")]
                         {
@@ -961,17 +1041,29 @@ impl ApplicationHandler for Player {
                                 || !entity
                                     .ui
                                     .as_ref()
-                                    .is_some_and(|ui| ui.kind == mir_engine::UiKind::Button)
+                                    .is_some_and(|ui| ui.kind.focusable())
                             {
                                 return None;
                             }
-                            let visual = entity.visual.as_mut()?;
+                            let visual = entity.visual.as_mut().filter(|visual| visual.color[3] > 0.)?;
                             Some((
                                 index,
                                 std::mem::replace(&mut visual.color, mir_engine::runtime::FOCUSED_BUTTON_COLOR),
                             ))
                         })
                 });
+                let composition = self.text_entry.field
+                    .filter(|_| !self.text_entry.preedit.is_empty())
+                    .and_then(|id| scene.entities.iter_mut().position(|entity| entity.id == id))
+                    .filter(|&index| scene.entities[index].visual.is_some());
+                if let Some(index) = composition
+                    && let Some(ui) = scene.entities[index].ui.as_mut()
+                {
+                    self.composition_caption.clear();
+                    self.composition_caption.push_str(&ui.caption);
+                    self.composition_caption.push_str(&self.text_entry.preedit);
+                    std::mem::swap(&mut self.composition_caption, &mut ui.caption);
+                }
                 drop(presentation);
                 let rendering = AllocationScope::enter(AllocationStage::Render);
                 let result = self
@@ -982,8 +1074,15 @@ impl ApplicationHandler for Player {
                 self.redraw_dirty = false;
                 drop(rendering);
                 scene.graphics = authored_graphics;
+                if let Some(index) = composition
+                    && let Some(ui) = scene.entities[index].ui.as_mut()
+                {
+                    std::mem::swap(&mut self.composition_caption, &mut ui.caption);
+                }
                 if let Some((index, original)) = focused {
                     scene.entities[index].visual.as_mut().unwrap().color = original;
+                } else if self.text_entry.field.is_some() {
+                    self.set_ui_focus(None);
                 }
                 if let Err(error) = result {
                     if let Err(error) = self.recover_renderer(error) {
@@ -1187,6 +1286,7 @@ struct Options {
     exposure_scene: Option<uuid::Uuid>,
     capture: VecDeque<(usize, PathBuf)>,
     checkpoint_dir: Option<PathBuf>,
+    save_slot: Option<String>,
     save_replay_tick: Option<usize>,
     replay_tick_limit: Option<usize>,
     verify_no_allocations: bool,
@@ -1267,6 +1367,13 @@ impl Options {
                             .into(),
                     );
                 }
+                Some("--save-slot") => {
+                    options.save_slot = Some(args.next().and_then(|name| name.into_string().ok())
+                        .filter(|name| !name.is_empty() && name.len() <= 32 && name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+                        }))
+                        .ok_or("--save-slot needs 1 to 32 lowercase ASCII letters, digits, hyphens or underscores")?);
+                }
                 Some("--save-at-replay-tick") => {
                     options.save_replay_tick = Some(
                         args.next()
@@ -1335,7 +1442,8 @@ impl Options {
         if options.record_inputs.is_some()
             && (!options.is_interactive()
                 || options.profile_inputs.is_some()
-                || options.checkpoint_dir.is_some())
+                || options.checkpoint_dir.is_some()
+                || options.save_slot.is_some())
         {
             return Err("--record-inputs requires live play without checkpoints or replay".into());
         }
@@ -1481,6 +1589,9 @@ fn write_exposure_trace(
             };
             runtime.step_frame(1. / 60., &frame);
         }
+        for notice in runtime.tick_diagnostics().iter().filter(|diagnostic| !diagnostic.is_error()) {
+            eprintln!("player notice at tick {tick}: {notice}");
+        }
         exposure_trace::check_diagnostics(&runtime, tick, "player")?;
         serde_json::to_writer(&mut output, &exposure_trace::Tick::capture(&runtime, tick))?;
         output.write_all(b"\n")?;
@@ -1555,7 +1666,7 @@ fn smoke(project: &Project) -> Result<(), String> {
         ));
     }
     let mut runtime = Runtime::new(project)?;
-    for _ in 0..120 {
+    for tick in 1..=120 {
         runtime.step_frame(
             1. / 60.,
             &InputFrame {
@@ -1563,12 +1674,10 @@ fn smoke(project: &Project) -> Result<(), String> {
                 ..Default::default()
             },
         );
-    }
-    if !runtime.diagnostics.is_empty() {
-        return Err(format!(
-            "Game runtime failed: {}",
-            runtime.diagnostics[0].message
-        ));
+        for notice in runtime.tick_diagnostics().iter().filter(|diagnostic| !diagnostic.is_error()) {
+            eprintln!("Game notice at tick {tick}: {notice}");
+        }
+        exposure_trace::check_diagnostics(&runtime, tick, "Game runtime")?;
     }
     println!(
         "MIR smoke passed: project={}, entities={}, ticks=120",
@@ -1604,6 +1713,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  --probe-graphics                       Test the graphics API without a game window\n",
             "  --frames <count>                       Exit after presenting this many frames\n",
             "  --checkpoint-dir <directory>           Set the checkpoint location\n",
+            "  --save-slot <name>                    Select a project progress slot (default: default)\n",
             "  --record-inputs <new file>             Save a v2 input replay on normal close\n",
             "      Live play from the start, without checkpoint loading or saving (F6/F9 off).\n",
             "      Records game ticks including committed UTF-8 text typed into the game.\n",
@@ -1662,7 +1772,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_MATERIAL_PROGRAMS,
                 mir_engine::package::PLAYER_DOOR_SEQUENCES,
                 mir_engine::package::PLAYER_DIRECTOR_SEQUENCES,
+                mir_engine::package::PLAYER_AUTHORED_EVENTS,
+                mir_engine::package::PLAYER_USER_EVENT_LISTS,
+                mir_engine::package::PLAYER_USER_EVENT_ALIASES,
+                mir_engine::package::PLAYER_STRUCTURED_COMPONENT_FIELDS,
                 mir_engine::package::PLAYER_GAMEPLAY_RULES,
+                mir_engine::package::PLAYER_SAVE_SLOTS,
+                mir_engine::package::PLAYER_UI_FONTS,
+                mir_engine::package::PLAYER_TEXT_FIELDS,
                 mir_engine::package::PLAYER_LOGIC_GRAPHS,
                 mir_engine::package::PLAYER_PRODUCTION_2D,
                 mir_engine::package::PLAYER_COMPONENT_INSTANCE_LIMITS,
@@ -1708,15 +1825,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?
         .unwrap_or_default();
     let recording = options.record_inputs.map(recording::Recording::new);
+    if options.save_slot.is_some() && project.settings.save.is_none() {
+        return Err("--save-slot requires a project save schema".into());
+    }
     let (checkpoint, restored) = match options.checkpoint_dir {
         // A game-input replay always starts from the authored state. Never
         // open a save slot or enable F6/F9 during recording.
-        _ if recording.is_some() => (None, None),
+        _ if recording.is_some() || (options.profile_inputs.is_some() && options.save_replay_tick.is_none() && options.checkpoint_dir.is_none()) => (None, None),
         Some(path) => {
+            let path = match &options.save_slot {
+                Some(name) => path.join(format!("slot-{name}")),
+                None => path,
+            };
             let (slot, runtime) = checkpoint::Slot::open(path, &project)?;
             (Some(slot), runtime)
         }
-        None => match checkpoint::default_directory(&project)
+        None => match checkpoint::default_directory(&project, options.save_slot.as_deref())
             .and_then(|path| checkpoint::Slot::open(path, &project))
         {
             Ok((slot, runtime)) => (Some(slot), runtime),
@@ -1726,6 +1850,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     };
+    #[cfg(feature = "audio")]
+    let resuming = restored.is_some();
     let mut runtime = match restored {
         Some(runtime) => runtime,
         None => Runtime::new(&project)?,
@@ -1735,7 +1861,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "audio")]
     let mut audio = mir_engine::audio::GameAudio::new(&project, |path| game.sound_bytes(path));
     #[cfg(feature = "audio")]
-    let warnings = audio.enter(runtime.active_scene(), |path| game.sound_bytes(path));
+    let warnings = if resuming {
+        audio.enter_restored(runtime.active_scene(), |path| game.sound_bytes(path))
+    } else {
+        audio.enter(runtime.active_scene(), |path| game.sound_bytes(path))
+    };
     #[cfg(feature = "audio")]
     for warning in warnings {
         eprintln!("Audio warning ({}): {}", warning.file, warning.message);
@@ -1749,6 +1879,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let frame_limit = options.frame_limit;
+    let scoped_text_input = project.scenes().flat_map(|scene| &scene.entities).any(|entity| {
+        entity.ui.as_ref().is_some_and(|ui| ui.kind == mir_engine::UiKind::TextField)
+    });
     let mut player = Player {
         debugger: debugger::Debugger::connect(),
         graphics_preferences: graphics::GraphicsPreferences::load(project.id),
@@ -1770,6 +1903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         controls: controls::Controls::new(&project.settings.bindings),
         focus_buttons: Vec::with_capacity(project.scenes().map(|s| s.entities.len()).max()
             .unwrap_or(0).max(menu::SETTINGS_BUTTON_CAPACITY)),
+        scoped_text_input,
         project,
         renderer: None,
         graphics_api: options.graphics_api,
@@ -1788,8 +1922,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         capture: options.capture,
         cursor: None,
         pressed_button: None,
-        clicks: VecDeque::with_capacity(MAX_CLICKS),
+        ui_actions: VecDeque::with_capacity(MAX_UI_ACTIONS),
         menu_focus: None,
+        text_entry: menu::TextEntry::default(),
+        composition_caption: String::with_capacity(256 * 4 + 64 * 4),
         shift: false,
         gamepad_device: mir_engine::input::gamepad::Device::open(),
         window_focused: false,

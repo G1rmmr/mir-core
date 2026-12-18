@@ -11,7 +11,23 @@ use crate::{
     logic_graph::{LOCALS, Math, Operand, Operation, Program},
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedLogic {
+    tick: u64,
+    real_tick: u64,
+    graphs: BTreeMap<Uuid, Option<SavedCursor>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedCursor {
+    next: Option<Uuid>,
+    ready_at: u64,
+    target: Option<Uuid>,
+    locals: [Value; LOCALS],
+}
 
 #[derive(Clone, Copy, Serialize)]
 struct Cursor {
@@ -37,6 +53,58 @@ pub(super) struct Logic {
 }
 
 impl Logic {
+    pub(super) fn save(&self, scene: &crate::Scene) -> SavedLogic {
+        let graphs = scene
+            .logic_graphs
+            .iter()
+            .zip(&self.runners)
+            .filter_map(|(graph, runner)| {
+                if runner.finished {
+                    return Some((graph.id, None));
+                }
+                runner.cursor.map(|cursor| {
+                    (
+                        graph.id,
+                        Some(SavedCursor {
+                            next: cursor.next.map(|index| graph.nodes[index].id),
+                            ready_at: cursor.ready_at,
+                            target: cursor.target,
+                            locals: cursor.locals,
+                        }),
+                    )
+                })
+            })
+            .collect();
+        SavedLogic {
+            tick: self.tick,
+            real_tick: self.real_tick,
+            graphs,
+        }
+    }
+
+    pub(super) fn restore(&mut self, scene: &crate::Scene, saved: SavedLogic) {
+        self.tick = saved.tick;
+        self.real_tick = saved.real_tick;
+        for (graph, runner) in scene.logic_graphs.iter().zip(&mut self.runners) {
+            match saved.graphs.get(&graph.id) {
+                Some(Some(cursor)) => {
+                    let next = graph
+                        .nodes
+                        .iter()
+                        .position(|node| Some(node.id) == cursor.next);
+                    runner.cursor = Some(Cursor {
+                        next,
+                        ready_at: cursor.ready_at,
+                        target: cursor.target,
+                        locals: cursor.locals,
+                    });
+                }
+                Some(None) => runner.finished = true,
+                None => {}
+            }
+        }
+    }
+
     pub(super) fn new(project: &Project) -> Result<Self, String> {
         let runners = project
             .scene
@@ -196,11 +264,14 @@ impl Runtime {
             // Waits this tick resumed past; game ticks advance up to MAX_CROSSINGS at a time.
             let mut caught_up = 0;
             while let Some(next) = cursor.next {
-                let instruction = self.logic.runners[index].program.instructions[next];
+                let instruction = &self.logic.runners[index].program.instructions[next];
                 cursor.next = instruction.next;
                 let value = |operand| self.graph_value(operand, &cursor.locals);
-                match instruction.operation {
+                match self.authored.logic_graphs[index].nodes[next].operation {
                     Operation::Command { command } => self.apply_gameplay_command(command),
+                    Operation::EmitUserEvent(_) => {
+                        self.events.emit_authored(instruction.emission.as_ref().expect("compiled event node"));
+                    }
                     Operation::StoreLocal {
                         slot,
                         value: operand,
@@ -384,7 +455,7 @@ mod tests {
             }),
             Operation::Return,
         ];
-        let ids = operations.map(|_| Uuid::new_v4());
+        let ids = operations.each_ref().map(|_| Uuid::new_v4());
         project.scene.logic_graphs.push(Graph {
             id: Uuid::new_v4(),
             name: "Squad on start".into(),

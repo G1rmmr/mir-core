@@ -215,6 +215,7 @@ pub fn compile_modules(
         return Ok(BTreeMap::new());
     };
     let report = |path: &str, message: String| Diagnostic {
+        severity: mir_engine::runtime::DiagnosticSeverity::Error,
         entity: None,
         file: path.into(),
         message,

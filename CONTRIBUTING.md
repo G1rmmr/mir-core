@@ -59,6 +59,10 @@ For Renet sessions, start `mir-server serve-sessions` and wait for its listening
 before running `session-token`. Renet rejects tokens issued before the server started.
 The matchmaking test uses `127.0.0.1:0` for both addresses so the OS picks a free port
 and the server advertises that same port.
+The original timeout occurred during the native client handshake. Issuing tokens
+before startup could pass when the timestamps fell in the same second. With the
+listening address read before token issuance, the three-client test passed with
+the room, seat and movement assertions enabled on [macOS Public core](https://github.com/G1rmmr/mir-core/actions/runs/50229766572/job/154916763545).
 
 For sprite or material changes, run the offscreen GPU tests on each available backend.
 The following commands use PowerShell on Windows.

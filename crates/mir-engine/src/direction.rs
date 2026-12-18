@@ -118,7 +118,7 @@ pub enum Trigger {
         /// Gameplay signal channel number to listen on.
         channel: u16,
     },
-    /// Starts when a declared user event is delivered, the tick after a script emitted it.
+    /// Starts when a declared user event is delivered, the tick after it was sent.
     UserEvent {
         /// Name of a user event declared in the project's `events`.
         event: String,
@@ -129,7 +129,7 @@ pub enum Trigger {
 }
 
 /// One timed action within a sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cue {
     /// Stable identifier; must be non-nil and unique within the sequence.
@@ -141,7 +141,7 @@ pub struct Cue {
 }
 
 /// The effect of a cue.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// Holds the game camera at a fixed view until released.
@@ -186,6 +186,8 @@ pub enum Action {
         /// Command to run on the cue's tick.
         command: crate::gameplay::Command,
     },
+    /// Sends a declared user event on the cue's tick for delivery on the next tick.
+    EmitUserEvent(crate::EventEmission),
     /// Despawns the body that triggered the sequence; only valid with a sensor trigger.
     DespawnSensorTarget,
     /// Starts a property tween (see [`crate::time::TweenSpec`]). The tween keeps running
@@ -300,6 +302,10 @@ pub(crate) fn validate(scene: &Scene, project: &Project) -> Result<(), String> {
         for cue in &sequence.cues {
             let action_valid = match cue.action {
                 Action::Gameplay { command } => crate::gameplay::validate_command(command, scene, project),
+                Action::EmitUserEvent(ref emission) => {
+                    emission.validate(scene, project).map_err(|detail| error(&detail))?;
+                    true
+                }
                 Action::DespawnSensorTarget => matches!(sequence.trigger, Trigger::Sensor { .. }),
                 Action::Camera { center, zoom } => {
                     center

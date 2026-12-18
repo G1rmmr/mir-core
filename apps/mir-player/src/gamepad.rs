@@ -197,7 +197,7 @@ mod tests {
         let view = mir_engine::render::View::default();
         let scene = pad_game.presentation_snapshot_for(&view);
         let mut buttons = Vec::new();
-        crate::menu::button_order(&scene, &pad_game.options, &mut buttons);
+        crate::menu::focus_order(&scene, &pad_game.options, &mut buttons);
         assert_eq!(buttons, [restart]);
         pad_game.step_frame(
             1. / 60.,

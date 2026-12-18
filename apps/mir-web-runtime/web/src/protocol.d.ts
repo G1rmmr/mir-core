@@ -52,6 +52,7 @@ export interface PresentationOptions {
 }
 /** `mir_engine::runtime::Diagnostic`. */
 export interface Diagnostic {
+  severity?: "notice" | "error";
   entity: string | null;
   file: string;
   message: string;
@@ -124,7 +125,7 @@ export interface Project {
   flow?: { scenes?: Scene[] };
   textures?: Record<string, unknown>;
   /** Older projects store bindings as pairs of key codes. */
-  settings?: { bindings?: StoredBinding[] | (string | null)[][] };
+  settings?: { bindings?: StoredBinding[] | (string | null)[][]; ui_fonts?: string[] };
 }
 export interface Atlas {
   pages: unknown[];
@@ -135,5 +136,6 @@ export interface GameFile {
   project?: Project;
   textures?: Record<string, string>;
   sounds?: Record<string, string>;
+  ui_fonts?: Record<string, string>;
   atlas?: Atlas | null;
 }

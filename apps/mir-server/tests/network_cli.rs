@@ -147,9 +147,15 @@ fn renet_matchmaking_serves_two_rooms_with_three_native_clients() {
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }).collect();
     let mut rooms = std::collections::BTreeMap::new();
-    for client in clients {
+    for (index, client) in clients.into_iter().enumerate() {
         let output = client.wait_with_output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "client {} failed connecting to {address} ({}): {}",
+            index + 1,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let output = String::from_utf8(output.stdout).unwrap();
         let lines: Vec<Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let room = lines[0]["room"].as_str().unwrap().to_owned();

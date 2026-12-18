@@ -100,6 +100,13 @@ pub(crate) struct CarriedScript {
     pub started: bool,
 }
 
+pub(super) struct CarriedSpawn {
+    prefab: Uuid,
+    serial: u64,
+    parent: Option<Uuid>,
+    nodes: Vec<CarriedEntity>,
+}
+
 impl Session {
     /// Counts an entry into the scene at `index` in [`Project::scenes`] and returns the
     /// visit number (0 for the first). A restart repeats the current visit's number.
@@ -119,6 +126,10 @@ impl Session {
 /// Position of scene `id` in [`Project::scenes`].
 pub(crate) fn scene_index(project: &Project, id: Uuid) -> Option<usize> {
     project.scenes().position(|scene| scene.id == id)
+}
+
+fn persistent_target(ids: &[Uuid], spawner: Option<&super::spawn::Spawner>, id: Uuid) -> bool {
+    ids.binary_search(&id).is_ok() || spawner.is_some_and(|spawner| spawner.is_persistent_spawn(id))
 }
 
 impl Runtime {
@@ -153,7 +164,65 @@ impl Runtime {
 
     /// Whether entity `id` belongs to a persistent subtree of the project.
     pub fn is_persistent(&self, id: Uuid) -> bool {
-        self.persistent.binary_search(&id).is_ok()
+        persistent_target(&self.persistent, self.spawner.as_deref(), id)
+    }
+
+    pub(super) fn carry_scene_time(&mut self, next: &mut super::time::Time) {
+        let ids = &self.persistent;
+        let spawner = self.spawner.as_deref();
+        self.time.carry_into(next, |id| persistent_target(ids, spawner, id));
+    }
+
+    pub(super) fn extract_persistent_spawns(&mut self) -> Vec<CarriedSpawn> {
+        let Some(spawner) = &self.spawner else {
+            return Vec::new();
+        };
+        let slots: Vec<_> = spawner
+            .persistent_slots()
+            .map(|slot| (spawner.prefabs[usize::from(slot.prefab)].id, slot))
+            .collect();
+        slots
+            .into_iter()
+            .map(|(prefab, slot)| {
+                let row = slot.first_row as usize;
+                let parent = self.authored.entities[row].parent;
+                let nodes = (row..row + usize::from(slot.rows))
+                    .map(|row| {
+                        let mut entity = CarriedEntity::default();
+                        self.carry_out(self.row_handles[row], &mut entity, true);
+                        entity
+                    })
+                    .collect();
+                CarriedSpawn {
+                    prefab,
+                    serial: slot.serial,
+                    parent,
+                    nodes,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn admit_persistent_spawns(
+        &mut self,
+        mut spawned: Vec<CarriedSpawn>,
+    ) -> Result<(), String> {
+        for instance in &mut spawned {
+            let slot = self.admit_spawn(instance.prefab, instance.serial, instance.nodes.len())?;
+            for (offset, node) in instance.nodes.iter_mut().enumerate() {
+                let row = slot.first_row as usize + offset;
+                self.apply_carried(self.row_handles[row], self.authored.entities[row].id, node);
+            }
+        }
+        for instance in spawned {
+            if instance.parent.is_some() {
+                let root = Uuid::from_u128(
+                    super::spawn::PREFAB_SPAWN_PREFIX | u128::from(instance.serial),
+                );
+                self.change_parent(root, instance.parent);
+            }
+        }
+        Ok(())
     }
 
     /// Takes every live persistent node out of this world into its slot in `carried`, by
@@ -273,70 +342,77 @@ impl Runtime {
                     self.row_handles[row]
                 }
             };
-            if let Some(transform) = self.transforms.get_mut(handle) {
-                transform.clone_from(&entity.transform);
-            }
-            if let (Some(velocity), Some(slot)) = (entity.velocity, self.velocities.get_mut(handle))
-            {
-                *slot = velocity;
-            }
-            if let (Some(velocity), Some(physics)) =
-                (entity.angular_velocity, self.physics_v2.as_deref_mut())
-            {
-                physics.set_angular_velocity(handle.slot(), velocity);
-            }
-            if let Some(physics) = self.physics_v2.as_deref_mut() {
-                physics.place(handle.slot());
-                // Activation resets the destination row, so restore after it is live.
-                if let Some(load) = entity.pending_load.take() {
-                    physics.set_pending_load(handle.slot(), load);
-                }
-            }
-            if self.components.replace(handle, &entity.components) == Ok(true) {
-                self.membership_revision += 1;
-            }
-            if self.overrides.hidden.dense_capacity() > 0 {
-                match entity.hidden {
-                    Some(hidden) => {
-                        let _ = self.overrides.hidden.insert(handle, hidden);
-                    }
-                    None => {
-                        self.overrides.hidden.remove(handle);
-                    }
-                }
-            }
-            if self.overrides.tint.dense_capacity() > 0 {
-                match entity.tint {
-                    Some(tint) => {
-                        let _ = self.overrides.tint.insert(handle, tint);
-                    }
-                    None => {
-                        self.overrides.tint.remove(handle);
-                    }
-                }
-            }
-            let (true, Some(index)) = (entity.scripted, self.row_script(handle.slot())) else {
-                continue;
-            };
-            let script = &mut entity.script;
-            let instance = &mut self.instances[index].2;
-            instance.enabled = script.enabled;
-            instance.traps = std::mem::take(&mut script.traps);
-            instance.pending_start = !script.started;
-            if let Err(message) = instance.script.carry_in(&script.vm) {
-                instance.enabled = false;
-                self.diagnostics.push(super::Diagnostic {
-                    entity: Some(id),
-                    file: instance.path.clone(),
-                    message: format!(
-                        "The persistent script state could not be restored: {message}"
-                    ),
-                });
-            }
+            self.apply_carried(handle, id, entity);
         }
         if let Some((handle, _)) = self.followed {
             let position = self.world_position(handle);
             self.followed.as_mut().unwrap().1.reset(position);
+        }
+    }
+
+    fn apply_carried(
+        &mut self,
+        handle: crate::storage::EntityId,
+        id: Uuid,
+        entity: &mut CarriedEntity,
+    ) {
+        if let Some(transform) = self.transforms.get_mut(handle) {
+            transform.clone_from(&entity.transform);
+        }
+        if let (Some(velocity), Some(slot)) = (entity.velocity, self.velocities.get_mut(handle)) {
+            *slot = velocity;
+        }
+        if let (Some(velocity), Some(physics)) =
+            (entity.angular_velocity, self.physics_v2.as_deref_mut())
+        {
+            physics.set_angular_velocity(handle.slot(), velocity);
+        }
+        if let Some(physics) = self.physics_v2.as_deref_mut() {
+            physics.place(handle.slot());
+            // Activation resets the destination row, so restore after it is live.
+            if let Some(load) = entity.pending_load.take() {
+                physics.set_pending_load(handle.slot(), load);
+            }
+        }
+        if self.components.replace(handle, &entity.components) == Ok(true) {
+            self.membership_revision += 1;
+        }
+        if self.overrides.hidden.dense_capacity() > 0 {
+            match entity.hidden {
+                Some(hidden) => {
+                    let _ = self.overrides.hidden.insert(handle, hidden);
+                }
+                None => {
+                    self.overrides.hidden.remove(handle);
+                }
+            }
+        }
+        if self.overrides.tint.dense_capacity() > 0 {
+            match entity.tint {
+                Some(tint) => {
+                    let _ = self.overrides.tint.insert(handle, tint);
+                }
+                None => {
+                    self.overrides.tint.remove(handle);
+                }
+            }
+        }
+        let (true, Some(index)) = (entity.scripted, self.row_script(handle.slot())) else {
+            return;
+        };
+        let script = &mut entity.script;
+        let instance = &mut self.instances[index].2;
+        instance.enabled = script.enabled;
+        instance.traps = std::mem::take(&mut script.traps);
+        instance.pending_start = !script.started;
+        if let Err(message) = instance.script.carry_in(&script.vm) {
+            instance.enabled = false;
+            self.diagnostics.push(super::Diagnostic {
+                severity: crate::runtime::DiagnosticSeverity::Error,
+                entity: Some(id),
+                file: instance.path.clone(),
+                message: format!("The persistent script state could not be restored: {message}"),
+            });
         }
     }
 
@@ -708,6 +784,46 @@ mod tests {
                 .count();
         }
         assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn a_persistent_field_tween_rebinds_and_preserves_progress_when_the_world_changes() {
+        use crate::time::{Clock, Easing, Ident, TweenSpec, TweenTarget};
+        let (project, a, b, hero) = two_scenes();
+        for prepared in [false, true] {
+            let mut world = Runtime::new(&project).unwrap();
+            if prepared {
+                world.prepare_deployment().unwrap();
+            }
+            world.step(TICK, Input::default());
+            let source = world.resolve(hero).unwrap();
+            let spec = TweenSpec {
+                target: TweenTarget::Field {
+                    entity: hero,
+                    component: Ident::new("Stats").unwrap(),
+                    field: Ident::new("starts").unwrap(),
+                },
+                from: Some([0.; 4]),
+                to: [40., 0., 0., 0.],
+                ticks: 4,
+                easing: Easing::Linear,
+                clock: Clock::Real,
+            };
+            assert!(world.start_tween(spec));
+            world.step(TICK, Input::default());
+            assert_eq!(stat(&world, hero, "starts"), Some(10.));
+            world.enter_scene(b, None).unwrap();
+            assert_ne!(world.resolve(hero).unwrap().slot(), source.slot());
+            world.step(TICK, Input::default());
+            assert_eq!(stat(&world, hero, "starts"), Some(20.));
+            world.enter_scene(b, None).unwrap();
+            world.step(TICK, Input::default());
+            assert_eq!(stat(&world, hero, "starts"), Some(30.));
+            world.enter_scene(a, None).unwrap();
+            world.step(TICK, Input::default());
+            assert_eq!(stat(&world, hero, "starts"), Some(40.));
+            assert!(!world.time.tween_running(&spec.target));
+        }
     }
 
     #[test]

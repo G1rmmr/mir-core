@@ -2106,9 +2106,11 @@ name = "mir-editor-core"
 version = "0.8.3"
 dependencies = [
  "mir-engine",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "uuid",
 ]
 

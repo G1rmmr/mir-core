@@ -134,6 +134,12 @@ struct SpawnAutoplay {
 }
 
 impl SpawnAutoplay {
+    fn resume(&mut self, scene: &crate::Scene) {
+        if !self.looping {
+            self.live = scene.entities.get(self.row).map_or(Uuid::nil(), |entity| entity.id);
+        }
+    }
+
     fn start(&mut self, scene: &crate::Scene) -> Option<Uuid> {
         let id = scene.entities.get(self.row)?.id;
         let previous = std::mem::replace(&mut self.live, id);
@@ -240,6 +246,7 @@ impl SceneAudio {
             prefab_rows(project),
             project_script_sounds(project),
             false,
+            false,
             read,
         )
     }
@@ -272,7 +279,7 @@ impl SceneAudio {
         paused: bool,
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> (Self, Vec<crate::runtime::Diagnostic>) {
-        Self::prepare(scene, scene.entities.len(), std::iter::empty(), script_sounds, paused, read)
+        Self::prepare(scene, scene.entities.len(), std::iter::empty(), script_sounds, paused, false, read)
     }
 
     fn prepare<'a>(
@@ -281,6 +288,7 @@ impl SceneAudio {
         extra: impl Iterator<Item = &'a crate::Entity>,
         script_sounds: bool,
         paused: bool,
+        resuming: bool,
         mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> (Self, Vec<crate::runtime::Diagnostic>) {
         let targets = cue_targets(scene, script_sounds);
@@ -344,9 +352,13 @@ impl SceneAudio {
                         CueSource::prepare(bytes, sound.clip.clone(), source)
                     };
                     let autoplay = if sound.autoplay && reserved {
-                        audio.spawn_autoplay.push(SpawnAutoplay { row, live: Uuid::nil(), looping });
+                        let mut entry = SpawnAutoplay { row, live: Uuid::nil(), looping };
+                        if resuming {
+                            entry.resume(scene);
+                        }
+                        audio.spawn_autoplay.push(entry);
                         None
-                    } else if sound.autoplay {
+                    } else if sound.autoplay && (!resuming || looping) {
                         Some(
                             cue.playback(looping)
                                 .ok_or("Could not restart audio clip")?,
@@ -360,8 +372,10 @@ impl SceneAudio {
                             .insert(row, (cue, sound.volume, sound.radius, strip));
                     }
                     autoplay
-                } else {
+                } else if !resuming {
                     Some(clip_source(source, &sound.clip))
+                } else {
+                    None
                 };
                 if let Some(source) = autoplay {
                     audio.play_autoplay(entity.id, sound.volume, sound.radius, source, strip)?;
@@ -370,6 +384,7 @@ impl SceneAudio {
             })();
             if let Err(message) = loaded {
                 warnings.push(crate::runtime::Diagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Notice,
                     entity: Some(entity.id),
                     file: path.into(),
                     message,

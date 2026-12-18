@@ -91,6 +91,11 @@ impl crate::Scene {
 
     fn collect_sprite_textures(&self, project: &crate::Project, used: &mut BTreeSet<Uuid>) {
         collect_entity_textures(&self.entities, project, used);
+        self.visit_event_assets(project, |kind, text| {
+            if kind == crate::AssetKind::Texture && let Ok(id) = Uuid::parse_str(text) {
+                used.insert(id);
+            }
+        });
     }
 }
 

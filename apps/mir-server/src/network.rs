@@ -143,6 +143,9 @@ impl RoomSimulation {
         let movement = std::array::from_fn::<_, 2, _>(|i| (self.actors[i], axes[i]));
         self.runtime
             .step_player_movement(FrameClip::EXPOSURE_TICK_SECONDS, &movement);
+        for diagnostic in self.runtime.tick_diagnostics() {
+            eprintln!("{}: {diagnostic}", self.runtime.active_scene().name);
+        }
         if self
             .runtime
             .events
