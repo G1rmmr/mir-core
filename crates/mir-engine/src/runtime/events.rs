@@ -380,6 +380,7 @@ pub(crate) struct UserMark {
 #[derive(Default)]
 pub(crate) struct UserEmitter {
     events: Vec<Event>,
+    published: usize,
     payload: UserPayloads,
     next_seq: u32,
     bytes_left: usize,
@@ -556,9 +557,11 @@ impl TickEvents {
         self.user_schema = schema;
     }
 
-    /// Adds the user events scripts emitted this tick to [`Self::current`].
+    /// Adds newly emitted user events to [`Self::current`]. Scripts and graphs publish in
+    /// different phases of the same tick.
     pub(super) fn publish_user(&mut self) {
-        self.batch.extend_from_slice(&self.user.events);
+        self.batch.extend_from_slice(&self.user.events[self.user.published..]);
+        self.user.published = self.user.events.len();
     }
 
     /// Whether the project declares user events, so the state hash covers their payloads.
@@ -698,6 +701,7 @@ impl TickEvents {
             ..Default::default()
         };
         self.user.rollback(mark);
+        self.user.published = 0;
         self.user.dropped = 0;
         self.user.reported = false;
         self.user_delivered.clear();
@@ -766,6 +770,7 @@ impl TickEvents {
         std::mem::swap(&mut self.user.payload, &mut self.user_delivered);
         self.user.payload.clear();
         self.user.events.clear();
+        self.user.published = 0;
         self.user.next_seq = 0;
         self.user.bytes_left = crate::MAX_USER_PAYLOAD_BYTES_PER_TICK;
         self.batch.clear();

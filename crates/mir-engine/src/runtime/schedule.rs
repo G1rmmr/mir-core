@@ -392,6 +392,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
     }),
     system("logic_graphs", PostPhysics, &[], |rt, cx| {
         rt.step_logic_graphs(&cx.input, cx.game_ticks);
+        rt.events.publish_user();
         Continue
     }),
     system("direction", PostPhysics, &[], |rt, cx| {
