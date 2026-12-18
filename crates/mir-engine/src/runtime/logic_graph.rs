@@ -196,11 +196,25 @@ impl Runtime {
             // Waits this tick resumed past; game ticks advance up to MAX_CROSSINGS at a time.
             let mut caught_up = 0;
             while let Some(next) = cursor.next {
-                let instruction = self.logic.runners[index].program.instructions[next];
+                let instruction = &self.logic.runners[index].program.instructions[next];
                 cursor.next = instruction.next;
                 let value = |operand| self.graph_value(operand, &cursor.locals);
                 match instruction.operation {
                     Operation::Command { command } => self.apply_gameplay_command(command),
+                    Operation::EmitUserEvent { ref event, target, ref fields } => {
+                        let schema = &self.events.user_schema;
+                        let event = schema.names[event];
+                        let emitter = &mut self.events.user;
+                        emitter.mark();
+                        if emitter.begin(schema, event, target).is_ok() {
+                            for (slot, field) in schema.events[usize::from(event)].1.iter().enumerate() {
+                                if let Some(value) = fields.get(&field.name) {
+                                    emitter.stage_json(slot, &field.kind, value);
+                                }
+                            }
+                            let _ = emitter.send(Uuid::nil());
+                        }
+                    }
                     Operation::StoreLocal {
                         slot,
                         value: operand,
@@ -384,7 +398,7 @@ mod tests {
             }),
             Operation::Return,
         ];
-        let ids = operations.map(|_| Uuid::new_v4());
+        let ids: [Uuid; 8] = std::array::from_fn(|_| Uuid::new_v4());
         project.scene.logic_graphs.push(Graph {
             id: Uuid::new_v4(),
             name: "Squad on start".into(),
@@ -544,6 +558,51 @@ mod tests {
         let graph = &mut looping.scene.logic_graphs[0];
         graph.nodes[5].next = Some(graph.entry);
         assert!(looping.validate().is_ok());
+    }
+
+    #[test]
+    fn graph_emits_typed_user_events_on_the_next_tick() {
+        use serde_json::json;
+
+        let mut project = Project::new("Event graph".into(), "empty").unwrap();
+        project.events.insert("alarm".into(), serde_json::from_value(json!({ "fields": {
+            "text": { "type": "string", "default": "default" },
+            "count": { "type": "number", "default": 7 },
+        }})).unwrap());
+        let id = Uuid::new_v4();
+        project.scene.logic_graphs.push(Graph {
+            id: Uuid::new_v4(),
+            name: "Emit alarm".into(),
+            trigger: Trigger::SceneStarted,
+            repeat: false,
+            entry: id,
+            locals: [Value::Number(0.); LOCALS],
+            nodes: vec![Node {
+                id,
+                position: [0; 2],
+                operation: Operation::EmitUserEvent {
+                    event: "alarm".into(),
+                    target: None,
+                    fields: BTreeMap::from([("text".into(), json!("안녕"))]),
+                },
+                next: None,
+                otherwise: None,
+            }],
+            clock: Default::default(),
+        });
+        project.validate().unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.step(1. / 60., Input::default());
+        assert!(!runtime.events.dispatch.iter().any(|event| matches!(event, Event::User { .. })));
+        runtime.step(1. / 60., Input::default());
+        let (name, payload) = runtime.events.dispatch.iter()
+            .find_map(|event| runtime.events.user_event_json(event)).unwrap();
+        assert_eq!(name, "alarm");
+        assert_eq!(payload, json!({"count": 7.0, "text": "안녕"}));
+
+        let Operation::EmitUserEvent { fields, .. } = &mut project.scene.logic_graphs[0].nodes[0].operation else { unreachable!() };
+        fields.insert("count".into(), json!("wrong type"));
+        assert!(project.validate().is_err());
     }
 
     #[test]

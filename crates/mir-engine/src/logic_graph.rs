@@ -54,7 +54,7 @@ impl Graph {
 }
 
 /// One step of a [`Graph`] and its outgoing links.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     /// Non-nil identifier, unique within the graph.
@@ -158,13 +158,24 @@ pub enum Math {
 }
 
 /// The action a [`Node`] performs when a run reaches it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     /// Applies a gameplay command.
     Command {
         /// Command to apply; validated against the scene and project.
         command: Command,
+    },
+    /// Queues a declared user event for dispatch on the next simulation tick.
+    EmitUserEvent {
+        /// Name of the declared event.
+        event: String,
+        /// Recipient in this scene. With no recipient, the event is broadcast.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Uuid>,
+        /// Payload overrides keyed by field name. Omitted fields take their declared defaults.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        fields: BTreeMap<String, serde_json::Value>,
     },
     /// Copies a value into a local slot.
     StoreLocal {
@@ -225,7 +236,6 @@ pub enum Operation {
     },
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Instruction {
     pub operation: Operation,
     pub next: Option<usize>,
@@ -300,6 +310,17 @@ impl Graph {
                 Operation::Command { command } => {
                     crate::gameplay::validate_command(command, scene, project)
                 }
+                Operation::EmitUserEvent { ref event, target, ref fields } => {
+                    target.is_none_or(|id| scene.entities.iter().any(|entity| entity.id == id))
+                        && project.events.get(event).is_some_and(|definition| {
+                            fields.iter().all(|(key, value)| {
+                                definition.fields.get(key).is_some_and(|field| {
+                                    field.kind.accepts(value)
+                                        && value.as_str().is_none_or(|text| text.len() <= crate::MAX_EVENT_TEXT_BYTES)
+                                })
+                            })
+                        })
+                }
                 Operation::StoreLocal { slot, value } => {
                     copy(self.locals.get(usize::from(slot)).copied(), value)
                 }
@@ -346,7 +367,7 @@ impl Graph {
                 )));
             }
             instructions.push(Instruction {
-                operation: node.operation,
+                operation: node.operation.clone(),
                 next: node.next.map(resolve).transpose()?,
                 otherwise: node.otherwise.map(resolve).transpose()?,
             });
@@ -360,7 +381,7 @@ impl Graph {
                 _ => {}
             }
             marks[index] = 1;
-            let node = instructions[index];
+            let node = &instructions[index];
             let valid = matches!(node.operation, Operation::Wait { .. })
                 || [node.next, node.otherwise]
                     .into_iter()

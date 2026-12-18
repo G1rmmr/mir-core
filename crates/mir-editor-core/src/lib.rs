@@ -144,6 +144,11 @@ pub enum Edit {
     DeleteEvent {
         name: String,
     },
+    /// Renames a user event and its authored rule, graph and timer references.
+    RenameEvent {
+        name: String,
+        new_name: String,
+    },
     /// Declares a project timer, or replaces the one with the same ID.
     DefineTimer {
         timer: mir_engine::time::TimerDefinition,
@@ -1024,6 +1029,37 @@ impl Editor {
                     mir_engine::validate_identifier(name)?;
                     draft.events.insert(name.clone(), definition.clone());
                 }
+                Edit::RenameEvent { name, new_name } => {
+                    use mir_engine::direction::Trigger;
+                    mir_engine::validate_identifier(new_name)?;
+                    if draft.events.contains_key(new_name) {
+                        return Err("A user event already has this name".into());
+                    }
+                    let definition = draft.events.remove(name).ok_or("User event not found")?;
+                    draft.events.insert(new_name.clone(), definition);
+                    let scenes = std::iter::once(&mut draft.scene).chain(&mut draft.flow.scenes);
+                    for scene in scenes {
+                        let triggers = scene.sequences.iter_mut().map(|rule| &mut rule.trigger)
+                            .chain(scene.logic_graphs.iter_mut().map(|graph| &mut graph.trigger));
+                        for trigger in triggers {
+                            if let Trigger::UserEvent { event, .. } = trigger && event == name {
+                                event.clone_from(new_name);
+                            }
+                        }
+                        for node in scene.logic_graphs.iter_mut().flat_map(|graph| &mut graph.nodes) {
+                            if let mir_engine::logic_graph::Operation::EmitUserEvent { event, .. } = &mut node.operation
+                                && event == name
+                            {
+                                event.clone_from(new_name);
+                            }
+                        }
+                    }
+                    for timer in &mut draft.timers {
+                        if timer.event == *name {
+                            timer.event.clone_from(new_name);
+                        }
+                    }
+                }
                 Edit::DeleteEvent { name } => {
                     use mir_engine::direction::Trigger;
                     let listens = |trigger: &Trigger| matches!(trigger, Trigger::UserEvent { event, .. } if event == name);
@@ -1038,7 +1074,9 @@ impl Editor {
                             let graphs = scene
                                 .logic_graphs
                                 .iter()
-                                .filter(|graph| listens(&graph.trigger))
+                                .filter(|graph| listens(&graph.trigger) || graph.nodes.iter().any(|node| {
+                                    matches!(&node.operation, mir_engine::logic_graph::Operation::EmitUserEvent { event, .. } if event == name)
+                                }))
                                 .map(move |graph| format!("{} / {}", scene.name, graph.name));
                             rules.chain(graphs)
                         })
@@ -2241,6 +2279,19 @@ mod tests {
         let error = editor.apply(&delete).unwrap_err();
         assert!(error.contains("Ring"), "{error}");
         assert!(editor.project.events.contains_key("door_bell"));
+        let before = editor.project.clone();
+        let rename = event_transaction(
+            &editor,
+            vec![Edit::RenameEvent { name: "door_bell".into(), new_name: "bell".into() }],
+        );
+        editor.apply(&rename).unwrap();
+        assert_eq!(editor.project.events["bell"], door_bell());
+        assert!(!editor.project.events.contains_key("door_bell"));
+        assert_eq!(editor.project.scene.sequences[0].trigger, Trigger::UserEvent {
+            event: "bell".into(), entity: None,
+        });
+        editor.undo(editor.revision).unwrap();
+        assert_eq!(editor.project, before);
     }
 
     #[test]

@@ -1664,6 +1664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_DIRECTOR_SEQUENCES,
                 mir_engine::package::PLAYER_GAMEPLAY_RULES,
                 mir_engine::package::PLAYER_LOGIC_GRAPHS,
+                mir_engine::package::PLAYER_GRAPH_USER_EVENTS,
                 mir_engine::package::PLAYER_PRODUCTION_2D,
                 mir_engine::package::PLAYER_COMPONENT_INSTANCE_LIMITS,
                 mir_engine::package::PLAYER_RAPIER_PROPS,

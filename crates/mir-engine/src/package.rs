@@ -181,6 +181,8 @@ pub const PLAYER_DIRECTOR_SEQUENCES: &str = "MIR_PLAYER_DIRECTOR_SEQUENCES_1";
 pub const PLAYER_GAMEPLAY_RULES: &str = "MIR_PLAYER_GAMEPLAY_RULES_1";
 /// Player marker for structured state tables, logic graphs and runtime compositions, including Rust scripts that import game state.
 pub const PLAYER_LOGIC_GRAPHS: &str = "MIR_PLAYER_LOGIC_GRAPHS_1";
+/// Player marker for logic graphs that emit declared user events.
+pub const PLAYER_GRAPH_USER_EVENTS: &str = "MIR_PLAYER_GRAPH_USER_EVENTS_1";
 /// Player marker for authored post effects, audio mix strips, WGSL materials, parameter maps and NPC guards.
 pub const PLAYER_PRODUCTION_2D: &str = "MIR_PLAYER_PRODUCTION_2D_1";
 /// Player marker for per-component instance limits.
@@ -725,6 +727,12 @@ pub fn web_player_reads_atlas(wasm: &[u8], javascript: &[u8]) -> bool {
         && javascript.windows(b"set_atlas(".len()).any(|s| s == b"set_atlas(")
 }
 
+fn uses_graph_user_events(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.logic_graphs.iter().any(|graph| {
+        graph.nodes.iter().any(|node| matches!(node.operation, crate::logic_graph::Operation::EmitUserEvent { .. }))
+    }))
+}
+
 /// Checks the WebAssembly player and generated bindings for all features the
 /// exported game requires, including games that have no Rust scripts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -733,6 +741,13 @@ pub fn check_web_player_features(
     wasm: &[u8],
     javascript: &[u8],
 ) -> Result<(), String> {
+    if uses_graph_user_events(project)
+        && !web_profile(wasm, javascript, PLAYER_GRAPH_USER_EVENTS, "graph_user_events_profile")
+    {
+        return Err(format!(
+            "Graph user events require {PLAYER_GRAPH_USER_EVENTS}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+        ));
+    }
     if uses_texture_regions(project)
         && !web_profile(
             wasm,
@@ -923,6 +938,7 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             PLAYER_LOGIC_GRAPHS,
             "structured state, logic graphs and runtime compositions",
         ),
+        (uses_graph_user_events(project), PLAYER_GRAPH_USER_EVENTS, "graph user events"),
         (
             !project.settings.max_component_instances.is_empty(),
             PLAYER_COMPONENT_INSTANCE_LIMITS,
