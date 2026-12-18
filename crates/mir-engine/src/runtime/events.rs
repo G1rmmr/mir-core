@@ -246,6 +246,25 @@ pub(crate) struct UserField {
     pub(crate) default_text: String,
 }
 
+fn user_value(kind: &crate::FieldType, value: &serde_json::Value) -> UserValue {
+    use crate::{AssetKind, FieldType};
+    let number = |i| value.get(i).and_then(serde_json::Value::as_f64).unwrap_or(0.);
+    let text = value.as_str().unwrap_or_default();
+    match kind {
+        FieldType::Number => UserValue::Number(value.as_f64().unwrap_or(0.)),
+        FieldType::Boolean => UserValue::Boolean(value.as_bool().unwrap_or(false)),
+        FieldType::Vec2 => UserValue::Vec2([number(0), number(1)]),
+        FieldType::Color => UserValue::Color(std::array::from_fn(|i| number(i) as f32)),
+        FieldType::Entity | FieldType::Asset(AssetKind::Texture) => {
+            UserValue::Id(text.parse().unwrap_or(Uuid::nil()))
+        }
+        FieldType::Enum(options) => UserValue::Option(
+            options.iter().position(|option| option == text).unwrap_or(0) as u8,
+        ),
+        _ => UserValue::Text { start: 0, len: text.len() as u16 },
+    }
+}
+
 /// Declared user events in name order, resolved once per scene.
 #[derive(Default)]
 pub(crate) struct UserSchema {
@@ -255,7 +274,6 @@ pub(crate) struct UserSchema {
 
 impl UserSchema {
     pub(crate) fn new(project: &crate::Project) -> Self {
-        use crate::{AssetKind, FieldType};
         let mut schema = Self::default();
         for (index, (name, definition)) in project.events.iter().enumerate() {
             schema.names.insert(name.clone(), index as u16);
@@ -264,37 +282,9 @@ impl UserSchema {
                 .iter()
                 .map(|(field, spec)| {
                     let value = &spec.default;
-                    let number = |i: usize| {
-                        value
-                            .get(i)
-                            .and_then(serde_json::Value::as_f64)
-                            .unwrap_or(0.)
-                    };
-                    let text = value.as_str().unwrap_or_default();
-                    let id = || text.parse().unwrap_or(Uuid::nil());
-                    let default = match &spec.kind {
-                        FieldType::Number => UserValue::Number(value.as_f64().unwrap_or(0.)),
-                        FieldType::Boolean => UserValue::Boolean(value.as_bool().unwrap_or(false)),
-                        FieldType::Vec2 => UserValue::Vec2([number(0), number(1)]),
-                        FieldType::Color => {
-                            UserValue::Color(std::array::from_fn(|i| number(i) as f32))
-                        }
-                        FieldType::Entity | FieldType::Asset(AssetKind::Texture) => {
-                            UserValue::Id(id())
-                        }
-                        FieldType::Enum(options) => UserValue::Option(
-                            options
-                                .iter()
-                                .position(|option| option == text)
-                                .unwrap_or(0) as u8,
-                        ),
-                        _ => UserValue::Text {
-                            start: 0,
-                            len: text.len() as u16,
-                        },
-                    };
+                    let default = user_value(&spec.kind, value);
                     let default_text = if matches!(default, UserValue::Text { .. }) {
-                        text.to_owned()
+                        value.as_str().unwrap_or_default().to_owned()
                     } else {
                         String::new()
                     };
@@ -468,6 +458,13 @@ impl UserEmitter {
     /// Sets field `index` of the pending event; text goes through [`Self::stage_text`].
     pub(crate) fn stage(&mut self, index: usize, value: UserValue) {
         self.staged[index] = Some(value);
+    }
+
+    pub(crate) fn stage_json(&mut self, index: usize, kind: &crate::FieldType, value: &serde_json::Value) {
+        match user_value(kind, value) {
+            UserValue::Text { .. } => self.stage_text(index, value.as_str().unwrap_or_default()),
+            value => self.stage(index, value),
+        }
     }
 
     /// Sets the text of field `index`; the caller checks the length.

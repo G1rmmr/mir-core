@@ -28,6 +28,11 @@ pub fn sprite_styles_profile() -> String {
     mir_engine::package::PLAYER_SPRITE_STYLES.into()
 }
 
+#[wasm_bindgen]
+pub fn graph_user_events_profile() -> String {
+    mir_engine::package::PLAYER_GRAPH_USER_EVENTS.into()
+}
+
 /// Capability advertised to the exporter for package atlas pages.
 #[wasm_bindgen]
 pub fn texture_atlas_profile() -> String {

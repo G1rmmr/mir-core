@@ -58,6 +58,8 @@ export class Viewport {
 
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 
+export function graph_user_events_profile(): string;
+
 /**
  * Version of the input imports available to compiled game scripts.
  */
