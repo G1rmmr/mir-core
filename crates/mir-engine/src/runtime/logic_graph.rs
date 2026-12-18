@@ -594,11 +594,12 @@ mod tests {
         let mut runtime = Runtime::new(&project).unwrap();
         runtime.step(1. / 60., Input::default());
         assert!(!runtime.events.dispatch.iter().any(|event| matches!(event, Event::User { .. })));
-        runtime.step(1. / 60., Input::default());
-        let (name, payload) = runtime.events.dispatch.iter()
+        let (name, payload) = runtime.events.current().iter()
             .find_map(|event| runtime.events.user_event_json(event)).unwrap();
         assert_eq!(name, "alarm");
         assert_eq!(payload, json!({"count": 7.0, "text": "안녕"}));
+        runtime.step(1. / 60., Input::default());
+        assert_eq!(runtime.events.dispatch.iter().filter(|event| matches!(event, Event::User { .. })).count(), 1);
 
         let Operation::EmitUserEvent { fields, .. } = &mut project.scene.logic_graphs[0].nodes[0].operation else { unreachable!() };
         fields.insert("count".into(), json!("wrong type"));
