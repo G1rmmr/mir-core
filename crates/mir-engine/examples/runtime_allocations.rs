@@ -3278,8 +3278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut renderer = pollster::block_on(mir_engine::render::Renderer::offscreen(1280, 720))?;
         renderer.load_textures(&game)?;
         println!(
-            "GPU: {} at 1280×720; 30 warmup frames",
-            renderer.adapter_name
+            "GPU: {} ({:?}) at 1280×720; 30 warmup frames",
+            renderer.adapter_name, renderer.adapter_backend
         );
         Some(renderer)
     } else {

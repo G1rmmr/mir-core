@@ -55,6 +55,24 @@ python3 scripts/third-party-licenses.py --check
 python3 scripts/check-public-files.py
 ```
 
+For Renet sessions, start `mir-server serve-sessions` and wait for its listening address
+before running `session-token`. Renet rejects tokens issued before the server started.
+The matchmaking test uses `127.0.0.1:0` for both addresses so the OS picks a free port
+and the server advertises that same port.
+
+For sprite or material changes, run the offscreen GPU tests on each available backend.
+The following commands use PowerShell on Windows.
+
+```powershell
+$env:WGPU_BACKEND = "gl"  # repeat with "vulkan" and "dx12"
+cargo test --locked -p mir-engine --features render --lib render::tests:: -- --ignored --nocapture --test-threads=1
+```
+
+Check the adapter and sprite views printed by the tests. Adapters without `VIEW_FORMATS`
+use `SrgbOnly` and recover the parameter bytes before filtering. Other adapters use
+`SrgbAndLinear`. The tests compare both filter modes against reference values and check
+atlas pixels against standalone textures.
+
 The browser shell of the web player is TypeScript in `apps/mir-web-runtime/web/src`. The
 emitted `preview.js` and `runtime-worker.js` are committed, so Rust builds need no Node.
 After changing the TypeScript, rebuild them with Node 26 and commit the result:

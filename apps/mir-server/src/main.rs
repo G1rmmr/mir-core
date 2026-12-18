@@ -192,11 +192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  mir-server serve <authority.json> <address> <seat-0.key> <seat-1.key> [ticks]\n",
             "  mir-server client <address> <seat> <seat.key> <generation> <inputs.json>\n",
             "  mir-server renet-key <private.key>\n",
-            "  mir-server session-token <server:port> <client-id> <private.key> <token>\n",
+            "  Start the server and wait for its listening address before issuing tokens.\n",
             "  mir-server serve-sessions <authority.json> <config.json> <bind:port> <server:port> <private.key> [ticks]\n",
+            "  mir-server session-token <server:port> <client-id> <private.key> <token>\n",
             "  mir-server client-sessions <token> <ticks> <move-x> <move-y>\n",
-            "  mir-server renet-token <public-address> <seat> <private.key> <connect.token>\n",
             "  mir-server serve-renet <authority.json> <bind-address> <public-address> <private.key> <seat-0.key> <seat-1.key> [ticks]\n",
+            "  mir-server renet-token <public-address> <seat> <private.key> <connect.token>\n",
             "  mir-server client-renet <connect.token> <seat.key> <generation> <inputs.json>"
         )
         .into()),

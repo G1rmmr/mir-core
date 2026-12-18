@@ -321,12 +321,13 @@ impl DrawList {
                     Shader2D::Toon => 2.,
                     Shader2D::Unlit => 3.,
                 };
-                let kind = kind
-                    + if matches!(texture, Some(TextureSource::Mapped(..))) {
-                        4.
-                    } else {
-                        0.
-                    };
+                // The shader reads the kind modulo 4. Parameter maps on sRGB-only
+                // devices also need the filter mode to interpolate the raw bytes.
+                let kind = match texture {
+                    Some(TextureSource::Mapped(..)) if scene.smooth_sprites => kind + 8.,
+                    Some(TextureSource::Mapped(..)) => kind + 4.,
+                    _ => kind,
+                };
                 for v in quads.iter_mut() {
                     v.surface = [kind, m.roughness, m.metallic, m.emission];
                 }
