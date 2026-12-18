@@ -93,7 +93,7 @@ fn report(summary: &str, stderr: &str) {
         .map(|unit| if unit == 0 { 0xfffd } else { unit })
         .chain([0])
         .collect();
-    let title: Vec<_> = "MIR Player: Game Error"
+    let title: Vec<_> = "MIR Player — Game Error"
         .encode_utf16()
         .chain([0])
         .collect();
