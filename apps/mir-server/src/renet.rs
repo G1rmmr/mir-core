@@ -90,12 +90,16 @@ pub(super) fn session_token(
 pub(super) fn serve_sessions(
     mut sessions: Sessions,
     address: SocketAddr,
-    advertised: SocketAddr,
+    mut advertised: SocketAddr,
     authentication: ServerAuthentication,
     limit: Option<u64>,
 ) -> io::Result<()> {
     let socket = UdpSocket::bind(address)?;
     let local = socket.local_addr()?;
+    // Let the OS choose the port without reserving and reopening a socket.
+    if advertised.port() == 0 {
+        advertised.set_port(local.port());
+    }
     let mut transport = NetcodeServerTransport::new(
         ServerSetupConfig {
             current_time: now()?,

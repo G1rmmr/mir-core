@@ -122,26 +122,26 @@ fn renet_matchmaking_serves_two_rooms_with_three_native_clients() {
     let key = files.path().join("private.key");
     std::fs::write(&authority, authority_room().encode().unwrap()).unwrap();
     std::fs::write(&config, br#"{"rooms":2,"seats":2}"#).unwrap();
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let command = || Command::new(env!("CARGO_BIN_EXE_mir-server"));
     assert!(command().arg("renet-key").arg(&key).status().unwrap().success());
+    let mut server = command()
+        .arg("serve-sessions").arg(&authority).arg(&config)
+        .args(["127.0.0.1:0", "127.0.0.1:0"]).arg(&key).arg("180")
+        .stdout(Stdio::piped()).spawn().unwrap();
+    let mut startup = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut startup).unwrap();
+    // Renet rejects tokens issued before this server started. Issuing them first
+    // only worked when the timestamps happened to fall in the same second.
+    let address = startup.trim().strip_prefix("MIR Renet sessions listening on ")
+        .unwrap_or_else(|| panic!("Unexpected server startup: {startup}"));
     let mut tokens = Vec::new();
     for id in 1..=3 {
         let token = files.path().join(format!("client-{id}.token"));
         assert!(command()
-            .args(["session-token", &address, &id.to_string()])
+            .args(["session-token", address, &id.to_string()])
             .arg(&key).arg(&token).status().unwrap().success());
         tokens.push(token);
     }
-    let mut server = command()
-        .arg("serve-sessions").arg(&authority).arg(&config)
-        .args([&address, &address]).arg(&key).arg("180")
-        .stdout(Stdio::piped()).spawn().unwrap();
-    let mut startup = String::new();
-    BufReader::new(server.stdout.take().unwrap()).read_line(&mut startup).unwrap();
-    assert!(startup.contains("sessions listening"), "{startup}");
     let clients: Vec<_> = tokens.into_iter().map(|token| {
         command().arg("client-sessions").arg(token).args(["42", "1", "0"])
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()

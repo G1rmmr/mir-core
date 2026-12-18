@@ -333,7 +333,7 @@ fn shade(in: Output) -> vec4<f32> {
         let kind = in.surface.x - 4.0 * floor(in.surface.x * 0.25);
         var parameters = vec3<f32>(1.0);
         if in.surface.x >= 4.0 {
-            parameters = textureSampleLevel(material_parameters, sprite_sampler, copy_uv, 0.0).rgb;
+            parameters = sample_parameters(copy_uv, in.surface.x >= 8.0);
         }
         let base=color.rgb; let metal=in.surface.z * parameters.g;
         let rough=max(0.12,in.surface.y * parameters.r);
@@ -410,9 +410,69 @@ fn lit_pixel(in:Output)->LitPixel {
 }
 "#;
 
+// A PNG can be used as both sprite colour and an uncorrected parameter map.
+// The texture descriptor, its parameter view and the shader must agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpriteViews {
+    SrgbAndLinear,
+    SrgbOnly,
+}
+
+impl SpriteViews {
+    fn for_adapter(flags: wgpu::DownlevelFlags) -> Self {
+        if flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS) {
+            Self::SrgbAndLinear
+        } else {
+            Self::SrgbOnly
+        }
+    }
+
+    fn formats(self) -> &'static [wgpu::TextureFormat] {
+        match self {
+            Self::SrgbAndLinear => &[wgpu::TextureFormat::Rgba8Unorm],
+            Self::SrgbOnly => &[],
+        }
+    }
+
+    fn parameter_shader(self) -> &'static str {
+        match self {
+            Self::SrgbAndLinear => r#"
+fn sample_parameters(uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
+    return textureSampleLevel(material_parameters, sprite_sampler, uv, 0.0).rgb;
+}
+"#,
+            Self::SrgbOnly => r#"
+// Recover the original UNORM bytes before filtering. Encoding the filtered
+// colour instead would change the roughness, metalness and emission at edges.
+fn parameter_texel(p: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+    let pos = clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+    let rgb = textureLoad(material_parameters, pos, 0).rgb;
+    let encoded = select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+                         12.92 * rgb, rgb <= vec3<f32>(0.0031308));
+    return round(encoded * 255.0) / 255.0;
+}
+fn sample_parameters(uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(material_parameters));
+    let p = uv * vec2<f32>(size);
+    if !linear_filter {
+        return parameter_texel(vec2<i32>(floor(p)), size);
+    }
+    let corner = vec2<i32>(floor(p - 0.5));
+    let w = fract(p - 0.5);
+    let top = mix(parameter_texel(corner, size),
+                  parameter_texel(corner + vec2<i32>(1, 0), size), w.x);
+    let bottom = mix(parameter_texel(corner + vec2<i32>(0, 1), size),
+                     parameter_texel(corner + vec2<i32>(1, 1), size), w.x);
+    return mix(top, bottom, w.y);
+}
+"#,
+        }
+    }
+}
+
 struct GpuTexture {
     view: wgpu::TextureView,
-    linear_view: wgpu::TextureView,
+    parameter_view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     smooth_bind_group: Option<wgpu::BindGroup>,
     dimensions: [u32; 2],
@@ -503,12 +563,12 @@ impl MaterialPipelines {
 const DEFAULT_MATERIAL: &str =
     "fn user_material(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return rgb; }\n";
 
-fn primitive_source(material: &str) -> String {
+fn primitive_source(material: &str, views: SpriteViews) -> String {
     #[cfg(feature = "post-fx")]
     let bloom = BLOOM_OUTPUT_SHADER;
     #[cfg(not(feature = "post-fx"))]
     let bloom = "";
-    format!("{material}{SHADER}{bloom}")
+    format!("{material}{SHADER}{}{bloom}", views.parameter_shader())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -516,7 +576,7 @@ fn material_shader(source: &str) -> Result<String, String> {
     let material = crate::material::MaterialProgram::V1 {
         source: source.to_owned(),
     };
-    Ok(primitive_source(&material.wgsl()?))
+    Ok(primitive_source(&material.wgsl()?, SpriteViews::SrgbAndLinear))
 }
 
 struct FrameImage {
@@ -575,6 +635,7 @@ pub struct Renderer {
     camera: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
+    sprite_views: SpriteViews,
     material_maps: BTreeMap<(Option<Uuid>, Uuid, bool), wgpu::BindGroup>,
     sampler: wgpu::Sampler,
     white: GpuTexture,
@@ -735,16 +796,13 @@ impl Renderer {
         Self::initialize_adapter(adapter, Some(surface), width, height, false).await
     }
     /// Creates a renderer that draws into an offscreen texture of `width` by `height` pixels.
+    /// Respects `WGPU_BACKEND` just like the profiled offscreen renderer.
     pub async fn offscreen(width: u32, height: u32) -> Result<Self, String> {
-        Self::initialize(
-            &wgpu::Instance::new(&Default::default()),
-            None,
-            width,
-            height,
-            false,
-            None,
-        )
-        .await
+        let descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all().with_env(),
+            ..Default::default()
+        };
+        Self::initialize(&wgpu::Instance::new(&descriptor), None, width, height, false, None).await
     }
     /// Requests optional GPU timestamps for the main scene pass only.
     #[cfg(not(target_arch = "wasm32"))]
@@ -844,6 +902,9 @@ impl Renderer {
         let info = adapter.get_info();
         let adapter_name = info.name;
         let adapter_backend = info.backend;
+        let sprite_views = SpriteViews::for_adapter(adapter.get_downlevel_capabilities().flags);
+        #[cfg(test)]
+        eprintln!("Renderer: {adapter_name} ({adapter_backend:?}), sprite views: {sprite_views:?}");
         let required_features = if profile_viewport {
             adapter.features() & wgpu::Features::TIMESTAMP_QUERY
         } else {
@@ -976,8 +1037,9 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let white =
-            Self::upload_texture(&device, &queue, &texture_layout, &sampler, None, 1, 1, &[255; 4]);
+        let white = Self::upload_texture(
+            &device, &queue, &texture_layout, sprite_views, &sampler, None, [1, 1], &[255; 4],
+        );
         let light_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Polar blocker depths and owners"),
             size: wgpu::Extent3d {
@@ -1044,7 +1106,7 @@ impl Renderer {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MIR primitive shader"),
-            source: wgpu::ShaderSource::Wgsl(primitive_source(DEFAULT_MATERIAL).into()),
+            source: wgpu::ShaderSource::Wgsl(primitive_source(DEFAULT_MATERIAL, sprite_views).into()),
         });
         let primitives = |fragment, direct, with_emission| {
             primitive_pipeline(
@@ -1187,6 +1249,7 @@ impl Renderer {
             camera,
             bind_group,
             texture_layout,
+            sprite_views,
             material_maps: BTreeMap::new(),
             sampler,
             white,
@@ -1225,10 +1288,10 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
+        views: SpriteViews,
         sampler: &wgpu::Sampler,
         smooth_sampler: Option<&wgpu::Sampler>,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
         rgba: &[u8],
     ) -> GpuTexture {
         let size = wgpu::Extent3d {
@@ -1244,7 +1307,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+            view_formats: views.formats(),
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1262,10 +1325,13 @@ impl Renderer {
             size,
         );
         let view = texture.create_view(&Default::default());
-        let linear_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(wgpu::TextureFormat::Rgba8Unorm),
-            ..Default::default()
-        });
+        let parameter_view = match views {
+            SpriteViews::SrgbAndLinear => texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                ..Default::default()
+            }),
+            SpriteViews::SrgbOnly => view.clone(),
+        };
         let bind = |sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("MIR Sprite texture"),
@@ -1281,7 +1347,7 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&linear_view),
+                        resource: wgpu::BindingResource::TextureView(&parameter_view),
                     },
                 ],
             })
@@ -1291,7 +1357,7 @@ impl Renderer {
             smooth_bind_group: smooth_sampler.map(bind),
             dimensions: [width, height],
             view,
-            linear_view,
+            parameter_view,
             pixels: u64::from(width) * u64::from(height),
         }
     }
@@ -1320,10 +1386,10 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &self.texture_layout,
+                self.sprite_views,
                 &self.sampler,
                 Some(&self.transport_sampler),
-                decoded.width,
-                decoded.height,
+                [decoded.width, decoded.height],
                 &decoded.rgba,
             ),
         );
@@ -1368,10 +1434,10 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &self.texture_layout,
+                self.sprite_views,
                 &self.sampler,
                 Some(&self.transport_sampler),
-                image.width,
-                image.height,
+                [image.width, image.height],
                 &image.rgba,
             ));
             decoded.push(image);
@@ -1473,7 +1539,7 @@ impl Renderer {
                         ),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 2, resource: wgpu::BindingResource::TextureView(&parameters.linear_view),
+                        binding: 2, resource: wgpu::BindingResource::TextureView(&parameters.parameter_view),
                     },
                 ],
             })
@@ -1770,10 +1836,10 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &self.texture_layout,
+                self.sprite_views,
                 &self.sampler,
                 Some(&self.transport_sampler),
-                decoded.width,
-                decoded.height,
+                [decoded.width, decoded.height],
                 &decoded.rgba,
             );
             staged.push((id, texture, silhouette));
@@ -2305,7 +2371,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn compile_material(&self, program: &crate::material::MaterialProgram) -> Result<MaterialPipelines, String> {
-        let wgsl = primitive_source(&program.wgsl()?);
+        let wgsl = primitive_source(&program.wgsl()?, self.sprite_views);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = self
             .device
@@ -2363,10 +2429,10 @@ impl Renderer {
             &self.device,
             &self.queue,
             &self.texture_layout,
+            self.sprite_views,
             &self.transport_sampler,
             None,
-            pixels.width,
-            pixels.height,
+            [pixels.width, pixels.height],
             &pixels.rgba,
         );
         self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size }, pin);
@@ -3094,6 +3160,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sprite_textures_only_request_supported_view_formats() {
+        use wgpu::DownlevelFlags as Flags;
+        let single = SpriteViews::for_adapter(Flags::all() - Flags::VIEW_FORMATS);
+        assert_eq!(single, SpriteViews::SrgbOnly);
+        assert!(single.formats().is_empty());
+
+        let dual = SpriteViews::for_adapter(Flags::VIEW_FORMATS);
+        assert_eq!(dual, SpriteViews::SrgbAndLinear);
+        assert_eq!(dual.formats(), &[wgpu::TextureFormat::Rgba8Unorm]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn material_parameters_use_raw_bytes_before_filtering_the_same_sprite_png() {
+        use crate::authoring::{Material2D, Shader2D};
+        let mut gpu = pollster::block_on(Renderer::offscreen(129, 129)).unwrap();
+        let id = Uuid::new_v4();
+        // Red is a constant sRGB colour. Blue controls emission as a raw UNORM value.
+        let png = crate::texture::encode_png(&crate::texture::DecodedTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![128, 0, 128, 255, 128, 0, 0, 255, 128, 0, 0, 255, 128, 0, 255, 255],
+        }).unwrap();
+        gpu.set_texture(id, &png).unwrap();
+        let mut scene = crate::Project::new("Parameters".into(), "empty").unwrap().scene;
+        let mut sprite = crate::Entity::sprite("Surface", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().texture = Some(id);
+        scene.entities.push(sprite);
+        let view = View { center: [0.; 3], zoom: 1., grid: false, ..Default::default() };
+        let mut red = |smooth, parameter_map, emission, x: usize| {
+            scene.smooth_sprites = smooth;
+            scene.entities[0].visual.as_mut().unwrap().material = Some(Material2D {
+                shader: Shader2D::Unlit,
+                emission,
+                parameter_map,
+                ..Default::default()
+            });
+            gpu.render(&scene, &view, None).unwrap();
+            gpu.pixels().unwrap()[(x * 129 + x) * 4]
+        };
+        // The centre pixel is exactly between the four texels.
+        for (smooth, x, value) in [(false, 48, 128.), (true, 64, (128. + 255.) / 4.)] {
+            let base = red(smooth, None, 0., x);
+            let reference = red(smooth, None, value / 255., x);
+            let mapped = red(smooth, Some(id), 1., x);
+            assert!(base.abs_diff(128) <= 1 && reference > base + 10, "{base}, {reference}");
+            assert!(mapped.abs_diff(reference) <= 1, "smooth={smooth}: {mapped} vs {reference}");
+        }
+        assert_eq!(gpu.gpu_textures(), 1);
+        assert_eq!(gpu.gpu_pixels(), 4);
+    }
+
+    #[test]
     #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
     #[ignore = "requires a native GPU adapter"]
     fn shared_wgsl_material_feeds_authored_passes_in_order() {
@@ -3257,10 +3376,12 @@ mod tests {
                 .collect();
             assert_eq!(names, expected);
         };
-        check(
-            &format!("{DEFAULT_MATERIAL}{SHADER}"),
-            &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied", "fs_game_hud"],
-        );
+        for views in [SpriteViews::SrgbAndLinear, SpriteViews::SrgbOnly] {
+            check(
+                &format!("{DEFAULT_MATERIAL}{SHADER}{}", views.parameter_shader()),
+                &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied", "fs_game_hud"],
+            );
+        }
         check(reflection::DOWNSAMPLE_SHADER, &["vs", "downsample"]);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -3275,7 +3396,7 @@ mod tests {
         #[cfg(feature = "post-fx")]
         {
             check(
-                &primitive_source(DEFAULT_MATERIAL),
+                &primitive_source(DEFAULT_MATERIAL, SpriteViews::SrgbAndLinear),
                 &[
                     "vs_main",
                     "fs_water_mask",
