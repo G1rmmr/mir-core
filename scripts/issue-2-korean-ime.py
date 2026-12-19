@@ -1,4 +1,5 @@
 """Exercise the real IBus/XIM stack with the native player in an isolated X11 session."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -25,12 +26,23 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
     root = Path(root)
     game = root / "game.json"
     trace = root / "trace.json"
+    script = "scripts/probe.rs"
+    guest = root / "probe.wat"
+    module = root / "probe.wasm"
+    guest.write_text("""(module
+      (import "mir_v1" "input_text" (func $read (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (func (export "mir_update") (param f32 f32 f32 i32)
+        (drop (call $read (i32.const 0) (i32.const 64)))))
+    """)
+    run("wat2wasm", str(guest), "-o", str(module))
     game.write_text(json.dumps({
         "schema_version": 2, "id": "21aa0200-0000-4000-8000-000000000013", "name": title,
         "settings": {"two_dimensional": True, "bindings": [{"name": "probe", "keys": ["KeyG", "KeyH"]}]},
-        "scripts": {},
+        "scripts": {script: "use mir_script::prelude::*; pub fn on_fixed_update(game: &mut Game) { let _ = game.input_text(); }"},
+        "rust_modules": {script: base64.b64encode(module.read_bytes()).decode("ascii")},
         "scene": {"id": "21aa0200-0000-4000-8000-000000000014", "name": title,
-                  "entities": [{"id": field, "name": "Input", "transform": {"position": [0, 0, .3],
+                  "entities": [{"id": field, "name": "Input", "script": script, "transform": {"position": [0, 0, .3],
                                 "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]},
                                 "visual": {"shape": "sprite", "size": [8, 1.2, 1], "unlit": True,
                                            "color": [.12, .24, .43, 1]},
@@ -56,7 +68,8 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                     geometry = dict(line.split("=", 1) for line in xdotool("getwindowgeometry", "--shell", window).splitlines() if "=" in line)
                     x, y, w, h = map(lambda key: int(geometry[key]), ("X", "Y", "WIDTH", "HEIGHT"))
                     xdotool("mousemove", str(x + w // 2), str(y + h // 2), "click", "1")
-                    time.sleep(.4)
+                    xdotool("mousemove", str(x + 80), str(y + h // 2))
+                    time.sleep(.6)
                     def field_pixels():
                         return ImageGrab.grab().convert("RGB").crop((x + w // 4, y + 45 * h // 100,
                                                                     x + 45 * w // 100, y + 55 * h // 100))
@@ -84,6 +97,7 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                     frames = [segment["frame"] for segment in record["segments"]]
                     texts = [frame["device"]["text"] for frame in frames if frame.get("device", {}).get("text")]
                     print(f"Committed text segments: {texts!r}")
+                    print(f"Clicked fields: {[frame.get('clicked_button') for frame in frames if frame.get('clicked_button')]}")
                     assert texts == ["한"], texts
                     assert any(int(frame.get("actions", 0)) & 1 for frame in frames), "Gameplay binding was not seen"
                     assert first_preedit and second_preedit, "Both compositions must be visible before commit/cancel"
