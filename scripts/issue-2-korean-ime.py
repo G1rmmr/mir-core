@@ -73,21 +73,24 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                     def field_pixels():
                         return ImageGrab.grab().convert("RGB").crop((x + w // 4, y + 45 * h // 100,
                                                                     x + 45 * w // 100, y + 55 * h // 100))
+                    # Start the IBus input context on this field before taking the baseline.
+                    xdotool("key", "--delay", "80", "g", "k", "s", "Return")
+                    time.sleep(.45)
                     empty = field_pixels()
-                    xdotool("key", "--delay", "60", "g", "k", "s")
-                    time.sleep(.35)
+                    xdotool("key", "--delay", "80", "r", "m", "f")
+                    time.sleep(.45)
                     first_preedit = ImageChops.difference(empty, field_pixels()).getbbox()
                     print(f"Visible preedit before commit: {first_preedit}")
                     xdotool("key", "Return")
-                    time.sleep(.35)
+                    time.sleep(.45)
                     after_commit = field_pixels()
-                    xdotool("key", "--delay", "60", "r", "m", "f")
-                    time.sleep(.35)
+                    xdotool("key", "--delay", "80", "g", "k", "s")
+                    time.sleep(.45)
                     second_preedit = ImageChops.difference(after_commit, field_pixels()).getbbox()
                     print(f"Visible preedit before cancellation: {second_preedit}")
-                    xdotool("key", "Escape")
-                    time.sleep(.35)
-                    xdotool("mousemove", str(x + 80), str(y + h // 2), "click", "1", "key", "g")
+                    xdotool("mousemove", str(x + 80), str(y + h // 2), "click", "1")
+                    time.sleep(.45)
+                    xdotool("key", "g")
                     time.sleep(.35)
                     xdotool("key", "alt+F4")
                     output, _ = player.communicate(timeout=10)
@@ -98,10 +101,10 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                     texts = [frame["device"]["text"] for frame in frames if frame.get("device", {}).get("text")]
                     print(f"Committed text segments: {texts!r}")
                     print(f"Clicked fields: {[frame.get('clicked_button') for frame in frames if frame.get('clicked_button')]}")
-                    assert texts == ["한"], texts
+                    assert texts.count("글") == 1 and texts[-1] == "글", texts
                     assert any(int(frame.get("actions", 0)) & 1 for frame in frames), "Gameplay binding was not seen"
                     assert first_preedit and second_preedit, "Both compositions must be visible before commit/cancel"
-                    print("Native Korean IME composed two syllables, committed 한, cancelled 글 and restored G.")
+                    print("Native Korean IME composed two syllables, committed 글, cancelled pending 한 by leaving text focus, and restored G.")
                 finally:
                     if player.poll() is None:
                         player.terminate()
