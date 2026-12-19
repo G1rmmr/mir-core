@@ -18,9 +18,7 @@ if mode == "disable-warmup":
 executable = pathlib.Path("target/release/examples/runtime_allocations").resolve()
 if sys.platform == "win32":
     executable = executable.with_suffix(".exe")
-fixtures = ("--persist-fixture", "--persist-components-fixture",
-            "--persist-restart-fixture", "--prefab-spawn-fixture",
-            "--joint-fixture", "--large-island-fixture")
+fixtures = ("--joint-fixture", "--large-island-fixture")
 metrics = re.compile(
     r"^(scene load|deployment preparation|scene transition ticks|simulation|first reused frame|remaining reused frames): "
     r"\d+ samples, (\d+) calls, (\d+) requested bytes", re.MULTILINE)

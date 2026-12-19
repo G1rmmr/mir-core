@@ -19,6 +19,11 @@ struct CountingAllocator;
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
+static TRACE_TICK: AtomicUsize = AtomicUsize::new(0);
+static TRACES: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static IN_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[cfg(feature = "native-audio")]
 thread_local! {
     static THREAD_ALLOCATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -34,6 +39,22 @@ fn other_threads() -> (usize, usize) {
 }
 
 fn record(size: usize) {
+    let tick = TRACE_TICK.load(Ordering::Relaxed);
+    if tick != 0 && TRACES.load(Ordering::Relaxed) < 8 {
+        let nested = IN_TRACE.try_with(std::cell::Cell::get).unwrap_or(true);
+        if nested {
+            return;
+        }
+        if TRACES.fetch_add(1, Ordering::Relaxed) < 8 {
+            let _ = IN_TRACE.try_with(|busy| {
+                busy.set(true);
+                let thread = std::thread::current();
+                let stack = std::backtrace::Backtrace::force_capture();
+                eprintln!("ALLOC_TRACE tick={tick} bytes={size} thread={:?}\n{stack:#?}", thread.name());
+                busy.set(false);
+            });
+        }
+    }
     CALLS.fetch_add(1, Ordering::Relaxed);
     BYTES.fetch_add(size, Ordering::Relaxed);
     #[cfg(feature = "native-audio")]
@@ -3436,7 +3457,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ticks.count + transitions.count + 1 - changes.last().map_or(0, |c| c.tick)
             });
             let started = std::time::Instant::now();
-            step.record(|| {
+            TRACE_TICK.store(ticks.count + transitions.count + 1, Ordering::Relaxed);
+            let stepped = step.record(|| {
                 if query_probe.is_some() {
                     queries::query(&world)?;
                 }
@@ -3453,7 +3475,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 world.step(1. / 60., input);
                 Ok(())
-            })?;
+            });
+            TRACE_TICK.store(0, Ordering::Relaxed);
+            stepped?;
             let elapsed = started.elapsed();
             if tick_timings && before == world.scene_generation {
                 durations.push(elapsed);
