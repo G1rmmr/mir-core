@@ -1,0 +1,217 @@
+{
+  "flow": {
+    "start": "00000000-0000-0000-0000-00000005ce0a",
+    "scenes": [
+      {
+        "id": "00000000-0000-0000-0000-00000005ce0b",
+        "name": "B",
+        "entities": [
+          {
+            "id": "00000000-0000-0000-0000-000000000d1b",
+            "name": "Director",
+            "parent": null,
+            "transform": {
+              "position": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": null,
+            "body": null,
+            "script": "scripts/to_a.rs",
+            "components": {}
+          },
+          {
+            "id": "00000000-0000-0000-0000-0000000c4a7e",
+            "name": "Crate",
+            "parent": null,
+            "transform": {
+              "position": [
+                3.0,
+                3.0,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "scale": [
+                1.0,
+                1.0,
+                1.0
+              ]
+            },
+            "visual": {
+              "shape": "sprite",
+              "color": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              "size": [
+                0.5,
+                0.5,
+                1.0
+              ]
+            },
+            "body": null,
+            "script": null,
+            "components": {}
+          }
+        ]
+      }
+    ],
+    "links": [],
+    "positions": {}
+  },
+  "schema_version": 2,
+  "id": "161a0be1-8ae6-47bd-b14b-bee119e1a7bd",
+  "name": "Persistent entity allocation fixture",
+  "settings": {
+    "game_variables": {
+      "00000000-0000-0000-0000-0000000000d1": {
+        "name": "updates",
+        "initial": 0.0
+      },
+      "00000000-0000-0000-0000-0000000000d2": {
+        "name": "starts",
+        "initial": 0.0
+      },
+      "00000000-0000-0000-0000-0000000000d3": {
+        "name": "crossings",
+        "initial": 0.0
+      }
+    },
+    "game_title": "",
+    "two_dimensional": true,
+    "icon": null,
+    "max_entities": 4096,
+    "max_components": 64,
+    "max_systems": 64
+  },
+  "scene": {
+    "id": "00000000-0000-0000-0000-00000005ce0a",
+    "name": "A",
+    "entities": [
+      {
+        "gameplay": {
+          "layer": 0,
+          "collision_mask": 4294967295,
+          "persist": true
+        },
+        "id": "00000000-0000-0000-0000-000000004e40",
+        "name": "Hero",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": {
+          "shape": "sprite",
+          "color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "size": [
+            0.5,
+            0.5,
+            1.0
+          ]
+        },
+        "body": {
+          "kind": "dynamic",
+          "gravity": 0.0,
+          "initial_velocity": [
+            0.5,
+            0.0
+          ]
+        },
+        "script": "scripts/hero.rs",
+        "components": {
+          "Stats": {
+            "hp": 5
+          }
+        }
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000d1a",
+        "name": "Director",
+        "parent": null,
+        "transform": {
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "visual": null,
+        "body": null,
+        "script": "scripts/to_b.rs",
+        "components": {}
+      }
+    ]
+  },
+  "scripts": {
+    "scripts/hero.rs": "// Session allocation fixture",
+    "scripts/to_a.rs": "// Session allocation fixture",
+    "scripts/to_b.rs": "// Session allocation fixture"
+  },
+  "rust_modules": {
+    "scripts/hero.rs": "AGFzbQEAAAABHARgA35+fABgAn5+AX9gBX19fX9/AGAEfX19fwACNwIGbWlyX3YxEWdhbWVfYWRkX3ZhcmlhYmxlAAAGbWlyX3YyEWVudGl0eV9wZXJzaXN0ZW50AAEDAwICAwUDAQABBgYBfwFBAAsHMQQGbWVtb3J5AgAFdGlja3MDAAltaXJfc3RhcnQAAhBtaXJfZml4ZWRfdXBkYXRlAAMKQQISAELSAUIARAAAAAAAAPA/EAALLABCAEIAEAFFBEAACyMAQQFqJABBwAAjADYCAELRAUIARAAAAAAAAPA/EAALACMEbmFtZQESAgADYWRkAQpwZXJzaXN0ZW50BwgBAAV0aWNrcw==",
+    "scripts/to_a.rs": "AGFzbQEAAAABFwRgAn5+AGADfn58AGAAAX5gBH19fX8AAkQDBm1pcl92MRBnYW1lX2VudGVyX3NjZW5lAAAGbWlyX3YxEWdhbWVfYWRkX3ZhcmlhYmxlAAEGbWlyX3YyBHRpY2sAAgMCAQMHFAEQbWlyX2ZpeGVkX3VwZGF0ZQADCikBJwAQAkL4AIJC9wBRBEBC0wFCAEQAAAAAAADwPxABQoqcF0IAEAALCwAaBG5hbWUBEwMABWVudGVyAQNhZGQCBHRpY2s=",
+    "scripts/to_b.rs": "AGFzbQEAAAABFwRgAn5+AGADfn58AGAAAX5gBH19fX8AAkQDBm1pcl92MRBnYW1lX2VudGVyX3NjZW5lAAAGbWlyX3YxEWdhbWVfYWRkX3ZhcmlhYmxlAAEGbWlyX3YyBHRpY2sAAgMCAQMHFAEQbWlyX2ZpeGVkX3VwZGF0ZQADCikBJwAQAkL4AIJC9wBRBEBC0wFCAEQAAAAAAADwPxABQoucF0IAEAALCwAaBG5hbWUBEwMABWVudGVyAQNhZGQCBHRpY2s="
+  },
+  "components": {
+    "Stats": {
+      "fields": {
+        "hp": {
+          "type": "number",
+          "default": 5.0
+        }
+      }
+    }
+  },
+  "systems": []
+}
