@@ -61,7 +61,7 @@ impl VariableCondition {
     }
 }
 
-/// The event that starts a [`Sequence`]. Entity fields name entities in the same scene.
+/// The event that starts a [`Sequence`]. Entity fields name authored entities in the scene world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
@@ -221,7 +221,7 @@ pub enum TimingConstraint {
 }
 
 pub(crate) fn validate_trigger(trigger: &Trigger, scene: &Scene, project: &Project) -> bool {
-    let find = |id: &Uuid| scene.entities.iter().find(|entity| entity.id == *id);
+    let find = |id: &Uuid| crate::scene_graph::authored_target(project, scene, *id);
     match trigger {
             Trigger::SceneStarted => true,
             Trigger::ActionPressed { action } => project
@@ -260,11 +260,7 @@ pub(crate) fn validate(scene: &Scene, project: &Project) -> Result<(), String> {
     if scene.sequences.is_empty() {
         return Ok(());
     }
-    let entities: BTreeMap<_, _> = scene
-        .entities
-        .iter()
-        .map(|entity| (entity.id, entity))
-        .collect();
+    let target = |id| crate::scene_graph::authored_target(project, scene, id);
     let mut sequence_ids = BTreeSet::new();
     let mut cue_count = 0;
     if scene.sequences.len() > MAX_SEQUENCES {
@@ -314,14 +310,12 @@ pub(crate) fn validate(scene: &Scene, project: &Project) -> Result<(), String> {
                         && (0.2..=500.).contains(&zoom)
                 }
                 Action::ReleaseCamera | Action::Effect { .. } => true,
-                Action::Animation { entity, state } => entities
-                    .get(&entity)
+                Action::Animation { entity, state } => target(entity)
                     .and_then(|e| e.animation(project))
                     .is_some_and(|set| set.states.iter().any(|s| s.id == state)),
                 Action::Sound { entity, gain } => {
                     (0. ..=1.).contains(&gain)
-                        && entities
-                            .get(&entity)
+                        && scene.entities.iter().find(|e| e.id == entity)
                             .and_then(|e| e.sound.as_ref())
                             .is_some_and(|sound| {
                                 sound.source.is_some() && !sound.autoplay && !sound.clip.looping
@@ -329,7 +323,7 @@ pub(crate) fn validate(scene: &Scene, project: &Project) -> Result<(), String> {
                 }
                 Action::Light { entity, opacity } => {
                     (0. ..=1.).contains(&opacity)
-                        && entities.get(&entity).is_some_and(|e| e.light.is_some())
+                        && target(entity).is_some_and(|e| e.light.is_some())
                 }
                 Action::Tween { tween } => {
                     crate::time::validate_tween(project, scene, &tween).map_err(|detail| {

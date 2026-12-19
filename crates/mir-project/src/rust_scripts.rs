@@ -914,6 +914,7 @@ pub fn on_fixed_update(game: &mut Game) {
             (angle - (std::f32::consts::TAU - 3.5)).abs() < 1e-4,
             "{angle}"
         );
+        compare_web_frames(&project, 40);
     }
 
     #[test]
@@ -1025,6 +1026,7 @@ pub fn on_event(game: &mut Game, event: Event) {
                 .iter()
                 .all(|e| e.name != "Bullet")
         );
+        compare_web_frames(&game.project, 32);
     }
 
     #[test]
@@ -1151,6 +1153,7 @@ pub fn on_stop(game: &mut Game) {
             state_hash(&runtime).unwrap()
         };
         assert_eq!(play(&game.project), play(&editor));
+        compare_web_frames(&game.project, 120);
     }
 
     #[test]
@@ -1275,6 +1278,7 @@ pub fn on_event(game: &mut Game, event: Event) {
         // One full step at scale 1, then eleven half steps.
         let x = runtime.snapshot().entities[0].transform.position[0];
         assert!((x - 6.5).abs() < 1e-4, "{x}");
+        compare_web_frames(&project, 12);
     }
 
     #[test]
@@ -1433,9 +1437,154 @@ pub fn on_fixed_update(game: &mut Game) {
         // counter across the scene change and started once.
         assert_eq!(runtime.game_variable(updates), Some(12.));
         assert_eq!(runtime.game_variable(starts), Some(1.));
+        compare_web_frames(&project, 16);
+    }
+
+    // Point MIR_WEB_RUNTIME_JS at the Node binding generated from mir-web-runtime.wasm.
+    // Without it these fixtures continue to run only the native guest checks.
+    fn compare_web_frames(project: &Project, ticks: usize) {
+        use mir_engine::{input::InputFrame, runtime::{PresentationFrame, Runtime}};
+        use serde_json::json;
+
+        let Some(binding) = std::env::var_os("MIR_WEB_RUNTIME_JS") else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let fixture = folder.path().join("frames.json");
+        let mut runtime = Runtime::new(project).unwrap();
+        let mut presentation = PresentationFrame::default();
+        let frames: Vec<_> = (0..ticks).map(|_| {
+            runtime.step_frame(1. / 60., &InputFrame::default());
+            let view = runtime.play_camera().unwrap_or_default();
+            let frame = presentation.update(&runtime, &view);
+            json!({
+                "scene": runtime.active_scene().id,
+                "entities": serde_json::to_string(&frame.entities).unwrap(),
+                "diagnostics": runtime.diagnostics.len(),
+            })
+        }).collect();
+        fs::write(&fixture, serde_json::to_vec(&json!({"project": project, "frames": frames})).unwrap()).unwrap();
+        let node = r#"
+const assert = require('node:assert/strict');
+const data = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
+const { PlaySession } = require(process.argv[1]);
+const session = new PlaySession(JSON.stringify(data.project));
+for (const [index, native] of data.frames.entries()) {
+  session.advance_frame(1 / 60);
+  const { entities } = JSON.parse(session.frame_json());
+  assert.deepEqual(entities, JSON.parse(native.entities), `scene presentation on tick ${index + 1}`);
+  assert.equal(JSON.parse(session.presentation_options()).scene, native.scene);
+  assert.equal(JSON.parse(session.diagnostics()).length, native.diagnostics);
+}
+"#;
+        let output = Command::new("node")
+            .args(["-e", node])
+            .arg(binding)
+            .arg(fixture)
+            .output()
+            .expect("Node is required when MIR_WEB_RUNTIME_JS is set");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        println!("Wasmi and native frames match for {} ({ticks} ticks)", project.name);
     }
 
     fn game_angle(rotation: [f32; 4]) -> f32 {
         2. * rotation[2].atan2(rotation[3])
+    }
+
+    #[test]
+    #[ignore = "requires rustc with the wasm32-unknown-unknown target"]
+    fn rust_sdk_structured_fields_nested_queries_and_3d_rotation() {
+        use mir_engine::{Entity, input::InputFrame, runtime::Runtime, texture::TextureAsset};
+        use serde_json::json;
+
+        let mut project = Project::new("SDK fields and 3D rotation".into(), "empty").unwrap();
+        let asset = uuid::Uuid::from_u128(0xa5);
+        let texture = TextureAsset::from_png(
+            "assets/sample.png".into(),
+            include_bytes!("../../mir-engine/tests/fixtures/sprite.png"),
+        ).unwrap();
+        project.textures.insert(asset, texture);
+        project.components = serde_json::from_value(json!({
+            "Data": {"fields": {
+                "offset": {"type": "vec2", "default": [2, -3]},
+                "tint": {"type": "color", "default": [1, 0.5, 0.25, 1]},
+                "label": {"type": "string", "default": ""},
+                "target": {"type": "entity"},
+                "image": {"type": "asset", "asset": "texture"},
+                "weights": {"type": "list", "item": {"type": "number"}, "max": 3}
+            }},
+            "Marker": {"fields": {}}
+        })).unwrap();
+        let path = "scripts/fields.rs";
+        let mut actor = Entity::empty("Actor", [0.; 3]);
+        actor.id = uuid::Uuid::from_u128(0xa1);
+        actor.script = Some(path.into());
+        let mut peer = Entity::empty("Peer", [0.; 3]);
+        peer.id = uuid::Uuid::from_u128(0xa2);
+        let defaults: std::collections::BTreeMap<_, _> = project.components["Data"].fields.iter()
+            .map(|(name, field)| (name.clone(), field.default.clone()))
+            .collect();
+        let mut values = defaults.clone();
+        values.insert("image".into(), json!(asset));
+        actor.components.insert("Data".into(), values);
+        peer.components.insert("Data".into(), defaults);
+        peer.components.insert("Marker".into(), Default::default());
+        let peer_id = peer.id;
+        project.scene.entities = vec![actor, peer];
+        project.scripts.insert(path.into(), r#"
+use mir_script::prelude::*;
+
+const PEER: EntityId = EntityId(0xa2);
+const ROTATION: [f32; 4] = [0.0, 0.6, 0.0, 0.8];
+
+fn check(ok: bool) {
+    if !ok {
+        core::hint::black_box(None::<u8>).unwrap();
+    }
+}
+
+pub fn on_fixed_update(game: &mut Game) {
+    let me = game.entity();
+    if game.tick() == 1 {
+        let mut outer = game.query("Data");
+        check(outer.next() == Some(me));
+        check(game.query("Marker").next() == Some(PEER));
+        check(outer.next().is_none());
+        check(game.query("Data").count() == 2);
+        let offset = game.field_vec2(me, "Data", "offset").unwrap();
+        let tint = game.field_color(me, "Data", "tint").unwrap();
+        let image = game.field_asset(me, "Data", "image");
+        check(image == Some(AssetId(0xa5)));
+        game.set_field_vec2(PEER, "Data", "offset", [offset[0] + 1.0, offset[1]]);
+        game.set_field_color(PEER, "Data", "tint", tint);
+        game.set_field_text(PEER, "Data", "label", "준비");
+        game.set_field_entity(PEER, "Data", "target", Some(me));
+        game.set_field_asset(PEER, "Data", "image", image);
+        game.set_field_len(PEER, "Data", "weights", 2);
+        game.set_field_number_at(PEER, "Data", "weights", 1, 7.0);
+        game.set_rotation_quat(PEER, ROTATION);
+    } else {
+        check(game.field_vec2(PEER, "Data", "offset") == Some([3.0, -3.0]));
+        check(game.field_color(PEER, "Data", "tint") == Some([1.0, 0.5, 0.25, 1.0]));
+        check(game.field_text(PEER, "Data", "label").unwrap().as_str() == "준비");
+        check(game.field_entity(PEER, "Data", "target") == Some(me));
+        check(game.field_asset(PEER, "Data", "image") == Some(AssetId(0xa5)));
+        check(game.field_number_at(PEER, "Data", "weights", 1) == Some(7.0));
+        for (actual, expected) in game.rotation_quat_of(PEER).unwrap().into_iter().zip(ROTATION) {
+            check((actual - expected).abs() < 0.00001);
+        }
+    }
+}
+"#.into());
+        prepare(&mut project).unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        for _ in 0..2 {
+            runtime.step_frame(1. / 60., &InputFrame::default());
+        }
+        assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
+        let snapshot = runtime.snapshot();
+        let peer = snapshot.entities.iter().find(|entity| entity.id == peer_id).unwrap();
+        assert_eq!(peer.components["Data"]["weights"], json!([0.0, 7.0]));
+        compare_web_frames(&project, 2);
     }
 }

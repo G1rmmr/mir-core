@@ -1951,7 +1951,7 @@ pub struct EventDefinition {
 pub struct EventEmission {
     /// Name of a user event declared by the project.
     pub event: String,
-    /// A scene entity to address, or `None` to broadcast.
+    /// An entity in the scene's world to address, or `None` to broadcast.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Uuid>,
     /// Values to override. Omitted fields keep the defaults from the declaration.
@@ -1972,7 +1972,7 @@ impl EventEmission {
         let definition = project.events.get(&self.event)
             .ok_or_else(|| format!("User event {:?} is not declared", self.event))?;
         if let Some(target) = self.target
-            && !scene.entities.iter().any(|entity| entity.id == target)
+            && crate::scene_graph::authored_target(project, scene, target).is_none()
         {
             return Err(format!("User event {:?} targets an entity outside the scene: {target}", self.event));
         }

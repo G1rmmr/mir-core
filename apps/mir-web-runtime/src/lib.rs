@@ -52,6 +52,12 @@ pub fn authored_events_profile() -> String {
     mir_engine::package::PLAYER_AUTHORED_EVENTS.into()
 }
 
+/// Capability for layered scene content and cross-scene authored targets.
+#[wasm_bindgen]
+pub fn scene_world_targets_profile() -> String {
+    mir_engine::package::PLAYER_SCENE_WORLD_TARGETS.into()
+}
+
 /// Capability for list payloads in user events.
 #[wasm_bindgen]
 pub fn user_event_lists_profile() -> String {
