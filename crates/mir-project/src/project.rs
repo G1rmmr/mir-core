@@ -2603,6 +2603,89 @@ mod tests {
         assert_eq!(reopened.editor.project, project);
     }
     #[test]
+    fn legacy_graph_event_payload_is_preserved_on_open_and_normalized_on_save() {
+        use mir_engine::{
+            EventEmission,
+            direction::Trigger,
+            game_state::Value,
+            logic_graph::{Graph, LOCALS, Node, Operation},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("legacy-events");
+        let mut project = Project::new("Events".into(), "starter-2d").unwrap();
+        project.events.insert(
+            "alarm".into(),
+            serde_json::from_value(serde_json::json!({
+                "fields": {"count": {"type": "number", "default": 0}}
+            }))
+            .unwrap(),
+        );
+        let entry = Uuid::new_v4();
+        let emission = EventEmission {
+            event: "alarm".into(),
+            target: Some(project.scene.entities[0].id),
+            payload: BTreeMap::from([("count".into(), serde_json::json!(7.0))]),
+        };
+        project.scene.logic_graphs.push(Graph {
+            id: Uuid::new_v4(),
+            name: "Send alarm".into(),
+            trigger: Trigger::SceneStarted,
+            repeat: false,
+            entry,
+            locals: [Value::Number(0.); LOCALS],
+            nodes: vec![Node {
+                id: entry,
+                position: [24, 32],
+                operation: Operation::EmitUserEvent(emission.clone()),
+                next: None,
+                otherwise: None,
+            }],
+            clock: Default::default(),
+        });
+        drop(ProjectSession::create(&root, project).unwrap());
+
+        let scene_path = root.join(SCENE);
+        let saved = fs::read(&scene_path).unwrap();
+        let mut scene: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let operation = scene["logic_graphs"][0]["nodes"][0]["operation"]
+            .as_object_mut()
+            .unwrap();
+        let payload = operation.remove("payload").unwrap();
+        operation.insert("fields".into(), payload);
+        let legacy = serde_json::to_vec_pretty(&scene).unwrap();
+        fs::write(&scene_path, &legacy).unwrap();
+
+        let mut opened = ProjectSession::open(&root).unwrap();
+        assert_eq!(fs::read(&scene_path).unwrap(), legacy);
+        assert_eq!(
+            opened.editor.project.scene.logic_graphs[0].nodes[0].operation,
+            Operation::EmitUserEvent(emission.clone()),
+        );
+        opened.save().unwrap();
+        drop(opened);
+        let canonical: serde_json::Value =
+            serde_json::from_slice(&fs::read(&scene_path).unwrap()).unwrap();
+        let operation = &canonical["logic_graphs"][0]["nodes"][0]["operation"];
+        assert_eq!(operation["payload"]["count"], serde_json::json!(7.0));
+        assert!(operation.get("fields").is_none());
+        let reopened = ProjectSession::open(&root).unwrap();
+        assert_eq!(
+            reopened.editor.project.scene.logic_graphs[0].nodes[0].operation,
+            Operation::EmitUserEvent(emission),
+        );
+        drop(reopened);
+
+        scene["logic_graphs"][0]["nodes"][0]["operation"]["payload"] =
+            serde_json::json!({"count": 8});
+        let ambiguous = serde_json::to_vec_pretty(&scene).unwrap();
+        fs::write(&scene_path, &ambiguous).unwrap();
+        let error = ProjectSession::open(&root).err().expect("ambiguous payload");
+        assert!(error.contains("duplicate field") && error.contains("payload"), "{error}");
+        assert_eq!(fs::read(&scene_path).unwrap(), ambiguous);
+    }
+
+    #[test]
     fn manifest_without_events_unchanged() {
         let project = Project::new("Plain".into(), "starter-2d").unwrap();
         let files = project_files(&project, false).unwrap();
