@@ -1,7 +1,7 @@
-name: Issue 4 Linux native player traces
+name: Issue 4 Linux native player
 on:
   push:
-    branches: [codex/issue-4-linux-player-traces]
+    branches: [codex/issue-4-x11-redraw]
 permissions:
   contents: read
 jobs:
@@ -23,4 +23,7 @@ jobs:
           cargo build --release --locked -p mir-player --features allocation-audit
           cargo run --locked -p mir-engine --example runtime_allocations -- --persist-fixture --write-player-fixture persist-game.json
           echo '[{"ticks":720,"move_x":0,"move_y":0,"jump":false}]' > persist-replay.json
-          xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720
+          if ! xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720; then
+            MIR_UNIX_ALLOCATION_STACKS=1 xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720
+            exit 1
+          fi

@@ -68,6 +68,8 @@ mod enabled {
     static BYTES: AtomicUsize = AtomicUsize::new(0);
     #[cfg(unix)]
     static TRACES: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(unix)]
+    static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
     #[derive(Clone, Copy, Default)]
     struct Sample {
@@ -95,7 +97,7 @@ mod enabled {
             return;
         }
         #[cfg(unix)]
-        {
+        if TRACE_ENABLED.load(Ordering::Relaxed) {
             if IN_TRACE.try_with(Cell::get).unwrap_or(true) {
                 return;
             }
@@ -186,6 +188,8 @@ mod enabled {
     }
 
     pub(crate) fn start() {
+        #[cfg(unix)]
+        TRACE_ENABLED.store(std::env::var_os("MIR_UNIX_ALLOCATION_STACKS").is_some(), Ordering::Relaxed);
         #[cfg(windows)]
         super::stacks::start();
         #[cfg(target_os = "macos")]
