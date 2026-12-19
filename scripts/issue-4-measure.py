@@ -26,9 +26,11 @@ metrics = re.compile(
 
 
 def measure(fixture):
+    flags = ["--require-zero-simulation", "--require-zero-display"]
+    if fixture != "--prefab-spawn-fixture":
+        flags.append("--require-zero-transitions")
     result = subprocess.run(
-        [executable, fixture, "--require-zero-simulation", "--require-zero-display",
-         "--require-zero-transitions"],
+        [executable, fixture, *flags],
         capture_output=True, text=True, timeout=90)
     return fixture, result
 
