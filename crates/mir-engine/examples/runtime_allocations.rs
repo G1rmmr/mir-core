@@ -841,7 +841,7 @@ fn compare_gameplay_rules() -> Result<(), Box<dyn std::error::Error>> {
 
 /// A gun script fires a two-node bullet prefab every sixth tick into three slots, despawning
 /// the oldest bullet as it fires, so every other shot is refused while the slot frees at
-/// the next boundary. Bullets carry a component and a moving body.
+/// the next boundary. Bullets detach their component before the slot is reused.
 fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use mir_engine::{ComponentDefinition, FieldDefinition, FieldType, Prefab};
     let mut project = Project::new("Prefab spawn allocation fixture".into(), "empty")?;
@@ -878,6 +878,14 @@ fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::err
             ("offset".into(), serde_json::json!([1.5, -2.5])),
         ].into(),
     );
+    let detach_script = "scripts/detach_damage.rs";
+    project.systems.push(mir_engine::SystemDefinition {
+        name: "DetachDamage".into(),
+        script: detach_script.into(),
+        query: vec!["Damage".into()],
+        enabled: true,
+        while_paused: false,
+    });
     let mut trail = Entity::sprite("Trail", [-0.3, 0., 0.], [0.1; 3], [1., 0.5, 0., 1.]);
     trail.parent = Some(bullet.id);
     let prefab = uuid::Uuid::from_u128(0xb011e7);
@@ -916,6 +924,21 @@ fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::err
                         (i64.store offset=8 (local.get $at) (call $spawned (i32.const 1)))))
                 (global.set $slot (i32.rem_u (i32.add (global.get $slot) (i32.const 1)) (i32.const 3)))))))"#;
     use base64::Engine as _;
+    project
+        .scripts
+        .insert(detach_script.into(), "// Detach the spawned component".into());
+    let detach = r#"(module
+        (import "mir_v1" "remove_component" (func $detach (param i32 i32)))
+        (import "mir_v2" "tick" (func $tick (result i64)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "Damage")
+        (func (export "mir_update") (param f32 f32 f32 i32)
+            (if (i64.eq (i64.rem_u (call $tick) (i64.const 6)) (i64.const 3))
+                (then (call $detach (i32.const 0) (i32.const 6))))))"#;
+    project.rust_modules.insert(
+        detach_script.into(),
+        base64::engine::general_purpose::STANDARD.encode(wat::parse_str(detach)?),
+    );
     project.rust_modules.insert(
         path.into(),
         base64::engine::general_purpose::STANDARD.encode(wat::parse_str(wat)?),
@@ -3230,6 +3253,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (game, trace)
     };
     let package = !source.to_string_lossy().starts_with("--");
+    let options: Vec<_> = args.collect();
+    if let [option, path] = options.as_slice()
+        && option == "--write-player-fixture"
+    {
+        std::fs::write(path, game.to_json()?)?;
+        return Ok(());
+    }
     let mut load = Sample::default();
     // An exported package starts where the native player and the server start it: at the
     // flow's start scene, through its loading scene. Fixtures start in their current scene.
@@ -3240,7 +3270,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Runtime::from_current_scene(&game.project)
         }
     })?;
-    let options: Vec<_> = args.collect();
     let (mut require_zero_simulation, mut require_zero_display, mut require_zero_transitions) =
         (false, false, false);
     let (mut tick_timings, mut print_hash) = (false, false);
@@ -3338,6 +3367,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawned, despawned and refused spawns seen across the replay.
     let mut spawn_events = [0usize; 3];
     let mut verified_templates = 0usize;
+    let mut awaiting_detach = std::collections::HashSet::new();
+    let mut detached_components = 0usize;
     // Times the cascade fixture's tag joined a bullet and was detached by its despawn.
     let mut tag_moves = [0usize; 2];
     let mut tag_parent = None;
@@ -3473,6 +3504,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scene = sample.record(|| frame.update(&world, &view));
             black_box(&*scene);
             if source == "--prefab-spawn-fixture" {
+                for row in &scene.entities {
+                    if !row.components.contains_key("Damage") && awaiting_detach.remove(&row.id) {
+                        detached_components += 1;
+                    }
+                }
                 // Verify the actual reactivated row, not a permanently live template.
                 for event in world.events.current() {
                     if let mir_engine::runtime::events::Event::Spawned { entity, .. } = event {
@@ -3490,6 +3526,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return Err("Spawned template lost its component values".into());
                         }
                         verified_templates += 1;
+                        awaiting_detach.insert(*entity);
                     }
                 }
             }
@@ -3864,15 +3901,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // incorrect reuse of a full slot must fail even when allocations are zero.
         if spawn_events != [90, 87, 30]
             || verified_templates != spawned
+            || detached_components != spawned
             || !world.diagnostics.is_empty()
         {
             return Err(format!(
-                "The prefab spawn fixture did not cycle its slots: {spawned} spawned, {verified_templates} verified, {despawned} despawned, {rejected} refused, diagnostics {:?}",
+                "The prefab spawn fixture did not cycle its slots: {spawned} spawned, {verified_templates} verified, {detached_components} detached, {despawned} despawned, {rejected} refused, diagnostics {:?}",
                 world.diagnostics.first()
             )
             .into());
         }
-        println!("prefab spawns: {spawned} spawned, {despawned} despawned, {rejected} refused");
+        println!("prefab spawns: {spawned} spawned, {detached_components} detached, {despawned} despawned, {rejected} refused");
     }
     if source == "--prefab-cascade-fixture" {
         let [spawned, despawned, rejected] = spawn_events;
