@@ -6,14 +6,9 @@ import subprocess
 import sys
 
 
-mode = sys.argv[1]
-if mode == "disable-warmup":
-    executor = pathlib.Path("crates/mir-engine/src/runtime/rapier/executor.rs")
-    source = executor.read_text()
-    start = source.index("                pool.broadcast(")
-    end = source.index("                let (jobs, work)", start)
-    executor.write_text(source[:start] + source[end:])
-    sys.exit()
+# Run against a release build without mutating engine sources.
+if len(sys.argv) != 1:
+    raise SystemExit("usage: python3 scripts/issue-4-measure.py")
 
 executable = pathlib.Path("target/release/examples/runtime_allocations").resolve()
 if sys.platform == "win32":
@@ -46,11 +41,11 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             failures[fixture] += 1
         for group, calls, size in metrics.findall(result.stdout):
             summaries[fixture, group][int(calls), int(size)] += 1
-print(f"{mode}: {sum(failures.values())} failures over {len(fixtures) * 40} runs")
+print(f"{sum(failures.values())} failures over {len(fixtures) * 40} runs")
 for fixture in fixtures:
     print(f"{fixture}: failures={failures[fixture]}")
     for (name, group), samples in sorted(summaries.items()):
         if fixture == name:
             print(f"  {group} (calls, bytes): {dict(sorted(samples.items()))}")
-if mode == "warm" and failures:
+if failures:
     sys.exit(1)

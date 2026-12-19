@@ -618,6 +618,52 @@ mod tests {
     }
 
     #[test]
+    fn graph_emits_typed_user_events_on_the_next_tick() {
+        use serde_json::json;
+
+        let mut project = Project::new("Event graph".into(), "empty").unwrap();
+        project.events.insert("alarm".into(), serde_json::from_value(json!({ "fields": {
+            "text": { "type": "string", "default": "default" },
+            "count": { "type": "number", "default": 7 },
+        }})).unwrap());
+        let id = Uuid::new_v4();
+        project.scene.logic_graphs.push(Graph {
+            id: Uuid::new_v4(),
+            name: "Emit alarm".into(),
+            trigger: Trigger::SceneStarted,
+            repeat: false,
+            entry: id,
+            locals: [Value::Number(0.); LOCALS],
+            nodes: vec![Node {
+                id,
+                position: [0; 2],
+                operation: Operation::EmitUserEvent(crate::EventEmission {
+                    event: "alarm".into(),
+                    target: None,
+                    payload: [("text".into(), json!("안녕"))].into(),
+                }),
+                next: None,
+                otherwise: None,
+            }],
+            clock: Default::default(),
+        });
+        project.validate().unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.step(1. / 60., Input::default());
+        assert!(!runtime.events.dispatch.iter().any(|event| matches!(event, Event::User { .. })));
+        let (name, payload) = runtime.events.current().iter()
+            .find_map(|event| runtime.events.user_event_json(event)).unwrap();
+        assert_eq!(name, "alarm");
+        assert_eq!(payload, json!({"count": 7.0, "text": "안녕"}));
+        runtime.step(1. / 60., Input::default());
+        assert_eq!(runtime.events.dispatch.iter().filter(|event| matches!(event, Event::User { .. })).count(), 1);
+
+        let Operation::EmitUserEvent(emission) = &mut project.scene.logic_graphs[0].nodes[0].operation else { unreachable!() };
+        emission.payload.insert("count".into(), json!("wrong type"));
+        assert!(project.validate().is_err());
+    }
+
+    #[test]
     fn graph_triggers_on_user_event() {
         use crate::{
             direction::Trigger,
