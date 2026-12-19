@@ -25,6 +25,10 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y libudev-dev pkg-config
+          fi
           cargo build --release --locked -p mir-engine --example runtime_allocations
       - name: Run four concurrent processes and print allocation stacks
         run: python scripts/issue-4-measure.py warm

@@ -40,12 +40,12 @@ fn other_threads() -> (usize, usize) {
 
 fn record(size: usize) {
     let tick = TRACE_TICK.load(Ordering::Relaxed);
-    if tick != 0 && TRACES.load(Ordering::Relaxed) < 8 {
+    if tick != 0 {
         let nested = IN_TRACE.try_with(std::cell::Cell::get).unwrap_or(true);
         if nested {
             return;
         }
-        if TRACES.fetch_add(1, Ordering::Relaxed) < 8 {
+        if TRACES.load(Ordering::Relaxed) < 8 && TRACES.fetch_add(1, Ordering::Relaxed) < 8 {
             let _ = IN_TRACE.try_with(|busy| {
                 busy.set(true);
                 let thread = std::thread::current();
