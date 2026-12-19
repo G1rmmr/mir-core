@@ -9,12 +9,11 @@ use mir_engine::{
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub struct Slot {
     publication: publication::Publication,
-    _lock: File,
     game: String,
     last: Option<(usize, u64)>,
     trace: Trace,
@@ -23,6 +22,41 @@ pub struct Slot {
     progress_mode: bool,
     protected: [bool; 2],
     recovered: bool,
+    // Keep ownership until all other slot fields have been dropped.
+    _lock: DirectoryLock,
+}
+
+struct DirectoryLock {
+    file: File,
+}
+
+impl DirectoryLock {
+    fn acquire(directory: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("checkpoint.lock"))
+            .map_err(|error| error.to_string())?;
+        file.try_lock()
+            .map_err(|error| format!("Checkpoint directory is locked: {error}"))?;
+        // Only a successful acquisition creates a guard that may unlock the file.
+        Ok(Self { file })
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily inherit this open file description.
+        // Closing our descriptor alone may leave the exclusive lock held until exec.
+        // Unlock explicitly while we still own it, including on initialization errors.
+        if let Err(error) = self.file.unlock() {
+            // Drop cannot return an error; do not panic during unwinding or remove
+            // the lock file. File's own Drop will still close our handle.
+            let _ = writeln!(io::stderr(), "Checkpoint directory unlock failed: {error}");
+        }
+    }
 }
 
 pub fn default_directory(project: &Project, name: Option<&str>) -> Result<PathBuf, String> {
@@ -42,19 +76,10 @@ pub fn default_directory(project: &Project, name: Option<&str>) -> Result<PathBu
 impl Slot {
     pub fn open(directory: PathBuf, project: &Project) -> Result<(Self, Option<Runtime>), String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(directory.join("checkpoint.lock"))
-            .map_err(|error| error.to_string())?;
-        lock.try_lock()
-            .map_err(|error| format!("Checkpoint directory is locked: {error}"))?;
+        let lock = DirectoryLock::acquire(&directory)?;
         let mut slot = Self {
             publication: publication::Publication::new(&directory)
                 .map_err(|error| error.to_string())?,
-            _lock: lock,
             game: if project.settings.save.is_some() { String::new() } else { checkpoint::game_id(project)? },
             last: None,
             trace: Trace::default(),
@@ -63,6 +88,7 @@ impl Slot {
             progress_mode: project.settings.save.is_some() || project.settings.save_game_progress,
             protected: [false; 2],
             recovered: false,
+            _lock: lock,
         };
         let runtime = slot.load(project)?;
         // Progress saves record no inputs, so they skip the run buffer reservation.
@@ -200,6 +226,87 @@ mod tests {
         let mut project = Project::new("Save test".into(), "empty").unwrap();
         project.settings.save = Some(serde_json::from_str(r#"{"version":1}"#).unwrap());
         project
+    }
+
+    #[test]
+    fn slot_lock_is_exclusive_until_drop_and_reopen_preserves_checkpoints() {
+        use mir_engine::input::InputFrame;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let project = Project::new("Lock lifetime".into(), "starter-2d").unwrap();
+        let (mut slot, fresh) = Slot::open(path.into(), &project).unwrap();
+        assert!(fresh.is_none());
+
+        let mut runtime = Runtime::new(&project).unwrap();
+        let frame = InputFrame { move_x: 1., ..Default::default() };
+        for _ in 0..2 {
+            assert!(!slot.record(Action::Frame(frame)));
+            runtime.step_frame(1. / 60., &frame);
+            slot.save(&runtime).unwrap();
+        }
+        assert_eq!(slot.last, Some((1, 2)));
+        let expected = checkpoint::state_hash(&runtime).unwrap();
+        let before = [fs::read(slot.path(0)).unwrap(), fs::read(slot.path(1)).unwrap()];
+
+        // Model a descriptor inherited by a concurrent fork before exec without
+        // spawning processes, relying on scheduling, or introducing sleeps.
+        #[cfg(unix)]
+        let inherited = slot._lock.file.try_clone().unwrap();
+
+        // An unsuccessful contender must not release the first owner's lock.
+        for _ in 0..2 {
+            assert!(matches!(
+                Slot::open(path.into(), &project),
+                Err(error) if error.contains("Checkpoint directory is locked")
+            ));
+        }
+        assert_eq!(fs::read(slot.path(0)).unwrap(), before[0]);
+        assert_eq!(fs::read(slot.path(1)).unwrap(), before[1]);
+
+        drop(slot);
+        // The duplicated Unix descriptor is still alive at this point.
+        let (mut reopened, restored) = Slot::open(path.into(), &project).unwrap();
+        let restored = restored.unwrap();
+        assert_eq!(reopened.last, Some((1, 2)));
+        assert_eq!(checkpoint::state_hash(&restored).unwrap(), expected);
+        assert_eq!(fs::read(reopened.path(0)).unwrap(), before[0]);
+        assert_eq!(fs::read(reopened.path(1)).unwrap(), before[1]);
+
+        #[cfg(unix)]
+        drop(inherited);
+        assert!(matches!(
+            Slot::open(path.into(), &project),
+            Err(error) if error.contains("Checkpoint directory is locked")
+        ));
+
+        // Publication still alternates generations without replacing the last good slot.
+        reopened.save(&restored).unwrap();
+        assert_eq!(reopened.last, Some((0, 3)));
+        assert_eq!(fs::read(reopened.path(1)).unwrap(), before[1]);
+        drop(reopened);
+        let (final_slot, restored) = Slot::open(path.into(), &project).unwrap();
+        assert_eq!(final_slot.last, Some((0, 3)));
+        assert_eq!(checkpoint::state_hash(&restored.unwrap()).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_lock_releases_on_initialization_error_with_duplicate_alive() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut inherited = None;
+        // Model error propagation after acquisition, before a Slot exists.
+        let result = (|| -> Result<(), String> {
+            let lock = DirectoryLock::acquire(directory.path())?;
+            inherited = Some(lock.file.try_clone().unwrap());
+            Err("initialization failed".into())
+        })();
+        assert_eq!(result, Err("initialization failed".into()));
+        let lock = DirectoryLock::acquire(directory.path()).unwrap();
+        drop(inherited);
+        assert!(DirectoryLock::acquire(directory.path()).is_err());
+        drop(lock);
+        assert!(DirectoryLock::acquire(directory.path()).is_ok());
     }
 
     #[test]
