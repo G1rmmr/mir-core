@@ -616,6 +616,7 @@ pub struct Renderer {
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
     game_hud_pipeline: wgpu::RenderPipeline,
+    hud_depth_reset: Option<wgpu::RenderPipeline>,
     primitive_layout: wgpu::PipelineLayout,
     material_pipelines: Vec<MaterialSlot>,
     material_programs_enabled: bool,
@@ -1145,6 +1146,39 @@ impl Renderer {
             label: Some("Scanlines"),
             source: wgpu::ShaderSource::Wgsl(include_str!("scanlines.wgsl").into()),
         });
+        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal).then(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Reset depth for game controls"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &post_shader,
+                    entry_point: Some("depth_reset_vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_shader,
+                    entry_point: Some("depth_reset_fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        });
         let create_post = |label, fragment, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -1226,6 +1260,7 @@ impl Renderer {
             sprites,
             blend_modes: 0,
             game_hud_pipeline,
+            hud_depth_reset,
             primitive_layout: pipeline_layout,
             #[cfg(feature = "render-allocation-audit")]
             allocation_probe: Default::default(),
@@ -2535,6 +2570,8 @@ impl Renderer {
         };
         #[cfg(feature = "post-fx")]
         let filter = flags.bloom || flags.aa || !custom_passes.is_empty();
+        #[cfg(not(feature = "post-fx"))]
+        let filter = false;
         #[cfg(feature = "post-fx")]
         if filter && self.filters.is_none() {
             self.filters = Some(filters::Filters::new(
@@ -2746,6 +2783,36 @@ impl Renderer {
         };
         #[cfg(not(feature = "post-fx"))]
         let scene_target = target;
+        let scan = game && scene.entities.iter().any(|e| e.scanlines);
+        let grain = game && scene.entities.iter().any(|e| e.film_grain);
+        let has_controls = hud && has_hud_draws;
+        let hud_depth_reset = self.hud_depth_reset.as_ref().filter(|_| {
+            game && has_controls && !scan && !grain && !filter
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let hud_depth_reset = hud_depth_reset.filter(|_| self.viewport_timer.is_none());
+        if has_controls {
+            let pipeline = if game {
+                &self.game_hud_pipeline
+            } else {
+                self.sprites.color[0].as_ref().unwrap()
+            };
+            for (range, style) in draw_list::hud_batches(&self.draw.batches) {
+                let group = match &style.texture {
+                    Some(TextureSource::DebugWire) => &self.white.bind_group,
+                    Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
+                    _ => continue,
+                };
+                self.hud_draws.push(pipeline, group, range.clone());
+            }
+            self.hud_draws.prepare(&self.device, draw_bundle::Bindings {
+                camera: self.bind_group.clone(),
+                lighting: (!game).then(|| (self.lamp_group.clone(), transport_group.clone())),
+                quads: self.quads.clone(),
+                format: self.config.format,
+                emission: false,
+            }, self.bundle_compilation);
+        }
         for reflect_pass in [true, false] {
             if reflect_pass && !reflect {
                 continue;
@@ -2798,7 +2865,11 @@ impl Renderer {
                     view: &self.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.),
-                        store: wgpu::StoreOp::Store,
+                        store: if !reflect_pass && hud_depth_reset.is_some() {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -2875,6 +2946,12 @@ impl Renderer {
                 emission: mask.is_some(),
             }, self.bundle_compilation);
             draws.draw(&mut pass);
+            if !reflect_pass && let Some(reset) = hud_depth_reset {
+                // Preserve the independent HUD depth test without another Metal pass.
+                pass.set_pipeline(reset);
+                pass.draw(0..3, 0..1);
+                self.hud_draws.draw(&mut pass);
+            }
             drop(pass);
             if reflect_pass {
                 self.reflection.as_ref().unwrap().filter(&mut encoder);
@@ -2887,8 +2964,6 @@ impl Renderer {
                 .unwrap()
                 .apply(&self.device, &mut encoder, target, flags, custom_passes);
         }
-        let scan = game && scene.entities.iter().any(|e| e.scanlines);
-        let grain = game && scene.entities.iter().any(|e| e.film_grain);
         if scan || grain {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Post-process scanlines"),
@@ -2914,7 +2989,7 @@ impl Renderer {
                 pass.draw(0..3, seed..seed + 1);
             }
         }
-        if hud && has_hud_draws {
+        if has_controls && hud_depth_reset.is_none() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Game controls"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2936,26 +3011,6 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            let pipeline = if game {
-                &self.game_hud_pipeline
-            } else {
-                self.sprites.color[0].as_ref().unwrap()
-            };
-            for (range, style) in draw_list::hud_batches(&self.draw.batches) {
-                let group = match &style.texture {
-                    Some(TextureSource::DebugWire) => &self.white.bind_group,
-                    Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
-                    _ => continue,
-                };
-                self.hud_draws.push(pipeline, group, range.clone());
-            }
-            self.hud_draws.prepare(&self.device, draw_bundle::Bindings {
-                camera: self.bind_group.clone(),
-                lighting: (!game).then(|| (self.lamp_group.clone(), transport_group.clone())),
-                quads: self.quads.clone(),
-                format: self.config.format,
-                emission: false,
-            }, self.bundle_compilation);
             self.hud_draws.draw(&mut pass);
         }
         #[cfg(not(target_arch = "wasm32"))]
