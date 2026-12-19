@@ -1955,7 +1955,13 @@ pub struct EventEmission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Uuid>,
     /// Values to override. Omitted fields keep the defaults from the declaration.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "read_event_payload")]
+    // Draft editor builds wrote `fields`. Read it without changing the saved spelling.
+    #[serde(
+        default,
+        alias = "fields",
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_event_payload"
+    )]
     pub payload: BTreeMap<String, serde_json::Value>,
 }
 

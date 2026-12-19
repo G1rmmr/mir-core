@@ -139,6 +139,8 @@ pub fn on_fixed_update(game: &mut Game) {
 
 ### 사용자 이벤트
 
+로직 그래프의 `emit_user_event` 노드는 `payload`에 선언 기본값을 덮어쓸 값을 저장한다. 이전 편집기 초안이 저장한 `fields`도 프로젝트를 열 때 읽으며, 저장하면 `payload`를 쓴다. 한 노드에 두 키가 함께 있으면 열기 오류를 반환한다.
+
 프로젝트의 `events`에 선언한 이벤트를 스크립트·씬 규칙·로직 그래프가 보내고 받는다. 선언 형식은 커스텀 컴포넌트와 같다. 필드 타입은 `number`, `boolean`, `string`, `vec2`, `color`, `entity`, `asset`, `enum`, `list`다. `entity`와 `asset` 필드는 `null`, 이 타입의 목록 필드는 빈 목록을 기본값으로 쓴다. 선언은 `mir.project.toml`에 저장되고, 선언이 없으면 파일과 게임 ID가 이전과 같다.
 
 ```json
