@@ -23,6 +23,8 @@ pub const ACCEPT: u16 = 1 << 5;
 pub const BACK: u16 = 1 << 6;
 /// Button bit for the west face button or right shoulder; applied as dash.
 pub const DASH: u16 = 1 << 7;
+/// Button bit for Select (View), used to enter or leave authored UI focus.
+pub const SELECT: u16 = 1 << 8;
 
 type Sample = (usize, u16, PadState);
 
@@ -248,6 +250,7 @@ fn read_pad((id, pad): (GamepadId, Gamepad<'_>)) -> Sample {
         (Button::East, BACK),
         (Button::West, DASH),
         (Button::RightTrigger, DASH),
+        (Button::Select, SELECT),
     ] {
         if pad.is_pressed(button) {
             buttons |= flag;

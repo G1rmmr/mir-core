@@ -1,6 +1,6 @@
 use mir_engine::input::{InputFrame, sources::PadState};
 
-pub use mir_engine::input::gamepad::{ACCEPT, BACK, DOWN, LEFT, RIGHT, START, UP};
+pub use mir_engine::input::gamepad::{ACCEPT, BACK, DOWN, LEFT, RIGHT, SELECT, START, UP};
 
 #[derive(Default)]
 pub struct Gamepad {
