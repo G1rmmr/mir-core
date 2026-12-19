@@ -68,6 +68,11 @@ export function authored_events_profile(): string;
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 
 /**
+ * Capability for layered scene content and cross-scene authored targets.
+ */
+export function scene_world_targets_profile(): string;
+
+/**
  * Version of the input imports available to compiled game scripts.
  */
 export function script_input_profile(): string;

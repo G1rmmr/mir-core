@@ -189,6 +189,8 @@ pub const PLAYER_DOOR_SEQUENCES: &str = "MIR_PLAYER_DOOR_SEQUENCES_1";
 pub const PLAYER_DIRECTOR_SEQUENCES: &str = "MIR_PLAYER_DIRECTOR_SEQUENCES_1";
 /// Player capability for sending user events from scene rules and logic graphs.
 pub const PLAYER_AUTHORED_EVENTS: &str = "MIR_PLAYER_AUTHORED_EVENTS_1";
+/// Player capability for scene content and authored targets that span scene worlds.
+pub const PLAYER_SCENE_WORLD_TARGETS: &str = "MIR_PLAYER_SCENE_WORLD_TARGETS_1";
 /// Player capability for list payloads and the corresponding script imports.
 pub const PLAYER_USER_EVENT_LISTS: &str = "MIR_PLAYER_USER_EVENT_LISTS_1";
 /// Player capability for former event names resolved by script lookups.
@@ -834,6 +836,13 @@ pub fn check_web_player_features(
             "Events sent from scene rules or logic graphs require {PLAYER_AUTHORED_EVENTS}. Rebuild the browser player with matching JavaScript and Wasm files."
         ));
     }
+    if uses_scene_world_targets(project)
+        && !web_profile(wasm, javascript, PLAYER_SCENE_WORLD_TARGETS, "scene_world_targets_profile")
+    {
+        return Err(format!(
+            "Layered scene content and cross-scene authored targets require {PLAYER_SCENE_WORLD_TARGETS}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
     if uses_user_event_lists(project)
         && !web_profile(wasm, javascript, PLAYER_USER_EVENT_LISTS, "user_event_lists_profile")
     {
@@ -860,6 +869,65 @@ pub fn check_web_player_features(
 
 fn uses_authored_events(project: &Project) -> bool {
     project.scenes().any(|scene| scene.event_emissions().next().is_some())
+}
+
+fn uses_scene_world_targets(project: &Project) -> bool {
+    use crate::{direction::{Action, Trigger}, gameplay::Command, logic_graph::Operation};
+
+    let persistent = crate::scene_graph::persistent_sets(project);
+    project.scenes().any(|scene| {
+        let additive = project.flow.additive.iter().any(|set| set.scenes.contains(&scene.id));
+        let layered_content = scene.entities.iter().any(|entity| {
+            (entity.camera.is_some() || entity.ui.is_some() || entity.light.is_some())
+                && (additive || persistent.iter().any(|set| {
+                    set.home == scene.id && set.ids.contains(&entity.id)
+                }))
+        });
+        let outside_scene = |id| scene.entities.iter().all(|entity| entity.id != id);
+        let trigger_target = |trigger: &Trigger| match trigger {
+            Trigger::ButtonPressed { entity }
+            | Trigger::PlateEntered { entity }
+            | Trigger::DoorOpened { entity }
+            | Trigger::GoalReached { entity }
+            | Trigger::AnimationFinished { entity }
+            | Trigger::Sensor { entity, .. }
+            | Trigger::Collision { entity, .. } => Some(*entity),
+            Trigger::UserEvent { entity, .. } => *entity,
+            _ => None,
+        };
+        let command_target = |command| match command {
+            Command::ApplyForce { entity, .. } | Command::ApplyImpulse { entity, .. } => Some(entity),
+            Command::SpawnPrefab { anchor, .. } => anchor,
+            Command::StartTimer { target, .. } | Command::CancelTimer { target, .. } => target,
+            _ => None,
+        };
+        layered_content
+            || scene.sequences.iter().any(|sequence| {
+                trigger_target(&sequence.trigger).is_some_and(outside_scene)
+                    || sequence.cues.iter().any(|cue| {
+                        let target = match &cue.action {
+                            Action::Animation { entity, .. } | Action::Light { entity, .. } => Some(*entity),
+                            Action::Gameplay { command } => command_target(*command),
+                            Action::EmitUserEvent(event) => event.target,
+                            Action::Tween { tween } => tween.target.entity(),
+                            _ => None,
+                        };
+                        target.is_some_and(outside_scene)
+                    })
+            })
+            || scene.logic_graphs.iter().any(|graph| {
+                trigger_target(&graph.trigger).is_some_and(outside_scene)
+                    || graph.nodes.iter().any(|node| {
+                        let target = match &node.operation {
+                            Operation::Command { command } => command_target(*command),
+                            Operation::EmitUserEvent(event) => event.target,
+                            Operation::Tween { tween } => tween.target.entity(),
+                            _ => None,
+                        };
+                        target.is_some_and(outside_scene)
+                    })
+            })
+    })
 }
 
 fn uses_event_aliases(project: &Project) -> bool {
@@ -1024,6 +1092,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             uses_authored_events(project),
             PLAYER_AUTHORED_EVENTS,
             "events sent from scene rules or logic graphs",
+        ),
+        (
+            uses_scene_world_targets(project),
+            PLAYER_SCENE_WORLD_TARGETS,
+            "layered scene content and cross-scene authored targets",
         ),
         (
             uses_user_event_lists(project),
@@ -1711,6 +1784,30 @@ mod tests {
         let error = check_web_player_features(project, &wasm, stale_glue).unwrap_err();
         assert!(error.contains(marker), "{error}");
         error
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn layered_scene_content_requires_the_scene_world_player_capability() {
+        let mut project = Project::new("Scene world".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut camera = crate::Entity::empty("Camera", [0.; 3]);
+        camera.camera = Some(crate::camera::Camera2D::default());
+        project.scene.entities.push(camera);
+        let native = PLAYER_ENTITY_CAMERA;
+        check_player_features(&v4(native.as_bytes()), &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+
+        project.scene.entities[0].gameplay.persist = true;
+        project.validate().unwrap();
+        assert!(check_player_features(&v4(native.as_bytes()), &project).unwrap_err()
+            .contains("layered scene content and cross-scene authored targets"));
+        let current = format!("{native} {PLAYER_SCENE_WORLD_TARGETS} {PLAYER_GAMEPLAY_RULES}");
+        check_player_features(&v4(current.as_bytes()), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_SCENE_WORLD_TARGETS, r#"(func (export "scene_world_targets_profile"))"#,
+            b"export function scene_world_targets_profile() {}", b"legacy",
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

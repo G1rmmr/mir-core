@@ -1081,6 +1081,37 @@ mod tests {
         // Authoring and package readers use the same data with no Rust script to generate the events.
         let project: crate::Project = serde_json::from_value(serde_json::to_value(project).unwrap()).unwrap();
         let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+        assert_authored_event_delivery(&mut runtime, target, score);
+    }
+
+    #[test]
+    fn authored_rules_and_graphs_resolve_persistent_and_additive_recipients() {
+        use crate::{Project, authoring::AdditiveSet, runtime::Runtime};
+
+        let (mut project, target, score) = authored_events();
+        let row = project.scene.entities.iter().position(|entity| entity.id == target).unwrap();
+        let recipient = project.scene.entities.remove(row);
+        let base = project.scene.id;
+        let mut source = Project::new("Recipient home".into(), "empty").unwrap().scene;
+        let source_id = source.id;
+        source.entities.push(recipient);
+        project.flow.scenes.push(source);
+        assert!(project.validate().is_err());
+
+        let mut additive = project.clone();
+        additive.flow.additive.push(AdditiveSet { base, scenes: vec![source_id] });
+        let mut world = Runtime::new(&additive).unwrap();
+        assert!(world.request_scene_load(source_id).is_some());
+        assert_authored_event_delivery(&mut world, target, score);
+
+        project.flow.scenes[0].entities.last_mut().unwrap().gameplay.persist = true;
+        project.flow.start = Some(source_id);
+        let mut world = Runtime::new(&project).unwrap();
+        world.enter_scene(base, None).unwrap();
+        assert_authored_event_delivery(&mut world, target, score);
+    }
+
+    fn assert_authored_event_delivery(runtime: &mut crate::runtime::Runtime, target: Uuid, score: Uuid) {
         let read = |world: &crate::runtime::Runtime| {
             world.events.current().iter().filter_map(|event| {
                 let (name, payload) = world.events.user_event_json(event)?;
@@ -1088,17 +1119,17 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         runtime.step_frame(1. / 60., &InputFrame::default());
-        assert_eq!(read(&runtime), vec![("charge".into(), json!({"amount": 3., "label": "충전", "ready": true}))]);
+        assert_eq!(read(runtime), vec![("charge".into(), json!({"amount": 3., "label": "충전", "ready": true}))]);
         assert!(runtime.events.current().iter().any(|event| {
             matches!(event, Event::User { sender, target: Some(id), .. } if sender.is_nil() && *id == target)
         }));
         assert_eq!(runtime.game_variable(score), Some(0.));
         runtime.step_frame(1. / 60., &InputFrame::default());
-        assert_eq!(read(&runtime), vec![("reply".into(), json!({"label": "received", "steps": [5., 8.]}))]);
+        assert_eq!(read(runtime), vec![("reply".into(), json!({"label": "received", "steps": [5., 8.]}))]);
         assert_eq!(runtime.game_variable(score), Some(0.));
         runtime.step_frame(1. / 60., &InputFrame::default());
         assert_eq!(runtime.game_variable(score), Some(7.));
-        assert!(read(&runtime).is_empty());
+        assert!(read(runtime).is_empty());
         assert!(runtime.diagnostics.is_empty());
     }
 

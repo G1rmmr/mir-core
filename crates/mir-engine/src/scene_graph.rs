@@ -12,8 +12,8 @@
 //! A [`SceneGraph::additive`](crate::authoring::SceneGraph::additive) set lists the scenes
 //! that may be open on top of a base scene. Any subset may be open at once, so the base
 //! world reserves rows for all of them. Persistent nodes and the entities of additive
-//! scenes enter worlds through reserved rows, like spawned prefab instances, so they may
-//! hold only what a spawnable prefab node may hold.
+//! scenes enter worlds through reserved rows, like spawned prefab instances. These scene
+//! rows also support authored cameras, UI controls and lights.
 use crate::{Project, Scene};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -102,6 +102,25 @@ pub fn additive_scenes(project: &Project, base: Uuid) -> &[Uuid] {
         .iter()
         .find(|set| set.base == base)
         .map_or(&[], |set| &set.scenes)
+}
+
+/// Resolves an authored ID that may be live in the scene's world. An additive or
+/// persistent entity still has to be active when a command uses it.
+pub(crate) fn authored_target<'a>(
+    project: &'a Project,
+    scene: &'a Scene,
+    id: Uuid,
+) -> Option<&'a crate::Entity> {
+    if let Some(entity) = scene.entities.iter().find(|entity| entity.id == id) {
+        return Some(entity);
+    }
+    let additive = additive_scenes(project, scene.id);
+    let persistent = persistent_sets(project);
+    project.scenes().find_map(|source| {
+        let available = additive.contains(&source.id)
+            || persistent.iter().any(|set| set.home == source.id && set.ids.contains(&id));
+        available.then(|| source.entities.iter().find(|entity| entity.id == id)).flatten()
+    })
 }
 
 /// Every persistent subtree of the project, sorted by root ID.
@@ -255,7 +274,7 @@ pub fn persist_refusal(project: &Project, scene: &Scene, root: Uuid) -> Option<S
         ));
     }
     for entity in scene.entities.iter().filter(|e| members.contains(&e.id)) {
-        if let Some(content) = crate::prefab::unspawnable_content(entity, project.settings.physics.version) {
+        if let Some(content) = crate::prefab::unspawnable_content(entity, project.settings.physics.version, true) {
             return Some(format!(
                 "{}: persistent entity {} has {content}, which cannot move between scene worlds",
                 scene.name, entity.name
@@ -297,7 +316,7 @@ pub fn additive_refusal(project: &Project, scene: &Scene) -> Option<String> {
                 scene.name, entity.name
             ));
         }
-        if let Some(content) = crate::prefab::unspawnable_content(entity, project.settings.physics.version) {
+        if let Some(content) = crate::prefab::unspawnable_content(entity, project.settings.physics.version, true) {
             return Some(format!(
                 "{}: {} has {content}, which a scene opened additively may not hold",
                 scene.name, entity.name

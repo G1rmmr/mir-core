@@ -1773,6 +1773,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_DOOR_SEQUENCES,
                 mir_engine::package::PLAYER_DIRECTOR_SEQUENCES,
                 mir_engine::package::PLAYER_AUTHORED_EVENTS,
+                mir_engine::package::PLAYER_SCENE_WORLD_TARGETS,
                 mir_engine::package::PLAYER_USER_EVENT_LISTS,
                 mir_engine::package::PLAYER_USER_EVENT_ALIASES,
                 mir_engine::package::PLAYER_STRUCTURED_COMPONENT_FIELDS,

@@ -767,14 +767,15 @@ pub fn cycle_check(prefabs: &BTreeMap<Uuid, Prefab>) -> Result<(), String> {
 pub(crate) fn unspawnable_content(
     entity: &Entity,
     physics: crate::PhysicsVersion,
+    scene_row: bool,
 ) -> Option<&'static str> {
     let checks = [
         (entity.joint.is_some(), "mir.joint"),
         (entity.player_controller.is_some(), "player_controller"),
         (entity.goal_rule().is_some(), "goal_rule"),
-        (entity.camera.is_some(), "camera"),
-        (entity.ui.is_some(), "ui"),
-        (entity.light.is_some(), "light"),
+        (!scene_row && entity.camera.is_some(), "camera"),
+        (!scene_row && entity.ui.is_some(), "ui"),
+        (!scene_row && entity.light.is_some(), "light"),
         (entity.emitter.is_some(), "emitter"),
         (entity.pressure_plate.is_some(), "pressure_plate"),
         (entity.door_sequence.is_some(), "door_sequence"),
@@ -926,7 +927,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
         )?;
         if prefab.spawnable() {
             for node in &prefab.entities {
-                if let Some(content) = unspawnable_content(node, project.settings.physics.version) {
+                if let Some(content) = unspawnable_content(node, project.settings.physics.version, false) {
                     return Err(format!(
                         "Prefab {name} can spawn at runtime, so node {} cannot hold {content}; set max_instances to 0 or remove it",
                         node.name

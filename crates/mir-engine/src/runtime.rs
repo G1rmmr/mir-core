@@ -509,9 +509,9 @@ pub struct Runtime {
     script_seed: u64,
     /// Component storage as the world was built, restored when the world is reused.
     authored_components: Components,
-    /// Camera target, zoom and follow speed as the world was built, restored when the world
-    /// is reused (scripts can retarget and zoom the camera).
+    /// The default camera for the current live scene rows. Scripts can override the follow.
     authored_camera: Option<(EntityId, f32, Option<f32>)>,
+    camera_follow_scripted: bool,
     /// Whether the world can return to its freshly built state in place (see
     /// [`Runtime::prepare_deployment`]): it loaded without diagnostics and every script can
     /// be reset.
@@ -789,10 +789,10 @@ impl Runtime {
     /// presentation overrides, the camera and the random streams of the first visit.
     fn rewind(&mut self) {
         self.rewind_native();
-        self.followed = self.authored_camera.map(|(handle, zoom, speed)| {
-            let position = self.world_position(handle);
-            (handle, crate::camera::FollowState::at(position, zoom, speed))
-        });
+        self.authored_camera = None;
+        self.followed = None;
+        self.camera_follow_scripted = false;
+        self.refresh_authored_camera();
         self.game_paused = false;
         self.components.copy_from(&self.authored_components);
         // Cached queries and read views compare against this revision.
@@ -1202,6 +1202,7 @@ impl Runtime {
             script_seed: 0,
             authored_components: Components::default(),
             authored_camera: None,
+            camera_follow_scripted: false,
             reusable: false,
         };
         let reserved: usize = project
@@ -1414,33 +1415,6 @@ impl Runtime {
                 }),
             }
         }
-        let camera = project
-            .scene
-            .game_camera()
-            .map(|(owner, c)| {
-                (
-                    c.target.unwrap_or(owner.id),
-                    c.zoom,
-                    c.target.map(|_| c.follow_speed),
-                )
-            })
-            .or_else(|| {
-                let legacy = project.scene.player_camera?;
-                let player = project
-                    .scene
-                    .entities
-                    .iter()
-                    .find(|e| e.player_controller.is_some())?;
-                Some((player.id, legacy.zoom, Some(1.)))
-            });
-        if let Some((target, zoom, speed)) = camera {
-            let handle = handles[&target];
-            runtime.authored_camera = Some((handle, zoom, speed));
-            runtime.followed = Some((
-                handle,
-                crate::camera::FollowState::at(runtime.world_position(handle), zoom, speed),
-            ));
-        }
         runtime.collision_scratch.reserve_exact(runtime.fixed.len());
         if runtime.authored.entities.iter().any(|entity| {
             entity.gameplay.layer != 0 || entity.gameplay.collision_mask != u32::MAX
@@ -1499,6 +1473,7 @@ impl Runtime {
             );
         runtime.telemetry.enter(&runtime.scene_name);
         runtime.entity_index = handles;
+        runtime.refresh_authored_camera();
         if runtime.gameplay.enabled() {
             runtime.pending_parent.reserve_exact(gameplay::COMMAND_CAPACITY);
         }
@@ -1694,6 +1669,36 @@ impl Runtime {
         parent
             .transform_point3(self.transforms.get(handle).unwrap().position.into())
             .truncate()
+    }
+
+    fn refresh_authored_camera(&mut self) {
+        let mut cameras = self.authored.entities.iter().filter_map(|owner| {
+            let camera = owner.camera?;
+            if owner.id.is_nil() {
+                return None;
+            }
+            let target = self.resolve(camera.target.unwrap_or(owner.id))?;
+            Some((camera.primary, target, camera.zoom, camera.target.map(|_| camera.follow_speed)))
+        });
+        let selected = cameras.clone().find(|entry| entry.0).or_else(|| cameras.next())
+            .map(|(_, handle, zoom, speed)| (handle, zoom, speed))
+            .or_else(|| {
+                let legacy = self.authored.player_camera?;
+                let player = self.authored.entities[..self.authored_count]
+                    .iter().find(|entity| entity.player_controller.is_some())?;
+                Some((self.resolve(player.id)?, legacy.zoom, Some(1.)))
+            });
+        let changed = self.authored_camera != selected;
+        self.authored_camera = selected;
+        if self.camera_follow_scripted && self.followed.is_some() {
+            return;
+        }
+        self.camera_follow_scripted = false;
+        if changed || self.followed.is_none() {
+            self.followed = selected.map(|(handle, zoom, speed)| {
+                (handle, crate::camera::FollowState::at(self.world_position(handle), zoom, speed))
+            });
+        }
     }
 
     /// Camera view for play: a directed camera if one is active; otherwise the followed camera
@@ -1913,8 +1918,12 @@ impl Runtime {
             entity.parent = original.parent;
             entity.water = original.water;
             if let Some(light) = &mut entity.light {
-                light.color[3] = self.direction.light_opacity(index)
-                    .unwrap_or_else(|| original.light.as_ref().unwrap().color[3]);
+                light.color[3] = if original.id.is_nil() {
+                    0.
+                } else {
+                    self.direction.light_opacity(index)
+                        .unwrap_or_else(|| original.light.as_ref().unwrap().color[3])
+                };
             }
             // A reserved row that is not live keeps its component maps, so its next
             // activation writes the values in place; rows without an ID are never shown or

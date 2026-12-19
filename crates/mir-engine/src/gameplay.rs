@@ -423,12 +423,13 @@ pub(crate) fn validate_scene(scene: &Scene, max_entities: usize) -> Result<usize
 }
 
 pub(crate) fn validate_command(command: Command, scene: &Scene, project: &Project) -> bool {
+    let target = |id| crate::scene_graph::authored_target(project, scene, id);
     match command {
         Command::ApplyForce { entity, force }
         | Command::ApplyImpulse { entity, impulse: force } => {
             project.settings.physics.version == crate::PhysicsVersion::V2
                 && crate::runtime::valid_force(force)
-                && scene.entities.iter().any(|e| e.id == entity && e.can_receive_force())
+                && target(entity).is_some_and(crate::Entity::can_receive_force)
         }
         Command::Spawn {
             prototype,
@@ -482,16 +483,16 @@ pub(crate) fn validate_command(command: Command, scene: &Scene, project: &Projec
                 && rotation.is_finite()
                 && rotation.abs() <= 1000.
                 && project.prefabs.get(&prefab).is_some_and(|p| p.spawnable())
-                && anchor.is_none_or(|id| scene.entities.iter().any(|e| e.id == id))
+                && anchor.is_none_or(|id| target(id).is_some())
         }
         Command::SetParent { entity, parent } => !entity.is_nil() && parent != Some(entity),
         Command::SetTimeScale { scale } => crate::time::quantize_time_scale(scale).is_some(),
-        Command::StartTimer { timer, target } | Command::CancelTimer { timer, target } => {
+        Command::StartTimer { timer, target: entity } | Command::CancelTimer { timer, target: entity } => {
             project
                 .timers
                 .iter()
                 .any(|definition| definition.id == timer)
-                && target.is_none_or(|id| scene.entities.iter().any(|e| e.id == id))
+                && entity.is_none_or(|id| target(id).is_some())
         }
     }
 }

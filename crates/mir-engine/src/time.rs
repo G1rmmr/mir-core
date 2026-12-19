@@ -544,17 +544,14 @@ pub(crate) fn check_values(spec: &TweenSpec, arity: Arity) -> Result<(), String>
     Ok(())
 }
 
-/// Checks a tween authored in a cue or logic graph against `scene`: the target entity
+/// Checks a tween authored in a cue or logic graph against the world of `scene`: the target entity
 /// exists and has what the property needs, transform targets have no body, a field target
 /// names a `number`, `vec2` or `color` field of a project component on the entity, and the
 /// values suit the property.
 pub fn validate_tween(project: &Project, scene: &Scene, spec: &TweenSpec) -> Result<(), String> {
     let entity = match spec.target.entity() {
         Some(id) => Some(
-            scene
-                .entities
-                .iter()
-                .find(|entity| entity.id == id)
+            crate::scene_graph::authored_target(project, scene, id)
                 .ok_or_else(|| format!("tween target {id} is not in the scene"))?,
         ),
         None => None,
