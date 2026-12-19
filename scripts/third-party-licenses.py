@@ -282,7 +282,7 @@ notice = [
     "-" * 78,
     apache_text,
     "-" * 78,
-    "MIR Engine: NOTICE (includes the modified copies of wgpu, rapier2d, parry2d, rayon-core and cpal)",
+    "MIR Engine: NOTICE (includes modified third-party software)",
     "-" * 78,
     normalize((root / "NOTICE").read_bytes()),
     "",
