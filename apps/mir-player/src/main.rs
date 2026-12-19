@@ -186,6 +186,12 @@ impl Player {
         });
         self.menu_focus = focus;
         if self.text_entry.select(field) {
+            // Changing fields ends the window's previous IME composition.
+            if let Some(window) = &self.window
+                && self.text_entry.allow_ime(false)
+            {
+                window.set_ime_allowed(false);
+            }
             self.controls.clear();
             if let Some(id) = field && self.ui_actions.len() < MAX_UI_ACTIONS {
                 self.ui_actions.push_back(menu::UiAction::Click(id));
@@ -275,7 +281,7 @@ impl Player {
     }
 
     fn poll_gamepad(&mut self) {
-        use gamepad::{ACCEPT, BACK, DOWN, LEFT, RIGHT, START, UP};
+        use gamepad::{ACCEPT, BACK, DOWN, LEFT, RIGHT, SELECT, START, UP};
         if !self.window_focused || !self.replay.is_empty() {
             return;
         }
@@ -289,6 +295,15 @@ impl Player {
         if pressed & START != 0 || (self.runtime.options.opened && pressed & BACK != 0) {
             self.toggle_settings();
             self.controls.suppress_menu_pad();
+        } else if pressed & SELECT != 0
+            && !self.menu_active()
+            && !bindings.0.iter().any(|action| action.sources().any(|source| source == "Pad:Select"))
+        {
+            if self.menu_focus.is_some() {
+                self.set_ui_focus(None);
+            } else {
+                self.move_focus(false);
+            }
         } else if self.menu_active() || self.menu_focus.is_some() {
             if pressed & (DOWN | RIGHT) != 0 {
                 self.move_focus(false);

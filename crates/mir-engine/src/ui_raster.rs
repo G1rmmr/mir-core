@@ -331,6 +331,42 @@ fn draw_caption(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_latin_and_hangul_have_the_reference_glyph_raster() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let primary = include_bytes!("../tests/fixtures/ui-fonts/latin.ttf");
+        let fallback = include_bytes!("../tests/fixtures/ui-fonts/hangul.ttf");
+        let mut project = crate::Project::new("Font raster".into(), "empty").unwrap();
+        project.settings.ui_fonts = vec!["assets/latin.ttf".into(), "assets/hangul.ttf".into()];
+        let mut package = crate::package::GamePackage::new(project);
+        package.ui_fonts = [
+            ("assets/latin.ttf".into(), STANDARD.encode(primary)),
+            ("assets/hangul.ttf".into(), STANDARD.encode(fallback)),
+        ]
+        .into();
+        let bytes = package.to_json().unwrap();
+        let reopened = crate::package::GamePackage::from_json(&bytes).unwrap();
+        let fonts = reopened.ui_font_bytes().unwrap();
+        let mut label = crate::Entity::ui_control(UiKind::Label, [0.; 3]);
+        let ui = label.ui.as_mut().unwrap();
+        ui.caption = "A 한글".into();
+        let render = |fonts| {
+            let mut game_fonts = GameFonts::new(fonts).unwrap();
+            rasterize_entity(label.id, ui, [1.; 4], [192, 48], game_fonts.as_mut())
+        };
+        let actual = render(fonts);
+        let primary_only = render(vec![primary.to_vec()]);
+        assert_ne!(actual.rgba, primary_only.rgba);
+        assert_eq!(
+            hex::encode(Sha256::digest(&actual.rgba)),
+            "919f33ac61cc5f1e44854025bc4e7fbb7feb586934af0f33565d589a0261a505",
+            "The same packaged fonts should produce identical glyph textures on each platform",
+        );
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn narrow_native_caption_wraps_a_long_translation_inside_the_button() {
