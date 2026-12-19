@@ -1,0 +1,94 @@
+"""Exercise the real IBus/XIM stack with the native player in an isolated X11 session."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from PIL import ImageChops, ImageGrab
+
+title = "MIR native Korean IME verification"
+field = "21aa0200-0000-4000-8000-000000000011"
+
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=20).strip()
+
+def xdotool(*args):
+    return run("xdotool", *args)
+
+os.environ["XMODIFIERS"] = "@im=ibus"
+os.environ["LC_ALL"] = "C.UTF-8"
+run("gsettings", "set", "org.freedesktop.ibus.engine.hangul", "initial-input-mode", "hangul")
+with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
+    root = Path(root)
+    game = root / "game.json"
+    trace = root / "trace.json"
+    game.write_text(json.dumps({
+        "schema_version": 2, "id": "21aa0200-0000-4000-8000-000000000013", "name": title,
+        "settings": {"two_dimensional": True, "bindings": [{"name": "probe", "keys": ["KeyG", "KeyH"]}]},
+        "scripts": {},
+        "scene": {"id": "21aa0200-0000-4000-8000-000000000014", "name": title,
+                  "entities": [{"id": field, "name": "Input", "transform": {"position": [0, 0, .3],
+                                "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]},
+                                "visual": {"shape": "sprite", "size": [8, 1.2, 1], "unlit": True,
+                                           "color": [.12, .24, .43, 1]},
+                                "ui": {"kind": "text_field", "caption": ""}}]},
+    }))
+    with subprocess.Popen(["openbox"]) as wm, subprocess.Popen(["ibus-daemon", "--xim", "--replace", "--panel=disable"]) as ibus:
+        try:
+            for _ in range(20):
+                check = subprocess.run(["ibus", "engine", "hangul"], capture_output=True)
+                if check.returncode == 0:
+                    break
+                time.sleep(.25)
+            else:
+                raise AssertionError(check.stderr.decode())
+            assert run("ibus", "engine") == "hangul"
+            with subprocess.Popen(["target/debug/mir-player", game, "--record-inputs", trace], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as player:
+                try:
+                    window = xdotool("search", "--sync", "--onlyvisible", "--name", f"^{title}$").splitlines()[0]
+                    xdotool("windowactivate", "--sync", window)
+                    time.sleep(1)
+                    geometry = dict(line.split("=", 1) for line in xdotool("getwindowgeometry", "--shell", window).splitlines() if "=" in line)
+                    x, y, w, h = map(lambda key: int(geometry[key]), ("X", "Y", "WIDTH", "HEIGHT"))
+                    xdotool("mousemove", str(x + w // 2), str(y + h // 2), "click", "1")
+                    time.sleep(.4)
+                    def field_pixels():
+                        return ImageGrab.grab().convert("RGB").crop((x + w // 4, y + 45 * h // 100,
+                                                                    x + 45 * w // 100, y + 55 * h // 100))
+                    empty = field_pixels()
+                    xdotool("key", "--delay", "60", "g", "k", "s")
+                    time.sleep(.35)
+                    first_preedit = ImageChops.difference(empty, field_pixels()).getbbox()
+                    print(f"Visible preedit before commit: {first_preedit}")
+                    xdotool("key", "Return")
+                    time.sleep(.35)
+                    after_commit = field_pixels()
+                    xdotool("key", "--delay", "60", "r", "m", "f")
+                    time.sleep(.35)
+                    second_preedit = ImageChops.difference(after_commit, field_pixels()).getbbox()
+                    print(f"Visible preedit before cancellation: {second_preedit}")
+                    xdotool("key", "Escape")
+                    time.sleep(.35)
+                    xdotool("mousemove", str(x + 80), str(y + h // 2), "click", "1", "key", "g")
+                    time.sleep(.35)
+                    xdotool("key", "alt+F4")
+                    output, _ = player.communicate(timeout=10)
+                    print(output)
+                    assert player.returncode == 0, player.returncode
+                    record = json.loads(trace.read_text())
+                    frames = [segment["frame"] for segment in record["segments"]]
+                    texts = [frame["device"]["text"] for frame in frames if frame.get("device", {}).get("text")]
+                    print(f"Committed text segments: {texts!r}")
+                    assert texts == ["한"], texts
+                    assert any(int(frame.get("actions", 0)) & 1 for frame in frames), "Gameplay binding was not seen"
+                    assert first_preedit and second_preedit, "Both compositions must be visible before commit/cancel"
+                    print("Native Korean IME composed two syllables, committed 한, cancelled 글 and restored G.")
+                finally:
+                    if player.poll() is None:
+                        player.terminate()
+                        print(player.communicate(timeout=10)[0])
+        finally:
+            ibus.terminate()
+            wm.terminate()

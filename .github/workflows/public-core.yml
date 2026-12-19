@@ -1,10 +1,16 @@
 name: Public core
 on:
   workflow_dispatch:
+    inputs:
+      verification:
+        type: choice
+        default: virtual-pad
+        options: [virtual-pad, korean-ime]
 permissions:
   contents: read
 jobs:
   virtual-gamepad:
+    if: inputs.verification == 'virtual-pad'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -28,3 +34,23 @@ jobs:
           cargo +1.100.1 build --locked -p mir-player
       - name: Verify virtual Select, D-pad, South and visible focus
         run: xvfb-run -a -s "-screen 0 1440x900x24" /usr/bin/python3 scripts/issue-2-virtual-pad.py
+  korean-ime:
+    if: inputs.verification == 'korean-ime'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Linux input method and player dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb openbox xdotool dbus-x11 ibus ibus-hangul fonts-noto-cjk python3-pil libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - name: Build the native player
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked -p mir-player
+      - name: Verify native Korean composition commit and cancel
+        run: xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- /usr/bin/python3 scripts/issue-2-korean-ime.py
