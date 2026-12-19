@@ -1,14 +1,15 @@
-name: Issue 4 Linux native player
+name: Issue 4 Linux native player traces
 on:
   push:
-    branches: [codex/issue-4-allocation-validation]
-    paths: [.github/workflows/issue-4-linux-player.yml]
+    branches: [codex/issue-4-linux-player-traces]
 permissions:
   contents: read
 jobs:
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install player build and X11 runtime libraries
