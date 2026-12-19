@@ -1209,9 +1209,16 @@ impl ApplicationHandler for Player {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        #[cfg(target_os = "linux")]
+        let x11 = {
+            use winit::platform::x11::ActiveEventLoopExtX11;
+            event_loop.is_x11()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
+        let direct_redraw = x11 || (cfg!(windows) && self.bounded());
         if self.bounded() {
-            use winit::event_loop::ControlFlow;
-
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
             if !self.run_complete() && Instant::now() >= deadline {
                 self.failure = Some(match self.frame_limit {
@@ -1229,18 +1236,19 @@ impl ApplicationHandler for Player {
                 event_loop.exit();
                 return;
             }
-            if cfg!(windows) {
-                // Hidden Windows surfaces do not receive normal repaint events.
-                event_loop.set_control_flow(ControlFlow::Poll);
-                if let Some(id) = self.window.as_ref().map(|window| window.id()) {
-                    self.window_event(event_loop, id, WindowEvent::RedrawRequested);
-                }
-                return;
-            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
         if let Some(window) = &self.window {
-            window.request_redraw();
+            // The X11 event loop allocates while building a temporary set of
+            // redraw requests. Render directly after normal event dispatch.
+            // Bounded Windows runs also need this for hidden surfaces.
+            if direct_redraw {
+                let id = window.id();
+                event_loop.set_control_flow(ControlFlow::Poll);
+                self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+            } else {
+                window.request_redraw();
+            }
         }
     }
 }
