@@ -1,0 +1,34 @@
+name: Issue 4 allocator traces
+on:
+  push:
+    branches: [codex/issue-4-allocation-traces]
+permissions:
+  contents: read
+jobs:
+  traces:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
+      MIR_PHYSICS_THREADS: "4"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build instrumented allocation fixture
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y libudev-dev pkg-config
+          fi
+          cargo build --release --locked -p mir-engine --example runtime_allocations
+      - name: Run four concurrent processes and print allocation stacks
+        run: python scripts/issue-4-measure.py warm

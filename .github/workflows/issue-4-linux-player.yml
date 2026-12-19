@@ -1,0 +1,25 @@
+name: Issue 4 Linux native player
+on:
+  push:
+    branches: [codex/issue-4-allocation-validation]
+    paths: [.github/workflows/issue-4-linux-player.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install player build and X11 runtime libraries
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - name: Audit a two-scene game with a persistent entity
+        run: |
+          cargo build --release --locked -p mir-player --features allocation-audit
+          cargo run --locked -p mir-engine --example runtime_allocations -- --persist-fixture --write-player-fixture persist-game.json
+          echo '[{"ticks":720,"move_x":0,"move_y":0,"jump":false}]' > persist-replay.json
+          xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720

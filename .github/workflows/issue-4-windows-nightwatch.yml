@@ -1,0 +1,33 @@
+name: Issue 4 Windows Nightwatch audio audit
+on:
+  push:
+    branches: [codex/issue-4-allocation-validation]
+    paths: [.github/workflows/issue-4-windows-nightwatch.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the native release player and CLI
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          cargo build --release --locked -p mir-cli -p mir-player --features mir-player/allocation-audit
+      - name: Run Nightwatch Harbour with its audio-triggering input trace
+        shell: pwsh
+        run: |
+          Start-Service AudioEndpointBuilder,Audiosrv
+          Get-Service AudioEndpointBuilder,Audiosrv | Format-Table Status,Name
+          Get-CimInstance Win32_SoundDevice | Format-Table Name,Status
+          ./target/release/mir.exe build examples/nightwatch-harbour -o nightwatch-game.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $audit = ./target/release/mir-player.exe nightwatch-game.json --verify-no-allocations --profile-inputs examples/nightwatch-harbour/profile-inputs.json --replay-ticks 282 2>&1
+          $code = $LASTEXITCODE
+          $audit | Out-Host
+          if ($code -ne 0) { exit $code }
+          if (-not ($audit -match 'audio_cues=[1-9][0-9]*')) { throw "The replay did not submit any audio cues" }
+          if (-not ($audit -match 'mixed_pcm_frames=[1-9][0-9]*')) { throw "No PCM frames were mixed" }
