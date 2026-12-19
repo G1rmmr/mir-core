@@ -117,10 +117,14 @@ jobs:
           echo "$smoke"
           grep -q "MIR smoke passed: project=Pressure Plate Room" <<< "$smoke"
           rm -rf "$work"
+      # Only tag-push builds need files for the downstream GitHub Release job.
+      # A manual run still builds and smoke-tests all targets without uploading.
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
           name: mir-${{ matrix.target }}
           path: dist/*
+          retention-days: 3
           if-no-files-found: error
 
   release:
