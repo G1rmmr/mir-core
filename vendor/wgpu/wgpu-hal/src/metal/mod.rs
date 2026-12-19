@@ -459,31 +459,34 @@ impl crate::Queue for Queue {
     ) -> Result<(), crate::DeviceError> {
         signal_fence.maintain()?;
         objc::rc::autoreleasepool(|| {
-            let recorded = command_buffers
+            let first = command_buffers
                 .iter()
-                .filter_map(|buffer| buffer.raw.as_ref());
-            let last = recorded.clone().next_back();
-            let empty_submission;
-            let signal = match last {
-                Some(raw) => raw,
-                None => {
-                    #[cfg(feature = "resource-audit")]
-                    crate::resource_audit::record(crate::resource_audit::Request::MetalSignal);
-                    empty_submission = self
-                        .raw
-                        .lock()
-                        .new_command_buffer_with_unretained_references()
-                        .to_owned();
-                    &empty_submission
-                }
-            };
+                .find(|buffer| buffer.raw.is_some() || buffer.terminal_copy.is_some());
+            // A leading deferred copy needs its own synchronization buffer. An empty
+            // submission also needs a buffer for its completion fence.
+            let leading = first
+                .is_none_or(|buffer| buffer.raw.is_none())
+                .then(|| {
+                    let queue = self.raw.lock();
+                    if first.is_some() {
+                        #[cfg(feature = "resource-audit")]
+                        crate::resource_audit::record(crate::resource_audit::Request::MetalEncoding);
+                        heap_scope!(LegacyCommand, queue.new_command_buffer()).to_owned()
+                    } else {
+                        #[cfg(feature = "resource-audit")]
+                        crate::resource_audit::record(crate::resource_audit::Request::MetalSignal);
+                        queue.new_command_buffer_with_unretained_references().to_owned()
+                    }
+                });
+            let mut last = leading.as_deref();
             let mut modern = self.metal4.get().and_then(Option::as_ref).map(Mutex::lock);
             for buffer in command_buffers {
+                if let Some(raw) = buffer.raw.as_deref() {
+                    last = Some(raw);
+                }
                 if let Some(copy) = &buffer.terminal_copy {
-                    let raw = buffer
-                        .raw
-                        .as_ref()
-                        .expect("a texture copy has a command buffer");
+                    // Append in submission order, before any subsequent native buffer.
+                    let raw = last.expect("a texture copy has a preceding command buffer");
                     let surface = surface_textures
                         .iter()
                         .find(|item| item.texture.raw.as_ptr() == copy.target.as_ptr());
@@ -496,6 +499,7 @@ impl crate::Queue for Queue {
                     }
                 }
             }
+            let signal = last.expect("a submission has a completion command buffer");
             signal_fence
                 .pending_command_buffers
                 .push((signal_value, signal.to_owned()));
@@ -510,11 +514,11 @@ impl crate::Queue for Queue {
                     }
                 }
             }
-            for raw in recorded {
+            if let Some(raw) = &leading {
                 heap_scope!(LegacySubmit, raw.commit());
             }
-            if last.is_none() {
-                heap_scope!(LegacySubmit, signal.commit());
+            for raw in command_buffers.iter().filter_map(|buffer| buffer.raw.as_ref()) {
+                heap_scope!(LegacySubmit, raw.commit());
             }
         });
         Ok(())
