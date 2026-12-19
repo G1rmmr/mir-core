@@ -398,7 +398,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         self.enter_blit();
                     }
                     self.leave_blit();
-                    self.ensure_native_commands();
+                    // Submission can append this copy's synchronization to an earlier
+                    // native command buffer. A later encoder operation still flushes
+                    // the deferred copy through the legacy blit path.
                     self.terminal_copy = Some(super::metal4::Copy {
                         source: src.raw.clone(),
                         target: dst.raw.clone(),
