@@ -104,8 +104,7 @@ pub fn additive_scenes(project: &Project, base: Uuid) -> &[Uuid] {
         .map_or(&[], |set| &set.scenes)
 }
 
-/// Resolves an authored ID that may be live in the scene's world. An additive or
-/// persistent entity still has to be active when a command uses it.
+/// Resolves an authored ID that may be live in the scene's world.
 pub(crate) fn authored_target<'a>(
     project: &'a Project,
     scene: &'a Scene,
