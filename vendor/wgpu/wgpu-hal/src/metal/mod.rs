@@ -524,7 +524,7 @@ impl crate::Queue for Queue {
             signal_fence.maintain()?;
         }
         objc::rc::autoreleasepool(|| {
-            let first = command_buffers
+            let recorded = command_buffers
                 .iter()
                 .filter_map(|buffer| buffer.raw.as_ref());
             let last = recorded.clone().next_back();
