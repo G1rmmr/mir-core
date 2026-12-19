@@ -65,6 +65,11 @@ paths = ["crates/mir-engine/tests/fixtures/sprite.png", "crates/mir-engine/tests
 origin = "MIR test fixtures: 2x2 and 8x8 pixel images used to check texture packaging"
 license = "MIT OR Apache-2.0"
 
+[[files]]
+paths = ["crates/mir-engine/tests/fixtures/ui-fonts/*.ttf"]
+origin = "Original geometric glyph outlines created for MIR's UI raster tests and encoded as TrueType using FontTools"
+license = "MIT OR Apache-2.0"
+
 # ---- Example game content ---------------------------------------------------
 
 [[files]]
