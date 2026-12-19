@@ -53,8 +53,22 @@ with tempfile.TemporaryDirectory(prefix="mir-virtual-pad-") as root:
         "scene": {"id": "21aa0200-0000-4000-8000-000000000004", "name": title,
                   "entities": [button(first, "First", 2), button(second, "Second", -2)]},
     }))
-    with UInput(caps, name="MIR virtual verification pad", vendor=0x1209, product=0x4d49) as pad:
-        subprocess.run(["sudo", "setfacl", "-m", f"u:{subprocess.check_output(['id', '-un'], text=True).strip()}:r", pad.device.path], check=True)
+    pad_name = "MIR virtual verification pad"
+    with UInput(caps, name=pad_name, vendor=0x1209, product=0x4d49) as pad:
+        for _ in range(40):
+            event = next((path for path in Path("/sys/class/input").glob("event*")
+                          if (path / "device/name").read_text().strip() == pad_name
+                          and Path("/dev/input", path.name).exists()), None)
+            if event:
+                break
+            time.sleep(.2)
+        else:
+            raise AssertionError("The input subsystem did not publish the virtual pad's event node")
+        devnode = Path("/dev/input", event.name)
+        runner = subprocess.check_output(["id", "-un"], text=True).strip()
+        subprocess.run(["sudo", "setfacl", "-m", f"u:{runner}:rw", devnode], check=True)
+        subprocess.run(["sudo", "udevadm", "settle", "--timeout=10"], check=True)
+        print(subprocess.check_output(["udevadm", "info", "--query=property", str(devnode)], text=True))
         with subprocess.Popen(["openbox"]) as wm:
             try:
                 with subprocess.Popen(["target/debug/mir-player", game, "--record-inputs", trace], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as player:
