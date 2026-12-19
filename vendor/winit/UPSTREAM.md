@@ -1,0 +1,20 @@
+# winit
+
+MIR vendors [winit 0.30.13](https://crates.io/crates/winit/0.30.13) under Apache-2.0.
+The release archive has SHA-256
+`a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d` and records
+[upstream commit e9809ef](https://github.com/rust-windowing/winit/tree/e9809ef54b18499bb4f2cac945719ecc2a61061b).
+
+In `src/platform_impl/macos/app_state.rs`, the AppKit event loop reuses two
+redraw buffers. Each reserves space for one window during initialization.
+The loop dispatches the current batch in its original order and callbacks
+can enqueue the next batch while dispatch is in progress. The drained
+buffer is reused on the next turn, avoiding a heap request on each redraw.
+
+On Apple M4 with Metal, the release player replayed 750 ticks across two
+scenes with a persistent entity. The six scene transitions and all gameplay
+through the final GPU fence issued zero Rust allocator requests. One
+64-byte request remained during winit's event-loop shutdown. The player's
+strict audit still reported Metal resource requests.
+
+The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.

@@ -220,7 +220,7 @@ MIR Engine: LICENSE-APACHE
    END OF TERMS AND CONDITIONS
 
 ------------------------------------------------------------------------------
-MIR Engine: NOTICE (includes the modified copies of wgpu, rapier2d, parry2d, rayon-core and cpal)
+MIR Engine: NOTICE (includes modified third-party software)
 ------------------------------------------------------------------------------
 MIR Engine
 Copyright (c) 2026 The MIR Engine Authors
@@ -271,6 +271,11 @@ This product includes modified copies of third-party software:
   The CPAL developers, https://github.com/RustAudio/cpal
   Licensed under Apache-2.0
   Location: vendor/cpal, changes described in vendor/cpal/UPSTREAM.md
+
+- winit 0.30.13
+  The winit contributors, https://github.com/rust-windowing/winit
+  Licensed under Apache-2.0
+  Location: vendor/winit, changes described in vendor/winit/UPSTREAM.md
 
 Other third-party crates used by the open-source core, with their licenses,
 are listed in THIRD_PARTY_LICENSES.md.
