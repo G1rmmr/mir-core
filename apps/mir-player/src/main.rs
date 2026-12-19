@@ -36,6 +36,26 @@ const SMOKE_PRESENT_TIMEOUT: Duration = Duration::from_secs(10);
 // Keep the first pending UI actions in order when input outpaces simulation.
 const MAX_UI_ACTIONS: usize = 16;
 
+#[derive(Clone, Copy)]
+enum X11Startup {
+    AwaitingRedraw,
+    DrainRedrawWake,
+    InitializeRenderer,
+}
+
+fn is_x11(event_loop: &ActiveEventLoop) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::ActiveEventLoopExtX11;
+        event_loop.is_x11()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event_loop;
+        false
+    }
+}
+
 struct Player {
     debugger: Option<debugger::Debugger>,
     #[cfg(feature = "audio")]
@@ -56,6 +76,7 @@ struct Player {
     spare_frames: Vec<(uuid::Uuid, mir_engine::runtime::PresentationFrame)>,
     window: Option<Arc<Window>>,
     window_size: winit::dpi::PhysicalSize<u32>,
+    x11_startup: Option<X11Startup>,
     controls: controls::Controls,
     focus_buttons: Vec<uuid::Uuid>,
     replay: Vec<InputFrame>,
@@ -596,6 +617,27 @@ impl Player {
         window.request_redraw();
         Ok(())
     }
+    fn finish_window_loading(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        self.window_size = window.inner_size();
+        match self.initialize_renderer(window, self.graphics_api, None) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.window_focused = window.has_focus();
+                self.sync_ime();
+                self.report_damaged_saves();
+                self.last = Instant::now();
+                self.last_presentation = self.last;
+                if self.verify_no_allocations {
+                    allocation_audit::start();
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                self.failure = Some(graphics::renderer_error(e));
+                event_loop.exit();
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for Player {
@@ -664,25 +706,14 @@ impl ApplicationHandler for Player {
             }
         };
         window.set_ime_allowed(false);
-        self.window_size = window.inner_size();
-        match self.initialize_renderer(&window, self.graphics_api, None) {
-            Ok(renderer) => {
-                self.renderer = Some(renderer);
-                self.window_focused = window.has_focus();
-                self.window = Some(window);
-                self.sync_ime();
-                self.report_damaged_saves();
-                self.last = Instant::now();
-                self.last_presentation = self.last;
-                if self.verify_no_allocations {
-                    allocation_audit::start();
-                }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                self.failure = Some(graphics::renderer_error(e));
-                event_loop.exit();
-            }
+        self.window = Some(Arc::clone(&window));
+        if is_x11(event_loop) {
+            // Wait for the visible window's initial expose and its poll wake
+            // before loading GPU resources or running the first game tick.
+            self.x11_startup = Some(X11Startup::AwaitingRedraw);
+            self.last_presentation = Instant::now();
+        } else {
+            self.finish_window_loading(event_loop, &window);
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -899,6 +930,11 @@ impl ApplicationHandler for Player {
                     {
                         self.controls.key(&self.project.settings.bindings, self.menu_active(), key, true);
                     }
+                }
+            }
+            WindowEvent::RedrawRequested if self.x11_startup.is_some() => {
+                if matches!(self.x11_startup, Some(X11Startup::AwaitingRedraw)) {
+                    self.x11_startup = Some(X11Startup::DrainRedrawWake);
                 }
             }
             WindowEvent::RedrawRequested if self.bounded() && self.run_complete() => {}
@@ -1211,14 +1247,34 @@ impl ApplicationHandler for Player {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
-        #[cfg(target_os = "linux")]
-        let x11 = {
-            use winit::platform::x11::ActiveEventLoopExtX11;
-            event_loop.is_x11()
-        };
-        #[cfg(not(target_os = "linux"))]
-        let x11 = false;
-        let direct_redraw = x11 || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
+        if let Some(startup) = self.x11_startup {
+            match startup {
+                X11Startup::AwaitingRedraw => {
+                    let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
+                    if Instant::now() >= deadline {
+                        self.failure = Some("X11 window did not become ready for drawing".into());
+                        event_loop.exit();
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    }
+                    return;
+                }
+                X11Startup::DrainRedrawWake => {
+                    self.x11_startup = Some(X11Startup::InitializeRenderer);
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                    return;
+                }
+                X11Startup::InitializeRenderer => {
+                    self.x11_startup = None;
+                    let window = Arc::clone(self.window.as_ref().expect("X11 window is open"));
+                    self.finish_window_loading(event_loop, &window);
+                    if self.renderer.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+        let direct_redraw = is_x11(event_loop) || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
         if self.bounded() {
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
             if !self.run_complete() && Instant::now() >= deadline {
@@ -1940,6 +1996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spare_frames,
         window: None,
         window_size: Default::default(),
+        x11_startup: None,
         replay,
         recording,
         replay_tick: 0,
