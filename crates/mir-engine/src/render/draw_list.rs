@@ -162,7 +162,7 @@ impl DrawList {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| match mode {
-                    RenderMode::Game => true,
+                    RenderMode::Game { .. } => true,
                     RenderMode::Editor { hidden } => {
                         selected == Some(e.id) || !hidden.contains(&e.id)
                     }
@@ -658,7 +658,10 @@ mod tests {
         transforms.update(scene);
         transforms.apply_draw_layers(scene);
         let mut list = DrawList::default();
-        list.sort(scene, &transforms, RenderMode::Game, None);
+        list.sort(scene, &transforms, RenderMode::Game {
+            quad_slot: None,
+            retain_matching_pixels: false,
+        }, None);
         let pass = EntityPass {
             game: true,
             selected: None,

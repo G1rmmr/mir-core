@@ -54,6 +54,25 @@ pub type TexelCopyTextureInfo<'a> = TexelCopyTextureInfoBase<&'a Texture>;
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(TexelCopyTextureInfo<'_>: Send, Sync);
 
+#[cfg(metal)]
+impl CommandEncoder {
+    /// Draw a complete opaque rectangle frame to an acquired Metal surface.
+    /// Returns false to select the caller's regular render path.
+    #[doc(hidden)]
+    pub fn try_draw_solid_surface(
+        &mut self,
+        frame: &SurfaceTexture,
+        clear: Color,
+        projection: [[f32; 4]; 4],
+        rects: &[crate::hal::metal::SolidRect],
+    ) -> bool {
+        match (self.inner.as_core_mut_opt(), frame.texture.inner.as_core_opt()) {
+            (Some(encoder), Some(texture)) => encoder.try_draw_solid_surface(texture, clear, projection, rects),
+            _ => false,
+        }
+    }
+}
+
 impl CommandEncoder {
     /// Finishes recording and returns a [`CommandBuffer`] that can be submitted for execution.
     pub fn finish(mut self) -> CommandBuffer {

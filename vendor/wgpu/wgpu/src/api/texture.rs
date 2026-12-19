@@ -41,7 +41,7 @@ impl Texture {
     pub fn create_view(&self, desc: &TextureViewDescriptor<'_>) -> TextureView {
         let view = self.inner.create_view(desc);
 
-        TextureView { inner: view }
+        TextureView { inner: TextureViewInner::View(view) }
     }
 
     /// Destroy the associated native resources as soon as possible.

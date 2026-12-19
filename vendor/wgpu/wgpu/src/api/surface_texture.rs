@@ -24,6 +24,19 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
 
 impl SurfaceTexture {
+    /// Provides the existing drawable attachment for a render pass's color target.
+    /// This view is only valid as a color target while this frame is acquired.
+    #[doc(hidden)]
+    pub fn color_attachment(&self) -> TextureView {
+        #[cfg(wgpu_core)]
+        if self.texture.inner.as_core_opt().is_some() {
+            return TextureView {
+                inner: TextureViewInner::Surface(self.texture.inner.clone()),
+            };
+        }
+        self.texture.create_view(&TextureViewDescriptor::default())
+    }
+
     /// Schedule this texture to be presented on the owning surface.
     ///
     /// Needs to be called after any work on the texture is scheduled via [`Queue::submit`].

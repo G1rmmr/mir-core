@@ -36,6 +36,26 @@ const SMOKE_PRESENT_TIMEOUT: Duration = Duration::from_secs(10);
 // Keep the first pending UI actions in order when input outpaces simulation.
 const MAX_UI_ACTIONS: usize = 16;
 
+#[derive(Clone, Copy)]
+enum X11Startup {
+    AwaitingRedraw,
+    DrainRedrawWake,
+    InitializeRenderer,
+}
+
+fn is_x11(event_loop: &ActiveEventLoop) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::ActiveEventLoopExtX11;
+        event_loop.is_x11()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event_loop;
+        false
+    }
+}
+
 struct Player {
     debugger: Option<debugger::Debugger>,
     #[cfg(feature = "audio")]
@@ -49,12 +69,15 @@ struct Player {
     graphics_preferences: graphics::GraphicsPreferences,
     graphics_baseline: bool,
     redraw_dirty: bool,
+    scheduled_redraw: bool,
     resize_pending: bool,
     material_warnings: BTreeMap<String, String>,
     frame: mir_engine::runtime::PresentationFrame,
     frame_scene: uuid::Uuid,
     spare_frames: Vec<(uuid::Uuid, mir_engine::runtime::PresentationFrame)>,
     window: Option<Arc<Window>>,
+    window_size: winit::dpi::PhysicalSize<u32>,
+    x11_startup: Option<X11Startup>,
     controls: controls::Controls,
     focus_buttons: Vec<uuid::Uuid>,
     replay: Vec<InputFrame>,
@@ -595,6 +618,28 @@ impl Player {
         window.request_redraw();
         Ok(())
     }
+
+    fn finish_window_loading(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        self.window_size = window.inner_size();
+        match self.initialize_renderer(window, self.graphics_api, None) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.window_focused = window.has_focus();
+                self.sync_ime();
+                self.report_damaged_saves();
+                self.last = Instant::now();
+                self.last_presentation = self.last;
+                if self.verify_no_allocations {
+                    allocation_audit::start();
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                self.failure = Some(graphics::renderer_error(e));
+                event_loop.exit();
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for Player {
@@ -663,33 +708,28 @@ impl ApplicationHandler for Player {
             }
         };
         window.set_ime_allowed(false);
-        match self.initialize_renderer(&window, self.graphics_api, None) {
-            Ok(renderer) => {
-                self.renderer = Some(renderer);
-                self.window_focused = window.has_focus();
-                self.window = Some(window);
-                self.sync_ime();
-                self.report_damaged_saves();
-                self.last = Instant::now();
-                self.last_presentation = self.last;
-                if self.verify_no_allocations {
-                    allocation_audit::start();
-                }
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                self.failure = Some(graphics::renderer_error(e));
-                event_loop.exit();
-            }
+        self.window = Some(Arc::clone(&window));
+        if is_x11(event_loop) {
+            // Wait for the visible window's initial expose and its poll wake
+            // before loading GPU resources or running the first game tick.
+            self.x11_startup = Some(X11Startup::AwaitingRedraw);
+            self.last_presentation = Instant::now();
+        } else {
+            self.finish_window_loading(event_loop, &window);
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if !matches!(event, WindowEvent::RedrawRequested) { self.redraw_dirty = true; }
+        if !matches!(event, WindowEvent::RedrawRequested)
+            || (cfg!(target_os = "macos") && !self.scheduled_redraw)
+        {
+            self.redraw_dirty = true;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             // Windows can queue several intermediate client sizes while creating or
             // dragging a window. Only the final drawable size needs a swapchain.
             WindowEvent::Resized(size) => {
+                self.window_size = size;
                 self.resize_pending = true;
                 if self.window_focused && self.replay.is_empty() {
                     self.controls.pointer(self.cursor, size);
@@ -713,12 +753,12 @@ impl ApplicationHandler for Player {
                 self.controls.wheel(delta, scale);
             }
             WindowEvent::Touch(touch) => {
-                if let Some(window) = &self.window {
+                if self.window.is_some() {
                     self.controls.touch(
                         touch.id,
                         touch.location,
                         touch.phase,
-                        window.inner_size(),
+                        self.window_size,
                     );
                 }
             }
@@ -732,16 +772,16 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::Ime(winit::event::Ime::Disabled) => self.text_entry.preedit.clear(),
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(window) = &self.window {
-                    self.controls.pointer(Some(position), window.inner_size());
+                if self.window.is_some() {
+                    self.controls.pointer(Some(position), self.window_size);
                 }
                 if let Some(old) = self.cursor.replace(position)
                     && let Some(w) = self
                         .pressed_button
                         .and_then(mir_engine::hud::DebugWindow::from_header)
-                    && let Some(window) = &self.window
+                    && self.window.is_some()
                 {
-                    let scale = 10. / f64::from(window.inner_size().height.max(1));
+                    let scale = 10. / f64::from(self.window_size.height.max(1));
                     self.runtime.move_debug_window(
                         w,
                         [
@@ -821,10 +861,8 @@ impl ApplicationHandler for Player {
                     self.gamepad_device.sample_slots(false, &self.project.settings.bindings);
                     self.shift = false;
                     self.accumulator = 0.;
-                } else if self.replay.is_empty()
-                    && let Some(window) = &self.window
-                {
-                    self.controls.pointer(self.cursor, window.inner_size());
+                } else if self.replay.is_empty() && self.window.is_some() {
+                    self.controls.pointer(self.cursor, self.window_size);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -900,13 +938,18 @@ impl ApplicationHandler for Player {
                     }
                 }
             }
+            WindowEvent::RedrawRequested if self.x11_startup.is_some() => {
+                if matches!(self.x11_startup, Some(X11Startup::AwaitingRedraw)) {
+                    self.x11_startup = Some(X11Startup::DrainRedrawWake);
+                }
+            }
             WindowEvent::RedrawRequested if self.bounded() && self.run_complete() => {}
             WindowEvent::RedrawRequested => {
                 if std::mem::take(&mut self.resize_pending)
-                    && let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer)
+                    && let Some(renderer) = &mut self.renderer
                 {
                     let _allocations = AllocationScope::enter(AllocationStage::Render);
-                    let size = window.inner_size();
+                    let size = self.window_size;
                     if size.width > 0 && size.height > 0 {
                         self.runtime.record_presentation(0., 0, size.width as f32 / size.height as f32);
                         renderer.resize(size.width, size.height);
@@ -1034,6 +1077,12 @@ impl ApplicationHandler for Player {
                     }
                 }
                 self.accumulator = self.accumulator.min(1. / 60.);
+                let retain_frame = self.can_retain_metal_frame();
+                let retain_matching_pixels = retain_frame
+                    && self.scheduled_redraw
+                    && self.debugger.is_none()
+                    && !self.runtime.options.any_debug()
+                    && (!self.bounded() || self.last_presentation.elapsed() < SMOKE_PRESENT_TIMEOUT / 2);
                 let presentation = AllocationScope::enter(AllocationStage::Presentation);
                 let view = self.play_view();
                 let scene = menu::scene(
@@ -1081,11 +1130,20 @@ impl ApplicationHandler for Player {
                 }
                 drop(presentation);
                 let rendering = AllocationScope::enter(AllocationStage::Render);
+                let unchanged =
+                    !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug();
                 let result = self
                     .renderer
                     .as_mut()
-                    .map_or(Ok(()), |renderer| renderer.present_game(scene, &view,
-                        !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug()));
+                    .map_or(Ok(()), |renderer| {
+                        if retain_frame && unchanged && !renderer.is_device_lost()
+                            && renderer.can_reuse_frame(scene)
+                        {
+                            // Core Animation keeps the last presented image visible.
+                            return Ok(());
+                        }
+                        renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels)
+                    });
                 self.redraw_dirty = false;
                 drop(rendering);
                 scene.graphics = authored_graphics;
@@ -1133,8 +1191,8 @@ impl ApplicationHandler for Player {
                     } else if warm {
                         self.presentation_truncated = true;
                     }
-                    if let Some(window) = &self.window {
-                        let size = window.inner_size();
+                    if self.window.is_some() {
+                        let size = self.window_size;
                         self.runtime.record_presentation(
                             interval.as_secs_f64() * 1000.,
                             (frames - self.frames) as u32,
@@ -1149,6 +1207,8 @@ impl ApplicationHandler for Player {
                         println!("Rendered {} frames", self.frames);
                         if self.verify_no_allocations && let Some(renderer) = &self.renderer {
                             println!("MIR allocation audit repeated_frames={}", renderer.repeated_frames());
+                            println!("MIR allocation audit retained_solid_frames={}", renderer.retained_solid_frames());
+                            println!("MIR allocation audit metal4_uncertain_coverage_frames={}", renderer.metal4_uncertain_coverage_frames());
                         }
                         if self.replay_tick > 0 {
                             println!("Replayed {} simulation ticks", self.replay_tick);
@@ -1209,9 +1269,40 @@ impl ApplicationHandler for Player {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        if let Some(startup) = self.x11_startup {
+            match startup {
+                X11Startup::AwaitingRedraw => {
+                    if self.bounded() {
+                        let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
+                        if Instant::now() >= deadline {
+                            self.failure = Some("X11 window did not become ready for drawing".into());
+                            event_loop.exit();
+                        } else {
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                        }
+                    } else {
+                        event_loop.set_control_flow(ControlFlow::Wait);
+                    }
+                    return;
+                }
+                X11Startup::DrainRedrawWake => {
+                    self.x11_startup = Some(X11Startup::InitializeRenderer);
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                    return;
+                }
+                X11Startup::InitializeRenderer => {
+                    self.x11_startup = None;
+                    let window = Arc::clone(self.window.as_ref().expect("X11 window is open"));
+                    self.finish_window_loading(event_loop, &window);
+                    if self.renderer.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+        let direct_redraw = is_x11(event_loop) || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
         if self.bounded() {
-            use winit::event_loop::ControlFlow;
-
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
             if !self.run_complete() && Instant::now() >= deadline {
                 self.failure = Some(match self.frame_limit {
@@ -1229,22 +1320,35 @@ impl ApplicationHandler for Player {
                 event_loop.exit();
                 return;
             }
-            if cfg!(windows) {
-                // Hidden Windows surfaces do not receive normal repaint events.
-                event_loop.set_control_flow(ControlFlow::Poll);
-                if let Some(id) = self.window.as_ref().map(|window| window.id()) {
-                    self.window_event(event_loop, id, WindowEvent::RedrawRequested);
-                }
-                return;
-            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
         if let Some(window) = &self.window {
-            window.request_redraw();
+            // X11 and AppKit rebuild their redraw queues on each iteration.
+            // Bounded Windows runs also need direct redraws for hidden surfaces.
+            if direct_redraw {
+                let id = window.id();
+                event_loop.set_control_flow(ControlFlow::Poll);
+                let previous_frames = self.frames;
+                self.scheduled_redraw = true;
+                self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+                self.scheduled_redraw = false;
+                if self.can_retain_metal_frame() && previous_frames == self.frames {
+                    let until_tick = Duration::from_secs_f32((1. / 60. - self.accumulator).max(0.));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.last + until_tick));
+                }
+            } else {
+                window.request_redraw();
+            }
         }
     }
 }
 impl Player {
+    fn can_retain_metal_frame(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.frame_limit.is_none()
+            && self.renderer.as_ref().is_some_and(|gpu| gpu.adapter_backend == wgpu::Backend::Metal)
+    }
+
     fn replay_ticks_done(&self) -> bool {
         self.replay_tick_limit.is_some_and(|limit| self.replay_tick >= limit)
     }
@@ -1925,12 +2029,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer_recovery_attempted: false,
         graphics_baseline: options.graphics_baseline,
         redraw_dirty: true,
+        scheduled_redraw: false,
         resize_pending: false,
         material_warnings: BTreeMap::new(),
         frame: Default::default(),
         frame_scene,
         spare_frames,
         window: None,
+        window_size: Default::default(),
+        x11_startup: None,
         replay,
         recording,
         replay_tick: 0,

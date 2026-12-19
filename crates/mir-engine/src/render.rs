@@ -2,6 +2,7 @@
 mod draw_bundle;
 mod draw_list;
 mod control_texture;
+mod solid_frame;
 #[cfg(feature = "render-allocation-audit")]
 pub mod allocation_probe;
 
@@ -38,7 +39,7 @@ pub use draw_list::FrameStats;
 
 #[derive(Clone, Copy)]
 enum RenderMode<'a> {
-    Game,
+    Game { quad_slot: Option<usize>, retain_matching_pixels: bool },
     Editor { hidden: &'a [Uuid] },
 }
 
@@ -582,7 +583,6 @@ fn material_shader(source: &str) -> Result<String, String> {
 struct FrameImage {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    valid: bool,
 }
 impl FrameImage {
     fn copy_to(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::Texture) {
@@ -596,6 +596,11 @@ pub struct Renderer {
     #[cfg(feature = "render-allocation-audit")]
     pub allocation_probe: allocation_probe::Probe,
     frame_image: Option<FrameImage>,
+    surface_image_valid: bool,
+    solid_rasterizer_verified: bool,
+    presented_solid_frame: Option<solid_frame::SolidFrame>,
+    retained_solid_frames: u64,
+    metal4_uncertain_coverage_frames: u64,
     repeated_frames: u64,
     game_submissions: Option<[Option<wgpu::SubmissionIndex>; 2]>,
     surface: Option<wgpu::Surface<'static>>,
@@ -656,6 +661,7 @@ pub struct Renderer {
     hud_draws: draw_bundle::DrawBundle,
     uploaded_quads: Vec<Quad>,
     quads: wgpu::Buffer,
+    alternate_quads: Option<wgpu::Buffer>,
     depth: wgpu::TextureView,
     transforms: crate::scene::WorldTransforms,
     occluders: crate::effects::OccluderScratch,
@@ -906,11 +912,17 @@ impl Renderer {
         let sprite_views = SpriteViews::for_adapter(adapter.get_downlevel_capabilities().flags);
         #[cfg(test)]
         eprintln!("Renderer: {adapter_name} ({adapter_backend:?}), sprite views: {sprite_views:?}");
-        let required_features = if profile_viewport {
+        let mut required_features = if profile_viewport {
             adapter.features() & wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()
         };
+        if cfg!(all(feature = "zero-alloc", target_os = "macos", target_arch = "aarch64"))
+            && adapter_backend == wgpu::Backend::Metal
+            && surface.is_some()
+        {
+            required_features |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -1195,12 +1207,10 @@ impl Renderer {
             },
         );
         let capacity = 1;
-        let quads = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("MIR bounded quad buffer"),
-            size: (capacity * std::mem::size_of::<Quad>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let quad_bytes = (capacity * std::mem::size_of::<Quad>()) as u64;
+        let quads = Self::create_quad_buffer(&device, quad_bytes, shared_quads);
+        let alternate_quads = shared_quads.then(|| Self::create_quad_buffer(&device, quad_bytes, true));
         let depth = Self::make_depth(&device, &config);
         #[cfg(not(target_arch = "wasm32"))]
         let viewport_timer = required_features
@@ -1230,6 +1240,11 @@ impl Renderer {
             #[cfg(feature = "render-allocation-audit")]
             allocation_probe: Default::default(),
             frame_image: None,
+            surface_image_valid: false,
+            solid_rasterizer_verified: false,
+            presented_solid_frame: None,
+            retained_solid_frames: 0,
+            metal4_uncertain_coverage_frames: 0,
             repeated_frames: 0,
             game_submissions: None,
             material_pipelines: Vec::new(),
@@ -1273,6 +1288,7 @@ impl Renderer {
             hud_draws: Default::default(),
             uploaded_quads: Vec::new(),
             quads,
+            alternate_quads,
             depth,
             transforms: Default::default(),
             occluders: Default::default(),
@@ -1547,6 +1563,21 @@ impl Renderer {
             })
         });
     }
+    fn create_quad_buffer(device: &wgpu::Device, size: u64, shared: bool) -> wgpu::Buffer {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MIR scene quads"),
+            size,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST
+                | if shared { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::empty() },
+            mapped_at_creation: shared,
+        });
+        if shared {
+            buffer.unmap();
+        }
+        buffer
+    }
+
     /// Makes room for `count` quads in the instance buffer and both CPU lists. A package
     /// reserves its exact need at load; a frame that outgrows the buffer (editor, browser,
     /// or a package past its reservation) doubles it, so growth reallocates rarely.
@@ -1577,12 +1608,9 @@ impl Renderer {
             self.uploaded_quads
                 .try_reserve_exact(count)
                 .map_err(|e| e.to_string())?;
-            self.quads = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("MIR scene quads"),
-                size: bytes,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let shared = self.alternate_quads.is_some();
+            self.quads = Self::create_quad_buffer(&self.device, bytes, shared);
+            self.alternate_quads = shared.then(|| Self::create_quad_buffer(&self.device, bytes, true));
         }
         Ok(())
     }
@@ -1966,6 +1994,8 @@ impl Renderer {
     pub fn prepare_frame_reuse(&mut self) {
         if self.surface.is_some()
             && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+            && !(cfg!(all(feature = "zero-alloc", target_os = "macos"))
+                && self.adapter_backend == wgpu::Backend::Metal)
         {
             self.create_frame_image();
         }
@@ -2039,6 +2069,12 @@ impl Renderer {
         if self.surface.is_none() {
             return Ok(());
         }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.adapter_backend == wgpu::Backend::Metal
+            && self.frame_image.is_none()
+        {
+            self.solid_rasterizer_verified = solid_frame::verify_rasterizer(&self.device, &self.queue);
+        }
         if self
             .tile_stream
             .as_ref()
@@ -2061,7 +2097,17 @@ impl Renderer {
                 self.bundle_compilation = draw_bundle::Compilation::Adaptive;
                 self.render(&scene, &view, None)?;
                 self.bundle_compilation = draw_bundle::Compilation::Preload;
-                self.render(&scene, &view, None)
+                if self.alternate_quads.is_some() {
+                    for slot in [0, 1] {
+                        self.render_scene(&scene, &view, None, RenderMode::Game {
+                            quad_slot: Some(slot),
+                            retain_matching_pixels: false,
+                        })?;
+                    }
+                    Ok(())
+                } else {
+                    self.render(&scene, &view, None)
+                }
             });
             self.wait_for_gpu();
             self.offscreen_view = None;
@@ -2109,7 +2155,6 @@ impl Renderer {
         self.frame_image = Some(FrameImage {
             texture,
             view,
-            valid: false,
         });
     }
 
@@ -2173,6 +2218,7 @@ impl Renderer {
                 }
                 wgpu_call!(self, Present, frame.present());
             }
+            self.surface_image_valid = true;
         }
         self.presented_frames = self.presented_frames.saturating_add(1);
         Ok(())
@@ -2181,12 +2227,44 @@ impl Renderer {
     /// Returns how many frames were presented by copying the previous image instead of rendering.
     pub fn repeated_frames(&self) -> u64 { self.repeated_frames }
 
+    /// Returns how often a solid composition matched the displayed pixels.
+    pub fn retained_solid_frames(&self) -> u64 { self.retained_solid_frames }
+
+    /// Metal 4 recordings using GPU projection in place of CPU pixel bounds.
+    pub fn metal4_uncertain_coverage_frames(&self) -> u64 { self.metal4_uncertain_coverage_frames }
+
+    /// Whether the displayed composition still represents the scene. The caller
+    /// also checks for input, simulation, or window changes before retaining it.
+    pub fn can_reuse_frame(&self, scene: &Scene) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let streaming = self.tile_stream.as_ref().is_some_and(|stream| stream.has_streamed_images());
+        #[cfg(target_arch = "wasm32")]
+        let streaming = false;
+        !streaming
+            && self.capture_path.is_none()
+            && self.surface.is_some()
+            && self.surface_image_valid
+            && !scene.entities.iter().any(|entity| entity.film_grain)
+    }
+
     /// The caller invalidates unchanged state on simulation, window and UI input.
     pub fn present_game(
         &mut self,
         scene: &Scene,
         view: &View,
         unchanged: bool,
+    ) -> Result<(), String> {
+        self.present_game_with_retention(scene, view, unchanged, false)
+    }
+
+    /// Permit an idle window to keep the same image when a new solid composition
+    /// covers exactly the same pixels.
+    pub fn present_game_with_retention(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        unchanged: bool,
+        retain_matching_pixels: bool,
     ) -> Result<(), String> {
         if self.is_device_lost() {
             return Err("Graphics device lost".into());
@@ -2198,35 +2276,31 @@ impl Renderer {
             let _ = self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
         }
         pending[0] = pending[1].take();
-        #[cfg(not(target_arch = "wasm32"))]
-        let streaming = self.tile_stream.as_ref().is_some_and(|stream| stream.has_streamed_images());
-        #[cfg(target_arch = "wasm32")]
-        let streaming = false;
-        if unchanged && !streaming
-            && self.capture_path.is_none()
+        if unchanged && self.can_reuse_frame(scene)
             && let Some(surface) = &self.surface
-            && self.frame_image.as_ref().is_some_and(|image| image.valid)
-            && !scene.entities.iter().any(|entity| entity.film_grain)
+            && let Some(image) = &self.frame_image
         {
             if let Some(frame) = self.acquire(surface)? {
                 let mut encoder = self.frame_encoder("MIR repeat frame");
-                self.frame_image.as_ref().unwrap().copy_to(&mut encoder, &frame.texture);
+                image.copy_to(&mut encoder, &frame.texture);
                 let submission = self.submit_frame(encoder);
                 self.finish_frame(Some(frame), submission)?;
                 self.repeated_frames = self.repeated_frames.saturating_add(1);
             }
             return Ok(());
         }
-        self.render(scene, view, None)
+        let quad_slot = self.alternate_quads.as_ref().map(|_| (self.presented_frames % 2) as usize);
+        self.render_scene(scene, view, None, RenderMode::Game { quad_slot, retain_matching_pixels })
     }
 
     /// Resets the presented and repeated frame counters and invalidates the cached frame image.
     pub fn reset_frame_sequence(&mut self) {
         self.presented_frames = 0;
         self.repeated_frames = 0;
-        if let Some(image) = &mut self.frame_image {
-            image.valid = false;
-        }
+        self.surface_image_valid = false;
+        self.presented_solid_frame = None;
+        self.retained_solid_frames = 0;
+        self.metal4_uncertain_coverage_frames = 0;
     }
     /// Saves the offscreen frame as a PNG at a path that must not already exist.
     pub fn save_offscreen(&self, path: &std::path::Path) -> Result<(), String> {
@@ -2283,6 +2357,7 @@ impl Renderer {
             return;
         }
         self.reflection = None;
+        self.surface_image_valid = false;
         self.config.width = w;
         self.config.height = h;
         if let Some(s) = &self.surface {
@@ -2310,7 +2385,7 @@ impl Renderer {
             scene,
             view,
             selected.and_then(|id| id.parse().ok()),
-            RenderMode::Game,
+            RenderMode::Game { quad_slot: None, retain_matching_pixels: false },
         )
     }
 
@@ -2458,7 +2533,10 @@ impl Renderer {
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
     ) -> Result<(), String> {
-        let game = matches!(mode, RenderMode::Game);
+        let (game, quad_slot, retain_matching_pixels) = match mode {
+            RenderMode::Game { quad_slot, retain_matching_pixels } => (true, quad_slot, retain_matching_pixels),
+            RenderMode::Editor { .. } => (false, None, false),
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let visible_tiles = self.prepare_streamed_tiles(scene, view)?;
         #[cfg(target_arch = "wasm32")]
@@ -2636,6 +2714,37 @@ impl Renderer {
         self.transforms = transforms;
         self.draw = list;
         let has_hud_draws = built?;
+        let scan = game && scene.entities.iter().any(|entity| entity.scanlines);
+        let grain = game && scene.entities.iter().any(|entity| entity.film_grain);
+        let solid_eligible = self.solid_rasterizer_verified
+            && self.surface.is_some()
+            && game
+            && view.mode == "2d"
+            && !view.grid
+            && !has_hud_draws
+            && light_count == 0
+            && flags.disabled()
+            && scene.post_process.is_empty()
+            && !scene.monochrome_materials
+            && !scan
+            && !grain;
+        let solid_frame = solid_eligible.then(|| {
+            solid_frame::SolidFrame::new(&self.draw, projection, self.config.width, self.config.height)
+        }).flatten();
+        if retain_matching_pixels
+            && self.can_reuse_frame(scene)
+            && solid_frame.is_some()
+            && solid_frame == self.presented_solid_frame
+        {
+            self.retained_solid_frames = self.retained_solid_frames.saturating_add(1);
+            return Ok(());
+        }
+        #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
+        let metal_geometry = if solid_eligible && solid_frame.is_none() {
+            solid_frame::metal_geometry(&self.draw, projection)
+        } else {
+            None
+        };
         // A blend mode the loaded game did not declare (an editor scene) is built here.
         for (_, style) in &self.draw.batches {
             let pipelines = match style.material {
@@ -2663,9 +2772,24 @@ impl Renderer {
         }
         if !self.draw.quads.is_empty() {
             self.prepare_quads(self.draw.quads.len(), true)?;
+        }
+        let quad_buffer = if quad_slot == Some(1) {
+            self.alternate_quads.as_ref().expect("second instance buffer")
+        } else {
+            &self.quads
+        };
+        if !self.draw.quads.is_empty() {
             let current: &[u8] = bytemuck::cast_slice(&self.draw.quads);
             let uploaded: &[u8] = bytemuck::cast_slice(&self.uploaded_quads);
-            if uploaded.get(..current.len()) != Some(current) {
+            if quad_slot.is_some() {
+                #[cfg(feature = "zero-alloc")]
+                if !self.queue.try_write_idle_buffer(quad_buffer, current) {
+                    for (index, chunk) in current.chunks(UPLOAD_CHUNK).enumerate() {
+                        self.queue.write_buffer(quad_buffer, (index * UPLOAD_CHUNK) as u64, chunk);
+                    }
+                }
+                self.uploaded_quads.clear();
+            } else if uploaded.get(..current.len()) != Some(current) {
                 // Writes of at most 1 MiB come from the reserved upload pool; a larger one
                 // would allocate a staging buffer every frame.
                 for (index, chunk) in current.chunks(UPLOAD_CHUNK).enumerate() {
@@ -2693,7 +2817,7 @@ impl Renderer {
             quads,
         };
         let frame = if let Some(surface) = &self.surface {
-            if let Some(image) = &mut self.frame_image { image.valid = false; }
+            self.surface_image_valid = false;
             let Some(frame) = self.acquire(surface)? else { return Ok(()) };
             Some(frame)
         } else {
@@ -2720,12 +2844,48 @@ impl Renderer {
             ));
         }
         let surface_view = frame.as_ref().filter(|_| self.frame_image.is_none())
-            .map(|f| f.texture.create_view(&Default::default()));
+            .map(|frame| {
+                #[cfg(feature = "zero-alloc")]
+                if cfg!(target_os = "macos") && self.adapter_backend == wgpu::Backend::Metal {
+                    return frame.color_attachment();
+                }
+                frame.texture.create_view(&Default::default())
+            });
         let target = self.frame_image.as_ref().map(|image| &image.view)
             .or(surface_view.as_ref())
             .or(self.offscreen_view.as_ref())
             .unwrap();
         let mut encoder = self.frame_encoder("MIR frame");
+        let clear = wgpu::Color {
+            r: if scene.monochrome_materials { 0.032 } else { 0.026 },
+            g: 0.032,
+            b: if scene.monochrome_materials { 0.032 } else { 0.045 },
+            a: 1.,
+        };
+        #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
+        if self.frame_image.is_none() && let Some(acquired) = frame.as_ref() {
+            let recorded = if let Some(solid) = solid_frame.as_ref() {
+                let (rects, count) = solid.metal_rects(self.config.width, self.config.height);
+                encoder.try_draw_solid_surface(acquired, clear, Mat4::IDENTITY.to_cols_array_2d(), &rects[..count])
+            } else if let Some((rects, count)) = metal_geometry {
+                let recorded = encoder.try_draw_solid_surface(acquired, clear, projection.to_cols_array_2d(), &rects[..count]);
+                if recorded {
+                    self.metal4_uncertain_coverage_frames += 1;
+                }
+                recorded
+            } else {
+                false
+            };
+            if recorded {
+                let submission = self.submit_frame(encoder);
+                if let Some(path) = self.capture_path.take() {
+                    self.save_png(output, &path)?;
+                }
+                self.finish_frame(frame, submission)?;
+                self.presented_solid_frame = solid_frame;
+                return Ok(());
+            }
+        }
         let transport_group = self
             .transport
             .as_ref()
@@ -2761,20 +2921,7 @@ impl Renderer {
                     view: color,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: if scene.monochrome_materials {
-                                0.032
-                            } else {
-                                0.026
-                            },
-                            g: 0.032,
-                            b: if scene.monochrome_materials {
-                                0.032
-                            } else {
-                                0.045
-                            },
-                            a: 1.,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -2870,7 +3017,7 @@ impl Renderer {
             draws.prepare(&self.device, draw_bundle::Bindings {
                 camera: self.bind_group.clone(),
                 lighting: Some((self.lamp_group.clone(), transport_group.clone())),
-                quads: self.quads.clone(),
+                quads: quad_buffer.clone(),
                 format: self.config.format,
                 emission: mask.is_some(),
             }, self.bundle_compilation);
@@ -2887,8 +3034,6 @@ impl Renderer {
                 .unwrap()
                 .apply(&self.device, &mut encoder, target, flags, custom_passes);
         }
-        let scan = game && scene.entities.iter().any(|e| e.scanlines);
-        let grain = game && scene.entities.iter().any(|e| e.film_grain);
         if scan || grain {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Post-process scanlines"),
@@ -2910,7 +3055,7 @@ impl Renderer {
             }
             if grain {
                 pass.set_pipeline(&self.grain);
-                let seed = (self.presented_frames % 65521) as u32;
+                let seed = (self.presented_frames.saturating_add(self.retained_solid_frames) % 65521) as u32;
                 pass.draw(0..3, seed..seed + 1);
             }
         }
@@ -2952,7 +3097,7 @@ impl Renderer {
             self.hud_draws.prepare(&self.device, draw_bundle::Bindings {
                 camera: self.bind_group.clone(),
                 lighting: (!game).then(|| (self.lamp_group.clone(), transport_group.clone())),
-                quads: self.quads.clone(),
+                quads: quad_buffer.clone(),
                 format: self.config.format,
                 emission: false,
             }, self.bundle_compilation);
@@ -2962,15 +3107,16 @@ impl Renderer {
         if let Some(timer) = &self.viewport_timer {
             timer.resolve(&mut encoder);
         }
-        if let Some(image) = &mut self.frame_image {
+        if let Some(image) = &self.frame_image {
             image.copy_to(&mut encoder, output);
-            image.valid = true;
         }
         let submission = self.submit_frame(encoder);
         if let Some(path) = self.capture_path.take() {
             self.save_png(output, &path)?;
         }
-        self.finish_frame(frame, submission)
+        self.finish_frame(frame, submission)?;
+        self.presented_solid_frame = solid_frame;
+        Ok(())
     }
     fn read_pixels(&self, texture: &wgpu::Texture, output_bgra: bool) -> Result<Vec<u8>, String> {
         use wgpu::TextureFormat::*;

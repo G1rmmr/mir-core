@@ -115,19 +115,19 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | cpal | 0.15.3 | Apache-2.0 | vendor/cpal (vendored, modified) |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
-| cranelift-assembler-x64 | 0.138.1 | Apache-2.0 WITH LLVM-exception | crates.io |
-| cranelift-assembler-x64-meta | 0.138.1 | Apache-2.0 WITH LLVM-exception | crates.io |
-| cranelift-bforest | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-bitset | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-codegen | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-codegen-meta | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-codegen-shared | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-control | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-entity | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-frontend | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-isle | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle |
-| cranelift-native | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| cranelift-srcgen | 0.138.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-assembler-x64 | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-assembler-x64-meta | 0.138.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| cranelift-bforest | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-bitset | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-codegen | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-codegen-meta | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-codegen-shared | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-control | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-entity | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-frontend | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-isle | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle |
+| cranelift-native | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| cranelift-srcgen | 0.138.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | crc32fast | 1.5.3 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
@@ -323,8 +323,8 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling |
 | profiling-procmacros | 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling |
-| pulley-interpreter | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
-| pulley-macros | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
+| pulley-interpreter | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
+| pulley-macros | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
 | quick-xml | 0.41.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
@@ -467,14 +467,14 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | wasmparser | 0.228.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmparser | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmprinter | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmprinter |
-| wasmtime | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-environ | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-internal-component-util | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-internal-core | 51.0.1 | Apache-2.0 WITH LLVM-exception | crates.io |
-| wasmtime-internal-cranelift | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-internal-jit-icache-coherence | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-internal-unwinder | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
-| wasmtime-internal-versioned-export-macros | 51.0.1 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-environ | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-internal-component-util | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-internal-core | 51.0.2 | Apache-2.0 WITH LLVM-exception | crates.io |
+| wasmtime-internal-cranelift | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-internal-jit-icache-coherence | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-internal-unwinder | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime-internal-versioned-export-macros | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | wayland-backend | 0.3.17 | MIT | https://github.com/smithay/wayland-rs |
 | wayland-client | 0.31.15 | MIT | https://github.com/smithay/wayland-rs |
 | wayland-csd-frame | 0.3.0 | MIT | https://github.com/rust-windowing/wayland-csd-frame |
@@ -533,7 +533,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.42.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| winit | 0.30.13 | Apache-2.0 | https://github.com/rust-windowing/winit |
+| winit | 0.30.13 | Apache-2.0 | vendor/winit (vendored, modified) |
 | winnow | 0.7.15 | MIT | https://github.com/winnow-rs/winnow |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wit-bindgen |

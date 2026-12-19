@@ -24,6 +24,7 @@ mod conv;
 mod device;
 mod layer_observer;
 mod metal4;
+pub use metal4::SolidRect;
 mod surface;
 mod time;
 
@@ -458,13 +459,98 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&mut Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         signal_fence.maintain()?;
+        if command_buffers.iter().any(|buffer| buffer.solid.is_some()) {
+            if let Some(buffer) = command_buffers.iter().find_map(|buffer| buffer.solid.as_ref()) {
+                let standalone = command_buffers.iter().all(|buffer| buffer.raw.is_none() && buffer.terminal_copy.is_none())
+                    && command_buffers.iter().filter(|buffer| buffer.solid.is_some()).count() == 1;
+                if standalone {
+                    let surface = surface_textures.iter().find(|surface| {
+                        !surface.present_with_transaction && surface.texture.raw.as_ptr() == buffer.target.as_ptr()
+                    });
+                    if let (Some(surface), Some(event), Some(modern)) = (
+                        surface,
+                        signal_fence.shared_event.as_ref(),
+                        self.metal4.get().and_then(Option::as_ref),
+                    ) {
+                        let previous = signal_fence.pending_command_buffers.last()
+                            .map_or(signal_fence.completed_value, |pending| pending.value);
+                        let completion = objc::rc::autoreleasepool(|| {
+                            modern.lock().render_solid(buffer, surface, event, previous, signal_value)
+                        });
+                        if let Some(completion) = completion {
+                            *surface.frame_ready.lock() = Some((event.clone(), signal_value));
+                            let mut feedback = ArrayVec::new();
+                            feedback.push(completion);
+                            signal_fence.pending_command_buffers.push(PendingSubmission {
+                                value: signal_value, classic: None, modern_event: Some(event.clone()), feedback,
+                            });
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            // A mixed or unsupported submission stays on the classic queue.
+            let converted = objc::rc::autoreleasepool(|| {
+                command_buffers.iter().map(|buffer| {
+                    let mut raw = buffer.raw.clone();
+                    if let Some(solid) = &buffer.solid {
+                        #[cfg(feature = "resource-audit")]
+                        crate::resource_audit::record(crate::resource_audit::Request::MetalEncoding);
+                        let command = heap_scope!(LegacyCommand, self.raw.lock().new_command_buffer().to_owned());
+                        solid.encode_legacy(&command);
+                        raw = Some(command);
+                    }
+                    CommandBuffer { raw, terminal_copy: buffer.terminal_copy.clone(), solid: None }
+                }).collect::<smallvec::SmallVec<[_; 4]>>()
+            });
+            let refs = converted.iter().collect::<smallvec::SmallVec<[_; 4]>>();
+            return unsafe { self.submit(&refs, surface_textures, (signal_fence, signal_value)) };
+        }
+
+        // An already recorded classic command buffer cannot prepend an event
+        // wait. Finish the preceding modern submission before switching queues.
+        if let Some(previous) = signal_fence.pending_command_buffers.last()
+            .filter(|previous| previous.modern_event.is_some())
+            .map(|previous| previous.value)
+        {
+            let start = std::time::Instant::now();
+            while signal_fence.get_latest()? < previous {
+                if start.elapsed().as_secs() >= 5 {
+                    return Err(crate::DeviceError::Lost);
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            signal_fence.maintain()?;
+        }
         objc::rc::autoreleasepool(|| {
             let recorded = command_buffers
                 .iter()
                 .filter_map(|buffer| buffer.raw.as_ref());
             let last = recorded.clone().next_back();
+            // A terminal copy can follow the last native encoder in this
+            // submission. Only a copy before all native commands needs a
+            // separate buffer to maintain order and carry its completion fence.
+            let leading_copy = command_buffers
+                .iter()
+                .find(|buffer| buffer.raw.is_some() || buffer.terminal_copy.is_some())
+                .filter(|buffer| buffer.raw.is_none())
+                .and_then(|buffer| buffer.terminal_copy.as_ref());
+            let bridge = leading_copy.map(|copy| {
+                let queue = self.raw.lock();
+                #[cfg(feature = "resource-audit")]
+                crate::resource_audit::record(crate::resource_audit::Request::MetalEncoding);
+                heap_scope!(LegacyCommand, {
+                    if copy.retain_references {
+                        queue.new_command_buffer()
+                    } else {
+                        queue.new_command_buffer_with_unretained_references()
+                    }
+                    .to_owned()
+                })
+            });
             let empty_submission;
-            let signal = match last {
+            let signal = match last.or(bridge.as_ref()) {
                 Some(raw) => raw,
                 None => {
                     #[cfg(feature = "resource-audit")]
@@ -478,27 +564,36 @@ impl crate::Queue for Queue {
                 }
             };
             let mut modern = self.metal4.get().and_then(Option::as_ref).map(Mutex::lock);
+            let mut preceding = bridge.as_ref();
+            let mut feedback = ArrayVec::new();
             for buffer in command_buffers {
+                if let Some(raw) = &buffer.raw {
+                    preceding = Some(raw);
+                }
                 if let Some(copy) = &buffer.terminal_copy {
-                    let raw = buffer
-                        .raw
-                        .as_ref()
-                        .expect("a texture copy has a command buffer");
+                    let raw = preceding.expect("a texture copy has a command buffer");
                     let surface = surface_textures
                         .iter()
                         .find(|item| item.texture.raw.as_ptr() == copy.target.as_ptr());
-                    if !modern
+                    let completion = modern
                         .as_mut()
                         .zip(surface)
-                        .is_some_and(|(queue, surface)| queue.encode_copy(raw, copy, surface))
-                    {
+                        .and_then(|(queue, surface)| queue.encode_copy(raw, copy, surface));
+                    if let Some(completion) = completion {
+                        // No slot from this submission can retire until its
+                        // classic command buffers are committed below.
+                        feedback.push(completion);
+                    } else {
                         copy.encode_legacy(raw);
                     }
                 }
             }
-            signal_fence
-                .pending_command_buffers
-                .push((signal_value, signal.to_owned()));
+            signal_fence.pending_command_buffers.push(PendingSubmission {
+                value: signal_value,
+                classic: Some(signal.to_owned()),
+                modern_event: None,
+                feedback,
+            });
             if let Some(event) = &signal_fence.shared_event {
                 signal.encode_signal_event(event, signal_value);
                 if modern.is_some() {
@@ -510,10 +605,10 @@ impl crate::Queue for Queue {
                     }
                 }
             }
-            for raw in recorded {
+            for raw in bridge.iter().chain(recorded) {
                 heap_scope!(LegacySubmit, raw.commit());
             }
-            if last.is_none() {
+            if last.is_none() && bridge.is_none() {
                 heap_scope!(LegacySubmit, signal.commit());
             }
         });
@@ -577,6 +672,7 @@ impl Buffer {
     fn as_raw(&self) -> BufferPtr {
         unsafe { NonNull::new_unchecked(self.raw.as_ptr()) }
     }
+
 }
 
 impl crate::BufferBinding<'_, Buffer> {
@@ -947,8 +1043,31 @@ unsafe impl Sync for QuerySet {}
 pub struct Fence {
     completed_value: crate::FenceValue,
     /// The pending fence values have to be ascending.
-    pending_command_buffers: Vec<(crate::FenceValue, metal::CommandBuffer)>,
+    pending_command_buffers: Vec<PendingSubmission>,
     shared_event: Option<metal::SharedEvent>,
+}
+
+#[derive(Debug)]
+struct PendingSubmission {
+    value: crate::FenceValue,
+    classic: Option<metal::CommandBuffer>,
+    modern_event: Option<metal::SharedEvent>,
+    feedback: ArrayVec<metal4::Feedback, { metal4::COPY_SLOTS }>,
+}
+
+impl PendingSubmission {
+    fn completed(&self) -> Result<bool, crate::DeviceError> {
+        let mut completed = match &self.classic {
+            Some(classic) => Fence::command_completed(classic)?,
+            None => self.modern_event.as_ref().is_some_and(|event| event.signaled_value() >= self.value),
+        };
+        for feedback in &self.feedback {
+            // Poll even when the classic buffer is waiting on the Metal 4
+            // queue. A GPU error can prevent the shared event from advancing.
+            completed &= feedback.poll()?;
+        }
+        Ok(completed)
+    }
 }
 
 impl crate::DynFence for Fence {}
@@ -967,9 +1086,11 @@ impl Fence {
 
     fn get_latest(&self) -> Result<crate::FenceValue, crate::DeviceError> {
         let mut latest = self.completed_value;
-        for (value, buffer) in &self.pending_command_buffers {
-            if Self::command_completed(buffer)? {
-                latest = *value;
+        let mut prefix_finished = true;
+        for submission in &self.pending_command_buffers {
+            prefix_finished &= submission.completed()?;
+            if prefix_finished {
+                latest = submission.value;
             }
         }
         Ok(latest)
@@ -979,7 +1100,7 @@ impl Fence {
         // Remember retired submissions so waiting on an old fence value still succeeds.
         self.completed_value = self.get_latest()?;
         self.pending_command_buffers
-            .retain(|&(value, _)| value > self.completed_value);
+            .retain(|submission| submission.value > self.completed_value);
         Ok(())
     }
 
@@ -1042,9 +1163,11 @@ struct CommandState {
 pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     raw_queue: Arc<Mutex<metal::CommandQueue>>,
+    modern_queue: Arc<std::sync::OnceLock<Option<Mutex<metal4::Queue>>>>,
     raw_cmd_buf: Option<metal::CommandBuffer>,
     recording_label: Option<smallvec::SmallVec<[u8; 64]>>,
     terminal_copy: Option<metal4::Copy>,
+    solid: Option<metal4::Solid>,
     render_pass_descriptor: Option<metal::RenderPassDescriptor>,
     state: CommandState,
     temp: Temp,
@@ -1067,6 +1190,7 @@ unsafe impl Sync for CommandEncoder {}
 pub struct CommandBuffer {
     raw: Option<metal::CommandBuffer>,
     terminal_copy: Option<metal4::Copy>,
+    solid: Option<metal4::Solid>,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}

@@ -1,7 +1,7 @@
 //! Process-wide counts of allocation requests issued by the HAL. Samples are monotonic.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const NAMES: [&str; 18] = [
+pub const NAMES: [&str; 19] = [
     "buffers",
     "textures",
     "texture_views",
@@ -20,6 +20,7 @@ pub const NAMES: [&str; 18] = [
     "metal_compute_encoder",
     "metal4_command_buffer",
     "metal4_copy_encoder",
+    "metal4_render_encoder",
 ];
 static COUNTS: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
 
@@ -42,6 +43,7 @@ pub(crate) enum Request {
     MetalCompute,
     Metal4CommandBuffer,
     Metal4CopyEncoder,
+    Metal4RenderEncoder,
 }
 
 pub(crate) fn record(request: Request) {

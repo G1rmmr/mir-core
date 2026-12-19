@@ -1,10 +1,7 @@
 use rapier2d::prelude::PhysicsWorld;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{
-        Mutex, OnceLock,
-        mpsc::{Receiver, SyncSender, sync_channel},
-    },
+    sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 pub(super) enum Operation {
@@ -17,18 +14,61 @@ type Finished = (Box<PhysicsWorld>, std::thread::Result<()>);
 struct Job {
     world: Box<PhysicsWorld>,
     operation: Operation,
-    done: SyncSender<Finished>,
+    done: Arc<Mailbox<Finished>>,
+}
+
+/// A one-item handoff. A blocking std channel allocates its thread context and
+/// waiter storage on the first contention, which can happen during a fixed tick.
+struct Mailbox<T> {
+    item: Mutex<Option<T>>,
+    readable: Condvar,
+    writable: Condvar,
+}
+
+impl<T> Mailbox<T> {
+    fn new() -> Self {
+        let mailbox = Self {
+            item: Mutex::new(None),
+            readable: Condvar::new(),
+            writable: Condvar::new(),
+        };
+        // Initialize platforms' lazy synchronization objects during loading.
+        drop(mailbox.item.lock().unwrap());
+        mailbox.readable.notify_one();
+        mailbox.writable.notify_one();
+        mailbox
+    }
+
+    fn send(&self, value: T) {
+        let mut item = self
+            .writable
+            .wait_while(self.item.lock().unwrap(), |item| item.is_some())
+            .unwrap();
+        *item = Some(value);
+        drop(item);
+        self.readable.notify_one();
+    }
+
+    fn recv(&self) -> T {
+        let mut item = self
+            .readable
+            .wait_while(self.item.lock().unwrap(), |item| item.is_none())
+            .unwrap();
+        let value = item.take().expect("mailbox is readable");
+        drop(item);
+        self.writable.notify_one();
+        value
+    }
 }
 
 struct Runner {
-    jobs: SyncSender<Job>,
+    jobs: Arc<Mailbox<Job>>,
     _pool: rayon::ThreadPool,
 }
 
 pub(super) struct Executor {
     runner: &'static Runner,
-    done: SyncSender<Finished>,
-    finished: Mutex<Receiver<Finished>>,
+    finished: Arc<Mailbox<Finished>>,
 }
 
 impl Executor {
@@ -61,11 +101,13 @@ impl Executor {
                     #[cfg(feature = "zero-alloc")]
                     rapier2d::parry::query::epa::reserve_thread_workspace();
                 });
-                let (jobs, work) = sync_channel::<Job>(1);
+                let jobs = Arc::new(Mailbox::<Job>::new());
+                let work = Arc::clone(&jobs);
                 // Enter the physics pool once. Rayon can fan out work within the pool
                 // without enqueueing a new external install job every fixed tick.
                 pool.spawn(move || {
-                    while let Ok(job) = work.recv() {
+                    loop {
+                        let job = work.recv();
                         let mut world = job.world;
                         let result = catch_unwind(AssertUnwindSafe(|| match job.operation {
                             Operation::Prepare(preparation) => {
@@ -73,35 +115,25 @@ impl Executor {
                             }
                             Operation::Step => super::world::one_way::step(&mut world),
                         }));
-                        let _ = job.done.send((world, result));
+                        job.done.send((world, result));
                     }
                 });
                 Some(Runner { jobs, _pool: pool })
             })
             .as_ref()?;
-        let (done, finished) = sync_channel(1);
         Some(Self {
             runner,
-            done,
-            finished: Mutex::new(finished),
+            finished: Arc::new(Mailbox::new()),
         })
     }
 
     pub(super) fn run(&mut self, world: &mut Option<Box<PhysicsWorld>>, operation: Operation) {
-        self.runner
-            .jobs
-            .send(Job {
-                world: world.take().expect("Rapier world is available"),
-                operation,
-                done: self.done.clone(),
-            })
-            .unwrap_or_else(|_| panic!("MIR physics worker stopped accepting jobs"));
-        let (finished, result) = self
-            .finished
-            .get_mut()
-            .expect("MIR physics reply channel is available")
-            .recv()
-            .expect("MIR physics worker stopped");
+        self.runner.jobs.send(Job {
+            world: world.take().expect("Rapier world is available"),
+            operation,
+            done: Arc::clone(&self.finished),
+        });
+        let (finished, result) = self.finished.recv();
         *world = Some(finished);
         if let Err(error) = result {
             resume_unwind(error);

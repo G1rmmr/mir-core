@@ -154,13 +154,21 @@ impl<V: Copy + Default> ResolvedPassChannel<V> {
     }
 }
 
+/// A registered texture view or the attachment that belongs to an acquired surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(untagged))]
+pub enum ColorAttachmentView {
+    View(id::TextureViewId),
+    Surface { texture: id::TextureId },
+}
+
 /// Describes a color attachment to a render pass.
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RenderPassColorAttachment {
     /// The view to use as an attachment.
-    pub view: id::TextureViewId,
+    pub view: ColorAttachmentView,
     /// The view that will receive the resolved output if multisampling is used.
     pub resolve_target: Option<id::TextureViewId>,
     /// Operation to perform to the output attachment at the start of a
@@ -177,7 +185,7 @@ pub struct RenderPassColorAttachment {
 #[derive(Debug)]
 struct ArcRenderPassColorAttachment {
     /// The view to use as an attachment.
-    pub view: Arc<TextureView>,
+    pub view: ResolvedColorAttachmentView,
     /// The view that will receive the resolved output if multisampling is used.
     pub resolve_target: Option<Arc<TextureView>>,
     /// Operation to perform to the output attachment at the start of a
@@ -188,6 +196,23 @@ struct ArcRenderPassColorAttachment {
     pub load_op: LoadOp<Color>,
     /// Operation to perform to the output attachment at the end of a renderpass.
     pub store_op: StoreOp,
+}
+
+#[derive(Debug)]
+enum ResolvedColorAttachmentView {
+    Registered(Arc<TextureView>),
+    Surface(TextureView),
+}
+
+impl std::ops::Deref for ResolvedColorAttachmentView {
+    type Target = TextureView;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Registered(view) => view,
+            Self::Surface(view) => view,
+        }
+    }
 }
 impl ArcRenderPassColorAttachment {
     fn hal_ops(&self) -> hal::AttachmentOps {
@@ -1264,7 +1289,9 @@ impl<'d> RenderPassInfo<'d> {
             trackers.views.insert_single(at.view.clone());
         }
         for at in color_attachments.into_iter().flatten() {
-            trackers.views.insert_single(at.view.clone());
+            if let ResolvedColorAttachmentView::Registered(view) = at.view {
+                trackers.views.insert_single(view);
+            }
             if let Some(resolve_target) = at.resolve_target {
                 trackers.views.insert_single(resolve_target);
             }
@@ -1397,7 +1424,15 @@ impl Global {
                     store_op,
                 }) = color_attachment
                 {
-                    let view = texture_views.get(*view_id).get()?;
+                    let view = match *view_id {
+                        ColorAttachmentView::View(id) => {
+                            ResolvedColorAttachmentView::Registered(texture_views.get(id).get()?)
+                        }
+                        ColorAttachmentView::Surface { texture } => {
+                            let texture = hub.textures.get(texture).get()?;
+                            ResolvedColorAttachmentView::Surface(TextureView::surface_attachment(texture)?)
+                        }
+                    };
                     view.same_device(device)?;
 
                     let resolve_target = if let Some(resolve_target_id) = resolve_target {

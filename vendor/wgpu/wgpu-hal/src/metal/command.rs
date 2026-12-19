@@ -73,6 +73,27 @@ impl Default for super::CommandState {
 }
 
 impl super::CommandEncoder {
+    /// Record the entire contents of an acquired Metal drawable.
+    ///
+    /// # Safety
+    /// The caller must track the texture as a fully initialized color attachment.
+    pub unsafe fn try_draw_solid_surface(
+        &mut self,
+        texture: &super::Texture,
+        clear: wgt::Color,
+        projection: [[f32; 4]; 4],
+        rects: &[super::SolidRect],
+    ) -> bool {
+        if self.raw_cmd_buf.is_some() || self.terminal_copy.is_some() || self.solid.is_some()
+            || !self.state.pending_timer_queries.is_empty()
+        {
+            return false;
+        }
+        self.solid = self.modern_queue.get().and_then(Option::as_ref)
+            .and_then(|queue| queue.lock().solid(texture, clear, projection, rects));
+        self.solid.is_some()
+    }
+
     fn ensure_native_commands(&mut self) {
         if self.raw_cmd_buf.is_some() {
             return;
@@ -99,6 +120,9 @@ impl super::CommandEncoder {
             }
             buffer.to_owned()
         });
+        if let Some(solid) = self.solid.take() {
+            objc::rc::autoreleasepool(|| solid.encode_legacy(&raw));
+        }
         self.raw_cmd_buf = Some(raw);
     }
 
@@ -301,6 +325,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
         self.raw_cmd_buf = None;
         self.terminal_copy = None;
+        self.solid = None;
     }
 
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
@@ -318,6 +343,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take(),
             terminal_copy: self.terminal_copy.take(),
+            solid: self.solid.take(),
         })
     }
 
@@ -374,6 +400,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
+        if self.solid.is_some() {
+            self.ensure_native_commands();
+        }
         let mut regions = regions.peekable();
         let first = regions.next();
         if let Some(copy) = &first {
@@ -398,12 +427,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         self.enter_blit();
                     }
                     self.leave_blit();
-                    self.ensure_native_commands();
                     self.terminal_copy = Some(super::metal4::Copy {
                         source: src.raw.clone(),
                         target: dst.raw.clone(),
                         size: conv::map_copy_extent(&copy.size),
                         residency: Arc::clone(residency),
+                        retain_references: self.shared.settings.retain_command_buffer_references,
                     });
                     return;
                 }

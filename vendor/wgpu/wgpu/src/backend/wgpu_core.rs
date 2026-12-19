@@ -542,6 +542,13 @@ pub struct CoreQueue {
     error_sink: ErrorSink,
 }
 
+impl CoreQueue {
+    pub(crate) fn try_write_idle_buffer(&self, buffer: &CoreBuffer, data: &[u8]) -> bool {
+        Arc::ptr_eq(&self.context.0, &buffer.context.0)
+            && self.context.0.queue_try_write_idle_buffer(self.id, buffer.id, data)
+    }
+}
+
 #[derive(Debug)]
 pub struct CoreComputePipeline {
     pub(crate) context: ContextWgpuCore,
@@ -579,6 +586,20 @@ pub struct CoreCommandEncoder {
     id: wgc::id::CommandEncoderId,
     error_sink: ErrorSink,
     open: bool,
+}
+
+#[cfg(metal)]
+impl CoreCommandEncoder {
+    pub(crate) fn try_draw_solid_surface(
+        &self,
+        texture: &CoreTexture,
+        clear: wgt::Color,
+        projection: [[f32; 4]; 4],
+        rects: &[crate::hal::metal::SolidRect],
+    ) -> bool {
+        Arc::ptr_eq(&self.context.0, &texture.context.0)
+            && self.context.0.command_encoder_try_draw_solid_surface(self.id, texture.id, clear, projection, rects)
+    }
 }
 
 #[derive(Debug)]
@@ -2270,7 +2291,14 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
             .map(|ca| {
                 ca.as_ref()
                     .map(|at| wgc::command::RenderPassColorAttachment {
-                        view: at.view.inner.as_core().id,
+                        view: match &at.view.inner {
+                            crate::TextureViewInner::View(view) => {
+                                wgc::command::ColorAttachmentView::View(view.as_core().id)
+                            }
+                            crate::TextureViewInner::Surface(texture) => {
+                                wgc::command::ColorAttachmentView::Surface { texture: texture.as_core().id }
+                            }
+                        },
                         resolve_target: at.resolve_target.map(|view| view.inner.as_core().id),
                         load_op: at.ops.load,
                         store_op: at.ops.store,

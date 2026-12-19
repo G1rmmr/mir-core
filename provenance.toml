@@ -33,6 +33,11 @@ paths = ["vendor/rayon-core/**"]
 origin = "crates.io release rayon-core 1.13.0 by the Rayon developers (copyright The Rust Project Developers), modified as described in vendor/rayon-core/UPSTREAM.md"
 license = "MIT OR Apache-2.0"
 
+[[files]]
+paths = ["vendor/winit/**"]
+origin = "crates.io release winit 0.30.13 by the winit contributors, modified as described in vendor/winit/UPSTREAM.md"
+license = "Apache-2.0"
+
 # ---- Test fixtures ----------------------------------------------------------
 
 [[files]]
