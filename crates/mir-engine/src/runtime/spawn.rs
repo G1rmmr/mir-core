@@ -904,6 +904,9 @@ impl Runtime {
             self.change_parent(entity, parent);
         }
         self.pending_parent.drain(..parents);
+        if fixed > 0 {
+            self.refresh_authored_camera();
+        }
         if let Some(spawner) = self.spawner.as_mut() {
             spawner.pending_despawn.drain(..despawns);
             spawner.pending_spawn.drain(..spawns);
@@ -1443,6 +1446,32 @@ mod tests {
             .into_iter()
             .filter(|e| e.id.as_u128() & !SERIAL_MASK == PREFAB_SPAWN_PREFIX)
             .collect()
+    }
+
+    #[test]
+    fn parent_change_1025_is_dropped_and_reports_the_tick_limit() {
+        let (mut project, _, child) = shooter();
+        let parent = Entity::empty("Parent", [0.; 3]);
+        let other_parent = Entity::empty("Overflow target", [0.; 3]);
+        let (accepted, dropped) = (parent.id, other_parent.id);
+        project.scene.entities.extend([parent, other_parent]);
+        let mut runtime = Runtime::new(&project).unwrap();
+
+        for _ in 0..1024 {
+            runtime.request_parent(child, Some(accepted));
+        }
+        assert!(runtime.diagnostics.is_empty());
+        runtime.request_parent(child, Some(dropped));
+        assert_eq!(runtime.diagnostics.len(), 1);
+        assert_eq!(runtime.diagnostics[0].file, "set_parent");
+        assert!(runtime.diagnostics[0].message.contains("1024 parent changes"));
+
+        runtime.step(1. / 60., Input::default());
+        let row = runtime.resolve(child).unwrap().slot();
+        assert_eq!(runtime.authored.entities[row].parent, Some(accepted));
+        runtime.request_parent(child, Some(dropped));
+        runtime.step(1. / 60., Input::default());
+        assert_eq!(runtime.authored.entities[row].parent, Some(dropped));
     }
 
     #[test]

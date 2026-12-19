@@ -344,6 +344,7 @@ impl Runtime {
             };
             self.apply_carried(handle, id, entity);
         }
+        self.refresh_authored_camera();
         if let Some((handle, _)) = self.followed {
             let position = self.world_position(handle);
             self.followed.as_mut().unwrap().1.reset(position);
@@ -737,6 +738,64 @@ mod tests {
         let mut tight = project.clone();
         tight.settings.max_entities = 1;
         assert!(tight.validate().is_err());
+    }
+
+    #[test]
+    fn persistent_and_additive_cameras_ui_and_lights_follow_live_scene_rows() {
+        use crate::{UiKind, authoring::AdditiveSet, camera::Camera2D, effects::Light2D, gameplay::Command};
+
+        let mut project = Project::new("Presentation".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut camera = Entity::empty("Persistent camera", [2., 3., 0.]);
+        camera.camera = Some(Camera2D::default());
+        camera.gameplay.persist = true;
+        let mut label = Entity::ui_control(UiKind::Label, [0.; 3]);
+        label.parent = Some(camera.id);
+        let mut lamp = Entity::empty("Persistent lamp", [0.; 3]);
+        lamp.parent = Some(camera.id);
+        lamp.light = Some(Light2D::default());
+        let (label_id, lamp_id) = (label.id, lamp.id);
+        project.scene.entities.extend([camera, label, lamp]);
+
+        let base = Project::new("Base".into(), "empty").unwrap().scene;
+        let mut overlay = Project::new("Overlay".into(), "empty").unwrap().scene;
+        let mut primary = Entity::empty("Overlay camera", [8., 9., 0.]);
+        primary.camera = Some(Camera2D { primary: true, ..Default::default() });
+        let panel = Entity::ui_control(UiKind::Panel, [0.; 3]);
+        let mut light = Entity::empty("Overlay lamp", [0.; 3]);
+        light.light = Some(Light2D::default());
+        let (panel_id, light_id) = (panel.id, light.id);
+        overlay.entities.extend([primary, panel, light]);
+        let (base_id, overlay_id) = (base.id, overlay.id);
+        project.flow.start = Some(project.scene.id);
+        project.flow.scenes.extend([base, overlay]);
+        project.flow.additive.push(AdditiveSet { base: base_id, scenes: vec![overlay_id] });
+
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        runtime.enter_scene(base_id, None).unwrap();
+        assert_eq!(runtime.play_camera().unwrap().center, [2., 3., 0.]);
+        let mut frame = crate::runtime::PresentationFrame::default();
+        let presented = |frame: &mut crate::runtime::PresentationFrame, world: &Runtime, id: Uuid| {
+            frame.update(world, &world.play_camera().unwrap())
+                .entities.iter().find(|entity| entity.id == id).cloned()
+        };
+        assert!(presented(&mut frame, &runtime, label_id).unwrap().ui.is_some());
+        assert!(presented(&mut frame, &runtime, lamp_id).unwrap().light.is_some());
+        assert!(runtime.request_scene_load(overlay_id).is_some());
+        runtime.step(TICK, Input::default());
+        assert_eq!(runtime.play_camera().unwrap().center, [8., 9., 0.]);
+        assert!(presented(&mut frame, &runtime, panel_id).unwrap().ui.is_some());
+        assert!(presented(&mut frame, &runtime, light_id).unwrap().light.is_some());
+        runtime.apply_gameplay_command(Command::UnloadScene { scene: overlay_id });
+        runtime.step(TICK, Input::default());
+        assert_eq!(runtime.play_camera().unwrap().center, [2., 3., 0.]);
+        assert!(presented(&mut frame, &runtime, panel_id).is_none());
+        assert!(presented(&mut frame, &runtime, light_id).is_none());
+        assert!(frame.update(&runtime, &runtime.play_camera().unwrap()).entities.iter()
+            .filter(|entity| entity.id.is_nil())
+            .filter_map(|entity| entity.light.as_ref())
+            .all(|light| light.color[3] == 0.));
     }
 
     pub(super) fn hero_with_id(id: Uuid) -> Entity {

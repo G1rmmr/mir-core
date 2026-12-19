@@ -144,8 +144,7 @@ impl Direction {
     /// `rows` are the world's entity rows: the scene's entities, then the reserved spawn rows.
     pub(super) fn new(scene: &Scene, project: &crate::Project, rows: &[crate::Entity]) -> Result<Self, String> {
         // Light cues and light tweens (from cues, graphs or scripts) set opacity overrides.
-        // Spawnable prefab nodes cannot hold lights, so only authored rows ever get one;
-        // the overrides still cover every row so slots index them directly.
+        // Include reserved scene rows so light overrides are indexed directly by slot.
         let lights = rows.iter().any(|entity| entity.light.is_some());
         let light_opacity = if scene
             .sequences
@@ -164,7 +163,7 @@ impl Direction {
             .any(|s| matches!(s.trigger, Trigger::AnimationFinished { .. }))
             || scene.logic_graphs.iter().any(|g| matches!(g.trigger, Trigger::AnimationFinished { .. }))
         {
-            Vec::with_capacity(scene.entities.len())
+            Vec::with_capacity(rows.len())
         } else {
             Vec::new()
         };
@@ -436,22 +435,14 @@ impl Runtime {
             Action::Camera { center, zoom } => self.direction.camera = Some((center, zoom)),
             Action::ReleaseCamera => self.direction.camera = None,
             Action::Animation { entity, state } => {
-                let handle = self
-                    .entity_handle(entity)
-                    .expect("validated animation entity");
-                let set = self.authored.entities[handle.slot()]
-                    .animation_set
-                    .as_ref()
-                    .expect("baked animation set");
-                let index = set
-                    .states
-                    .iter()
-                    .position(|entry| entry.id == state)
-                    .expect("validated animation state");
-                self.animators
-                    .get_mut(handle)
-                    .expect("loaded animator")
-                    .enter(index);
+                if let Some(handle) = self.resolve(entity)
+                    && let Some(animator) = self.animators.get_mut(handle)
+                    && let Some(index) = self.authored.entities[handle.slot()]
+                        .animation_set.as_ref()
+                        .and_then(|set| set.states.iter().position(|entry| entry.id == state))
+                {
+                    animator.enter(index);
+                }
             }
             Action::Sound { entity, gain } => {
                 self.acoustics.mix.cues.push(crate::acoustics::SoundCue {
@@ -460,8 +451,9 @@ impl Runtime {
                 });
             }
             Action::Light { entity, opacity } => {
-                let handle = self.entity_handle(entity).expect("validated light entity");
-                self.direction.light_opacity[handle.slot()] = Some(opacity);
+                if let Some(handle) = self.resolve(entity) {
+                    self.direction.light_opacity[handle.slot()] = Some(opacity);
+                }
             }
             Action::Effect { effect, enabled } => *effect.switch(&mut self.graphics) = enabled,
             Action::Tween { tween } => {

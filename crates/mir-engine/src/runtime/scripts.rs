@@ -297,6 +297,7 @@ pub(super) struct Sinks<'a> {
     animators: &'a mut SparseSet<crate::animation::Animator>,
     overrides: &'a mut ScriptOverrides,
     followed: &'a mut Option<(EntityId, crate::camera::FollowState)>,
+    camera_follow_scripted: &'a mut bool,
     parents: &'a mut SparseSet<EntityId>,
     spawner: &'a mut Option<Box<super::spawn::Spawner>>,
     next_id: &'a mut u64,
@@ -330,6 +331,7 @@ macro_rules! sinks {
             animators: &mut $rt.animators,
             overrides: &mut $rt.overrides,
             followed: &mut $rt.followed,
+            camera_follow_scripted: &mut $rt.camera_follow_scripted,
             parents: &mut $rt.parents,
             spawner: &mut $rt.spawner,
             next_id: &mut $rt.gameplay.next_id,
@@ -435,6 +437,7 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
                 }
             }
             Command::CameraFollow { entity } => {
+                *sinks.camera_follow_scripted = true;
                 let target = world_position(sinks, entity);
                 if let Some((handle, _)) = sinks.followed.as_mut() {
                     *handle = entity;
