@@ -621,6 +621,8 @@ impl crate::Device for super::Device {
             raw_cmd_buf: None,
             recording_label: None,
             terminal_copy: None,
+            solid: None,
+            modern_queue: Arc::clone(&self.metal4),
             render_pass_descriptor: None,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
@@ -1478,21 +1480,18 @@ impl crate::Device for super::Device {
             return Ok(true);
         }
 
-        let cmd_buf = match fence
+        if !fence
             .pending_command_buffers
-            .iter()
-            .find(|&&(value, _)| value >= wait_value)
+            .last()
+            .is_some_and(|submission| submission.value >= wait_value)
         {
-            Some((_, cmd_buf)) => cmd_buf,
-            None => {
-                log::error!("No active command buffers for fence value {}", wait_value);
-                return Err(crate::DeviceError::Lost);
-            }
-        };
+            log::error!("No active command buffers for fence value {}", wait_value);
+            return Err(crate::DeviceError::Lost);
+        }
 
         let start = time::Instant::now();
         loop {
-            if super::Fence::command_completed(cmd_buf)? {
+            if fence.get_latest()? >= wait_value {
                 return Ok(true);
             }
             if start.elapsed().as_millis() >= timeout_ms as u128 {

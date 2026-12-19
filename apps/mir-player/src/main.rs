@@ -69,6 +69,7 @@ struct Player {
     graphics_preferences: graphics::GraphicsPreferences,
     graphics_baseline: bool,
     redraw_dirty: bool,
+    scheduled_redraw: bool,
     resize_pending: bool,
     material_warnings: BTreeMap<String, String>,
     frame: mir_engine::runtime::PresentationFrame,
@@ -717,7 +718,11 @@ impl ApplicationHandler for Player {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if !matches!(event, WindowEvent::RedrawRequested) { self.redraw_dirty = true; }
+        if !matches!(event, WindowEvent::RedrawRequested)
+            || (cfg!(target_os = "macos") && !self.scheduled_redraw)
+        {
+            self.redraw_dirty = true;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             // Windows can queue several intermediate client sizes while creating or
@@ -1071,6 +1076,12 @@ impl ApplicationHandler for Player {
                     }
                 }
                 self.accumulator = self.accumulator.min(1. / 60.);
+                let retain_frame = self.can_retain_metal_frame();
+                let retain_matching_pixels = retain_frame
+                    && self.scheduled_redraw
+                    && self.debugger.is_none()
+                    && !self.runtime.options.any_debug()
+                    && (!self.bounded() || self.last_presentation.elapsed() < SMOKE_PRESENT_TIMEOUT / 2);
                 let presentation = AllocationScope::enter(AllocationStage::Presentation);
                 let view = self.play_view();
                 let scene = menu::scene(
@@ -1118,11 +1129,20 @@ impl ApplicationHandler for Player {
                 }
                 drop(presentation);
                 let rendering = AllocationScope::enter(AllocationStage::Render);
+                let unchanged =
+                    !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug();
                 let result = self
                     .renderer
                     .as_mut()
-                    .map_or(Ok(()), |renderer| renderer.present_game(scene, &view,
-                        !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug()));
+                    .map_or(Ok(()), |renderer| {
+                        if retain_frame && unchanged && !renderer.is_device_lost()
+                            && renderer.can_reuse_frame(scene)
+                        {
+                            // Core Animation keeps the last presented image visible.
+                            return Ok(());
+                        }
+                        renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels)
+                    });
                 self.redraw_dirty = false;
                 drop(rendering);
                 scene.graphics = authored_graphics;
@@ -1186,6 +1206,8 @@ impl ApplicationHandler for Player {
                         println!("Rendered {} frames", self.frames);
                         if self.verify_no_allocations && let Some(renderer) = &self.renderer {
                             println!("MIR allocation audit repeated_frames={}", renderer.repeated_frames());
+                            println!("MIR allocation audit retained_solid_frames={}", renderer.retained_solid_frames());
+                            println!("MIR allocation audit metal4_uncertain_coverage_frames={}", renderer.metal4_uncertain_coverage_frames());
                         }
                         if self.replay_tick > 0 {
                             println!("Replayed {} simulation ticks", self.replay_tick);
@@ -1301,7 +1323,14 @@ impl ApplicationHandler for Player {
             if direct_redraw {
                 let id = window.id();
                 event_loop.set_control_flow(ControlFlow::Poll);
+                let previous_frames = self.frames;
+                self.scheduled_redraw = true;
                 self.window_event(event_loop, id, WindowEvent::RedrawRequested);
+                self.scheduled_redraw = false;
+                if self.can_retain_metal_frame() && previous_frames == self.frames {
+                    let until_tick = Duration::from_secs_f32((1. / 60. - self.accumulator).max(0.));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.last + until_tick));
+                }
             } else {
                 window.request_redraw();
             }
@@ -1309,6 +1338,12 @@ impl ApplicationHandler for Player {
     }
 }
 impl Player {
+    fn can_retain_metal_frame(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.frame_limit.is_none()
+            && self.renderer.as_ref().is_some_and(|gpu| gpu.adapter_backend == wgpu::Backend::Metal)
+    }
+
     fn replay_ticks_done(&self) -> bool {
         self.replay_tick_limit.is_some_and(|limit| self.replay_tick >= limit)
     }
@@ -1990,6 +2025,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer_recovery_attempted: false,
         graphics_baseline: options.graphics_baseline,
         redraw_dirty: true,
+        scheduled_redraw: false,
         resize_pending: false,
         material_warnings: BTreeMap::new(),
         frame: Default::default(),

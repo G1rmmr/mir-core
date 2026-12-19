@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::os::raw::c_void;
@@ -166,15 +166,22 @@ impl ActiveEventLoop {
     }
 }
 
-fn map_user_event<T: 'static>(
-    mut handler: impl FnMut(Event<T>, &RootWindowTarget),
-    receiver: Rc<mpsc::Receiver<T>>,
-) -> impl FnMut(Event<HandlePendingUserEvents>, &RootWindowTarget) {
+struct UserEventChannel<T> {
+    sender: mpsc::Sender<T>,
+    receiver: mpsc::Receiver<T>,
+}
+
+fn map_user_event<'a, T: 'static>(
+    mut handler: impl FnMut(Event<T>, &RootWindowTarget) + 'a,
+    channel: &'a OnceCell<UserEventChannel<T>>,
+) -> impl FnMut(Event<HandlePendingUserEvents>, &RootWindowTarget) + 'a {
     move |event, window_target| match event.map_nonuser_event() {
         Ok(event) => (handler)(event, window_target),
         Err(_) => {
-            for event in receiver.try_iter() {
-                (handler)(Event::UserEvent(event), window_target);
+            if let Some(channel) = channel.get() {
+                for event in channel.receiver.try_iter() {
+                    (handler)(Event::UserEvent(event), window_target);
+                }
             }
         },
     }
@@ -192,9 +199,9 @@ pub struct EventLoop<T: 'static> {
     /// keep it around here as well.
     delegate: Retained<ApplicationDelegate>,
 
-    // Event sender and receiver, used for EventLoopProxy.
-    sender: mpsc::Sender<T>,
-    receiver: Rc<mpsc::Receiver<T>>,
+    // Only EventLoopProxy needs the channel. Dropping an unused std sender can
+    // initialize its disconnect lock on macOS.
+    user_events: OnceCell<UserEventChannel<T>>,
 
     window_target: RootWindowTarget,
     panic_info: Rc<PanicInfo>,
@@ -246,12 +253,10 @@ impl<T> EventLoop<T> {
         let panic_info: Rc<PanicInfo> = Default::default();
         setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
 
-        let (sender, receiver) = mpsc::channel();
         Ok(EventLoop {
             app,
             delegate: delegate.clone(),
-            sender,
-            receiver: Rc::new(receiver),
+            user_events: OnceCell::new(),
             window_target: RootWindowTarget {
                 p: ActiveEventLoop { delegate, mtm },
                 _marker: PhantomData,
@@ -279,7 +284,7 @@ impl<T> EventLoop<T> {
     where
         F: FnMut(Event<T>, &RootWindowTarget),
     {
-        let handler = map_user_event(handler, self.receiver.clone());
+        let handler = map_user_event(handler, &self.user_events);
 
         self.delegate.set_event_handler(handler, || {
             autoreleasepool(|_| {
@@ -318,7 +323,7 @@ impl<T> EventLoop<T> {
     where
         F: FnMut(Event<T>, &RootWindowTarget),
     {
-        let handler = map_user_event(handler, self.receiver.clone());
+        let handler = map_user_event(handler, &self.user_events);
 
         self.delegate.set_event_handler(handler, || {
             autoreleasepool(|_| {
@@ -385,7 +390,11 @@ impl<T> EventLoop<T> {
     }
 
     pub fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(self.sender.clone())
+        let channel = self.user_events.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            UserEventChannel { sender, receiver }
+        });
+        EventLoopProxy::new(channel.sender.clone())
     }
 }
 

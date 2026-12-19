@@ -256,6 +256,66 @@ impl Global {
     }
 }
 
+#[cfg(metal)]
+impl Global {
+    pub fn command_encoder_try_draw_solid_surface(
+        &self,
+        id: CommandEncoderId,
+        texture: TextureId,
+        clear: wgt::Color,
+        projection: [[f32; 4]; 4],
+        rects: &[hal::metal::SolidRect],
+    ) -> bool {
+        let Ok(texture) = self.hub.textures.get(texture).get() else {
+            return false;
+        };
+        let command = self.hub.command_buffers.get(id.into_command_buffer_id());
+        if !matches!(texture.clear_mode, TextureClearMode::Surface { .. })
+            || texture.same_device_as(command.as_ref()).is_err()
+            || texture.check_usage(wgt::TextureUsages::RENDER_ATTACHMENT).is_err()
+            || command.device.check_is_valid().is_err()
+        {
+            return false;
+        }
+        let mut data = command.data.lock();
+        let Ok(mut recording) = data.record() else {
+            return false;
+        };
+        let result = (|| {
+            #[cfg(feature = "trace")]
+            if recording.commands.is_some() {
+                return false;
+            }
+            let Ok((encoder, tracker)) = recording.open_encoder_and_tracker() else {
+                return false;
+            };
+            let snatch = command.device.snatchable_lock.read();
+            let Some(raw_texture) = texture.raw(&snatch) else {
+                return false;
+            };
+            let Some(native_texture) = raw_texture.as_any().downcast_ref::<hal::metal::Texture>() else {
+                return false;
+            };
+            let Some(native) = encoder.as_any_mut().downcast_mut::<hal::metal::CommandEncoder>() else {
+                return false;
+            };
+            if !unsafe { native.try_draw_solid_surface(native_texture, clear, projection, rects) } {
+                return false;
+            }
+
+            let range = texture.full_range.clone();
+            let barriers = tracker.textures.set_single(&texture, range.clone(), hal::TextureUses::COLOR_TARGET)
+                .map(|barrier| barrier.into_hal(raw_texture))
+                .collect::<smallvec::SmallVec<[_; 4]>>();
+            unsafe { encoder.transition_textures(&barriers) };
+            recording.texture_memory_actions.register_implicit_init(&texture, TextureInitRange::from(range));
+            true
+        })();
+        recording.mark_successful();
+        result
+    }
+}
+
 pub(crate) fn clear_texture<T: TextureTrackerSetSingle>(
     dst_texture: &Arc<Texture>,
     range: TextureInitRange,

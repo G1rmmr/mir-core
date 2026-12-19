@@ -2166,6 +2166,7 @@ version = "0.8.3"
 dependencies = [
  "base64",
  "directories",
+ "metal",
  "mir-engine",
  "pollster",
  "serde",

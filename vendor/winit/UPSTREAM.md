@@ -17,4 +17,8 @@ through the final GPU fence issued zero Rust allocator requests. One
 64-byte request remained during winit's event-loop shutdown. The player's
 strict audit still reported Metal resource requests.
 
+The macOS backend also creates the user event channel lazily on the first
+`EventLoop::create_proxy` call. Event loops without a proxy do not need a
+channel or sender disconnect lock at shutdown.
+
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.

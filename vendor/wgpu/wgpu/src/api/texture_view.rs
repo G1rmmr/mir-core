@@ -8,7 +8,33 @@ use crate::*;
 /// Corresponds to [WebGPU `GPUTextureView`](https://gpuweb.github.io/gpuweb/#gputextureview).
 #[derive(Debug, Clone)]
 pub struct TextureView {
-    pub(crate) inner: dispatch::DispatchTextureView,
+    pub(crate) inner: TextureViewInner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TextureViewInner {
+    View(dispatch::DispatchTextureView),
+    #[cfg(wgpu_core)]
+    Surface(dispatch::DispatchTexture),
+}
+
+impl TextureViewInner {
+    #[cfg(wgpu_core)]
+    pub(crate) fn as_core(&self) -> &crate::backend::wgpu_core::CoreTextureView {
+        match self {
+            Self::View(view) => view.as_core(),
+            Self::Surface(_) => panic!("a surface attachment can only be used as a color target"),
+        }
+    }
+
+    #[cfg(webgpu)]
+    pub(crate) fn as_webgpu(&self) -> &crate::backend::webgpu::WebTextureView {
+        match self {
+            Self::View(view) => view.as_webgpu(),
+            #[cfg(wgpu_core)]
+            Self::Surface(_) => panic!("a native surface attachment cannot be used on WebGPU"),
+        }
+    }
 }
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(TextureView: Send, Sync);
@@ -27,15 +53,16 @@ impl TextureView {
         &self,
         hal_texture_view_callback: F,
     ) -> R {
-        if let Some(core_view) = self.inner.as_core_opt() {
-            unsafe {
-                core_view
-                    .context
-                    .texture_view_as_hal::<A, F, R>(core_view, hal_texture_view_callback)
+        if let TextureViewInner::View(view) = &self.inner {
+            if let Some(core_view) = view.as_core_opt() {
+                return unsafe {
+                    core_view
+                        .context
+                        .texture_view_as_hal::<A, F, R>(core_view, hal_texture_view_callback)
+                };
             }
-        } else {
-            hal_texture_view_callback(None)
         }
+        hal_texture_view_callback(None)
     }
 }
 

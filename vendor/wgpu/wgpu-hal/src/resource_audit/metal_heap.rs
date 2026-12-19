@@ -25,12 +25,13 @@ pub(crate) enum Api {
     LegacyPresent,
     ModernRecording,
     ModernCopyEncoder,
+    ModernRenderEncoder,
     ModernCopy,
     ModernSubmit,
     ModernPresent,
 }
 
-const API_NAMES: [&str; 12] = [
+const API_NAMES: [&str; 13] = [
     "next_drawable",
     "legacy_command_buffer",
     "legacy_pass_descriptor",
@@ -40,6 +41,7 @@ const API_NAMES: [&str; 12] = [
     "legacy_present",
     "metal4_begin_recording",
     "metal4_copy_encoder",
+    "metal4_render_encoder",
     "metal4_copy",
     "metal4_submit",
     "metal4_present",

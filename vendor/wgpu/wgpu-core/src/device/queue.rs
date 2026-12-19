@@ -1433,6 +1433,65 @@ impl Queue {
 }
 
 impl Global {
+    /// Write directly to a shared Metal buffer when its previous GPU uses have retired.
+    pub fn queue_try_write_idle_buffer(
+        &self,
+        queue_id: QueueId,
+        buffer_id: id::BufferId,
+        data: &[u8],
+    ) -> bool {
+        let queue = self.hub.queues.get(queue_id);
+        let device = &queue.device;
+        let Ok(buffer) = self.hub.buffers.get(buffer_id).get() else {
+            return false;
+        };
+        let Some(size) = wgt::BufferSize::new(data.len() as u64) else {
+            return true;
+        };
+        if device.backend() != wgt::Backend::Metal
+            || !buffer.usage.contains(wgt::BufferUsages::MAP_WRITE)
+            || queue.same_device_as(buffer.as_ref()).is_err()
+            || queue.validate_write_buffer_impl(&buffer, 0, size).is_err()
+        {
+            return false;
+        }
+        // The queued path records uploads for capture and replay.
+        #[cfg(feature = "trace")]
+        if device.trace.lock().is_some() {
+            return false;
+        }
+
+        let snatch_guard = device.snatchable_lock.read();
+        // Submissions and maintenance hold the fence while validating uses
+        // and updating the lifetime tracker. Pending writes have their own lock.
+        let _fence = device.fence.write();
+        let map_state = buffer.map_state.lock();
+        if !matches!(*map_state, BufferMapState::Idle) || device.check_is_valid().is_err() {
+            return false;
+        }
+        let pending = queue.pending_writes.lock();
+        if pending.storage.buffers.contains_key(&buffer.tracker_index())
+            || queue.lock_life().get_buffer_latest_submission_index(&buffer).is_some()
+        {
+            return false;
+        }
+        let Ok(raw) = buffer.try_raw(&snatch_guard) else {
+            return false;
+        };
+        let Ok(mapping) =
+            super::map_buffer(&buffer, 0, size.get(), super::HostMap::Write, &snatch_guard)
+        else {
+            return false;
+        };
+        // MAP_WRITE buffers on Metal use coherent shared storage. The locks
+        // above keep it unmapped by callers and unused by submissions.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapping.ptr.as_ptr(), data.len());
+            device.raw().unmap_buffer(raw);
+        }
+        true
+    }
+
     pub fn queue_write_buffer(
         &self,
         queue_id: QueueId,

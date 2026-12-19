@@ -89,6 +89,18 @@ impl Drop for QueueWriteBufferView<'_> {
 }
 
 impl Queue {
+    /// Write to the beginning of a shared, idle Metal buffer without staging.
+    /// Returns false if the buffer needs the regular queued upload path.
+    #[doc(hidden)]
+    pub fn try_write_idle_buffer(&self, buffer: &Buffer, data: &[u8]) -> bool {
+        #[cfg(wgpu_core)]
+        if let (Some(queue), Some(buffer)) = (self.inner.as_core_opt(), buffer.inner.as_core_opt()) {
+            return queue.try_write_idle_buffer(buffer, data);
+        }
+        let _ = (buffer, data);
+        false
+    }
+
     /// Schedule a data write into `buffer` starting at `offset`.
     ///
     /// This method fails if `data` overruns the size of `buffer` starting at `offset`.

@@ -1749,7 +1749,6 @@ pub enum TextureViewNotRenderableReason {
 #[derive(Debug)]
 pub struct TextureView {
     pub(crate) raw: Snatchable<Box<dyn hal::DynTextureView>>,
-    // if it's a surface texture - it's none
     pub(crate) parent: Arc<Texture>,
     pub(crate) device: Arc<Device>,
     pub(crate) desc: HalTextureViewDescriptor,
@@ -1760,7 +1759,8 @@ pub struct TextureView {
     pub(crate) selector: TextureSelector,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
-    pub(crate) tracking_data: TrackingData,
+    // Surface attachments use their parent texture's lifetime and tracking.
+    pub(crate) tracking_data: Option<TrackingData>,
 }
 
 impl Drop for TextureView {
@@ -1775,10 +1775,39 @@ impl Drop for TextureView {
 }
 
 impl TextureView {
+    pub(crate) fn surface_attachment(parent: Arc<Texture>) -> Result<Self, InvalidResourceError> {
+        if !matches!(parent.clear_mode, TextureClearMode::Surface { .. }) {
+            return Err(InvalidResourceError(parent.error_ident()));
+        }
+        let format = parent.desc.format;
+        Ok(Self {
+            raw: Snatchable::empty(),
+            device: parent.device.clone(),
+            desc: HalTextureViewDescriptor {
+                texture_format: format,
+                format,
+                dimension: wgt::TextureViewDimension::D2,
+                usage: wgt::TextureUsages::RENDER_ATTACHMENT,
+                range: wgt::ImageSubresourceRange::default(),
+            },
+            format_features: parent.format_features,
+            render_extent: Ok(parent.desc.size),
+            samples: parent.desc.sample_count,
+            selector: TextureSelector { mips: 0..1, layers: 0..1 },
+            label: String::new(),
+            tracking_data: None,
+            parent,
+        })
+    }
+
     pub(crate) fn raw<'a>(
         &'a self,
         snatch_guard: &'a SnatchGuard,
     ) -> Option<&'a dyn hal::DynTextureView> {
+        if self.tracking_data.is_none() {
+            self.parent.raw(snatch_guard)?;
+            return Some(Texture::get_clear_view(&self.parent.clear_mode, &self.parent.desc, 0, 0));
+        }
         self.raw.get(snatch_guard).map(|it| it.as_ref())
     }
 
@@ -1786,9 +1815,7 @@ impl TextureView {
         &'a self,
         guard: &'a SnatchGuard,
     ) -> Result<&'a dyn hal::DynTextureView, DestroyedResourceError> {
-        self.raw
-            .get(guard)
-            .map(|it| it.as_ref())
+        self.raw(guard)
             .ok_or_else(|| DestroyedResourceError(self.error_ident()))
     }
 
@@ -1878,7 +1905,11 @@ crate::impl_resource_type!(TextureView);
 crate::impl_labeled!(TextureView);
 crate::impl_parent_device!(TextureView);
 crate::impl_storage_item!(TextureView);
-crate::impl_trackable!(TextureView);
+impl Trackable for TextureView {
+    fn tracker_index(&self) -> TrackerIndex {
+        self.tracking_data.as_ref().expect("registered texture view").tracker_index()
+    }
+}
 
 /// Describes a [`Sampler`]
 #[derive(Clone, Debug, PartialEq)]
