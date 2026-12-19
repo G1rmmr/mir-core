@@ -839,7 +839,7 @@ impl Runtime {
                     None => Some([0.; 2]),
                     Some(anchor) => self.entity_position_2d(anchor),
                 };
-                // Validation keeps the anchor an authored entity, so it always resolves.
+                // The anchor may belong to an additive scene that has yet to open.
                 if let Some(origin) = origin {
                     // A zero velocity keeps the prefab's initial velocity.
                     self.request_spawn(
