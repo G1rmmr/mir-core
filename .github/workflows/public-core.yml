@@ -53,4 +53,4 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --locked -p mir-player
       - name: Verify native Korean composition commit and cancel
-        run: xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- /usr/bin/python3 scripts/issue-2-korean-ime.py
+        run: timeout --kill-after=10s 90s xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- /usr/bin/python3 -u scripts/issue-2-korean-ime.py

@@ -20,6 +20,7 @@ def xdotool(*args):
 os.environ["XMODIFIERS"] = "@im=ibus"
 os.environ["LC_ALL"] = "C.UTF-8"
 run("gsettings", "set", "org.freedesktop.ibus.engine.hangul", "initial-input-mode", "hangul")
+print("Configured Hangul input mode")
 with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
     root = Path(root)
     game = root / "game.json"
@@ -35,20 +36,22 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                                            "color": [.12, .24, .43, 1]},
                                 "ui": {"kind": "text_field", "caption": ""}}]},
     }))
-    with subprocess.Popen(["openbox"]) as wm, subprocess.Popen(["ibus-daemon", "--xim", "--replace", "--panel=disable"]) as ibus:
+    with subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) as wm, subprocess.Popen(["ibus-daemon", "--xim", "--replace", "--panel=disable"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) as ibus:
         try:
             for _ in range(20):
-                check = subprocess.run(["ibus", "engine", "hangul"], capture_output=True)
+                check = subprocess.run(["ibus", "engine", "hangul"], capture_output=True, timeout=4)
                 if check.returncode == 0:
                     break
                 time.sleep(.25)
             else:
                 raise AssertionError(check.stderr.decode())
             assert run("ibus", "engine") == "hangul"
+            print("Started IBus XIM with Hangul engine")
             with subprocess.Popen(["target/debug/mir-player", game, "--record-inputs", trace], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as player:
                 try:
                     window = xdotool("search", "--sync", "--onlyvisible", "--name", f"^{title}$").splitlines()[0]
                     xdotool("windowactivate", "--sync", window)
+                    print("Activated native player window")
                     time.sleep(1)
                     geometry = dict(line.split("=", 1) for line in xdotool("getwindowgeometry", "--shell", window).splitlines() if "=" in line)
                     x, y, w, h = map(lambda key: int(geometry[key]), ("X", "Y", "WIDTH", "HEIGHT"))
@@ -90,5 +93,10 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
                         player.terminate()
                         print(player.communicate(timeout=10)[0])
         finally:
-            ibus.terminate()
-            wm.terminate()
+            for service in (ibus, wm):
+                if service.poll() is None:
+                    service.terminate()
+                    try:
+                        service.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        service.kill()
