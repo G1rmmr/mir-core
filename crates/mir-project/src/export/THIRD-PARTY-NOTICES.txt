@@ -345,19 +345,19 @@ cosmic-text 0.15.0 — MIT OR Apache-2.0 [58, 59]
 cpal 0.15.3 — Apache-2.0 [15]
 cpufeatures 0.2.17 — MIT OR Apache-2.0 [29, 60]
 cpufeatures 0.3.1 — MIT OR Apache-2.0 [29, 53]
-cranelift-assembler-x64 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-assembler-x64-meta 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-bforest 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-bitset 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-codegen 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-codegen-meta 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-codegen-shared 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-control 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-entity 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-frontend 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-isle 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-native 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
-cranelift-srcgen 0.138.1 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-assembler-x64 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-assembler-x64-meta 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-bforest 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-bitset 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-codegen 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-codegen-meta 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-codegen-shared 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-control 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-entity 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-frontend 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-isle 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-native 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
+cranelift-srcgen 0.138.2 — Apache-2.0 WITH LLVM-exception [61]
 crc32fast 1.5.3 — MIT OR Apache-2.0 [48, 62]
 crossbeam-deque 0.8.8 — MIT OR Apache-2.0 [5, 63]
 crossbeam-epoch 0.9.21 — MIT OR Apache-2.0 [5, 63]
@@ -530,8 +530,8 @@ proc-macro-crate 3.5.0 — MIT OR Apache-2.0 [3, 4]
 proc-macro2 1.0.107 — MIT OR Apache-2.0 [4, 7]
 profiling 1.0.18 — MIT OR Apache-2.0 [1, 172]
 profiling-procmacros 1.0.18 — MIT OR Apache-2.0 [1, 172]
-pulley-interpreter 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-pulley-macros 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
+pulley-interpreter 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+pulley-macros 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
 quick-xml 0.41.0 — MIT [173]
 quote 1.0.47 — MIT OR Apache-2.0 [4, 7]
 r-efi 5.3.0 — MIT OR Apache-2.0 OR LGPL-2.1-or-later [1, 174]
@@ -662,14 +662,14 @@ wasmi_ir 0.46.0 — MIT/Apache-2.0 [1, 222]
 wasmparser 0.228.0 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT [1, 61, 223]
 wasmparser 0.263.0 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT [4, 5, 61]
 wasmprinter 0.263.0 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT [4, 5, 61]
-wasmtime 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-environ 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-component-util 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-core 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-cranelift 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-jit-icache-coherence 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-unwinder 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
-wasmtime-internal-versioned-export-macros 51.0.1 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-environ 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-component-util 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-core 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-cranelift 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-jit-icache-coherence 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-unwinder 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
+wasmtime-internal-versioned-export-macros 51.0.2 — Apache-2.0 WITH LLVM-exception [61]
 wayland-backend 0.3.17 — MIT [224]
 wayland-client 0.31.15 — MIT [224]
 wayland-csd-frame 0.3.0 — MIT [67]
@@ -4368,23 +4368,23 @@ DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 [61] Applies to:
-    cranelift-assembler-x64 0.138.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    cranelift-assembler-x64-meta 0.138.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    cranelift-bforest 0.138.1 (LICENSE)
-    cranelift-bitset 0.138.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    cranelift-codegen 0.138.1 (LICENSE)
-    cranelift-codegen-meta 0.138.1 (LICENSE)
-    cranelift-codegen-shared 0.138.1 (LICENSE)
-    cranelift-control 0.138.1 (LICENSE)
-    cranelift-entity 0.138.1 (LICENSE)
-    cranelift-frontend 0.138.1 (LICENSE)
-    cranelift-isle 0.138.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    cranelift-native 0.138.1 (LICENSE)
-    cranelift-srcgen 0.138.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    cranelift-assembler-x64 0.138.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    cranelift-assembler-x64-meta 0.138.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    cranelift-bforest 0.138.2 (LICENSE)
+    cranelift-bitset 0.138.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    cranelift-codegen 0.138.2 (LICENSE)
+    cranelift-codegen-meta 0.138.2 (LICENSE)
+    cranelift-codegen-shared 0.138.2 (LICENSE)
+    cranelift-control 0.138.2 (LICENSE)
+    cranelift-entity 0.138.2 (LICENSE)
+    cranelift-frontend 0.138.2 (LICENSE)
+    cranelift-isle 0.138.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    cranelift-native 0.138.2 (LICENSE)
+    cranelift-srcgen 0.138.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
     linux-raw-sys 0.12.1 (LICENSE-Apache-2.0_WITH_LLVM-exception)
     linux-raw-sys 0.4.15 (LICENSE-Apache-2.0_WITH_LLVM-exception)
-    pulley-interpreter 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    pulley-macros 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    pulley-interpreter 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    pulley-macros 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
     regalloc2 0.15.4 (LICENSE)
     rustix 0.38.44 (LICENSE-Apache-2.0_WITH_LLVM-exception)
     rustix 1.1.6 (LICENSE-Apache-2.0_WITH_LLVM-exception)
@@ -4394,14 +4394,14 @@ DEALINGS IN THE SOFTWARE.
     wasmparser 0.228.0 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
     wasmparser 0.263.0 (LICENSE-Apache-2.0_WITH_LLVM-exception)
     wasmprinter 0.263.0 (LICENSE-Apache-2.0_WITH_LLVM-exception)
-    wasmtime 51.0.1 (LICENSE)
-    wasmtime-environ 51.0.1 (LICENSE)
-    wasmtime-internal-component-util 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    wasmtime-internal-core 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    wasmtime-internal-cranelift 51.0.1 (LICENSE)
-    wasmtime-internal-jit-icache-coherence 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
-    wasmtime-internal-unwinder 51.0.1 (LICENSE)
-    wasmtime-internal-versioned-export-macros 51.0.1 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    wasmtime 51.0.2 (LICENSE)
+    wasmtime-environ 51.0.2 (LICENSE)
+    wasmtime-internal-component-util 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    wasmtime-internal-core 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    wasmtime-internal-cranelift 51.0.2 (LICENSE)
+    wasmtime-internal-jit-icache-coherence 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
+    wasmtime-internal-unwinder 51.0.2 (LICENSE)
+    wasmtime-internal-versioned-export-macros 51.0.2 (canonical Apache-2.0 WITH LLVM-exception text; the crate ships no license file)
     wit-bindgen 0.57.1 (LICENSE-Apache-2.0_WITH_LLVM-exception)
 ------------------------------------------------------------------------------
                                  Apache License
