@@ -8,6 +8,8 @@ jobs:
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install player build and X11 runtime libraries
@@ -21,4 +23,7 @@ jobs:
           cargo build --release --locked -p mir-player --features allocation-audit
           cargo run --locked -p mir-engine --example runtime_allocations -- --persist-fixture --write-player-fixture persist-game.json
           echo '[{"ticks":720,"move_x":0,"move_y":0,"jump":false}]' > persist-replay.json
-          xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720
+          if ! xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720; then
+            MIR_UNIX_ALLOCATION_STACKS=1 xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720
+            exit 1
+          fi

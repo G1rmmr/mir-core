@@ -66,6 +66,10 @@ mod enabled {
     static AUDIO_CUES: AtomicUsize = AtomicUsize::new(0);
     static REQUESTS: AtomicUsize = AtomicUsize::new(0);
     static BYTES: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(unix)]
+    static TRACES: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(unix)]
+    static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
     #[derive(Clone, Copy, Default)]
     struct Sample {
@@ -75,6 +79,8 @@ mod enabled {
 
     thread_local! {
         static SAMPLE: Cell<Option<Sample>> = const { Cell::new(None) };
+        #[cfg(unix)]
+        static IN_TRACE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn thread_sample() -> Option<(usize, usize)> {
@@ -89,6 +95,21 @@ mod enabled {
     fn record(bytes: usize) {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
+        }
+        #[cfg(unix)]
+        if TRACE_ENABLED.load(Ordering::Relaxed) {
+            if IN_TRACE.try_with(Cell::get).unwrap_or(true) {
+                return;
+            }
+            if TRACES.load(Ordering::Relaxed) < 18 && TRACES.fetch_add(1, Ordering::Relaxed) < 18 {
+                let _ = IN_TRACE.try_with(|busy| {
+                    busy.set(true);
+                    let thread = std::thread::current();
+                    let stack = std::backtrace::Backtrace::force_capture();
+                    eprintln!("PLAYER_ALLOC bytes={bytes} thread={:?}\n{stack:#?}", thread.name());
+                    busy.set(false);
+                });
+            }
         }
         RECORDING.fetch_add(1, Ordering::SeqCst);
         if ACTIVE.load(Ordering::SeqCst) {
@@ -167,6 +188,8 @@ mod enabled {
     }
 
     pub(crate) fn start() {
+        #[cfg(unix)]
+        TRACE_ENABLED.store(std::env::var_os("MIR_UNIX_ALLOCATION_STACKS").is_some(), Ordering::Relaxed);
         #[cfg(windows)]
         super::stacks::start();
         #[cfg(target_os = "macos")]

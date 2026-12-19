@@ -55,6 +55,7 @@ struct Player {
     frame_scene: uuid::Uuid,
     spare_frames: Vec<(uuid::Uuid, mir_engine::runtime::PresentationFrame)>,
     window: Option<Arc<Window>>,
+    window_size: winit::dpi::PhysicalSize<u32>,
     controls: controls::Controls,
     focus_buttons: Vec<uuid::Uuid>,
     replay: Vec<InputFrame>,
@@ -663,6 +664,7 @@ impl ApplicationHandler for Player {
             }
         };
         window.set_ime_allowed(false);
+        self.window_size = window.inner_size();
         match self.initialize_renderer(&window, self.graphics_api, None) {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
@@ -690,6 +692,7 @@ impl ApplicationHandler for Player {
             // Windows can queue several intermediate client sizes while creating or
             // dragging a window. Only the final drawable size needs a swapchain.
             WindowEvent::Resized(size) => {
+                self.window_size = size;
                 self.resize_pending = true;
                 if self.window_focused && self.replay.is_empty() {
                     self.controls.pointer(self.cursor, size);
@@ -713,12 +716,12 @@ impl ApplicationHandler for Player {
                 self.controls.wheel(delta, scale);
             }
             WindowEvent::Touch(touch) => {
-                if let Some(window) = &self.window {
+                if self.window.is_some() {
                     self.controls.touch(
                         touch.id,
                         touch.location,
                         touch.phase,
-                        window.inner_size(),
+                        self.window_size,
                     );
                 }
             }
@@ -732,16 +735,16 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::Ime(winit::event::Ime::Disabled) => self.text_entry.preedit.clear(),
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(window) = &self.window {
-                    self.controls.pointer(Some(position), window.inner_size());
+                if self.window.is_some() {
+                    self.controls.pointer(Some(position), self.window_size);
                 }
                 if let Some(old) = self.cursor.replace(position)
                     && let Some(w) = self
                         .pressed_button
                         .and_then(mir_engine::hud::DebugWindow::from_header)
-                    && let Some(window) = &self.window
+                    && self.window.is_some()
                 {
-                    let scale = 10. / f64::from(window.inner_size().height.max(1));
+                    let scale = 10. / f64::from(self.window_size.height.max(1));
                     self.runtime.move_debug_window(
                         w,
                         [
@@ -821,10 +824,8 @@ impl ApplicationHandler for Player {
                     self.gamepad_device.sample_slots(false, &self.project.settings.bindings);
                     self.shift = false;
                     self.accumulator = 0.;
-                } else if self.replay.is_empty()
-                    && let Some(window) = &self.window
-                {
-                    self.controls.pointer(self.cursor, window.inner_size());
+                } else if self.replay.is_empty() && self.window.is_some() {
+                    self.controls.pointer(self.cursor, self.window_size);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -903,10 +904,10 @@ impl ApplicationHandler for Player {
             WindowEvent::RedrawRequested if self.bounded() && self.run_complete() => {}
             WindowEvent::RedrawRequested => {
                 if std::mem::take(&mut self.resize_pending)
-                    && let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer)
+                    && let Some(renderer) = &mut self.renderer
                 {
                     let _allocations = AllocationScope::enter(AllocationStage::Render);
-                    let size = window.inner_size();
+                    let size = self.window_size;
                     if size.width > 0 && size.height > 0 {
                         self.runtime.record_presentation(0., 0, size.width as f32 / size.height as f32);
                         renderer.resize(size.width, size.height);
@@ -1133,8 +1134,8 @@ impl ApplicationHandler for Player {
                     } else if warm {
                         self.presentation_truncated = true;
                     }
-                    if let Some(window) = &self.window {
-                        let size = window.inner_size();
+                    if self.window.is_some() {
+                        let size = self.window_size;
                         self.runtime.record_presentation(
                             interval.as_secs_f64() * 1000.,
                             (frames - self.frames) as u32,
@@ -1217,7 +1218,7 @@ impl ApplicationHandler for Player {
         };
         #[cfg(not(target_os = "linux"))]
         let x11 = false;
-        let direct_redraw = x11 || (cfg!(windows) && self.bounded());
+        let direct_redraw = x11 || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
         if self.bounded() {
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
             if !self.run_complete() && Instant::now() >= deadline {
@@ -1239,9 +1240,8 @@ impl ApplicationHandler for Player {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
         if let Some(window) = &self.window {
-            // The X11 event loop allocates while building a temporary set of
-            // redraw requests. Render directly after normal event dispatch.
-            // Bounded Windows runs also need this for hidden surfaces.
+            // X11 and AppKit rebuild their redraw queues on each iteration.
+            // Bounded Windows runs also need direct redraws for hidden surfaces.
             if direct_redraw {
                 let id = window.id();
                 event_loop.set_control_flow(ControlFlow::Poll);
@@ -1939,6 +1939,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame_scene,
         spare_frames,
         window: None,
+        window_size: Default::default(),
         replay,
         recording,
         replay_tick: 0,
