@@ -2,6 +2,10 @@ name: Issue 4 job channel allocation comparison
 on:
   push:
     branches: [codex/issue-4-job-channel]
+    paths:
+      - Cargo.lock
+      - crates/mir-engine/**
+      - scripts/issue-4-measure.py
 permissions:
   contents: read
 jobs:
@@ -21,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Install build dependencies
         run: |
           rustup toolchain install 1.100.1 --profile minimal
