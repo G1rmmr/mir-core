@@ -103,9 +103,11 @@ with tempfile.TemporaryDirectory(prefix="mir-virtual-pad-") as root:
                         clicks = [segment["frame"]["clicked_button"] for segment in record["segments"] if "clicked_button" in segment["frame"]]
                         assert clicks == [second], clicks
                         print(f"South activated only the second control: {clicks[0]}")
-                    finally:
+                    except Exception:
                         if player.poll() is None:
                             player.terminate()
-                            print(player.communicate(timeout=10)[0])
+                        print(player.communicate(timeout=10)[0])
+                        print(subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True).stdout)
+                        raise
             finally:
                 wm.terminate()
