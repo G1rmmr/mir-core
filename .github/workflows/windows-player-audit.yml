@@ -1,0 +1,51 @@
+name: Windows player audit ZIP
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-player-audit.yml'
+      - 'scripts/windows-player-audit*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build the CLI and release player with allocation auditing
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --release -p mir-cli -p mir-player --features mir-player/allocation-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage the player, games and replay inputs
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'MIR Windows Player Audit'
+          New-Item -ItemType Directory -Path "$bundle\fixtures" | Out-Null
+          Copy-Item target/release/mir-player.exe $bundle
+          Get-Content scripts/windows-player-audit.cmd |
+            Set-Content -Encoding ascii "$bundle\Run-MIR-Audit.cmd"
+          Copy-Item scripts/windows-player-audit-persist-game.json "$bundle\fixtures\persist-game.json"
+          Copy-Item scripts/windows-player-audit-persist-replay.json "$bundle\fixtures\persist-replay.json"
+          Copy-Item examples/nightwatch-harbour/profile-inputs.json "$bundle\fixtures\nightwatch-replay.json"
+          & target/release/mir.exe build examples/nightwatch-harbour -o "$bundle\fixtures\nightwatch-game.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt $bundle
+          Set-Content -Encoding ascii "$bundle\source-commit.txt" $env:GITHUB_SHA
+      - name: Smoke-test the staged launcher and both packages
+        run: |
+          & "$env:RUNNER_TEMP\MIR Windows Player Audit\Run-MIR-Audit.cmd" --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # GitHub wraps this directory in a downloadable ZIP.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mir-windows-player-audit-x64
+          path: ${{ runner.temp }}/MIR Windows Player Audit/
+          if-no-files-found: error
