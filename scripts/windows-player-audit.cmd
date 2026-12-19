@@ -31,7 +31,7 @@ if not "%player_status%"=="0" (
     >> "%log%" echo FAIL - Player exited with status %player_status%.
     set "failed_check=1"
 )
-findstr /x /c:"Replayed %~2 simulation ticks" "%log%" > nul || (
+call :log_matches "^Replayed %~2 simulation ticks$" || (
     >> "%log%" echo FAIL - The replay did not finish all %~2 ticks.
     set "failed_check=1"
 )
@@ -40,17 +40,23 @@ findstr /i /c:"Microsoft Basic Render Driver" "%log%" > nul && (
     set "failed_check=1"
 )
 if /i "%~1"=="nightwatch" (
-    findstr /r /x /c:"MIR allocation audit audio_cues=[1-9][0-9]*" "%log%" > nul || (
+    call :log_matches "^MIR allocation audit audio_cues=[1-9][0-9]*$" || (
         >> "%log%" echo FAIL - No Nightwatch Harbour audio cues were submitted.
         set "failed_check=1"
     )
-    findstr /r /x /c:"MIR allocation audit mixed_pcm_frames=[1-9][0-9]*" "%log%" > nul || (
+    call :log_matches "^MIR allocation audit mixed_pcm_frames=[1-9][0-9]*$" || (
         >> "%log%" echo FAIL - No PCM frames were mixed. Check the Windows playback device.
         set "failed_check=1"
     )
 )
+if "%failed_check%"=="0" >> "%log%" echo PASS - %~1 DX12 audit completed.
 type "%log%"
 exit /b %failed_check%
+
+:log_matches
+rem The redirected player output uses LF, which findstr /x can miss.
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; if (-not (Select-String -LiteralPath $env:log -Pattern '%~1' -CaseSensitive -Quiet)) { exit 1 }"
+exit /b %errorlevel%
 
 :smoke
 for %%G in (persist nightwatch) do (
