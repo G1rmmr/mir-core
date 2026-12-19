@@ -9,6 +9,11 @@
 # ---- Third-party code -------------------------------------------------------
 
 [[files]]
+paths = ["vendor/winit/**"]
+origin = "crates.io release winit 0.30.13 by the winit contributors, modified as described in vendor/winit/UPSTREAM.md"
+license = "Apache-2.0"
+
+[[files]]
 paths = ["vendor/cpal/**"]
 origin = "crates.io release cpal 0.15.3 by the CPAL developers, modified as described in vendor/cpal/UPSTREAM.md"
 license = "Apache-2.0"
