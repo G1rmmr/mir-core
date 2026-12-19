@@ -862,6 +862,10 @@ fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::err
                     kind: FieldType::Vec2,
                     default: serde_json::json!([0, 0]),
                 }),
+                ("tags".into(), FieldDefinition {
+                    kind: FieldType::List { item: Box::new(FieldType::String), max: 3 },
+                    default: serde_json::json!([]),
+                }),
             ].into(),
         },
     );
@@ -876,6 +880,7 @@ fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::err
             ("amount".into(), serde_json::json!(3)),
             ("channel".into(), serde_json::json!("charged spark")),
             ("offset".into(), serde_json::json!([1.5, -2.5])),
+            ("tags".into(), serde_json::json!(["plasma", "charged"])),
         ].into(),
     );
     let detach_script = "scripts/detach_damage.rs";
@@ -2343,6 +2348,40 @@ fn rapier_restart_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::e
 
 const FORCE_PROBE: uuid::Uuid = uuid::Uuid::from_u128(0xf02ce);
 const SWEEP_PROBE: uuid::Uuid = uuid::Uuid::from_u128(0xf02cf);
+const LARGE_ISLAND_TAIL: uuid::Uuid = uuid::Uuid::from_u128(0x151a);
+
+/// A single island of 128 dynamic bodies whose initially separated shapes
+/// contact after the simulation starts.
+fn large_island_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
+    use mir_engine::{Joint2D, JointKind};
+    let mut project = Project::new("Large physics island allocation fixture".into(), "empty")?;
+    project.settings.two_dimensional = true;
+    project.settings.physics.version = mir_engine::PhysicsVersion::V2;
+    for index in 0..128 {
+        let mut link = Entity::sprite("Link", [index as f32 * 0.3, 0., 0.], [0.25; 3], [1.; 4]);
+        link.body = Some(Body {
+            gravity: 0.,
+            initial_velocity: [2., 0.],
+            ..Default::default()
+        });
+        if let Some(previous) = project.scene.entities.last() {
+            link.joint = Some(Joint2D {
+                anchor: [-0.15, 0.],
+                target_anchor: [0.15, 0.],
+                ..Joint2D::new(JointKind::Fixed, previous.id)
+            });
+        }
+        if index == 127 {
+            link.id = LARGE_ISLAND_TAIL;
+        }
+        project.scene.entities.push(link);
+    }
+    let mut stop = Entity::sprite("Stop", [40., 0., 0.], [0.3, 2., 1.], [1.; 4]);
+    stop.body = Some(Body { kind: BodyKind::Static, ..Default::default() });
+    project.scene.entities.push(stop);
+    project.validate()?;
+    Ok((GamePackage::new(project), vec![Replay { ticks: 600, input: Input::default() }]))
+}
 
 /// A 2D mechanical rig beside the pressure-plate room. Its normal win/restart
 /// input exercises the deployed world's rewind three times. The 64 independent
@@ -3239,6 +3278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         character_fixture()?
     } else if source == "--joint-fixture" {
         joint_fixture()?
+    } else if source == "--large-island-fixture" {
+        large_island_fixture()?
     } else if source == "--queries-fixture" {
         queries::fixture()?
     } else if source == "--collider-shapes-fixture" {
@@ -3257,6 +3298,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let [option, path] = options.as_slice()
         && option == "--write-player-fixture"
     {
+        if source != "--persist-fixture" {
+            return Err("--write-player-fixture requires --persist-fixture".into());
+        }
         std::fs::write(path, game.to_json()?)?;
         return Ok(());
     }
@@ -3378,6 +3422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut v2_ticks, mut farthest) = (0_usize, f32::MIN);
     let mut character_failures = Vec::new();
     let mut joint_samples = Vec::new();
+    let mut island_farthest = (source == "--large-island-fixture").then_some(f32::NEG_INFINITY);
     let mut query_probe = (source == "--queries-fixture").then(queries::Probe::default);
     let mut durations: Vec<std::time::Duration> =
         Vec::with_capacity(trace.iter().map(|row| row.ticks).sum());
@@ -3415,6 +3460,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if joint_tick == Some(60) {
                 joint_samples.push(joint_sample(&world)?);
+            }
+            if let Some(farthest) = &mut island_farthest {
+                let [x, _] = world.entity_position_2d(LARGE_ISLAND_TAIL).ok_or("Missing island tail")?;
+                *farthest = farthest.max(x);
             }
             if let Some(probe) = &mut query_probe {
                 probe.observe(&world, ticks.count + transitions.count + 1)?;
@@ -3522,6 +3571,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             || values["channel"] != "charged spark"
                             || values["offset"][0] != 1.5
                             || values["offset"][1] != -2.5
+                            || values["tags"].as_array().is_none_or(|tags| {
+                                tags.len() != 2 || tags[0] != "plasma" || tags[1] != "charged"
+                            })
                         {
                             return Err("Spawned template lost its component values".into());
                         }
@@ -4169,6 +4221,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "persistent restart: {restarts} restarts, {updates} hero updates, {starts} on_start"
         );
+    }
+    if let Some(farthest) = island_farthest {
+        if !(39.5..40.).contains(&farthest) || !world.diagnostics.is_empty() {
+            return Err(format!("Large island did not reach the stop: max tail x={farthest}, {:?}", world.diagnostics).into());
+        }
+        println!("Large island: 128 dynamic bodies, maximum tail x={farthest:.3}");
     }
     if require_zero_transitions {
         if changes.is_empty() {

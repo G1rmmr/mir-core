@@ -160,7 +160,7 @@ jobs:
           for fixture in --rapier-fixture --rapier-ccd-fixture --gameplay-fixture --logic-fixture --user-events-fixture; do
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation
           done
-          for fixture in --physics-v2-fixture --collider-shapes-fixture --collider-strip-fixture; do
+          for fixture in --physics-v2-fixture --collider-shapes-fixture --collider-strip-fixture --prefab-spawn-fixture --large-island-fixture; do
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display
           done
       - name: Zero allocations on scene transitions

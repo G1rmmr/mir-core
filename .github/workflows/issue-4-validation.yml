@@ -40,7 +40,7 @@ jobs:
         run: |
           cargo build --release --locked -p mir-cli -p mir-player --features mir-player/allocation-audit
           ./target/release/examples/runtime_allocations --persist-fixture --write-player-fixture persist-game.json
-          echo '[{"ticks":720,"input":{}}]' > persist-replay.json
+          echo '[{"ticks":720,"move_x":0,"move_y":0,"jump":false}]' > persist-replay.json
           if [[ "$RUNNER_OS" == Linux ]]; then
             xvfb-run -a ./target/release/mir-player persist-game.json --verify-no-allocations --profile-inputs persist-replay.json --replay-ticks 720
           else
