@@ -2,7 +2,10 @@ name: Issue 4 allocation validation
 on:
   push:
     branches: [codex/issue-4-allocation-validation]
-    paths-ignore: [.github/workflows/issue-4-linux-player.yml]
+    paths-ignore:
+      - .github/workflows/issue-4-linux-player.yml
+      - .github/workflows/issue-4-windows-nightwatch.yml
+      - .github/workflows/issue-4-validation.yml
 permissions:
   contents: read
 jobs:
