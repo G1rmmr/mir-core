@@ -30,9 +30,9 @@ with tempfile.TemporaryDirectory(prefix="mir-korean-ime-") as root:
     guest = root / "probe.wat"
     module = root / "probe.wasm"
     guest.write_text("""(module
-      (import "mir_v1" "input_text" (func $read (param i32 i32) (result i32)))
+      (import "mir_v2" "input_text" (func $read (param i32 i32) (result i32)))
       (memory (export "memory") 1)
-      (func (export "mir_update") (param f32 f32 f32 i32)
+      (func (export "mir_fixed_update") (param f32 f32 f32 i32)
         (drop (call $read (i32.const 0) (i32.const 64)))))
     """)
     run("wat2wasm", str(guest), "-o", str(module))
