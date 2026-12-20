@@ -179,6 +179,11 @@ jobs:
         # Three batches let every warm-up mode run first once.
         run: |
           python scripts/issue-4-measure.py --exe target/debug/examples/runtime_allocations --rounds 12 --workers 4 --compare-warmup
+      - name: Stress Windows Persist with a large global Rayon pool
+        if: runner.os == 'Windows'
+        env:
+          RAYON_NUM_THREADS: "32"
+        run: python scripts/issue-4-measure.py --exe target/debug/examples/runtime_allocations --rounds 400 --workers 4 --persist-only
   engine-only:
     # A program outside the workspace that depends only on mir-engine, built against the
     # crates.io releases of wgpu and Rapier instead of vendor/. For these examples its

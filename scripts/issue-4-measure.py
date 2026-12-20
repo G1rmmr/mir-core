@@ -41,8 +41,11 @@ parser.add_argument("--exe", type=pathlib.Path,
                     default=pathlib.Path("target/release/examples/runtime_allocations"))
 parser.add_argument("--rounds", type=int, default=40, help="Process launches per fixture and mode")
 parser.add_argument("--workers", type=int, default=4, help="Concurrent processes")
-parser.add_argument("--compare-warmup", action="store_true",
-                    help="Measure broadcast-only and cold physics workers alongside the normal path")
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--compare-warmup", action="store_true",
+                       help="Measure broadcast-only and cold physics workers alongside the normal path")
+selection.add_argument("--persist-only", action="store_true",
+                       help="Stress the 720-tick Persist replay without starting the physics pool")
 args = parser.parse_args()
 if args.rounds < 1 or args.workers < 1:
     parser.error("rounds and workers must be positive")
@@ -97,7 +100,8 @@ def measure(case):
 
 
 arms = list(modes) if args.compare_warmup else ["warm"]
-total = args.rounds * (len(controls) + len(physics) * len(arms))
+fixtures = ("--persist-fixture",) if args.persist_only else (*controls, *physics)
+total = args.rounds * sum(len(arms) if fixture in physics else 1 for fixture in fixtures)
 print(f"{sys.platform}: {total} runs, {args.workers} parallel processes, "
       f"sha256={hashlib.sha256(executable.read_bytes()).hexdigest()}", flush=True)
 failures = collections.Counter()
@@ -111,7 +115,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         # so that the four Persist processes exercise the same input.
         offset = batch % len(arms)
         order = arms[offset:] + arms[:offset]
-        for fixture in (*controls, *physics):
+        for fixture in fixtures:
             for mode in (order if fixture in physics else ["warm"]):
                 key = mode, fixture
                 summary = summaries[key]

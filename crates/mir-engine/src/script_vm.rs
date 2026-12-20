@@ -799,6 +799,12 @@ pub(crate) struct VmEngine {
 impl VmEngine {
     pub fn new(limits: &ScriptLimits) -> Self {
         let mut config = Config::default();
+        // Wasmtime can finish compiling a small script before every worker of
+        // the global Rayon pool has started. On Windows their initialization
+        // can then allocate during gameplay. Keep compilation on the loader
+        // thread for the allocation-free build. Physics uses its own pool.
+        #[cfg(all(target_os = "windows", feature = "zero-alloc"))]
+        config.parallel_compilation(false);
         #[cfg(target_arch = "wasm32")]
         config
             .consume_fuel(true)
