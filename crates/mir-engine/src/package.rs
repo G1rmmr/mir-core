@@ -851,6 +851,37 @@ pub fn web_player_reads_atlas(wasm: &[u8], javascript: &[u8]) -> bool {
         && javascript.windows(b"set_atlas(".len()).any(|s| s == b"set_atlas(")
 }
 
+// Keep native and browser export requirements in sync. These describe the
+// authored bindings, independently of whether a script reads raw input frames.
+fn input_source_requirements(
+    project: &Project,
+) -> [(bool, &'static str, &'static str, &'static str); 3] {
+    let bindings = &project.settings.bindings;
+    [
+        (
+            bindings.uses_input_sources(),
+            PLAYER_INPUT_SOURCES,
+            "input_sources_profile",
+            "input sources beyond two first-release keys per action",
+        ),
+        (
+            bindings.uses_pad_or_mouse(),
+            PLAYER_PAD_MOUSE_INPUT,
+            "pad_mouse_input_profile",
+            "gamepad and mouse input sources",
+        ),
+        (
+            bindings.0.iter().any(|row| {
+                row.sources()
+                    .any(|s| crate::input::sources::TOUCH_ZONES.contains(&s))
+            }),
+            PLAYER_TOUCH_INPUT,
+            "touch_input_profile",
+            "touch input sources",
+        ),
+    ]
+}
+
 /// Checks the WebAssembly player and generated bindings for all features the
 /// exported game requires, including games that have no Rust scripts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -917,6 +948,13 @@ pub fn check_web_player_features(
         return Err(format!(
             "{path} requires {PLAYER_STRUCTURED_COMPONENT_FIELDS}. Rebuild the browser player with matching JavaScript and Wasm files."
         ));
+    }
+    for (required, marker, profile, feature) in input_source_requirements(project) {
+        if required && !web_profile(wasm, javascript, marker, profile) {
+            return Err(format!(
+                "{feature} require {marker}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+            ));
+        }
     }
     check_web_script_input(project, wasm, javascript)
 }
@@ -1296,28 +1334,6 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             PLAYER_NAMED_INPUT,
             "custom input actions",
         ),
-        (
-            project.settings.bindings.uses_input_sources(),
-            PLAYER_INPUT_SOURCES,
-            "input sources beyond two first-release keys per action",
-        ),
-        (
-            project.settings.bindings.uses_pad_or_mouse(),
-            PLAYER_PAD_MOUSE_INPUT,
-            "gamepad and mouse input sources",
-        ),
-        (
-            project.settings.bindings.0.iter().any(|row| row.sources().any(|s| crate::input::sources::TOUCH_ZONES.contains(&s))),
-            PLAYER_TOUCH_INPUT,
-            "touch input sources",
-        ),
-        (
-            project.settings.max_entities > 4096
-                || project.settings.max_components > 64
-                || project.settings.max_systems > 64,
-            PLAYER_SIZED_CAPACITY,
-            "expanded project capacities",
-        ),
     ] {
         if required
             && !template
@@ -1326,6 +1342,18 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
         {
             return Err(format!("Rebuild the player template for {feature}"));
         }
+    }
+    for (required, marker, _, feature) in input_source_requirements(project) {
+        if required && !includes(marker) {
+            return Err(format!("Rebuild the player template for {feature}"));
+        }
+    }
+    if (project.settings.max_entities > 4096
+        || project.settings.max_components > 64
+        || project.settings.max_systems > 64)
+        && !includes(PLAYER_SIZED_CAPACITY)
+    {
+        return Err("Rebuild the player template for expanded project capacities".into());
     }
     if project.scenes().flat_map(|s| &s.entities).any(|e| {
         e.animation_set.is_some()
@@ -1838,6 +1866,76 @@ mod tests {
         let error = check_web_player_features(project, &wasm, stale_glue).unwrap_err();
         assert!(error.contains(marker), "{error}");
         error
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn web_input_sources_require_matching_capabilities() {
+        let plain = Project::new("Web input".into(), "empty").unwrap();
+        check_web_player_features(&plain, b"legacy", b"legacy").unwrap();
+        let profiles = [
+            (PLAYER_INPUT_SOURCES, "input_sources_profile"),
+            (PLAYER_PAD_MOUSE_INPUT, "pad_mouse_input_profile"),
+            (PLAYER_TOUCH_INPUT, "touch_input_profile"),
+        ];
+        // Test legacy-named actions, extra slots, extended keys, pad axes/buttons,
+        // mouse, touch, and a custom deadzone with no special binding.
+        let mut named = plain.clone();
+        named.settings.bindings.add("interact").unwrap();
+        check_web_player_features(&named, b"legacy", b"legacy").unwrap();
+        for (slot, source, deadzone, required) in [
+            (2, "KeyE", 500, 0b001),
+            (0, "F1", 500, 0b001),
+            (0, "Pad:North", 500, 0b011),
+            (0, "PadAxis:LeftStickX+", 500, 0b011),
+            (0, "Mouse:Right", 500, 0b011),
+            (0, "Touch:Center", 500, 0b101),
+            (0, "KeyQ", 250, 0b011),
+        ] {
+            let mut project = named.clone();
+            let row = &mut project.settings.bindings.0[6];
+            row.set_source(slot, Some(source.into()));
+            row.deadzone = deadzone;
+            project.validate().unwrap();
+
+            let browser = |skip: Option<(usize, usize)>| {
+                let mut exports = String::new();
+                let mut glue = String::new();
+                let mut data = String::new();
+                for (index, (marker, name)) in profiles.iter().enumerate() {
+                    if required & (1 << index) == 0 {
+                        continue;
+                    }
+                    if skip != Some((index, 0)) {
+                        data.push_str(marker);
+                        data.push(' ');
+                    }
+                    if skip != Some((index, 1)) {
+                        exports.push_str(&format!(r#"(func (export "{name}"))"#));
+                    }
+                    if skip != Some((index, 2)) {
+                        glue.push_str(&format!("export function {name}() {{}} "));
+                    }
+                }
+                let wasm = wat::parse_str(format!(
+                    r#"(module (memory 1) (data (i32.const 0) "{data}") {exports})"#
+                )).unwrap();
+                (wasm, glue)
+            };
+            let (wasm, glue) = browser(None);
+            check_web_player_features(&project, &wasm, glue.as_bytes()).unwrap();
+            for (index, (marker, _)) in profiles.iter().enumerate() {
+                if required & (1 << index) == 0 {
+                    continue;
+                }
+                for missing in 0..3 {
+                    let (wasm, glue) = browser(Some((index, missing)));
+                    let error = check_web_player_features(&project, &wasm, glue.as_bytes())
+                        .unwrap_err();
+                    assert!(error.contains(marker), "{source}: {error}");
+                }
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -116,6 +116,14 @@ npm run build   # rewrites preview.js and runtime-worker.js
 npm test
 ```
 
+Web export checks the browser player's Wasm and matching JavaScript capability
+exports for extended input sources, gamepad/mouse bindings (including custom
+deadzones), and touch-zone bindings. These checks run even for games without
+scripts. Legacy two-key bindings still export to older browser players.
+Run `cargo test --locked -p mir-engine web_input_sources_require_matching_capabilities`
+and `cargo test --locked -p mir-project web_export_refuses_extra_input_sources_before_publishing`
+to exercise the capability checks and publication failure.
+
 If you change the `#[wasm_bindgen]` exports of `mir-web-runtime`, regenerate the
 declarations the shell is checked against:
 

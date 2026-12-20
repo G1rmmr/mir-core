@@ -40,6 +40,24 @@ pub fn texture_atlas_profile() -> String {
     mir_engine::package::PLAYER_TEXTURE_ATLAS.into()
 }
 
+/// Capability for extended key bindings and additional input sources.
+#[wasm_bindgen]
+pub fn input_sources_profile() -> String {
+    mir_engine::package::PLAYER_INPUT_SOURCES.into()
+}
+
+/// Capability for gamepad and mouse bindings and custom deadzones.
+#[wasm_bindgen]
+pub fn pad_mouse_input_profile() -> String {
+    mir_engine::package::PLAYER_PAD_MOUSE_INPUT.into()
+}
+
+/// Capability for touch-zone bindings.
+#[wasm_bindgen]
+pub fn touch_input_profile() -> String {
+    mir_engine::package::PLAYER_TOUCH_INPUT.into()
+}
+
 /// Version of the input imports available to compiled game scripts.
 #[wasm_bindgen]
 pub fn script_input_profile() -> String {

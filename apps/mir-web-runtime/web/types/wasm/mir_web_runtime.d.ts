@@ -68,6 +68,16 @@ export function authored_events_profile(): string;
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 
 /**
+ * Capability for extended key bindings and additional input sources.
+ */
+export function input_sources_profile(): string;
+
+/**
+ * Capability for gamepad and mouse bindings and custom deadzones.
+ */
+export function pad_mouse_input_profile(): string;
+
+/**
  * Capability for layered scene content and cross-scene authored targets.
  */
 export function scene_world_targets_profile(): string;
@@ -96,6 +106,11 @@ export function texture_atlas_profile(): string;
  * Capability advertised to the exporter for sprite and tile texture regions.
  */
 export function texture_regions_profile(): string;
+
+/**
+ * Capability for touch-zone bindings.
+ */
+export function touch_input_profile(): string;
 
 /**
  * Capability advertised to the exporter for packages with UI fonts.

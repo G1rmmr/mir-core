@@ -125,6 +125,34 @@ mod tests {
     }
 
     #[test]
+    fn web_export_refuses_extra_input_sources_before_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let wasm_path = runtime.join("mir_web_runtime_bg.wasm");
+        let js_path = runtime.join("mir_web_runtime.js");
+        fs::write(&wasm_path, b"\0asm\x01\0\0\0").unwrap();
+        fs::write(&js_path, b"export default 0;").unwrap();
+        let mut project = Project::new("Web controls".into(), "empty").unwrap();
+        project.settings.bindings.0[0].set_source(2, Some("KeyQ".into()));
+        let output = temp.path().join("site");
+        let error = web(&project, temp.path(), &runtime, &output).unwrap_err();
+        assert!(error.contains(mir_engine::package::PLAYER_INPUT_SOURCES), "{error}");
+        assert!(!output.exists());
+
+        fs::write(
+            &wasm_path,
+            browser_player("input_sources_profile", mir_engine::package::PLAYER_INPUT_SOURCES),
+        ).unwrap();
+        fs::write(&js_path, b"export function input_sources_profile() {}").unwrap();
+        let site = web(&project, temp.path(), &runtime, &output).unwrap();
+        let game = mir_engine::package::GamePackage::from_json(
+            &fs::read(site.join("game.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(game.project.settings.bindings, project.settings.bindings);
+    }
+
+    #[test]
     fn web_export_packs_sprite_images_only_for_a_player_that_loads_pages() {
         use mir_engine::{Entity, texture::{DecodedTexture, TextureAsset}};
         let temp = tempfile::tempdir().unwrap();
