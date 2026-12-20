@@ -127,8 +127,33 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  web:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build matching browser player
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+          rustup target add wasm32-unknown-unknown
+          cargo install --locked wasm-bindgen-cli --version 0.2.129
+          scripts/build-web.sh dist
+          test -s dist/mir_web_runtime.js
+          test -s dist/mir_web_runtime_bg.wasm
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: mir-web
+          path: |
+            dist/mir_web_runtime.js
+            dist/mir_web_runtime_bg.wasm
+          retention-days: 3
+          if-no-files-found: error
+
   release:
-    needs: [gate, build]
+    needs: [gate, build, web]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -152,6 +177,7 @@ jobs:
           # The annotated tag object holds the release notes; make sure it is local.
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           cp crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt LICENSE-MIT LICENSE-APACHE dist/
+          cp scripts/install.sh scripts/install.ps1 dist/
           cd dist
           assets=(
             "mir-player-windows-x64.exe"
@@ -161,6 +187,10 @@ jobs:
             "mir-linux-x64"
             "mir-macos-arm64"
             "THIRD-PARTY-NOTICES.txt"
+            "mir_web_runtime.js"
+            "mir_web_runtime_bg.wasm"
+            "install.sh"
+            "install.ps1"
             "LICENSE-MIT"
             "LICENSE-APACHE"
           )

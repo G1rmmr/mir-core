@@ -23,6 +23,56 @@ CI checks the first two on every push.
 
 ## Quick start
 
+### Install the SDK (no Git or existing Rust required)
+
+Download and review `install.ps1` (Windows x64) or `install.sh` (Linux x64 and macOS
+Apple Silicon) from the [matching release](https://github.com/G1rmmr/mir-core/releases).
+Run the downloaded file with PowerShell or Bash:
+
+```powershell
+powershell -NoProfile -File .\install.ps1
+```
+
+```sh
+bash install.sh
+```
+
+The installer verifies release asset SHA-256 hashes, installs prebuilt MIR tools and
+the matching WASM compiler into a versioned user-owned directory, and prints the
+command and PATH for the current shell. It does not change global Rust or require
+Git, Cargo projects, MSVC or a native C compiler. Review OS execution-policy prompts
+and use a supported system; Linux binaries require the release's compatible glibc
+and native runtime libraries (on Ubuntu: `libasound2t64 libudev1 libvulkan1` and a
+working graphics driver). On supported Ubuntu/Debian systems, explicitly pass
+`--install-system-deps` to install the required runtime packages via sudo/apt.
+The installer does not install system drivers or change
+firewall/security settings. On Windows, use a trusted, locally reviewed script in
+accordance with your normal PowerShell execution policy.
+
+Use `--version vX.Y.Z` / `-Version vX.Y.Z` to select a release, or
+`--no-toolchain` / `-NoToolchain` if you only need prebuilt tools and already manage
+Rust yourself. Installed versions remain separate; repeat installation checks the
+existing files rather than overwriting them. Use a new prefix if you need to replace
+a damaged installation. No Git credentials or private machine configuration are used.
+
+After adding the printed `bin` directory to your shell PATH:
+
+```sh
+mir new my-game
+mir build my-game
+mir run my-game --headless --ticks 120
+mir run my-game
+```
+
+Native export for the current platform uses the installed adjacent player; web
+export uses the bundled browser runtime when available. Other native targets still
+need their matching release template. An exported game needs no Rust compiler.
+Game package builds use a hidden `.mir-publication-*.lock` sidecar next to the
+output to coordinate concurrent writers without a shared system temp directory.
+Do not remove it during a build or publish concurrently with older MIR versions.
+
+### Build from source
+
 You need Rust 1.100.1 with the `wasm32-unknown-unknown` target. On Ubuntu, also install
 `libasound2-dev libudev-dev pkg-config`.
 

@@ -18,6 +18,7 @@ coverage/
 
 # MIR project recovery, locks, and exports (keep assets/.mir-textures/)
 .mir/
+.mir-publication-*.lock
 
 # Local environment files; examples may be committed
 .env

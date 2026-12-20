@@ -162,6 +162,26 @@ fn compiler() -> OsString {
     if let Some(configured) = std::env::var_os("MIR_SCRIPT_RUSTC") {
         return configured;
     }
+    // The SDK installer owns a versioned, self-contained WASM compiler. It
+    // never changes the user's default Rust toolchain or global PATH.
+    let host = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("x86_64-pc-windows-gnu"),
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        _ => None,
+    };
+    if let (Some(host), Ok(exe)) = (host, std::env::current_exe())
+        && let Some(root) = exe.parent().and_then(Path::parent)
+    {
+        let bundled = root
+            .join("rustup/toolchains")
+            .join(format!("1.100.1-{host}"))
+            .join("bin")
+            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        if bundled.is_file() {
+            return bundled.into_os_string();
+        }
+    }
     // GUI apps may start without the shell's rustup directory on PATH.
     if let Some(base) = directories::BaseDirs::new() {
         let rustup = base.home_dir().join(".cargo/bin").join(if cfg!(windows) {

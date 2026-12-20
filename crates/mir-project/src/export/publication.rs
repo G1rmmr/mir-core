@@ -9,6 +9,50 @@ use std::{
 };
 use uuid::Uuid;
 
+const LOCK_MAGIC: &[u8; 8] = b"MIRPUB01";
+
+fn lock_path(output: &Path) -> Result<PathBuf, String> {
+    let parent = output.parent().ok_or("Choose a game data filename")?;
+    let key = format!("{:x}", Sha256::digest(output.as_os_str().as_encoded_bytes()));
+    Ok(parent.join(format!(".mir-publication-{key}.lock")))
+}
+
+fn open_lock(output: &Path) -> Result<File, String> {
+    let path = lock_path(output)?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Publication lock is not a regular file".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Publication lock must not be a reparse point".into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err("Publication lock must not be hard-linked".into());
+        }
+    }
+    Ok(file)
+}
+
 pub(super) struct Publication {
     output: PathBuf,
     lock: File,
@@ -49,20 +93,18 @@ impl Publication {
             .canonicalize()
             .map_err(|error| error.to_string())?
             .join(name);
-        let locks = std::env::temp_dir().join("mir-game-export-locks");
-        fs::create_dir_all(&locks).map_err(|error| error.to_string())?;
-        let key = format!(
-            "{:x}",
-            Sha256::digest(output.as_os_str().as_encoded_bytes())
-        );
-        let mut lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(locks.join(key))
-            .map_err(|error| error.to_string())?;
+        // A global temp directory can be owned by an unrelated OS user and
+        // block every export. All writers to this output use its own sidecar.
+        // Keep the inode even after publishing; unlinking it would split locks.
+        let mut lock = open_lock(&output)?;
         lock.lock().map_err(|error| error.to_string())?;
+        if lock.metadata().map_err(|error| error.to_string())?.len() != 0 {
+            let mut magic = [0; 8];
+            lock.read_exact(&mut magic).map_err(|error| error.to_string())?;
+            if &magic != LOCK_MAGIC {
+                return Err("Output publication lock belongs to another file".into());
+            }
+        }
         let previous = match read_output(&output)? {
             Some(_) if new_only => {
                 return Err("Canonical layout requires a new output file; keep the legacy package".into());
@@ -83,6 +125,8 @@ impl Publication {
 
         let request = Uuid::new_v4();
         lock.set_len(0).map_err(|error| error.to_string())?;
+        lock.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        lock.write_all(LOCK_MAGIC).map_err(|error| error.to_string())?;
         lock.write_all(request.as_bytes())
             .map_err(|error| error.to_string())?;
         lock.unlock().map_err(|error| error.to_string())?;
@@ -105,6 +149,11 @@ impl Publication {
         self.lock
             .seek(SeekFrom::Start(0))
             .map_err(|error| error.to_string())?;
+        let mut magic = [0; 8];
+        self.lock.read_exact(&mut magic).map_err(|error| error.to_string())?;
+        if &magic != LOCK_MAGIC {
+            return Err("Output publication lock changed during build".into());
+        }
         let mut latest = [0; 16];
         self.lock
             .read_exact(&mut latest)
@@ -186,5 +235,35 @@ mod tests {
         let error = next.publish(&first, &Cancellation::default()).unwrap_err();
         assert!(error.contains("changed during build"), "{error}");
         assert_eq!(fs::read(&output).unwrap(), b"replaced while building");
+    }
+
+    #[test]
+    fn destination_sidecars_are_independent_and_unrelated_files_are_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let first = directory.join("one.json");
+        let second = directory.join("two.json");
+        let id = Uuid::new_v4();
+        let publication = Publication::begin(&first, id).unwrap();
+        assert!(lock_path(&first).unwrap().is_file());
+        assert_ne!(lock_path(&first).unwrap(), lock_path(&second).unwrap());
+        let sidecar = lock_path(&second).unwrap();
+        fs::write(&sidecar, b"not owned by MIR").unwrap();
+        assert!(Publication::begin(&second, id).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"not owned by MIR");
+        drop(publication);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_lock_cannot_follow_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let output = directory.join("game.json");
+        let victim = directory.join("unrelated");
+        fs::write(&victim, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&victim, lock_path(&output).unwrap()).unwrap();
+        assert!(Publication::begin(&output, Uuid::new_v4()).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
     }
 }

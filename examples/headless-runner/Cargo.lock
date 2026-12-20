@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "mir-engine"
-version = "0.8.3"
+version = "0.8.5"
 dependencies = [
  "base64",
  "bytemuck",

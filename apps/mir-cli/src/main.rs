@@ -631,6 +631,15 @@ fn export(args: Args) -> Result<()> {
             .value("--template")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("MIR_PLAYER_TEMPLATE").map(PathBuf::from))
+            .or_else(|| {
+                if Some(platform) != Platform::host() {
+                    return None;
+                }
+                let path = std::env::current_exe().ok()?.parent()?.join(format!(
+                    "mir-player{}", std::env::consts::EXE_SUFFIX
+                ));
+                path.is_file().then_some(path)
+            })
             .ok_or_else(|| {
                 format!(
                     "{platform} export needs --template <{}> (a mir-player built for that platform)",
@@ -644,6 +653,10 @@ fn export(args: Args) -> Result<()> {
             let runtime = args
                 .value("--runtime")
                 .map(PathBuf::from)
+                .or_else(|| {
+                    let path = std::env::current_exe().ok()?.parent()?.parent()?.join("web");
+                    path.join("mir_web_runtime.js").is_file().then_some(path)
+                })
                 .ok_or("web export needs --runtime <dir> containing mir_web_runtime.js and mir_web_runtime_bg.wasm (scripts/build-web.sh)")?;
             let path = mir_project::export::web(project, &session.root, &runtime, &output)?;
             println!("Exported web game to {}", path.display());

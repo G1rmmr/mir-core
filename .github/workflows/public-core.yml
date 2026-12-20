@@ -78,6 +78,13 @@ jobs:
           sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
       - name: Build the mir command and the player
         run: cargo build --locked -p mir-cli -p mir-player
+      - name: SDK installer smoke (Linux and macOS)
+        if: runner.os != 'Windows'
+        run: scripts/test-install.sh --full
+      - name: SDK installer smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\test-install.ps1 -Full
       - name: Core tests
         run: cargo test --locked -p mir-script -p mir-engine -p mir-editor-core -p mir-compiler -p mir-project -p mir-mcp-core -p mir-cli -p mir-player -p mir-server --features mir-project/test-support
       - name: Check, build, replay, export and smoke-run an example
