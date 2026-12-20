@@ -11,7 +11,7 @@ The loop dispatches the current batch in its original order and callbacks
 can enqueue the next batch while dispatch is in progress. The drained
 buffer is reused on the next turn, avoiding a heap request on each redraw.
 
-On Apple M4 with Metal, the release player replayed 750 ticks across two
+In the initial redraw test on Apple M4 with Metal, the player replayed 750 ticks across two
 scenes with a persistent entity. The six scene transitions and all gameplay
 through the final GPU fence issued zero Rust allocator requests. One
 64-byte request remained during winit's event-loop shutdown. The player's
@@ -20,5 +20,11 @@ strict audit still reported Metal resource requests.
 The macOS backend also creates the user event channel lazily on the first
 `EventLoop::create_proxy` call. Event loops without a proxy do not need a
 channel or sender disconnect lock at shutdown.
+
+In `src/platform_impl/macos/event.rs`, short key text and decoded UTF-16
+characters go directly into the event's inline `SmolStr`. Longer text can
+still allocate. In `view.rs`, the IME retains and compares native input-source
+identifiers while enabled. As before, an absent identifier compares equal
+to an empty one.
 
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.

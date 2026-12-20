@@ -183,15 +183,15 @@ impl crate::Surface for super::Surface {
             && self
                 .metal4_preferred
                 .load(std::sync::atomic::Ordering::Relaxed)
-            && device
-                .metal4
-                .get_or_init(|| {
-                    autoreleasepool(|| super::metal4::Queue::new(&device_raw).map(Mutex::new))
-                })
-                .is_some()
         {
-            autoreleasepool(|| super::metal4::layer_residency(&render_layer))
-                .map(std::sync::Arc::new)
+            let modern = device.metal4.get_or_init(|| {
+                autoreleasepool(|| super::metal4::Queue::new(&device_raw).map(Mutex::new))
+            });
+            modern.as_ref().and_then(|queue| {
+                let residency = autoreleasepool(|| super::metal4::layer_residency(&render_layer))?;
+                queue.lock().reserve_solid_pixels(config.extent);
+                Some(std::sync::Arc::new(residency))
+            })
         } else {
             None
         };

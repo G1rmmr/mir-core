@@ -2,9 +2,9 @@ use std::ffi::c_void;
 
 use core_foundation::base::CFRelease;
 use core_foundation::data::{CFDataGetBytePtr, CFDataRef};
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
-use objc2_foundation::{run_on_main, NSPoint};
+use objc2_foundation::{run_on_main, NSPoint, NSString};
 use smol_str::SmolStr;
 
 use crate::event::{ElementState, KeyEvent, Modifiers};
@@ -72,21 +72,28 @@ pub fn get_modifierless_char(scancode: u16) -> Key {
         // keyboard layouts will hit this code path.
         return Key::Unidentified(NativeKey::MacOS(scancode));
     }
-    let chars = String::from_utf16_lossy(&string[0..result_len as usize]);
-    Key::Character(SmolStr::new(chars))
+    let chars = char::decode_utf16(string[..result_len as usize].iter().copied())
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect::<SmolStr>();
+    Key::Character(chars)
+}
+
+fn key_text(string: Retained<NSString>) -> SmolStr {
+    // Copy directly into the event's inline string while AppKit's UTF-8 view is valid.
+    autoreleasepool(|pool| SmolStr::new(string.as_str(pool)))
 }
 
 // Ignores all modifiers except for SHIFT (yes, even ALT is ignored).
 fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
     let string = unsafe { ns_event.charactersIgnoringModifiers() }
-        .map(|s| s.to_string())
+        .map(key_text)
         .unwrap_or_default();
     if string.is_empty() {
         // Probably a dead key
         let first_char = modifierless_chars.chars().next();
         return Key::Dead(first_char);
     }
-    Key::Character(SmolStr::new(string))
+    Key::Character(string)
 }
 
 /// Create `KeyEvent` for the given `NSEvent`.
@@ -106,7 +113,7 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
     // * Pressing CTRL SHIFT A: logical key should also be "A"
     // This is not easy to tease out of `NSEvent`, but we do our best.
 
-    let characters = unsafe { ns_event.characters() }.map(|s| s.to_string()).unwrap_or_default();
+    let characters = unsafe { ns_event.characters() }.map(key_text).unwrap_or_default();
     let text_with_all_modifiers = if characters.is_empty() {
         None
     } else {
@@ -114,7 +121,7 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
             // The key may be one of the funky function keys
             physical_key = extra_function_key_to_code(scancode, &characters);
         }
-        Some(SmolStr::new(characters))
+        Some(characters)
     };
 
     let key_from_code = code_to_key(physical_key, scancode);

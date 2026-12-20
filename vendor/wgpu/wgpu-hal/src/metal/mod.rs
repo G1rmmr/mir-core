@@ -474,13 +474,11 @@ impl crate::Queue for Queue {
                     ) {
                         let previous = signal_fence.pending_command_buffers.last()
                             .map_or(signal_fence.completed_value, |pending| pending.value);
-                        let completion = objc::rc::autoreleasepool(|| {
-                            modern.lock().render_solid(buffer, surface, event, previous, signal_value)
-                        });
-                        if let Some(completion) = completion {
+                        let submission = objc::rc::autoreleasepool(|| {
+                            modern.lock().submit_solid(buffer, surface, event, previous, signal_value)
+                        })?;
+                        if let Some(feedback) = submission {
                             *surface.frame_ready.lock() = Some((event.clone(), signal_value));
-                            let mut feedback = ArrayVec::new();
-                            feedback.push(completion);
                             signal_fence.pending_command_buffers.push(PendingSubmission {
                                 value: signal_value, classic: None, modern_event: Some(event.clone()), feedback,
                             });

@@ -120,7 +120,7 @@ pub struct ViewState {
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
     ime_state: Cell<ImeState>,
-    input_source: RefCell<String>,
+    input_source: RefCell<Option<Retained<NSString>>>,
 
     /// True iff the application wants IME events.
     ///
@@ -441,10 +441,15 @@ declare_class!(
         #[method(keyDown:)]
         fn key_down(&self, event: &NSEvent) {
             trace_scope!("keyDown:");
-            {
+            if self.is_ime_enabled() {
                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
                 let current_input_source = self.current_input_source();
-                if *prev_input_source != current_input_source && self.is_ime_enabled() {
+                let unchanged = match (prev_input_source.as_deref(), current_input_source.as_deref()) {
+                    (Some(previous), Some(current)) => unsafe { previous.isEqualToString(current) },
+                    (None, None) => true,
+                    (Some(source), None) | (None, Some(source)) => source.length() == 0,
+                };
+                if !unchanged {
                     *prev_input_source = current_input_source;
                     drop(prev_input_source);
                     self.ivars().ime_state.set(ImeState::Disabled);
@@ -847,12 +852,8 @@ impl WinitView {
         !matches!(self.ivars().ime_state.get(), ImeState::Disabled)
     }
 
-    fn current_input_source(&self) -> String {
-        self.inputContext()
-            .expect("input context")
-            .selectedKeyboardInputSource()
-            .map(|input_source| input_source.to_string())
-            .unwrap_or_default()
+    fn current_input_source(&self) -> Option<Retained<NSString>> {
+        self.inputContext().expect("input context").selectedKeyboardInputSource()
     }
 
     pub(super) fn cursor_icon(&self) -> Retained<NSCursor> {

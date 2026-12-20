@@ -1,5 +1,5 @@
-//! The standalone player's final texture copy uses a Metal 4 queue. The
-//! surrounding Metal queue commands and its fence retain wgpu's ordering.
+//! Metal 4 presentation for the standalone player. Copies, solid render passes
+//! and direct drawable uploads share the same queue and wgpu fence ordering.
 use std::{
     fmt,
     ptr::NonNull,
@@ -17,6 +17,8 @@ use objc::{
 };
 
 use super::SurfaceTexture;
+
+mod pixels;
 
 pub(super) const COPY_SLOTS: usize = 3;
 
@@ -322,6 +324,7 @@ pub(super) struct Queue {
     slots: [Slot; COPY_SLOTS],
     sequence: u64,
     solid_pipelines: Option<[metal::RenderPipelineState; 2]>,
+    solid_pixels: Vec<u32>,
 }
 
 impl fmt::Debug for Queue {
@@ -376,7 +379,24 @@ impl Queue {
                 slots: [make_slot()?, make_slot()?, make_slot()?],
                 sequence: 0,
                 solid_pipelines,
+                solid_pixels: Vec::new(),
             })
+        }
+    }
+
+    pub fn reserve_solid_pixels(&mut self, extent: wgt::Extent3d) {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || self.solid_pipelines.is_none()
+            || extent.width > pixels::MAX_EXTENT
+            || extent.height > pixels::MAX_EXTENT
+        {
+            return;
+        }
+        // The queue mutex serializes uploads even across multiple surfaces.
+        let count = (extent.width * extent.height) as usize;
+        let extra = count.saturating_sub(self.solid_pixels.len());
+        if extra > 0 && self.solid_pixels.try_reserve_exact(extra).is_ok() {
+            self.solid_pixels.resize(count, 0);
         }
     }
 
@@ -482,7 +502,67 @@ impl Queue {
         })
     }
 
-    pub fn render_solid(
+    pub fn submit_solid(
+        &mut self,
+        draw: &Solid,
+        surface: &SurfaceTexture,
+        event: &metal::SharedEventRef,
+        previous: u64,
+        signal: u64,
+    ) -> Result<Option<arrayvec::ArrayVec<Feedback, COPY_SLOTS>>, crate::DeviceError> {
+        let mut feedback = arrayvec::ArrayVec::new();
+        if pixels::compose(draw, &mut self.solid_pixels) {
+            super::heap_scope!(ModernSubmit, {
+                self.upload_solid(draw, surface, event, previous, signal)
+            })?;
+        } else if let Some(completion) = self.render_solid(draw, surface, event, previous, signal) {
+            feedback.push(completion);
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(feedback))
+    }
+
+    fn upload_solid(
+        &mut self,
+        draw: &Solid,
+        surface: &SurfaceTexture,
+        event: &metal::SharedEventRef,
+        previous: u64,
+        signal: u64,
+    ) -> Result<(), crate::DeviceError> {
+        let width = draw.target.width();
+        let height = draw.target.height();
+        // waitForDrawable orders the GPU queue only. Bridge it to the CPU
+        // before overwriting the drawable, including any earlier submission.
+        self.sequence += 1;
+        let ready = self.sequence;
+        let queue = self.raw.ptr();
+        unsafe {
+            if previous != 0 {
+                let _: () = msg_send![queue, waitForEvent: event.as_ptr() value: previous];
+            }
+            let _: () = msg_send![queue, waitForDrawable: surface.drawable.as_ptr()];
+            let _: () = msg_send![queue, signalEvent: self.copy_done.as_ptr() value: ready];
+            let available: BOOL = msg_send![self.copy_done.as_ptr(),
+                waitUntilSignaledValue: ready timeoutMS: 5000u64];
+            if available != YES {
+                return Err(crate::DeviceError::Lost);
+            }
+        }
+        // replaceRegion consumes the full BGRA image synchronously. There is
+        // no command buffer to retire, but the normal fence still orders present.
+        draw.target.replace_region(
+            metal::MTLRegion::new_2d(0, 0, width, height),
+            0,
+            self.solid_pixels.as_ptr().cast(),
+            width * 4,
+        );
+        let _: () = unsafe { msg_send![queue, signalEvent: event.as_ptr() value: signal] };
+        Ok(())
+    }
+
+    fn render_solid(
         &mut self,
         draw: &Solid,
         surface: &SurfaceTexture,
