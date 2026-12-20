@@ -2076,7 +2076,7 @@ checksum = "e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff"
 
 [[package]]
 name = "mir-cli"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "mir-editor-core",
  "mir-engine",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "mir-compiler"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64",
  "mir-engine",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "mir-editor-core"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "mir-engine",
  "proc-macro2",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "mir-engine"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64",
  "bytemuck",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "mir-mcp-core"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "mir-editor-core",
  "mir-engine",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "mir-player"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64",
  "directories",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "mir-project"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64",
  "directories",
@@ -2205,11 +2205,11 @@ dependencies = [
 
 [[package]]
 name = "mir-script"
-version = "0.8.5"
+version = "0.8.6"
 
 [[package]]
 name = "mir-server"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "mir-engine",
  "renet2",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "mir-web-runtime"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "console_error_panic_hook",
  "mir-engine",
