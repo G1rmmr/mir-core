@@ -1,51 +1,122 @@
+"""Run allocation fixtures in same-input process batches with optional Rayon controls."""
+import argparse
 import collections
 import concurrent.futures
+import hashlib
+import os
 import pathlib
 import re
 import subprocess
 import sys
 
-
-# Run against a release build without mutating engine sources.
-if len(sys.argv) != 1:
-    raise SystemExit("usage: python3 scripts/issue-4-measure.py")
-
-executable = pathlib.Path("target/release/examples/runtime_allocations").resolve()
-if sys.platform == "win32":
-    executable = executable.with_suffix(".exe")
-fixtures = ("--persist-fixture", "--persist-components-fixture",
-            "--persist-restart-fixture", "--prefab-spawn-fixture",
-            "--joint-fixture", "--large-island-fixture")
+# Non-transition ticks, transition ticks. Only the second group starts MIR's
+# physics pool. Persist can still use Rayon through Wasmtime compilation.
+controls = {
+    "--persist-fixture": (714, 6),
+    "--persist-components-fixture": (714, 6),
+    "--persist-restart-fixture": (733, 4),
+    "--prefab-spawn-fixture": (720, 0),
+}
+physics = {
+    "--joint-fixture": (732, 3),
+    "--large-island-fixture": (600, 0),
+    "--large-island-contacts-fixture": (600, 0),
+    "--collider-shapes-fixture": (720, 0),
+}
+# Environment value, number of workers started by broadcast, EPA reservations.
+modes = {"warm": ("1", 4, 4), "broadcast": ("broadcast", 4, 0), "cold": ("0", 0, 0)}
 metrics = re.compile(
-    r"^(scene load|deployment preparation|scene transition ticks|simulation|first reused frame|remaining reused frames): "
-    r"\d+ samples, (\d+) calls, (\d+) requested bytes", re.MULTILINE)
+    r"^(scene load|deployment preparation|scene transition ticks|simulation|play camera|"
+    r"first reused frame|remaining reused frames): (\d+) samples, (\d+) calls, "
+    r"(\d+) requested bytes$", re.MULTILINE)
+startup = ("scene load", "deployment preparation")
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--exe", type=pathlib.Path,
+                    default=pathlib.Path("target/release/examples/runtime_allocations"))
+parser.add_argument("--rounds", type=int, default=40, help="Process launches per fixture and mode")
+parser.add_argument("--workers", type=int, default=4, help="Concurrent processes")
+parser.add_argument("--compare-warmup", action="store_true",
+                    help="Measure broadcast-only and cold physics workers alongside the normal path")
+args = parser.parse_args()
+if args.rounds < 1 or args.workers < 1:
+    parser.error("rounds and workers must be positive")
+executable = args.exe.resolve()
+if sys.platform == "win32" and executable.suffix.lower() != ".exe":
+    executable = executable.with_suffix(".exe")
+if not executable.is_file():
+    parser.error(f"Build the runtime_allocations example first: {executable}")
 
 
-def measure(fixture):
+def measure(case):
+    mode, fixture = case
+    ticks, changes = (physics if fixture in physics else controls)[fixture]
     flags = ["--require-zero-simulation", "--require-zero-display"]
-    if fixture not in {"--prefab-spawn-fixture", "--large-island-fixture"}:
+    if changes:
         flags.append("--require-zero-transitions")
-    result = subprocess.run(
-        [executable, fixture, *flags],
-        capture_output=True, text=True, timeout=90)
-    return fixture, result
+    value, warmed, epa = modes[mode]
+    env = dict(os.environ, MIR_PHYSICS_THREADS="4", MIR_PHYSICS_WORKER_WARMUP=value)
+    try:
+        result = subprocess.run([executable, fixture, *flags], env=env, capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {}, str(error)
+    expected = {
+        "scene load": 1, "deployment preparation": 2, "scene transition ticks": changes,
+        "simulation": ticks, "play camera": ticks + changes,
+        "first reused frame": changes + 1, "remaining reused frames": ticks - 1,
+    }
+    rows = metrics.findall(result.stdout)
+    samples = {group: (int(calls), int(size)) for group, _, calls, size in rows}
+    counts = {group: int(count) for group, count, _, _ in rows}
+    pool = [line for line in result.stderr.splitlines() if line.startswith("MIR physics pool")]
+    expected_pool = ([f"MIR physics pool threads=4 warmed={warmed} epa={epa}"]
+                     if fixture in physics else [])
+    # Keep every strict flag in both experimental arms. Only a reported
+    # simulation allocation may explain a nonzero exit in these controls.
+    allocating = {group for group, pair in samples.items() if group not in startup and any(pair)}
+    diagnostic = (mode != "warm" and allocating == {"simulation"} and result.returncode == 1
+                  and 'Error: "Expected zero simulation allocations:' in result.stderr)
+    if (pool != expected_pool or len(rows) != len(expected) or counts != expected
+            or ((result.returncode or allocating) and not diagnostic)):
+        return samples, f"exit={result.returncode}, expected pool={expected_pool}\n{result.stdout}\n{result.stderr}"
+    return samples, None
 
 
-summaries = collections.defaultdict(collections.Counter)
+arms = list(modes) if args.compare_warmup else ["warm"]
+total = args.rounds * (len(controls) + len(physics) * len(arms))
+print(f"{sys.platform}: {total} runs, {args.workers} parallel processes, "
+      f"sha256={hashlib.sha256(executable.read_bytes()).hexdigest()}", flush=True)
 failures = collections.Counter()
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    for fixture, result in pool.map(measure, fixtures * 40):
-        if result.returncode:
-            if not failures[fixture]:
-                print(f"{fixture} first failing sample:\n{result.stdout}\n{result.stderr}", flush=True)
-            failures[fixture] += 1
-        for group, calls, size in metrics.findall(result.stdout):
-            summaries[fixture, group][int(calls), int(size)] += 1
-print(f"{sum(failures.values())} failures over {len(fixtures) * 40} runs")
-for fixture in fixtures:
-    print(f"{fixture}: failures={failures[fixture]}")
-    for (name, group), samples in sorted(summaries.items()):
-        if fixture == name:
-            print(f"  {group} (calls, bytes): {dict(sorted(samples.items()))}")
+summaries = collections.defaultdict(lambda: collections.defaultdict(list))
+with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+    for batch, start in enumerate(range(0, args.rounds, args.workers)):
+        size = min(args.workers, args.rounds - start)
+        # Rotate the first arm. Finish one batch before starting the next
+        # so that the four Persist processes exercise the same input.
+        offset = batch % len(arms)
+        order = arms[offset:] + arms[:offset]
+        for fixture in (*controls, *physics):
+            for mode in (order if fixture in physics else ["warm"]):
+                key = mode, fixture
+                summary = summaries[key]
+                for samples, error in pool.map(measure, [key] * size):
+                    if error:
+                        if not failures[key]:
+                            print(f"{mode} {fixture} first failure: {error}", flush=True)
+                        failures[key] += 1
+                    for group, pair in samples.items():
+                        summary[group].append(pair)
+
+for (mode, fixture), summary in summaries.items():
+    label = mode if fixture in physics else "no physics pool"
+    allocations = sum(any(pair) for pair in summary["simulation"])
+    print(f"{label} {fixture}: validation failures={failures[mode, fixture]}, "
+          f"simulation allocations in {allocations}/{args.rounds} runs")
+    for group, pairs in summary.items():
+        if pairs:
+            calls, sizes = zip(*pairs)
+            print(f"  {group}: {min(calls)}..{max(calls)} calls, {min(sizes)}..{max(sizes)} bytes")
+print(f"{sum(failures.values())} failed validations over {total} runs")
 if failures:
     sys.exit(1)

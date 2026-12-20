@@ -267,25 +267,35 @@ impl BroadPhaseBvh {
         // segments cannot be adjacent to each other unless fixed/fixed is enabled.
         // Reserve the large list only where needed, not once per segment.
         let max_neighbors = count.saturating_sub(1).min(neighbors);
-        let mut fixed_neighbors = count;
+        let mut fixed_count = 0;
+        let mut fixed_fixed = false;
         for (_, collider) in colliders.iter() {
             if collider.parent().is_none() {
-                if collider
+                fixed_count += 1;
+                fixed_fixed |= collider
                     .active_collision_types()
-                    .contains(crate::geometry::ActiveCollisionTypes::FIXED_FIXED)
-                {
-                    fixed_neighbors = count;
-                    break;
-                }
-                fixed_neighbors -= 1;
+                    .contains(crate::geometry::ActiveCollisionTypes::FIXED_FIXED);
             }
         }
+        // Individual fixed colliders can have many more neighbours than a typical
+        // moving body (e.g. a floor below a 128-body island). Use the shared pair
+        // budget to raise their reservation without reserving count² for static
+        // tile/segment-heavy scenes. The additional reservations sum to at most
+        // the prepared pair budget.
+        let fixed_neighbors = if fixed_fixed {
+            count.saturating_sub(1)
+        } else {
+            count - fixed_count
+        };
+        let fixed_limit = max_neighbors
+            .max(pairs.checked_div(fixed_count).unwrap_or(0))
+            .min(fixed_neighbors);
         for (handle, collider) in colliders.iter() {
             let links = self
                 .pair_adjacency
                 .ensure_element_exist(handle.0, Vec::new());
             links.reserve(if collider.parent().is_none() {
-                fixed_neighbors.min(max_neighbors)
+                fixed_limit
             } else {
                 max_neighbors
             });

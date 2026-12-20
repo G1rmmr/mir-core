@@ -85,6 +85,7 @@ impl Executor {
                     .unwrap_or_else(|| {
                         std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
                     });
+                let warmup = std::env::var("MIR_PHYSICS_WORKER_WARMUP").ok();
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .thread_name(|index| format!("mir-physics-{index}"))
@@ -97,10 +98,31 @@ impl Executor {
                 // job loop below, which keeps one worker for good.
                 // Each worker also sizes its EPA buffers, which contacts between
                 // overlapping round or polygonal shapes fall back on in the narrow phase.
-                pool.broadcast(|_| {
-                    #[cfg(feature = "zero-alloc")]
-                    rapier2d::parry::query::epa::reserve_thread_workspace();
-                });
+                // The diagnostic controls separate starting the workers from
+                // reserving their EPA workspaces. Unknown values keep both.
+                let reserve_epa =
+                    cfg!(feature = "zero-alloc") && warmup.as_deref() != Some("broadcast");
+                let warmed = if warmup.as_deref() == Some("0") {
+                    0
+                } else {
+                    pool.broadcast(|_| {
+                        #[cfg(feature = "zero-alloc")]
+                        if reserve_epa {
+                            rapier2d::parry::query::epa::reserve_thread_workspace();
+                        }
+                    })
+                    .len()
+                };
+                // A comparison must detect a missing pool or an old binary which
+                // silently ignores the control. Normal launches stay quiet.
+                if matches!(warmup.as_deref(), Some("0" | "1" | "broadcast")) {
+                    eprintln!(
+                        "MIR physics pool threads={} warmed={} epa={}",
+                        pool.current_num_threads(),
+                        warmed,
+                        if reserve_epa { warmed } else { 0 },
+                    );
+                }
                 let jobs = Arc::new(Mailbox::<Job>::new());
                 let work = Arc::clone(&jobs);
                 // Enter the physics pool once. Rayon can fan out work within the pool

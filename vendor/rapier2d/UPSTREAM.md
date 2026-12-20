@@ -48,6 +48,16 @@ activate in the current pool, using the same chunk threshold as the solver. A
 parentless fixed segment needs neighbours only for colliders attached to bodies unless
 fixed/fixed interactions are enabled. This keeps a single long strip from requiring an
 adjacency list the size of the strip on every segment.
+For a large island dropping onto a single fixed floor, the usual 64-neighbour
+estimate was too small even when the global candidate-pair workspace was large
+enough. The fixed-collider list reservation now uses the greater of that usual
+estimate and an equal share of the prepared pair budget, bounded by the number
+of possible neighbours. Extra reserved entries across all fixed colliders are
+bounded by the pair budget; no quadratic full-neighbour reservation is added.
+This is a capacity-only change, not a change to pair generation. A highly
+uneven contact distribution that exceeds an individual reservation can still
+grow a list; the `--large-island-contacts-fixture` verifies 128 distinct first
+contacts after load without allocating.
 
 MIR physics v2 shares the additional pair allowance for one full-length polyline
 across the world, on top of its usual per-mover budget of eight contacts plus up to
