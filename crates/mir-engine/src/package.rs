@@ -959,7 +959,9 @@ pub fn check_web_player_features(
         }
     }
     if let Some(path) = script_with_imports(project, crate::script_vm::requires_rumble_host)
-        && !web_profile(wasm, javascript, PLAYER_SCRIPT_RUMBLE, "script_rumble_profile")
+        && (!web_profile(wasm, javascript, PLAYER_SCRIPT_RUMBLE, "script_rumble_profile")
+            || !javascript.windows(b"take_rumble_requests(".len())
+                .any(|s| s == b"take_rumble_requests("))
     {
         return Err(format!(
             "{path} requires {PLAYER_SCRIPT_RUMBLE}. Rebuild the browser player with matching JavaScript and Wasm files."
@@ -2220,7 +2222,8 @@ mod tests {
         check_player_features(&current, &project).unwrap();
         check_browser_profile(
             &project, PLAYER_SCRIPT_RUMBLE, r#"(func (export "script_rumble_profile"))"#,
-            b"export function script_rumble_profile(){}", b"legacy",
+            b"export function script_rumble_profile(){} class PlaySession { take_rumble_requests(){} }",
+            b"export function script_rumble_profile(){}",
         );
     }
 
