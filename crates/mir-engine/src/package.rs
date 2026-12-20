@@ -37,8 +37,10 @@ pub const PLAYER_WITHOUT_NATIVE_AUDIO: &str = "MIR_PLAYER_WITHOUT_NATIVE_AUDIO_1
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeLayout {
+    /// Preserve legacy package identity, authoring layout and save locations.
     #[default]
     Legacy,
+    /// Remove editor-only layout from the validated runtime copy before baking.
     CanonicalV1,
 }
 
