@@ -285,18 +285,7 @@ impl Player {
     }
 
     fn menu_active(&self) -> bool {
-        self.runtime.options.opened || self.runtime.room_won() || self.title_controls()
-    }
-
-    fn title_controls(&self) -> bool {
-        let scene = self.runtime.active_scene();
-        self.project.flow.links.iter().any(|link| {
-            link.from == scene.id
-                && matches!(link.trigger, mir_engine::authoring::Trigger::Button(_))
-        }) && !scene
-            .entities
-            .iter()
-            .any(|entity| entity.player_controller.is_some())
+        self.runtime.live_input_policy().capture_navigation
     }
 
     fn set_source(&mut self, source: &str, pressed: bool) {
@@ -974,8 +963,9 @@ impl ApplicationHandler for Player {
                         break;
                     }
                     self.redraw_dirty = true;
+                    let policy = self.runtime.live_input_policy();
                     let input = if self.replay.is_empty() {
-                        let mut input = self.controls.tick(&self.project.settings.bindings, self.menu_active());
+                        let mut input = self.controls.tick(&self.project.settings.bindings, policy.capture_navigation);
                         if let Some(action) = self.ui_actions.pop_front() {
                             action.apply(&mut input);
                         }
@@ -992,7 +982,7 @@ impl ApplicationHandler for Player {
                     let options_open = self.runtime.options.opened;
                     let won = self.runtime.room_won();
                     let started = self.debugger.as_ref().map(|_| Instant::now());
-                    let paused = options_open && self.replay.is_empty();
+                    let paused = self.replay.is_empty() && !policy.advance_simulation;
                     if paused {
                         if let Some(button) = input.clicked_button
                             && !self.graphics_preferences.activate(button)
@@ -1400,6 +1390,7 @@ struct Options {
     exposure_scene: Option<uuid::Uuid>,
     capture: VecDeque<(usize, PathBuf)>,
     checkpoint_dir: Option<PathBuf>,
+    import_checkpoint: Option<PathBuf>,
     save_slot: Option<String>,
     save_replay_tick: Option<usize>,
     replay_tick_limit: Option<usize>,
@@ -1408,6 +1399,7 @@ struct Options {
 impl Options {
     fn is_interactive(&self) -> bool {
         !self.help
+            && self.import_checkpoint.is_none()
             && !self.capabilities
             && !self.probe_graphics
             && !self.smoke
@@ -1474,9 +1466,18 @@ impl Options {
                             .ok_or("--trace-exposures requires a tick count")?,
                     )?);
                 }
+                Some("--import-checkpoint") => {
+                    if options.import_checkpoint.is_some() {
+                        return Err("--import-checkpoint can only be supplied once".into());
+                    }
+                    options.import_checkpoint = Some(args.next()
+                        .filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with('-'))
+                        .ok_or("--import-checkpoint requires a detached file")?.into());
+                }
                 Some("--checkpoint-dir") => {
                     options.checkpoint_dir = Some(
                         args.next()
+                            .filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with('-'))
                             .ok_or("--checkpoint-dir requires a save directory")?
                             .into(),
                     );
@@ -1552,6 +1553,21 @@ impl Options {
                 _ if options.project.is_none() => options.project = Some(arg.into()),
                 _ => return Err("Only one game.json path may be supplied".into()),
             }
+        }
+        if options.import_checkpoint.is_some()
+            && (options.project.is_none()
+                || (options.checkpoint_dir.is_none() && options.save_slot.is_none())
+                || options.help || options.capabilities || options.probe_graphics
+                || options.smoke || options.perspective || options.frame_limit.is_some()
+                || options.graphics_api.is_some() || options.graphics_baseline
+                || options.profile_inputs.is_some() || options.record_inputs.is_some()
+                || options.exposure_ticks.is_some() || options.exposure_scene.is_some()
+                || !options.capture.is_empty() || options.benchmark_fx
+                || options.benchmark_budget_ms.is_some() || options.benchmark_adaptive_first
+                || options.save_replay_tick.is_some() || options.replay_tick_limit.is_some()
+                || options.verify_no_allocations)
+        {
+            return Err("--import-checkpoint requires a game package and an explicit --checkpoint-dir or --save-slot, without playback or diagnostics".into());
         }
         if options.record_inputs.is_some()
             && (!options.is_interactive()
@@ -1827,6 +1843,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  --probe-graphics                       Test the graphics API without a game window\n",
             "  --frames <count>                       Exit after presenting this many frames\n",
             "  --checkpoint-dir <directory>           Set the checkpoint location\n",
+            "  --import-checkpoint <copy>             Install into an empty explicitly selected slot and exit\n",
             "  --save-slot <name>                    Select a project progress slot (default: default)\n",
             "  --record-inputs <new file>             Save a v2 input replay on normal close\n",
             "      Live play from the start, without checkpoint loading or saving (F6/F9 off).\n",
@@ -1917,6 +1934,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return graphics::probe(options.graphics_baseline, options.graphics_api).map_err(Into::into);
     }
     let game = load_project(&options)?;
+    if let Some(source) = &options.import_checkpoint {
+        if options.save_slot.is_some() && game.project.settings.save.is_none() {
+            return Err("--save-slot requires a project save schema".into());
+        }
+        let directory = match &options.checkpoint_dir {
+            Some(path) => match &options.save_slot {
+                Some(name) => path.join(format!("slot-{name}")),
+                None => path.clone(),
+            },
+            None => checkpoint::default_directory(&game.project, options.save_slot.as_deref())?,
+        };
+        let generation = checkpoint::import_detached(&directory, &game.project, source)?;
+        println!("Imported checkpoint generation {generation} into {}", directory.display());
+        return Ok(());
+    }
     if let Some(ticks) = options.exposure_ticks {
         return write_exposure_trace(game.project, &options, ticks);
     }
@@ -2223,6 +2255,25 @@ mod tests {
         ] {
             let options = Options::parse(args.into_iter().map(OsString::from)).unwrap();
             assert!(!options.is_interactive());
+        }
+    }
+
+    #[test]
+    fn checkpoint_import_requires_an_explicit_destination_and_runs_headlessly() {
+        let options = Options::parse([
+            "game.json", "--import-checkpoint", "copy.json", "--checkpoint-dir", "slot"
+        ].map(OsString::from)).unwrap();
+        assert!(!options.is_interactive());
+        assert_eq!(options.import_checkpoint, Some(PathBuf::from("copy.json")));
+        for args in [
+            vec!["game.json", "--import-checkpoint", "copy.json"],
+            vec!["--import-checkpoint", "copy.json", "--checkpoint-dir", "slot"],
+            vec!["game.json", "--import-checkpoint", "copy.json", "--checkpoint-dir", "slot", "--smoke"],
+            vec!["game.json", "--import-checkpoint", "copy.json", "--checkpoint-dir", "--smoke"],
+            vec!["game.json", "--import-checkpoint", "copy.json", "--checkpoint-dir", "slot", "--profile-inputs", "trace.json"],
+            vec!["game.json", "--import-checkpoint", "copy.json", "--checkpoint-dir", "slot", "--import-checkpoint", "other.json"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
         }
     }
 

@@ -21,10 +21,23 @@ impl Publication {
         Self::begin_from(output, project_id, None)
     }
 
+    pub(super) fn begin_new(output: &Path, project_id: Uuid) -> Result<Self, String> {
+        Self::begin_with(output, project_id, None, true)
+    }
+
     pub(super) fn begin_from(
         output: &Path,
         project_id: Uuid,
         base: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        Self::begin_with(output, project_id, base, false)
+    }
+
+    fn begin_with(
+        output: &Path,
+        project_id: Uuid,
+        base: Option<[u8; 32]>,
+        new_only: bool,
     ) -> Result<Self, String> {
         let name = output.file_name().ok_or("Choose a game data filename")?;
         let parent = output
@@ -51,6 +64,9 @@ impl Publication {
             .map_err(|error| error.to_string())?;
         lock.lock().map_err(|error| error.to_string())?;
         let previous = match read_output(&output)? {
+            Some(_) if new_only => {
+                return Err("Canonical layout requires a new output file; keep the legacy package".into());
+            }
             Some(bytes) => {
                 let prior = GamePackage::from_json(&bytes)
                     .map_err(|_| "Output filename already belongs to a non-MIR file")?;

@@ -7,7 +7,7 @@ use mir_engine::{
     Project,
     authoring::SceneGraph,
     package::{
-        GamePackage, MAX_PACKAGED_TEXTURE_BYTES, NATIVE_BUNDLE_CAPABILITY, PLAYER_EXPOSURE_TIMING,
+        GamePackage, RuntimeLayout, MAX_PACKAGED_TEXTURE_BYTES, NATIVE_BUNDLE_CAPABILITY, PLAYER_EXPOSURE_TIMING,
         PLAYER_TEXTURE_CAPABILITY, TextureAtlas,
         atlas::{ATLAS_GUTTER, ATLAS_PAGE_SIDE, AtlasPage, AtlasPlacement, atlas_candidates},
         check_player_features,
@@ -28,6 +28,7 @@ type EncodedTextures = BTreeMap<String, Arc<str>>;
 /// A cache owned by a caller that needs independent cold and incremental builds.
 #[derive(Default)]
 pub struct PackageCache {
+    layout: RuntimeLayout,
     scenes: SceneCache,
     pngs: EncodedTextures,
     atlas: Option<Arc<CachedAtlas>>,
@@ -66,6 +67,7 @@ pub struct Target<'a> {
     entry: Entry,
     template: Option<&'a [u8]>,
     atlas: bool,
+    layout: RuntimeLayout,
 }
 
 impl<'a> Target<'a> {
@@ -75,6 +77,7 @@ impl<'a> Target<'a> {
             entry,
             template: None,
             atlas: false,
+            layout: RuntimeLayout::Legacy,
         }
     }
 
@@ -84,6 +87,7 @@ impl<'a> Target<'a> {
             entry: Entry::Export,
             template: Some(template),
             atlas: false,
+            layout: RuntimeLayout::Legacy,
         }
     }
 
@@ -91,6 +95,11 @@ impl<'a> Target<'a> {
     /// Editor Play and other quick builds keep one PNG per texture.
     pub fn with_atlas(self) -> Self {
         Self { atlas: true, ..self }
+    }
+
+    /// Opt into a versioned runtime projection; legacy remains the default.
+    pub fn with_runtime_layout(self, layout: RuntimeLayout) -> Self {
+        Self { layout, ..self }
     }
 
     fn check(self, project: &Project) -> Result<(), String> {
@@ -198,6 +207,10 @@ pub struct BuildReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     exposure_player_capability: Option<&'static str>,
     project_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_layout: Option<RuntimeLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_project_sha256: Option<String>,
     scene_builds: BTreeMap<Uuid, SceneRecord>,
     clip_builds: BTreeMap<String, ClipRecord>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -266,7 +279,22 @@ impl<'a> PackagePlan<'a> {
         cancellation: &Cancellation,
     ) -> Result<(GamePackage, BuildReport, PackageCache), String> {
         cancellation.checkpoint()?;
-        let document = self.document;
+        // Project before computing scene cache keys, not after baking. Keep legacy builds
+        // on their existing path and never reuse scene caches across policy versions.
+        let projected;
+        let empty_cache;
+        let document = if self.target.layout == RuntimeLayout::Legacy {
+            self.document
+        } else {
+            projected = self.target.layout.project(self.document)?;
+            &projected
+        };
+        let previous = if previous.layout == self.target.layout {
+            previous
+        } else {
+            empty_cache = PackageCache::default();
+            &empty_cache
+        };
         let (scene, others, mut scene_build) =
             SceneBuild::assemble(document, &previous.scenes, cancellation)?;
         for (&size, &id) in &document.settings.game_icons {
@@ -487,6 +515,12 @@ impl<'a> PackagePlan<'a> {
             preserved_scenes: scene_build.scenes.keys().copied().collect(),
             exposure_player_capability: scene_build.has_exposures.then_some(PLAYER_EXPOSURE_TIMING),
             project_sha256: hash_value(&game.project)?,
+            runtime_layout: (self.target.layout != RuntimeLayout::Legacy).then_some(self.target.layout),
+            source_project_sha256: if self.target.layout != RuntimeLayout::Legacy {
+                Some(hash_value(self.document)?)
+            } else {
+                None
+            },
             scene_builds: scene_build.scenes,
             clip_builds: scene_build.clips,
             material_programs,
@@ -500,6 +534,7 @@ impl<'a> PackagePlan<'a> {
             game,
             report,
             PackageCache {
+                layout: self.target.layout,
                 scenes: scene_build.cache,
                 pngs,
                 atlas: atlas_cache,

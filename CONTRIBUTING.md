@@ -50,10 +50,37 @@ cargo rustc --locked -p mir-engine --all-features --lib -- -D missing_docs
 
 # Dependencies, licenses and file origins.
 python3 scripts/check-public-boundary.py
+python3 -B scripts/test-runtime-boundary.py
+python3 -B scripts/check-runtime-boundary.py
 cargo deny --locked check
 python3 scripts/third-party-licenses.py --check
 python3 scripts/check-public-files.py
 ```
+
+The runtime boundary check resolves each of the four runtime roots independently
+using the checked-in lockfile. It checks all 47 target/feature combinations,
+including native default, minimal and optional feature profiles, wasm32, and
+each runtime's all-target/all-feature graph. Normal and build dependencies into
+authoring crates, private editor hosts or GPUI fail with the locked package IDs
+and edge types of a dependency path. Development-only dependencies and the CLI's
+authoring dependencies are allowed by this runtime rule. This checks the resolved
+graphs; it does not build other target platforms. Add `--offline` to
+`check-runtime-boundary.py` when all locked dependencies are cached. The
+disposable local fixtures exercise allowed and rejected edges without using
+the network.
+
+Live hosts can query `Runtime::live_input_policy()` before sampling input
+and advancing an update. Navigation capture does not imply a simulation pause:
+title and victory menus keep stepping, while the open settings panel skips
+live ticks and accepts paused controls. A live host consumes each update interval
+even when simulation is skipped. Recorded playback, debugger stepping and
+script-controlled clocks keep their existing contracts. The web bindings
+(`advance` and `advance_frame`) are explicit-step APIs, and the authority
+server uses `step_player_movement`; these paths do not apply native window
+menu policy. The public `input_frames` tests exercise a title, loading scene,
+settings, checkpoint restore and a won room. Run `cargo run --locked -p
+mir-engine --example input_allocations` to measure capture, paused controls
+and resumed stepping without tracing or hashing in the measured intervals.
 
 For Renet sessions, start `mir-server serve-sessions` and wait for its listening address
 before running `session-token`. Renet rejects tokens issued before the server started.
@@ -152,3 +179,49 @@ came from and under which license. `python3 scripts/check-public-files.py` fails
 without a rule, on an unconfirmed origin, and on credentials or personal email addresses.
 Do not add files whose origin you cannot state, and do not add AI-generated or third-party
 assets without recording that in the rule.
+
+### Runtime layout identity (opt-in)
+
+The default package layout remains legacy: old game IDs and checkpoint lookups
+must not change just because the compiler was upgraded. The core compiler's
+`Target::with_runtime_layout(RuntimeLayout::CanonicalV1)` validates the
+authoring project and normalizes a private build copy before scene-cache lookup.
+It clears scene graph canvas positions and editor grid spacing, and sets logic
+node canvas coordinates to zero, including additional scenes. It does not alter
+the authored file, graph links, node operations, or entity transforms. The
+runtime projection is not a per-frame operation.
+
+Use `mir build <project> --canonical-layout -o <new-game.json>` to opt in to a
+separate portable package. Keep the deployed legacy package and original saves.
+Canonical V1 treats a positions-only flow as a single-scene game; legacy
+routing remains unchanged. Cache entries are separated by layout policy, and
+canonical build reports distinguish the source digest from the projected
+project digest. Do not enable this mode by default for existing released games.
+
+For offline recovery, `mir migrate-checkpoint <legacy-game.json>
+<canonical-game.json> <checkpoint-copy> -o <new-copy>` accepts explicit detached
+files only. Close the game and copy the checkpoint out of the slot first.
+The command compares both complete portable packages after projection, validates
+the old checkpoint, restores the new result, and publishes to a new file without
+replacing any existing file. It does not select a save slot or automatically
+install a migrated copy. V2/V5 replay state, V3/V4 saved progress and V6 named
+progress are checked separately; V1 and changed scene routing are refused.
+
+To install a verified detached copy into a **new, empty** native checkpoint
+directory, run `mir-player <canonical-game.json> --import-checkpoint <new-copy>
+--checkpoint-dir <new-directory>`. For a project using a named save schema,
+select an unused `--save-slot <name>` instead (optionally under a custom
+checkpoint root). This is a headless maintenance command and exits before
+opening a window or sampling devices. It locks the destination, refuses either
+existing A/B file even if damaged, restores the staged copy before publication,
+and uses no-replace publication. It never opens a source slot or automatically
+installs into the default slot. Reopen the game with the same destination
+options to continue. Preserve the legacy package, original slot and detached
+copy until the imported slot has been checked. The next normal save alternates
+to the other A/B file at the next generation.
+
+The legacy graph, state fingerprint and checkpoint formats remain unchanged;
+Canonical V1 is a versioned compiler policy, not a new wire format or a
+new runtime capability. Migration rejects a routing-mode change and V1
+replays without a state hash. The source clone, validation and hash work
+happen at build/maintenance time, never during a live simulation tick.

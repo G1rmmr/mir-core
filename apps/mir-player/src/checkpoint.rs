@@ -73,6 +73,72 @@ pub fn default_directory(project: &Project, name: Option<&str>) -> Result<PathBu
         .join(checkpoint::game_id(project)?))
 }
 
+/// Install an explicitly selected, detached checkpoint into an empty destination slot.
+/// This is a maintenance operation, not part of live playback or ordinary slot recovery.
+pub fn import_detached(directory: &Path, project: &Project, source: &Path) -> Result<u64, String> {
+    let source = source.canonicalize().map_err(|error| error.to_string())?;
+    let parent = source.parent().ok_or("Choose a detached checkpoint file")?;
+    match fs::symlink_metadata(parent.join("checkpoint.lock")) {
+        Ok(_) => return Err("Copy checkpoints out of the player's save directory before importing".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let bytes = read_import(&source)?;
+    let game = if project.settings.save.is_some() { String::new() } else { checkpoint::game_id(project)? };
+    let (generation, _, _) = checkpoint::restore(project, &game, &bytes)?;
+    if generation == 0 || generation == u64::MAX {
+        return Err("Invalid checkpoint generation for import".into());
+    }
+
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let directory = directory.canonicalize().map_err(|error| error.to_string())?;
+    let _lock = DirectoryLock::acquire(&directory)?;
+    let publication = publication::Publication::new(&directory).map_err(|error| error.to_string())?;
+    // Never call Slot::load to test emptiness: recovery can move damaged files.
+    // A symlink, unreadable file or directory is a conflict too.
+    let ensure_empty = || -> Result<(), String> {
+        for index in 0..2 {
+            match fs::symlink_metadata(publication.path(index)) {
+                Ok(_) => return Err("Destination checkpoint slot already exists; choose a new slot".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    };
+    ensure_empty()?;
+    let mut staged = tempfile::NamedTempFile::new_in(&directory).map_err(|error| error.to_string())?;
+    staged.write_all(&bytes).map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    let written = read_import(staged.path())?;
+    if written != bytes {
+        return Err("Staged checkpoint did not match the verified source".into());
+    }
+    checkpoint::restore(project, &game, &written)?;
+    ensure_empty()?;
+    staged.persist_noclobber(publication.path(0)).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    File::open(&directory).and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
+    Ok(generation)
+}
+
+fn read_import(path: &Path) -> Result<Vec<u8>, String> {
+    if !fs::metadata(path).map_err(|error| error.to_string())?.is_file() {
+        return Err("Expected a regular checkpoint file".into());
+    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err("Expected a regular checkpoint file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take((checkpoint::MAX_CHECKPOINT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > checkpoint::MAX_CHECKPOINT_BYTES {
+        return Err("Checkpoint exceeds the file size limit".into());
+    }
+    Ok(bytes)
+}
+
 impl Slot {
     pub fn open(directory: PathBuf, project: &Project) -> Result<(Self, Option<Runtime>), String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -226,6 +292,89 @@ mod tests {
         let mut project = Project::new("Save test".into(), "empty").unwrap();
         project.settings.save = Some(serde_json::from_str(r#"{"version":1}"#).unwrap());
         project
+    }
+
+    #[test]
+    fn checkpoint_import_default_locations_separate_build_ids_and_named_slots() {
+        use mir_engine::package::RuntimeLayout;
+        let mut old = Project::new("Slot paths".into(), "empty").unwrap();
+        old.settings.editor_grid_2d = Some(2.);
+        let new = RuntimeLayout::CanonicalV1.project(&old).unwrap();
+        let legacy = default_directory(&old, None).unwrap();
+        let canonical = default_directory(&new, None).unwrap();
+        assert_ne!(legacy, canonical);
+        assert_eq!(canonical.file_name().unwrap(), std::ffi::OsStr::new(&checkpoint::game_id(&new).unwrap()));
+        old.settings.save = Some(serde_json::from_str(r#"{"version":1}"#).unwrap());
+        let new = RuntimeLayout::CanonicalV1.project(&old).unwrap();
+        assert_eq!(default_directory(&old, None).unwrap(), default_directory(&new, None).unwrap());
+        assert_eq!(default_directory(&new, Some("restored")).unwrap().file_name().unwrap(), "slot-restored");
+        assert_ne!(default_directory(&new, None).unwrap(), default_directory(&new, Some("restored")).unwrap());
+    }
+
+    #[test]
+    fn checkpoint_import_reopens_and_continues_without_touching_originals() {
+        use mir_engine::package::RuntimeLayout;
+        let directory = tempfile::tempdir().unwrap();
+        for named in [false, true] {
+            let mut legacy = Project::new("Import checkpoint".into(), "starter-2d").unwrap();
+            legacy.settings.editor_grid_2d = Some(2.);
+            if named {
+                legacy.settings.save = Some(serde_json::from_str(r#"{"version":1}"#).unwrap());
+            }
+            let canonical = RuntimeLayout::CanonicalV1.project(&legacy).unwrap();
+            let old_game = checkpoint::game_id(&legacy).unwrap();
+            let runtime = Runtime::new(&legacy).unwrap();
+            let original = checkpoint::Encoder::new(&legacy)
+                .encode(&old_game, 7, &Trace::default(), &runtime).unwrap().to_vec();
+            let migrated = checkpoint::migrate_layout_checkpoint(&legacy, &canonical, &original).unwrap();
+            let detached = directory.path().join(format!("detached-{named}.json"));
+            fs::write(&detached, &migrated).unwrap();
+            let destination = directory.path().join(format!("destination-{named}"));
+            assert_eq!(import_detached(&destination, &canonical, &detached).unwrap(), 7);
+            let stored = destination.join("checkpoint-a.json");
+            assert_eq!(fs::read(&stored).unwrap(), migrated);
+            let (mut slot, restored) = Slot::open(destination.clone(), &canonical).unwrap();
+            assert!(import_detached(&destination, &canonical, &detached).unwrap_err().contains("locked"));
+            let restored = restored.unwrap();
+            assert_eq!(slot.last, Some((0, 7)));
+            slot.save(&restored).unwrap();
+            assert_eq!(slot.last, Some((1, 8)));
+            drop(slot);
+            assert!(import_detached(&destination, &canonical, &detached).unwrap_err().contains("already exists"));
+            assert_eq!(fs::read(&detached).unwrap(), migrated);
+            assert_eq!(fs::read(&stored).unwrap(), migrated);
+            let (slot, again) = Slot::open(destination, &canonical).unwrap();
+            assert_eq!(slot.last, Some((1, 8)));
+            assert_eq!(checkpoint::state_hash(&again.unwrap()).unwrap(), checkpoint::state_hash(&restored).unwrap());
+        }
+    }
+
+    #[test]
+    fn checkpoint_import_conflicts_and_invalid_input_never_replace_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = Project::new("Import refusal".into(), "empty").unwrap();
+        let input = directory.path().join("copy.json");
+        let bytes = checkpoint::encode(&checkpoint::game_id(&project).unwrap(), 1, &Trace::default(), &Runtime::new(&project).unwrap()).unwrap();
+        fs::write(&input, &bytes).unwrap();
+        let destination = directory.path().join("occupied");
+        fs::create_dir(&destination).unwrap();
+        let conflict = destination.join("checkpoint-b.json");
+        fs::write(&conflict, b"damaged but protected").unwrap();
+        assert!(import_detached(&destination, &project, &input).is_err());
+        assert!(!destination.join("checkpoint-a.json").exists());
+        assert_eq!(fs::read(&conflict).unwrap(), b"damaged but protected");
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        let fresh = directory.path().join("fresh");
+        let wrong = Project::new("Wrong game".into(), "empty").unwrap();
+        assert!(import_detached(&fresh, &wrong, &input).is_err());
+        assert!(!fresh.exists());
+        fs::write(&input, b"truncated").unwrap();
+        assert!(import_detached(&fresh, &project, &input).is_err());
+        assert!(!fresh.exists());
+        fs::write(&input, &bytes).unwrap();
+        fs::write(directory.path().join("checkpoint.lock"), b"").unwrap();
+        assert!(import_detached(&fresh, &project, &input).is_err());
+        assert!(!fresh.exists());
     }
 
     #[test]

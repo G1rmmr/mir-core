@@ -59,6 +59,18 @@ pub struct Input {
     #[serde(skip)]
     pub frame: Option<Box<InputFrame>>,
 }
+/// Input routing decisions for a live host, based on the current scene and menu state.
+///
+/// Recorded input and debugger stepping have their own scheduling rules; this value
+/// never changes the behavior of [`Runtime::step_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveInputPolicy {
+    /// Route navigation to the menu instead of gameplay bindings.
+    pub capture_navigation: bool,
+    /// Whether an ordinary live update should advance simulation.
+    pub advance_simulation: bool,
+}
+
 /// Importance of a diagnostic returned by the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

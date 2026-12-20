@@ -8,7 +8,7 @@ use crate::{
 };
 use mir_engine::{
     Project,
-    package::{GamePackage, MAX_PACKAGE_BYTES},
+    package::{GamePackage, MAX_PACKAGE_BYTES, RuntimeLayout},
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -114,10 +114,24 @@ pub fn game_json_with_cancellation(
     output: &Path,
     cancellation: &Cancellation,
 ) -> Result<BuildReport, String> {
+    game_json_with_runtime_layout(project, root, output, RuntimeLayout::Legacy, cancellation)
+}
+
+pub(crate) fn game_json_with_runtime_layout(
+    project: &Project,
+    root: &Path,
+    output: &Path,
+    layout: RuntimeLayout,
+    cancellation: &Cancellation,
+) -> Result<BuildReport, String> {
     cancellation.checkpoint()?;
-    let publication = publication::Publication::begin(output, project.id)?;
-    let (game, report) =
-        PackagePlan::for_distribution(project)?.build_with_cancellation(root, cancellation)?;
+    let publication = if layout == RuntimeLayout::Legacy {
+        publication::Publication::begin(output, project.id)?
+    } else {
+        publication::Publication::begin_new(output, project.id)?
+    };
+    let (game, report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
+        .build_with_cancellation(root, cancellation)?;
     publication.publish(&game.to_json()?, cancellation)?;
     Ok(report)
 }

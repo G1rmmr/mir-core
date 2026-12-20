@@ -570,6 +570,97 @@ pub fn restore(
     restore_legacy(project, game, &envelope.payload, header.version)
 }
 
+/// Migrates an existing legacy-layout checkpoint to an explicitly supplied CanonicalV1 project.
+///
+/// Both projects are validated; the destination must equal the canonical projection of the
+/// source. Layout changes that also switch single-scene routing are refused. V2/V5 must
+/// first pass their original replay/state-hash check, then reproduce the same canonical state
+/// in the destination. V3/V4 validate and compare the restored progress state (they contain
+/// no recorded replay or state hash). V6 has no game-build ID and is returned byte-for-byte
+/// unchanged only after both restores agree. V1 is not supported because it lacks a state hash.
+/// The returned data must pass destination restore before being released; this API does not
+/// read, overwrite or delete any files, nor does normal restore attempt migration implicitly.
+pub fn migrate_layout_checkpoint(
+    legacy: &Project,
+    canonical: &Project,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let projected = crate::package::RuntimeLayout::CanonicalV1.project(legacy)?;
+    canonical.validate()?;
+    if legacy.flow.is_empty() != canonical.flow.is_empty() {
+        return Err("Layout checkpoint migration cannot change scene routing".into());
+    }
+    // Compare the full typed documents as well as their wire form (e.g. signed zero).
+    if projected != *canonical || json_bytes(&projected)? != json_bytes(canonical)? {
+        return Err("Destination is not the canonical layout projection of the legacy project".into());
+    }
+    let envelope = read_envelope(bytes)?;
+    let header: Header = serde_json::from_str(&envelope.payload).map_err(|error| error.to_string())?;
+    if !matches!(header.version, VERSION | FRAME_VERSION | PROGRESS_VERSION
+        | STRUCTURED_PROGRESS_VERSION | SAVE_VERSION)
+    {
+        return Err(format!("Checkpoint version {} cannot migrate layout", header.version));
+    }
+    let old_game = game_id(legacy)?;
+    let new_game = game_id(canonical)?;
+    let (generation, trace, original) = restore(legacy, &old_game, bytes)?;
+    let migrated = match header.version {
+        VERSION | FRAME_VERSION => {
+            let replayed = trace.replay(canonical)?;
+            verify_canonical_state(&original, &replayed)?;
+            // Preserve the original replay format and trace, even for a V5 trace with no frames.
+            let mut record: Checkpoint = serde_json::from_str(&envelope.payload)
+                .map_err(|error| error.to_string())?;
+            record.game = new_game.clone();
+            record.state_hash = state_hash(&replayed)?;
+            bounded_envelope(&record)?
+        }
+        PROGRESS_VERSION | STRUCTURED_PROGRESS_VERSION => {
+            let mut progress: Progress = serde_json::from_str(&envelope.payload)
+                .map_err(|error| error.to_string())?;
+            progress.game = new_game.clone();
+            bounded_envelope(&progress)?
+        }
+        SAVE_VERSION => bytes.to_vec(),
+        _ => unreachable!(),
+    };
+    let (restored_generation, restored_trace, restored) = restore(canonical, &new_game, &migrated)?;
+    if generation != restored_generation || json_bytes(&trace)? != json_bytes(&restored_trace)? {
+        return Err("Migrated checkpoint changed its generation or trace".into());
+    }
+    verify_canonical_state(&original, &restored)?;
+    Ok(migrated)
+}
+
+fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(value).map_err(|error| error.to_string())
+}
+
+fn bounded_envelope(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    serde_json::to_writer(Limited(&mut payload), value).map_err(|error| error.to_string())?;
+    let mut output = Vec::new();
+    seal(&payload, &mut output, &mut [0; 64])?;
+    Ok(output)
+}
+
+fn verify_canonical_state(original: &Runtime, candidate: &Runtime) -> Result<(), String> {
+    let (mut before, mut after) = (original.checkpoint_snapshot(), candidate.checkpoint_snapshot());
+    crate::package::clear_scene_layout(&mut before);
+    crate::package::clear_scene_layout(&mut after);
+    if before != after || json_bytes(&before)? != json_bytes(&after)?
+        || hash_scene(original, &before)? != hash_scene(candidate, &after)?
+        || original.session.pending_scene != candidate.session.pending_scene
+        || original.session.router.is_some() != candidate.session.router.is_some()
+        || original.session.room_restart.is_some() != candidate.session.room_restart.is_some()
+        || original.last_input() != candidate.last_input()
+        || json_bytes(&original.diagnostics)? != json_bytes(&candidate.diagnostics)?
+    {
+        return Err("Migrated checkpoint did not reproduce the original canonical state".into());
+    }
+    Ok(())
+}
+
 /// Whether a slot is unreadable or fails its integrity check. A valid envelope with an
 /// unsupported schema still belongs to its owner and must be kept.
 pub fn is_damaged(bytes: &[u8]) -> bool {
@@ -650,6 +741,149 @@ fn restore_legacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layout_project() -> Project {
+        use crate::{game_state::Value, logic_graph::{Graph, Node, Operation, LOCALS}};
+        let mut project = Project::new("Layout checkpoint".into(), "starter-2d").unwrap();
+        project.flow.start = Some(project.scene.id);
+        project.flow.positions.insert(project.scene.id, [12., 34.]);
+        project.settings.editor_grid_2d = Some(2.);
+        let entry = Uuid::new_v4();
+        project.scene.logic_graphs.push(Graph {
+            id: Uuid::new_v4(), name: "Layout".into(),
+            trigger: crate::direction::Trigger::SceneStarted,
+            repeat: false, entry, locals: [Value::Number(0.); LOCALS],
+            nodes: vec![Node { id: entry, position: [28, -17], operation: Operation::Return,
+                next: None, otherwise: None }], clock: Default::default(),
+        });
+        project
+    }
+
+    fn canonical(project: &Project) -> Project {
+        crate::package::RuntimeLayout::CanonicalV1.project(project).unwrap()
+    }
+
+    fn version(bytes: &[u8]) -> u32 {
+        serde_json::from_str::<Header>(&read_envelope(bytes).unwrap().payload).unwrap().version
+    }
+
+    #[test]
+    fn layout_checkpoint_migrates_replay_versions_two_and_five() {
+        let old = layout_project();
+        let new = canonical(&old);
+        let old_id = game_id(&old).unwrap();
+        let new_id = game_id(&new).unwrap();
+        assert_ne!(old_id, new_id);
+        for indexed in [false, true] {
+            let mut trace = Trace::default();
+            let mut runtime = Runtime::new(&old).unwrap();
+            for move_x in [1., 1., -1.] {
+                if indexed {
+                    let frame = crate::input::InputFrame { move_x, ..Default::default() };
+                    trace.record(Action::Frame(frame)).unwrap();
+                    runtime.step_frame(1. / 60., &frame);
+                } else {
+                    let input = Input { move_x, ..Default::default() };
+                    trace.record(Action::Tick(input.clone())).unwrap();
+                    runtime.step(1. / 60., input);
+                }
+            }
+            let original = encode(&old_id, 9, &trace, &runtime).unwrap();
+            assert_eq!(version(&original), if indexed { FRAME_VERSION } else { VERSION });
+            let migrated = migrate_layout_checkpoint(&old, &new, &original).unwrap();
+            assert_eq!(version(&migrated), version(&original));
+            assert_ne!(original, migrated);
+            assert!(restore(&new, &new_id, &original).is_err());
+            assert!(restore(&old, &old_id, &migrated).is_err());
+            let (generation, restored_trace, mut restored) = restore(&new, &new_id, &migrated).unwrap();
+            assert_eq!(generation, 9);
+            assert_eq!(json_bytes(&trace).unwrap(), json_bytes(&restored_trace).unwrap());
+            verify_canonical_state(&runtime, &restored).unwrap();
+            assert_ne!(state_hash(&runtime).unwrap(), state_hash(&restored).unwrap());
+            assert!(restore(&old, &old_id, &original).is_ok());
+            // Continue both restored sessions with the same subsequent input.
+            for move_x in [0., -1., 1., 0.] {
+                let frame = crate::input::InputFrame { move_x, ..Default::default() };
+                runtime.step_frame(1. / 60., &frame);
+                restored.step_frame(1. / 60., &frame);
+                verify_canonical_state(&runtime, &restored).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn layout_checkpoint_refuses_incompatible_or_unverified_replays() {
+        let old = layout_project();
+        let new = canonical(&old);
+        let old_id = game_id(&old).unwrap();
+        let trace = Trace::default();
+        let runtime = Runtime::new(&old).unwrap();
+        let bytes = encode(&old_id, 1, &trace, &runtime).unwrap();
+        let mut edited = new.clone();
+        edited.name.push_str(" changed");
+        assert!(migrate_layout_checkpoint(&old, &edited, &bytes).is_err());
+        assert!(migrate_layout_checkpoint(&old, &old, &bytes).is_err());
+        assert!(migrate_layout_checkpoint(&old, &new, b"damaged").is_err());
+        let mut record: Checkpoint = serde_json::from_str(&read_envelope(&bytes).unwrap().payload).unwrap();
+        record.state_hash = "0".repeat(64);
+        let wrong_hash = bounded_envelope(&record).unwrap();
+        assert!(!is_damaged(&wrong_hash));
+        assert!(migrate_layout_checkpoint(&old, &new, &wrong_hash).is_err());
+        let no_hash = bounded_envelope(&serde_json::json!({
+            "version":1, "generation":1, "game":old_id, "inputs":[],
+        })).unwrap();
+        assert!(restore(&old, &game_id(&old).unwrap(), &no_hash).is_ok());
+        assert!(migrate_layout_checkpoint(&old, &new, &no_hash).is_err());
+
+        let mut positions_only = old;
+        positions_only.flow.start = None;
+        let empty = canonical(&positions_only);
+        assert!(!positions_only.flow.is_empty() && empty.flow.is_empty());
+        let runtime = Runtime::new(&positions_only).unwrap();
+        let bytes = encode(&game_id(&positions_only).unwrap(), 2, &trace, &runtime).unwrap();
+        let error = migrate_layout_checkpoint(&positions_only, &empty, &bytes).unwrap_err();
+        assert!(error.contains("scene routing"), "{error}");
+    }
+
+    #[test]
+    fn layout_checkpoint_verifies_legacy_and_schema_progress_saves() {
+        use crate::game_state::{Field, Table, Value};
+        let old = layout_project();
+        let variable = Uuid::new_v4();
+        let table = Uuid::new_v4();
+        for format in [PROGRESS_VERSION, STRUCTURED_PROGRESS_VERSION, SAVE_VERSION] {
+            let mut old = old.clone();
+            old.settings.game_variables.insert(variable, crate::gameplay::Variable { name: "Score".into(), initial: 0. });
+            old.settings.save_game_progress = format != SAVE_VERSION;
+            if format == STRUCTURED_PROGRESS_VERSION {
+                old.settings.state_tables.insert(table, Table { name: "Inventory".into(), capacity: 1,
+                    fields: vec![Field { id: Uuid::new_v4(), name: "Count".into(), default: Value::Integer(7) }],
+                    initial_rows: [Uuid::new_v4()].into_iter().collect() });
+            }
+            if format == SAVE_VERSION {
+                old.settings.save = Some(serde_json::from_value(serde_json::json!({
+                    "version":1, "variables":[variable],
+                })).unwrap());
+            }
+            let new = canonical(&old);
+            let mut runtime = Runtime::new(&old).unwrap();
+            runtime.gameplay.values.insert(variable, 42.);
+            let mut encoder = Encoder::new(&old);
+            let old_id = game_id(&old).unwrap();
+            let new_id = game_id(&new).unwrap();
+            let original = encoder.encode(&old_id, 3, &Trace::default(), &runtime).unwrap();
+            assert_eq!(version(original), format);
+            let migrated = migrate_layout_checkpoint(&old, &new, original).unwrap();
+            assert_eq!(version(&migrated), format);
+            assert_eq!(migrated.as_slice() == original, format == SAVE_VERSION);
+            let (generation, trace, restored) = restore(&new, &new_id, &migrated).unwrap();
+            assert_eq!(generation, 3);
+            assert_eq!(trace.ticks, 0);
+            assert_eq!(restored.game_variable(variable), Some(42.));
+            let (_, _, before) = restore(&old, &old_id, original).unwrap();
+            verify_canonical_state(&before, &restored).unwrap();
+        }
+    }
 
     /// A project whose custom component values and defaults spell the same numbers as JSON
     /// integers or as floats.

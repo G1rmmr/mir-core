@@ -20,11 +20,12 @@ MIR command-line tools
 Usage:
   mir new <dir> [--name <name>] [--template <starter-2d|empty|...>]
   mir check <project>
-  mir build <project> [-o <game.json>]
+  mir build <project> [-o <game.json>] [--canonical-layout]
   mir run <project|game.json> [--inputs <replay.json>] [--frames <n>] [--player <mir-player>]
   mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>]
   mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player>]
   mir replay <project|game.json> <replay.json> [--ticks <n>] [--expect <state-hash>]
+  mir migrate-checkpoint <legacy-game.json> <canonical-game.json> <checkpoint-copy> -o <new-copy>
   mir physics <project> [v1|v2] [--gravity <x,y>]
   mir physics <project> --show-gravity
   mir mcp <project> [--allow <scripts,build,run,export|all>]
@@ -135,7 +136,7 @@ fn run(raw: Vec<OsString>) -> Result<()> {
         }
         "new" => new(Args::parse(rest, &["--name", "--template"], &[])?),
         "check" => check(Args::parse(rest, &[], &[])?),
-        "build" => build(Args::parse(rest, &["-o", "--output"], &[])?),
+        "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout"])?),
         "run" => play(Args::parse(
             rest,
             &["--ticks", "--frames", "--inputs", "--player"],
@@ -147,6 +148,7 @@ fn run(raw: Vec<OsString>) -> Result<()> {
             &[],
         )?),
         "replay" => replay(Args::parse(rest, &["--ticks", "--expect"], &[])?),
+        "migrate-checkpoint" => migrate_checkpoint(Args::parse(rest, &["-o", "--output"], &[])?),
         "mcp" => mcp(Args::parse(rest, &["--allow"], &[])?),
         "physics" => physics(Args::parse(rest, &["--gravity"], &["--show-gravity"])?),
         other => Err(format!("Unknown command {other}\n\n{USAGE}")),
@@ -377,7 +379,17 @@ fn build(args: Args) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(".mir/export/game.json"));
     let parent = output.parent().unwrap_or(Path::new(""));
-    let report = in_folder(parent, |_| compiler::compile_saved_project(&root, &output))?;
+    let layout = if args.has("--canonical-layout") {
+        if args.value("-o").or(args.value("--output")).is_none() {
+            return Err("--canonical-layout requires an explicit output path; keep the legacy package for save recovery".into());
+        }
+        mir_engine::package::RuntimeLayout::CanonicalV1
+    } else {
+        mir_engine::package::RuntimeLayout::Legacy
+    };
+    let report = in_folder(parent, |_| compiler::compile_saved_project_with_runtime_layout(
+        &root, &output, layout, &compiler::Cancellation::default(),
+    ))?;
     let report = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     let count = |key: &str| report[key].as_object().map_or(0, |map| map.len());
     println!(
@@ -387,6 +399,55 @@ fn build(args: Args) -> Result<()> {
         count("textures"),
         count("guests")
     );
+    Ok(())
+}
+
+/// Operates on detached copies only, never scans or opens the player's save directories.
+fn migrate_checkpoint(args: Args) -> Result<()> {
+    use mir_engine::{package::{MAX_PACKAGE_BYTES, RuntimeLayout}, runtime::checkpoint};
+    use std::io::Write;
+
+    args.exact(3)?;
+    let read_package = |path: &Path| {
+        GamePackage::from_json(&mir_project::read_limited(path, MAX_PACKAGE_BYTES as u64)?)
+    };
+    let old = read_package(&args.path(0, "legacy game JSON")?)?;
+    let new = read_package(&args.path(1, "canonical game JSON")?)?;
+    let input = args.path(2, "detached checkpoint copy")?;
+    let output = args.value("-o").or(args.value("--output")).map(PathBuf::from)
+        .ok_or("Specify a new detached checkpoint output with -o")?;
+    // Slot directories have a persistent lock file. Do not read from or publish directly
+    // into one: this command only handles detached copies, not live slot ownership.
+    for path in [&input, &output] {
+        let parent = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match std::fs::symlink_metadata(parent.join("checkpoint.lock")) {
+            Ok(_) => return Err("Use a detached checkpoint copy outside the player's save directory".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    // Compare the full package, including sound/font bytes and texture representation,
+    // not merely the project-level save identity.
+    let mut projected = old.clone();
+    projected.project = RuntimeLayout::CanonicalV1.project(&old.project)?;
+    if projected.to_json()? != new.to_json()? {
+        return Err("Packages differ by more than canonical layout (including assets)".into());
+    }
+    let bytes = mir_project::read_limited(&input, checkpoint::MAX_CHECKPOINT_BYTES as u64)?;
+    let migrated = checkpoint::migrate_layout_checkpoint(&old.project, &new.project, &bytes)?;
+    // Publish a verified, flushed sibling temporary file without replacing any destination,
+    // including when another process creates it after validation.
+    let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    temporary.write_all(&migrated).map_err(|error| error.to_string())?;
+    temporary.as_file().sync_all().map_err(|error| error.to_string())?;
+    let written = mir_project::read_limited(temporary.path(), checkpoint::MAX_CHECKPOINT_BYTES as u64)?;
+    if written != migrated {
+        return Err("Migrated checkpoint copy did not verify after writing".into());
+    }
+    checkpoint::restore(&new.project, &checkpoint::game_id(&new.project)?, &written)?;
+    temporary.persist_noclobber(&output).map_err(|error| error.to_string())?;
+    println!("Verified migrated checkpoint copy: {}", output.display());
     Ok(())
 }
 

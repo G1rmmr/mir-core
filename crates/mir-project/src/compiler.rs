@@ -1,7 +1,7 @@
 //! Filesystem and Rust toolchain adapters shared by editor Play and command-line export.
 
 use crate::project;
-use mir_engine::{Project, package::GamePackage, texture::TextureAsset};
+use mir_engine::{Project, package::{GamePackage, RuntimeLayout}, texture::TextureAsset};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -66,9 +66,18 @@ impl<'a> PackagePlan<'a> {
         mir_compiler::PackagePlan::new(document, Target::portable(entry)).map(Self)
     }
 
+    /// A portable build using an explicit runtime projection.
+    pub fn with_runtime_layout(document: &'a Project, entry: Entry, layout: RuntimeLayout) -> Result<Self, String> {
+        mir_compiler::PackagePlan::new(document, Target::portable(entry).with_runtime_layout(layout)).map(Self)
+    }
+
     /// A distributed `game.json`: sprite images are packed onto atlas pages.
     pub fn for_distribution(document: &'a Project) -> Result<Self, String> {
-        mir_compiler::PackagePlan::new(document, Target::portable(Entry::Export).with_atlas())
+        Self::for_distribution_with_runtime_layout(document, RuntimeLayout::Legacy)
+    }
+
+    pub fn for_distribution_with_runtime_layout(document: &'a Project, layout: RuntimeLayout) -> Result<Self, String> {
+        mir_compiler::PackagePlan::new(document, Target::portable(Entry::Export).with_atlas().with_runtime_layout(layout))
             .map(Self)
     }
 
@@ -137,12 +146,21 @@ pub fn compile_saved_project_with_cancellation(
     output: &Path,
     cancellation: &Cancellation,
 ) -> Result<BuildReport, String> {
+    compile_saved_project_with_runtime_layout(path, output, RuntimeLayout::Legacy, cancellation)
+}
+
+pub fn compile_saved_project_with_runtime_layout(
+    path: &Path,
+    output: &Path,
+    layout: RuntimeLayout,
+    cancellation: &Cancellation,
+) -> Result<BuildReport, String> {
     cancellation.checkpoint()?;
     let (document, root) = {
         let session = project::ProjectSession::open(&project::input_root(path)?)?;
         (session.editor.project.clone(), session.root.clone())
     };
-    crate::export::game_json_with_cancellation(&document, &root, output, cancellation)
+    crate::export::game_json_with_runtime_layout(&document, &root, output, layout, cancellation)
 }
 
 /// Assemble a saved game and its browser player into a new static directory.

@@ -140,6 +140,28 @@ impl Runtime {
         self.session.paused
     }
 
+    /// Returns the live menu routing and simulation decision without allocating.
+    ///
+    /// A title or victory menu captures navigation but still runs simulation.
+    /// The in-game settings panel skips live stepping altogether. This is
+    /// independent of the script-controlled game clock and recorded playback.
+    pub fn live_input_policy(&self) -> super::LiveInputPolicy {
+        let settings_open = self.options.opened;
+        let capture_navigation = settings_open || self.room_won() || {
+            let scene = self.active_scene();
+            self.session.router.as_ref().is_some_and(|project| {
+                project.flow.links.iter().any(|link| {
+                    link.from == scene.id
+                        && matches!(link.trigger, crate::authoring::Trigger::Button(_))
+                })
+            }) && !scene.entities.iter().any(|entity| entity.player_controller.is_some())
+        };
+        super::LiveInputPolicy {
+            capture_navigation,
+            advance_simulation: !settings_open,
+        }
+    }
+
     /// IDs of the additive scenes open in the running world, in declaration order.
     pub fn loaded_scenes(&self) -> Vec<Uuid> {
         self.spawner
@@ -517,6 +539,70 @@ mod tests {
 
     fn stat(world: &Runtime, id: Uuid, field: &str) -> Option<f64> {
         world.components.number(world.resolve(id)?, "Stats", field)
+    }
+
+    #[test]
+    fn live_menu_policy_does_not_confuse_capture_and_script_pause() {
+        use crate::authoring::{SceneLink, Trigger};
+        let mut project = Project::new("Controller menu".into(), "platformer-2d").unwrap();
+        let button = Entity::ui_control(crate::UiKind::Button, [0.; 3]);
+        let id = button.id;
+        project.scene.entities.push(button);
+        project.flow.links.push(SceneLink {
+            from: project.scene.id,
+            to: project.scene.id,
+            trigger: Trigger::Button(id),
+            loading: None,
+        });
+        let runtime = Runtime::new(&project).unwrap();
+        assert!(!runtime.live_input_policy().capture_navigation);
+        assert!(runtime.live_input_policy().advance_simulation);
+        for entity in &mut project.scene.entities {
+            entity.player_controller = None;
+        }
+        let mut runtime = Runtime::new(&project).unwrap();
+        assert!(runtime.live_input_policy().capture_navigation);
+        runtime.session.paused = true;
+        assert!(runtime.game_paused());
+        assert!(runtime.live_input_policy().advance_simulation);
+        runtime.toggle_settings();
+        assert!(!runtime.live_input_policy().advance_simulation);
+    }
+
+    #[test]
+    fn live_menu_policy_keeps_pending_transition_and_real_timer_frozen() {
+        let (mut project, _, b, _) = two_scenes();
+        project.events.insert(
+            "beat".into(),
+            serde_json::from_value(serde_json::json!({"fields": {}})).unwrap(),
+        );
+        let timer = Uuid::from_u128(0x7171);
+        project.timers.push(crate::time::TimerDefinition {
+            id: timer, name: "beat".into(), ticks: 4, repeat: true,
+            clock: crate::time::Clock::Real, event: "beat".into(),
+        });
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.apply_gameplay_command(Command::StartTimer { timer, target: None });
+        runtime.session.pending_scene = Some((b, 0.5));
+        let def = runtime.time.def_by_id(timer).unwrap();
+        let remaining = runtime.time.remaining(def, Uuid::nil());
+        let ticks = runtime.time.game_ticks();
+        runtime.toggle_settings();
+        for _ in 0..60 {
+            if runtime.live_input_policy().advance_simulation {
+                runtime.step(TICK, Input::default());
+            }
+        }
+        assert_eq!(runtime.time.game_ticks(), ticks);
+        assert_eq!(runtime.time.remaining(def, Uuid::nil()), remaining);
+        assert_eq!(runtime.session.pending_scene, Some((b, 0.5)));
+        assert!(runtime.live_input_policy().capture_navigation);
+        let close = runtime.options.focus_order().next().unwrap();
+        runtime.activate_paused_control(close);
+        assert!(runtime.live_input_policy().advance_simulation);
+        runtime.step(TICK, Input::default());
+        assert_eq!(runtime.time.game_ticks(), ticks + 1);
+        assert_eq!(runtime.session.pending_scene, Some((b, 0.5 - TICK)));
     }
 
     #[test]

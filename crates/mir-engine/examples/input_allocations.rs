@@ -135,6 +135,57 @@ fn install_guest(project: &mut Project) -> uuid::Uuid {
     id
 }
 
+fn live_menu_allocations() -> Result<(), String> {
+    let mut project = Project::new("Live menu allocation fixture".into(), "empty")?;
+    project.settings.two_dimensional = true;
+    let button = mir_engine::Entity::ui_control(mir_engine::UiKind::Button, [0.; 3]);
+    let button_id = button.id;
+    project.scene.entities.push(button);
+    project.flow.links.push(mir_engine::authoring::SceneLink {
+        from: project.scene.id,
+        to: project.scene.id,
+        trigger: mir_engine::authoring::Trigger::Button(button_id),
+        loading: None,
+    });
+    let mut runtime = Runtime::new(&project)?;
+    let neutral = InputFrame::default();
+    runtime.toggle_settings();
+    let close = runtime.options.focus_order().next().unwrap();
+    runtime.activate_paused_control(close);
+    runtime.step_frame(1. / 60., &neutral);
+    let measure = |stage: &str, operation: &mut dyn FnMut()| {
+        let calls = CALLS.load(Ordering::Relaxed);
+        let bytes = BYTES.load(Ordering::Relaxed);
+        operation();
+        let calls = CALLS.load(Ordering::Relaxed) - calls;
+        let bytes = BYTES.load(Ordering::Relaxed) - bytes;
+        println!("live menu {stage}: calls={calls} bytes={bytes}");
+        assert_eq!((calls, bytes), (0, 0));
+    };
+    measure("navigation query", &mut || {
+        for _ in 0..240 {
+            let policy = black_box(runtime.live_input_policy());
+            assert!(policy.capture_navigation && policy.advance_simulation);
+        }
+    });
+    measure("paused control", &mut || {
+        for _ in 0..240 {
+            runtime.toggle_settings();
+            for _ in 0..60 {
+                assert!(!black_box(runtime.live_input_policy()).advance_simulation);
+            }
+            runtime.activate_paused_control(close);
+            assert!(runtime.live_input_policy().advance_simulation);
+        }
+    });
+    measure("resume", &mut || {
+        for _ in 0..240 {
+            runtime.step_frame(1. / 60., &neutral);
+        }
+    });
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     const WARMUP: u32 = 240;
     // End on a press to check a populated device sample after replay.
@@ -220,5 +271,5 @@ fn main() -> Result<(), String> {
         checkpoint::state_hash(&replay)?,
         checkpoint::state_hash(&runtime)?
     );
-    Ok(())
+    live_menu_allocations()
 }

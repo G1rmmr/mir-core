@@ -186,3 +186,132 @@ fn malformed_or_ambiguous_recordings_never_reach_playback() {
     let serialized = serde_json::json!({"text":"한".repeat(22)});
     assert!(serde_json::from_value::<DeviceInput>(serialized).is_err());
 }
+
+/// A host can reproduce this fixture without reading a device or owning a window.
+#[test]
+fn live_menu_policy_preserves_routing_pause_and_recorded_replay() {
+    use mir_engine::{Entity, UiKind, authoring::{SceneLink, Trigger}};
+    let mut project = Project::new("Menu".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    let menu = project.scene.id;
+    let button = Entity::ui_control(UiKind::Button, [0., 0., 0.2]);
+    let click = InputFrame {
+        clicked_button: Some(button.id),
+        ..Default::default()
+    };
+    project.scene.entities.push(button);
+    let room = Project::new("Room".into(), "platformer-2d").unwrap().scene;
+    let room_id = room.id;
+    let loading = Project::new("Loading".into(), "empty").unwrap().scene;
+    let loading_id = loading.id;
+    project.flow.scenes.extend([room, loading]);
+    project.flow.links.push(SceneLink {
+        from: menu, to: room_id, trigger: Trigger::Button(click.clicked_button.unwrap()),
+        loading: Some(loading_id),
+    });
+    let mut runtime = Runtime::new(&project).unwrap();
+    // The outgoing title button captures navigation but does not stop ticks.
+    let original = runtime.live_input_policy();
+    assert!(original.capture_navigation && original.advance_simulation);
+    let mut trace = Trace::default();
+    trace.record(Action::Frame(click)).unwrap();
+    runtime.step_frame(1. / 60., &click);
+    assert_eq!(runtime.active_scene().id, loading_id);
+    assert!(!runtime.live_input_policy().capture_navigation);
+    runtime.toggle_settings();
+    trace.record(Action::ToggleSettings).unwrap();
+    let paused_hash = checkpoint::state_hash(&runtime).unwrap();
+    let generation = runtime.scene_generation;
+    for _ in 0..60 {
+        let policy = runtime.live_input_policy();
+        assert!(policy.capture_navigation && !policy.advance_simulation);
+        assert_eq!(runtime.scene_generation, generation);
+        assert_eq!(runtime.active_scene().id, loading_id);
+    }
+    assert_eq!(checkpoint::state_hash(&runtime).unwrap(), paused_hash);
+    let close = runtime.options.focus_order().next().unwrap();
+    runtime.activate_paused_control(close);
+    trace.record(Action::PausedControl(close)).unwrap();
+    assert!(!runtime.options.opened);
+    assert!(runtime.live_input_policy().advance_simulation);
+    let game = checkpoint::game_id(&project).unwrap();
+    let bytes = checkpoint::encode(&game, 1, &trace, &runtime).unwrap();
+    let (_, _, mut restored) = checkpoint::restore(&project, &game, &bytes).unwrap();
+    assert_eq!(checkpoint::state_hash(&restored).unwrap(), checkpoint::state_hash(&runtime).unwrap());
+    let mut steps = 0;
+    while runtime.active_scene().id == loading_id && steps < 60 {
+        let neutral = InputFrame::default();
+        runtime.step_frame(1. / 60., &neutral);
+        restored.step_frame(1. / 60., &neutral);
+        assert_eq!(checkpoint::state_hash(&restored).unwrap(), checkpoint::state_hash(&runtime).unwrap());
+        steps += 1;
+    }
+    assert!((29..=32).contains(&steps), "loading advanced after {steps} ticks");
+    assert_eq!(runtime.active_scene().id, room_id);
+    assert!(!runtime.live_input_policy().capture_navigation);
+    assert!(runtime.live_input_policy().advance_simulation);
+}
+
+#[test]
+fn won_room_captures_navigation_but_still_accepts_restart_tick() {
+    let mut project = Project::new("Pressure Plate Room".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.scene = serde_json::from_str(include_str!(
+        "../../../examples/pressure-plate-room/scenes/main.mirscene"
+    )).unwrap();
+    let inputs = exposure_trace::read_inputs(include_bytes!(
+        "../../../examples/pressure-plate-room/replay.json"
+    ).as_slice()).unwrap();
+    let mut runtime = Runtime::new(&project).unwrap();
+    assert!(!runtime.live_input_policy().capture_navigation);
+    for input in inputs {
+        runtime.step(1. / 60., input);
+        if runtime.room_won() {
+            break;
+        }
+    }
+    assert!(runtime.room_won());
+    let won = runtime.live_input_policy();
+    assert!(won.capture_navigation && won.advance_simulation);
+    runtime.step_frame(1. / 60., &InputFrame {
+        clicked_button: Some(mir_engine::runtime::ROOM_RESTART_CONTROL),
+        ..Default::default()
+    });
+    assert!(!runtime.room_won());
+    assert!(!runtime.live_input_policy().capture_navigation);
+}
+
+#[test]
+fn canonical_layout_positions_only_room_restarts_like_empty_flow() {
+    use mir_engine::package::RuntimeLayout;
+    let mut source = Project::new("Pressure Plate Room".into(), "empty").unwrap();
+    source.settings.two_dimensional = true;
+    source.scene = serde_json::from_str(include_str!(
+        "../../../examples/pressure-plate-room/scenes/main.mirscene"
+    )).unwrap();
+    let empty = RuntimeLayout::CanonicalV1.project(&source).unwrap();
+    source.flow.positions.insert(source.scene.id, [42., -5.]);
+    let positioned = RuntimeLayout::CanonicalV1.project(&source).unwrap();
+    assert_eq!(empty, positioned);
+    assert!(!source.flow.is_empty());
+    let mut left = Runtime::new(&empty).unwrap();
+    let mut right = Runtime::new(&positioned).unwrap();
+    for input in exposure_trace::read_inputs(include_bytes!(
+        "../../../examples/pressure-plate-room/replay.json"
+    ).as_slice()).unwrap() {
+        left.step(1. / 60., input.clone());
+        right.step(1. / 60., input);
+        assert_eq!(left.room_won(), right.room_won());
+        if left.room_won() { break; }
+    }
+    assert!(left.room_won());
+    assert!(left.live_input_policy().capture_navigation);
+    let restart = InputFrame {
+        clicked_button: Some(mir_engine::runtime::ROOM_RESTART_CONTROL),
+        ..Default::default()
+    };
+    left.step_frame(1. / 60., &restart);
+    right.step_frame(1. / 60., &restart);
+    assert!(!left.room_won() && !right.room_won());
+    assert_eq!(checkpoint::state_hash(&left).unwrap(), checkpoint::state_hash(&right).unwrap());
+}

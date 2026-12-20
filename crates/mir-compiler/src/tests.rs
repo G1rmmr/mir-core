@@ -748,3 +748,278 @@ fn pages_over_the_png_budget_keep_separate_pngs_and_say_why() {
     assert!(game.atlas.is_empty());
     assert_eq!(game.textures.keys().copied().collect::<Vec<_>>(), ids);
 }
+
+const IDENTITY_BASELINE: &[u8] = include_bytes!("../tests/fixtures/identity-baseline/game.json");
+const IDENTITY_EXPECTED: &[u8] = include_bytes!("../tests/fixtures/identity-baseline/expected.json");
+const IDENTITY_REPLAY: &[u8] = include_bytes!("../tests/fixtures/identity-baseline/replay.json");
+
+/// Keep the existing format pinned before introducing a separate runtime projection.
+/// The values observed by the game are independent of editor coordinates, but the old
+/// game and state hashes are not. Both facts are needed for safe checkpoint recovery.
+#[test]
+fn legacy_layout_identity_characterization() {
+    use mir_engine::runtime::{checkpoint, exposure_trace};
+
+    let inputs = MemoryInputs::load();
+    let baseline = GamePackage::from_json(IDENTITY_BASELINE).unwrap();
+    assert_eq!(baseline.to_json().unwrap(), IDENTITY_BASELINE);
+    let source = &baseline.project;
+    let scene = source.scene.id;
+    let counter = *source.settings.game_variables.keys().next().unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(IDENTITY_EXPECTED).unwrap();
+    let recording = exposure_trace::read_inputs(IDENTITY_REPLAY).unwrap();
+
+    let build = |source: &Project, entry, cache: &PackageCache| {
+        PackagePlan::new(source, Target::portable(entry))
+            .unwrap()
+            .build(&inputs, cache, &Cancellation::default())
+            .unwrap()
+    };
+    let (game, _, cache) = build(source, Entry::Export, &PackageCache::default());
+    assert_eq!(game.to_json().unwrap(), IDENTITY_BASELINE);
+
+    for name in [
+        "legacy-game",
+        "flow_move",
+        "flow_empty",
+        "logic_move",
+        "grid_move",
+        "operation_change",
+    ] {
+        let mut edited = source.clone();
+        match name {
+            "legacy-game" => {}
+            "flow_move" => {
+                edited.flow.positions.insert(scene, [-30., 100.]);
+            }
+            "flow_empty" => edited.flow.positions.clear(),
+            "logic_move" => edited.scene.logic_graphs[0].nodes[1].position = [-15, 33],
+            "grid_move" => edited.settings.editor_grid_2d = Some(4.),
+            "operation_change" => {
+                let mir_engine::logic_graph::Operation::WriteVariable { value, .. } =
+                    &mut edited.scene.logic_graphs[0].nodes[1].operation
+                else {
+                    panic!("fixture must contain a write operation")
+                };
+                *value = mir_engine::logic_graph::Operand::Constant {
+                    value: mir_engine::game_state::Value::Number(8.),
+                };
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(edited.flow.is_empty(), name == "flow_empty");
+        let snapshot = edited.clone();
+        let (warm, report, _) = build(&edited, Entry::Export, &cache);
+        let (cold, _, _) = build(&edited, Entry::Export, &PackageCache::default());
+        let (play, _, _) = build(&edited, Entry::Play, &PackageCache::default());
+        assert_eq!(edited, snapshot, "{name}: source changed");
+        assert_eq!(warm.to_json().unwrap(), cold.to_json().unwrap(), "{name}");
+        assert_eq!(warm.to_json().unwrap(), play.to_json().unwrap(), "{name}");
+        assert_eq!(
+            warm.to_json().unwrap(),
+            GamePackage::new(edited.clone()).to_json().unwrap(),
+            "{name}: direct package"
+        );
+        assert_eq!(
+            warm.to_json().unwrap(),
+            GamePackage::from_baked_project(edited.clone()).unwrap().to_json().unwrap(),
+            "{name}: baked package"
+        );
+        let record = serde_json::to_value(report).unwrap();
+        let reference = &expected[name];
+        let scene_report = &record["scene_builds"][scene.to_string()];
+        assert_eq!(record["project_sha256"], reference["project_sha256"], "{name}");
+        assert_eq!(scene_report["input_sha256"], reference["input_sha256"], "{name}");
+        assert_eq!(scene_report["content_sha256"], reference["scene_sha256"], "{name}");
+        assert_eq!(
+            scene_report["reused"],
+            !matches!(name, "logic_move" | "operation_change"),
+            "{name}"
+        );
+        assert_eq!(checkpoint::game_id(&warm.project).unwrap(), reference["game_id"].as_str().unwrap(), "{name}");
+        let mut world = Runtime::new(&warm.project).unwrap();
+        for tick in 0..recording.len() {
+            exposure_trace::step(&mut world, &recording, tick);
+            if tick + 1 == 3 || tick + 1 == 12 {
+                let key = if tick + 1 == 3 { "state_3" } else { "state_12" };
+                assert_eq!(checkpoint::state_hash(&world).unwrap(), reference[key].as_str().unwrap(), "{name}: {key}");
+                let value = if tick + 1 == 3 { 0. } else if name == "operation_change" { 8. } else { 7. };
+                assert_eq!(world.game_variable(counter), Some(value), "{name}");
+            }
+        }
+        assert!(world.diagnostics.is_empty(), "{name}: {:?}", world.diagnostics);
+    }
+
+    // Invalid authoring fields must still be rejected before any future projection.
+    let mut missing = source.clone();
+    missing.flow.positions.insert(Uuid::from_u128(0xffff), [0., 0.]);
+    assert!(PackagePlan::new(&missing, Target::portable(Entry::Export)).is_err());
+    let mut grid = source.clone();
+    grid.settings.editor_grid_2d = Some(0.);
+    assert!(PackagePlan::new(&grid, Target::portable(Entry::Play)).is_err());
+}
+
+#[test]
+fn legacy_layout_identity_restores_frozen_replay_checkpoint() {
+    use mir_engine::runtime::{checkpoint, exposure_trace};
+    let baseline = GamePackage::from_json(IDENTITY_BASELINE).unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(IDENTITY_EXPECTED).unwrap();
+    let bytes = include_bytes!("../tests/fixtures/identity-baseline/legacy-checkpoint.json");
+    let game = checkpoint::game_id(&baseline.project).unwrap();
+    let (generation, _, mut world) = checkpoint::restore(&baseline.project, &game, bytes).unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(checkpoint::state_hash(&world).unwrap(), expected["legacy-game"]["state_3"].as_str().unwrap());
+    let recording = exposure_trace::read_inputs(IDENTITY_REPLAY).unwrap();
+    for tick in 3..recording.len() {
+        exposure_trace::step(&mut world, &recording, tick);
+    }
+    assert_eq!(checkpoint::state_hash(&world).unwrap(), expected["legacy-game"]["state_12"].as_str().unwrap());
+
+    let mut moved = baseline.project.clone();
+    moved.flow.positions.clear();
+    let other_id = checkpoint::game_id(&moved).unwrap();
+    assert_ne!(game, other_id);
+    // This is the old behavior that a future migration must handle explicitly.
+    assert!(checkpoint::restore(&moved, &other_id, bytes).is_err());
+    assert!(checkpoint::restore(&baseline.project, &game, &bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn legacy_layout_identity_restores_frozen_named_progress() {
+    use mir_engine::runtime::checkpoint;
+    let package = GamePackage::from_json(include_bytes!("../tests/fixtures/identity-baseline/named-game.json")).unwrap();
+    let bytes = include_bytes!("../tests/fixtures/identity-baseline/slot-main.json");
+    let counter = *package.project.settings.game_variables.keys().next().unwrap();
+    let (generation, _, mut restored) = checkpoint::restore(&package.project, "", bytes).unwrap();
+    assert_eq!(generation, 2);
+    assert_eq!(restored.game_variable(counter), Some(7.));
+    let mut direct = Runtime::new(&package.project).unwrap();
+    for _ in 0..12 {
+        direct.step(1. / 60., Input::default());
+    }
+    for _ in 0..9 {
+        direct.step(1. / 60., Input::default());
+        restored.step(1. / 60., Input::default());
+        // Progress slots preserve schema-selected values, not a replay timeline.
+        assert_eq!(restored.game_variable(counter), direct.game_variable(counter));
+    }
+    let mut another_project = package.project.clone();
+    another_project.id = Uuid::from_u128(0xffff);
+    assert!(checkpoint::restore(&another_project, "", bytes).is_err());
+    let mut newer_schema = package.project.clone();
+    newer_schema.settings.save.as_mut().unwrap().version += 1;
+    assert!(checkpoint::restore(&newer_schema, "", bytes).is_err());
+}
+
+#[test]
+fn canonical_layout_identity_and_cache() {
+    use mir_engine::{package::RuntimeLayout, runtime::{checkpoint, exposure_trace}};
+    let source = GamePackage::from_json(IDENTITY_BASELINE).unwrap().project;
+    let inputs = MemoryInputs::load();
+    let build = |project: &Project, entry, layout, cache: &PackageCache| {
+        PackagePlan::new(project, Target::portable(entry).with_runtime_layout(layout))
+            .unwrap().build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let canonical = RuntimeLayout::CanonicalV1;
+    let legacy = RuntimeLayout::Legacy;
+    let (old, _, old_cache) = build(&source, Entry::Export, legacy, &PackageCache::default());
+    let (base, report, cache) = build(&source, Entry::Export, canonical, &old_cache);
+    let report = serde_json::to_value(report).unwrap();
+    let scene_id = source.scene.id.to_string();
+    assert_eq!(report["runtime_layout"], "canonical_v1");
+    assert_eq!(report["scene_builds"][&scene_id]["reused"], false);
+    assert_eq!(old.to_json().unwrap(), IDENTITY_BASELINE);
+    assert!(base.project.flow.is_empty());
+    assert_eq!(canonical.project(&base.project).unwrap(), base.project);
+    let trace = exposure_trace::read_inputs(IDENTITY_REPLAY).unwrap();
+    let state = |project: &Project| {
+        let mut runtime = Runtime::new(project).unwrap();
+        (0..trace.len()).map(|tick| {
+            exposure_trace::step(&mut runtime, &trace, tick);
+            checkpoint::state_hash(&runtime).unwrap()
+        }).collect::<Vec<_>>()
+    };
+    let base_state = state(&base.project);
+    let base_id = checkpoint::game_id(&base.project).unwrap();
+    let base_bytes = base.to_json().unwrap();
+    for variant in 0..4 {
+        let mut edited = source.clone();
+        match variant {
+            0 => { edited.flow.positions.insert(source.scene.id, [999., -50.]); }
+            1 => { edited.flow.positions.clear(); }
+            2 => { edited.scene.logic_graphs[0].nodes[1].position = [42, -13]; }
+            3 => { edited.settings.editor_grid_2d = Some(4.); }
+            _ => unreachable!(),
+        }
+        let snapshot = edited.clone();
+        let (warm, warm_report, _) = build(&edited, Entry::Export, canonical, &cache);
+        let (cold, _, _) = build(&edited, Entry::Export, canonical, &PackageCache::default());
+        let (play, _, _) = build(&edited, Entry::Play, canonical, &PackageCache::default());
+        let warm_report = serde_json::to_value(warm_report).unwrap();
+        assert_ne!(report["source_project_sha256"], warm_report["source_project_sha256"]);
+        assert_eq!(report["project_sha256"], warm_report["project_sha256"]);
+        for key in ["input_sha256", "content_sha256"] {
+            assert_eq!(report["scene_builds"][&scene_id][key], warm_report["scene_builds"][&scene_id][key]);
+        }
+        assert_eq!(warm_report["scene_builds"][&scene_id]["reused"], true);
+        for package in [warm, cold, play,
+            GamePackage::new_with_runtime_layout(&edited, canonical).unwrap(),
+            GamePackage::from_baked_project_with_runtime_layout(&edited, canonical).unwrap()] {
+            assert_eq!(package.to_json().unwrap(), base_bytes);
+            assert_eq!(checkpoint::game_id(&package.project).unwrap(), base_id);
+            assert_eq!(state(&package.project), base_state);
+        }
+        assert_eq!(edited, snapshot);
+    }
+    let (_, back_report, _) = build(&source, Entry::Export, legacy, &cache);
+    let back_report = serde_json::to_value(back_report).unwrap();
+    assert!(back_report.get("runtime_layout").is_none());
+    assert_eq!(back_report["scene_builds"][&scene_id]["reused"], false);
+    let mut changed = source.clone();
+    let mir_engine::logic_graph::Operation::WriteVariable { value, .. } =
+        &mut changed.scene.logic_graphs[0].nodes[1].operation else { panic!() };
+    *value = mir_engine::logic_graph::Operand::Constant {
+        value: mir_engine::game_state::Value::Number(8.),
+    };
+    let (changed, changed_report, _) = build(&changed, Entry::Export, canonical, &cache);
+    assert_ne!(checkpoint::game_id(&changed.project).unwrap(), base_id);
+    assert_ne!(state(&changed.project), base_state);
+    assert_eq!(serde_json::to_value(changed_report).unwrap()["scene_builds"][&scene_id]["reused"], false);
+
+    let mut invalid = source;
+    invalid.flow.positions.insert(Uuid::from_u128(0xffff), [0., 0.]);
+    assert!(GamePackage::new_with_runtime_layout(&invalid, canonical).is_err());
+    assert!(GamePackage::from_baked_project_with_runtime_layout(&invalid, canonical).is_err());
+    assert!(PackagePlan::new(&invalid, Target::portable(Entry::Export).with_runtime_layout(canonical)).is_err());
+}
+
+#[test]
+fn canonical_layout_applies_to_additional_scenes_without_erasing_routes() {
+    let mut project = GamePackage::from_json(IDENTITY_BASELINE).unwrap().project;
+    let mut other = Project::new("Second room".into(), "empty").unwrap().scene;
+    other.logic_graphs = project.scene.logic_graphs.clone();
+    let other_id = other.id;
+    project.flow.scenes.push(other);
+    project.flow.start = Some(project.scene.id);
+    project.flow.positions.insert(other_id, [5., 9.]);
+    let inputs = MemoryInputs::load();
+    let build = |source: &Project, cache: &PackageCache| {
+        PackagePlan::new(source, Target::portable(Entry::Export).with_runtime_layout(RuntimeLayout::CanonicalV1))
+            .unwrap().build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let (base, _, cache) = build(&project, &PackageCache::default());
+    let mut moved = project.clone();
+    moved.flow.scenes[0].logic_graphs[0].nodes[1].position = [99, -12];
+    moved.flow.positions.insert(other_id, [900., 100.]);
+    let (warm, report, _) = build(&moved, &cache);
+    assert_eq!(warm.to_json().unwrap(), base.to_json().unwrap());
+    assert_eq!(warm.project.flow.start, project.flow.start);
+    assert!(!warm.project.flow.is_empty());
+    assert_eq!(warm.project.flow.scenes[0].logic_graphs[0].nodes[1].position, [0, 0]);
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["scene_builds"][other_id.to_string()]["reused"], true);
+    moved.flow.start = Some(other_id);
+    let (routed, _, _) = build(&moved, &cache);
+    assert_ne!(routed.to_json().unwrap(), base.to_json().unwrap());
+    assert_eq!(Runtime::new(&routed.project).unwrap().active_scene().id, other_id);
+}

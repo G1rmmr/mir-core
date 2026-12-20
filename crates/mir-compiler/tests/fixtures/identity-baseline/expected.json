@@ -1,0 +1,50 @@
+{
+  "legacy-game": {
+    "project_sha256": "01bd0a89c9e0a078964449f304ca5f7c446b37435658a68a1c22b5ddbca703d3",
+    "scene_sha256": "457e154a3d3c5e6e968b4343b6d2d6f38cfdf46e2874aefca2fc5fe5baf028c5",
+    "input_sha256": "22f6447564ea7ab178c94715fb2f6f5fd7ff3be8494c2292619190cf6053966c",
+    "game_id": "5ac11f80a6a12cdcafb11b7b507acba45dfd5241e5754624168543ebc63ec1c9",
+    "state_3": "5b2e92d9baa91ca1c113b592a016318d44ccdc6b58edbe1d79c76749b78ace0d",
+    "state_12": "448bc229cf9d577dc8a5b00d152d44b0e2ca27b14add1a2569afc06c35d20532"
+  },
+  "flow_move": {
+    "project_sha256": "dc210ad9cff226b7fecc35bcdfac7166436bc14b4543d5a0dfeab3a6a80b03cb",
+    "scene_sha256": "457e154a3d3c5e6e968b4343b6d2d6f38cfdf46e2874aefca2fc5fe5baf028c5",
+    "input_sha256": "22f6447564ea7ab178c94715fb2f6f5fd7ff3be8494c2292619190cf6053966c",
+    "game_id": "623f730ab56df18f78a9da64c6d7579e3a1a5488fd59def0a9870c7aa9b3a86a",
+    "state_3": "5b2e92d9baa91ca1c113b592a016318d44ccdc6b58edbe1d79c76749b78ace0d",
+    "state_12": "448bc229cf9d577dc8a5b00d152d44b0e2ca27b14add1a2569afc06c35d20532"
+  },
+  "flow_empty": {
+    "project_sha256": "58342b5cd0bea9c88068d99090e131c78406313b808b2403452d10ab626ffa0b",
+    "scene_sha256": "457e154a3d3c5e6e968b4343b6d2d6f38cfdf46e2874aefca2fc5fe5baf028c5",
+    "input_sha256": "22f6447564ea7ab178c94715fb2f6f5fd7ff3be8494c2292619190cf6053966c",
+    "game_id": "a402d9ec48e648c5567d80e05403a3154dd68d22eb7d2ca3e39fcf263106ddbc",
+    "state_3": "5b2e92d9baa91ca1c113b592a016318d44ccdc6b58edbe1d79c76749b78ace0d",
+    "state_12": "448bc229cf9d577dc8a5b00d152d44b0e2ca27b14add1a2569afc06c35d20532"
+  },
+  "logic_move": {
+    "project_sha256": "548fd265492acd80fcc90340d4d81399a60f0aa31f7002bc94ee5e51b18d266c",
+    "scene_sha256": "b7e6a2f04bdf616640b2835d1fa231548990e530749d25ba4330478c629e0bcd",
+    "input_sha256": "7213d2908fc08eff032b0c6571a9095fddd02f8d87b9aaea9d6a47e2d98c6316",
+    "game_id": "e7f4be90f42b655b10df54877a7041e32a17fc7988ebfc1cf5872768a67fdabd",
+    "state_3": "c88c0c8aa4dcdf845c8fd1c1e6a15eb691b889a2206853125b011a696fcce6ae",
+    "state_12": "772bd5c49c3b0e91495f348dfa1e5fd58bc9c4606d18acd1c74a3b4bbffe7309"
+  },
+  "grid_move": {
+    "project_sha256": "2020724a80666b960a65d8e77f14ca27936deffd5d8cf07aaf60765f3062cfe4",
+    "scene_sha256": "457e154a3d3c5e6e968b4343b6d2d6f38cfdf46e2874aefca2fc5fe5baf028c5",
+    "input_sha256": "22f6447564ea7ab178c94715fb2f6f5fd7ff3be8494c2292619190cf6053966c",
+    "game_id": "95a461c6218fe40f5ec723e65f85efe63725e478157247d87fbd28b94f743752",
+    "state_3": "5b2e92d9baa91ca1c113b592a016318d44ccdc6b58edbe1d79c76749b78ace0d",
+    "state_12": "448bc229cf9d577dc8a5b00d152d44b0e2ca27b14add1a2569afc06c35d20532"
+  },
+  "operation_change": {
+    "project_sha256": "96a46bc50feba7649336701619a468955e8374f6814434fa7bbb5e4a6873417b",
+    "scene_sha256": "6d596b1260f9c0cea656b5848989afd2eed8ff3aacb451fa539c515449a0dc5c",
+    "input_sha256": "a16727236e0c140c87cf721c0db5f61a0023837ee0e6e1dc21726a9d053329f2",
+    "game_id": "fdfca68c78e82298f495fcdcd9c20b1607327bafac270eee87444c7ec81ea734",
+    "state_3": "d5d4b8aef8aa79e93230cf10c8903b069ee25c23dcb064bc836c15b13e5b0bbb",
+    "state_12": "2fbbf4a09f441ada657a0d718ca0b003d9ad5f53c507dd752942f148ecbb2a82"
+  }
+}

@@ -1340,3 +1340,89 @@ fn ashwater_v2_hash_is_pinned() {
 
 const ASHWATER_V2_600: &str = "fcd7c50a08f97be7e901de701ac4899c7493594521ef25ba67257421647f07f8";
 const ASHWATER_V2_FULL: &str = "d794112091c7def89f5a8e22a8d9f917815317f0d5a9e78680f5d08a63f30d8e";
+
+#[test]
+fn canonical_layout_build_is_explicit_and_preserves_legacy() {
+    use mir_engine::{Project, package::GamePackage, runtime::checkpoint};
+    use mir_project::project::ProjectSession;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Layout");
+    let mut project = Project::new("Layout".into(), "empty").unwrap();
+    project.settings.editor_grid_2d = Some(2.);
+    project.flow.positions.insert(project.scene.id, [7., 9.]);
+    drop(ProjectSession::create(&root, project).unwrap());
+    let old = temp.path().join("legacy/game.json");
+    let new = temp.path().join("canonical/game.json");
+    ok(&[os("build"), root.as_os_str(), os("-o"), old.as_os_str()]);
+    let original = fs::read(&old).unwrap();
+    assert!(!mir(&[os("build"), root.as_os_str(), os("--canonical-layout")]).status.success());
+    ok(&[os("build"), root.as_os_str(), os("--canonical-layout"), os("-o"), new.as_os_str()]);
+    let legacy = GamePackage::from_json(&original).unwrap();
+    let canonical = GamePackage::from_json(&fs::read(&new).unwrap()).unwrap();
+    assert_eq!(legacy.project.settings.editor_grid_2d, Some(2.));
+    assert_eq!(canonical.project.settings.editor_grid_2d, None);
+    assert!(canonical.project.flow.is_empty());
+    assert_ne!(checkpoint::game_id(&legacy.project).unwrap(), checkpoint::game_id(&canonical.project).unwrap());
+    assert!(!mir(&[os("build"), root.as_os_str(), os("--canonical-layout"), os("-o"), old.as_os_str()]).status.success());
+    assert_eq!(fs::read(&old).unwrap(), original);
+    let reopened = ProjectSession::open(&root).unwrap();
+    assert_eq!(reopened.editor.project.settings.editor_grid_2d, Some(2.));
+    assert!(!reopened.editor.project.flow.positions.is_empty());
+}
+
+#[test]
+fn migrate_checkpoint_copies_verified_data_without_overwriting() {
+    use mir_engine::{Project, package::{GamePackage, RuntimeLayout}, runtime::{Runtime, checkpoint::{self, Action, Trace}, Input}};
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = Project::new("Recovery".into(), "empty").unwrap();
+    project.settings.editor_grid_2d = Some(2.);
+    let legacy = GamePackage::new(project);
+    let canonical = GamePackage::new_with_runtime_layout(&legacy.project, RuntimeLayout::CanonicalV1).unwrap();
+    let old_id = checkpoint::game_id(&legacy.project).unwrap();
+    let new_id = checkpoint::game_id(&canonical.project).unwrap();
+    let mut runtime = Runtime::new(&legacy.project).unwrap();
+    let mut trace = Trace::default();
+    let input = Input::default();
+    runtime.step(1. / 60., input.clone());
+    trace.record(Action::Tick(input)).unwrap();
+    let original = checkpoint::encode(&old_id, 7, &trace, &runtime).unwrap();
+    let old = temp.path().join("old.json");
+    let new = temp.path().join("new.json");
+    let source = temp.path().join("original.checkpoint");
+    let dest = temp.path().join("new.checkpoint");
+    fs::write(&old, legacy.to_json().unwrap()).unwrap();
+    fs::write(&new, canonical.to_json().unwrap()).unwrap();
+    fs::write(&source, &original).unwrap();
+    let args = |destination: &Path| vec![
+        os("migrate-checkpoint").to_owned(), old.as_os_str().to_owned(), new.as_os_str().to_owned(),
+        source.as_os_str().to_owned(), os("-o").to_owned(), destination.as_os_str().to_owned(),
+    ];
+    let run = |destination: &Path| {
+        let args = args(destination);
+        mir(&args.iter().map(|arg| arg.as_os_str()).collect::<Vec<_>>())
+    };
+    assert!(run(&dest).status.success());
+    let migrated = fs::read(&dest).unwrap();
+    assert_eq!(checkpoint::restore(&canonical.project, &new_id, &migrated).unwrap().0, 7);
+    assert!(!run(&dest).status.success());
+    assert!(!run(&source).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), migrated);
+    assert_eq!(fs::read(&source).unwrap(), original);
+    let slot = temp.path().join("slot");
+    fs::create_dir(&slot).unwrap();
+    fs::write(slot.join("checkpoint.lock"), b"").unwrap();
+    assert!(!run(&slot.join("checkpoint-a.json")).status.success());
+    assert!(!slot.join("checkpoint-a.json").exists());
+    // A semantic change refuses publication, even with a legitimate new output path.
+    let mut other = canonical.clone();
+    other.project.name = "Different".into();
+    fs::write(&new, other.to_json().unwrap()).unwrap();
+    let denied = temp.path().join("denied.checkpoint");
+    assert!(!run(&denied).status.success());
+    assert!(!denied.exists());
+    fs::write(&new, canonical.to_json().unwrap()).unwrap();
+    fs::write(&source, &original[..original.len() - 1]).unwrap();
+    assert!(!run(&denied).status.success());
+    assert!(!denied.exists());
+    assert_eq!(fs::read(&source).unwrap(), &original[..original.len() - 1]);
+}

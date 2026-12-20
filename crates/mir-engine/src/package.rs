@@ -29,6 +29,43 @@ pub const PLAYER_WITHOUT_POST_FILTERS: &str = "MIR_PLAYER_WITHOUT_POST_FILTERS_1
 /// Marker in a player built without audio; such a player rejects scenes with sound sources.
 pub const PLAYER_WITHOUT_NATIVE_AUDIO: &str = "MIR_PLAYER_WITHOUT_NATIVE_AUDIO_1";
 
+/// Versioned build-time projection of authoring data into a runtime project.
+///
+/// Legacy is the default to preserve deployed package identities and save locations.
+/// CanonicalV1 removes only the three layout fields explicitly covered by this policy.
+/// In CanonicalV1 a positions-only flow is an empty (single-scene) flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeLayout {
+    #[default]
+    Legacy,
+    CanonicalV1,
+}
+
+impl RuntimeLayout {
+    /// Validate the original authoring data before stripping anything. Never mutate it.
+    pub fn project(self, source: &Project) -> Result<Project, String> {
+        source.validate()?;
+        let mut project = source.clone();
+        if self == Self::CanonicalV1 {
+            project.flow.positions.clear();
+            project.settings.editor_grid_2d = None;
+            clear_scene_layout(&mut project.scene);
+            for scene in &mut project.flow.scenes {
+                clear_scene_layout(scene);
+            }
+            project.validate()?;
+        }
+        Ok(project)
+    }
+}
+
+pub(crate) fn clear_scene_layout(scene: &mut crate::Scene) {
+    for node in scene.logic_graphs.iter_mut().flat_map(|graph| &mut graph.nodes) {
+        node.position = [0, 0];
+    }
+}
+
 /// Visit the sound paths a scene or a spawnable prefab needs in a package.
 /// Custom component fields and built-in sound components share the same file budget.
 pub fn visit_sound_paths<'a>(
@@ -308,6 +345,21 @@ impl GamePackage {
         }
         project.animation_assets.clear();
         Self::with_baked_project(project)
+    }
+
+    /// Validated direct packaging using an explicit runtime layout policy.
+    pub fn new_with_runtime_layout(project: &Project, layout: RuntimeLayout) -> Result<Self, String> {
+        let package = Self::new(layout.project(project)?);
+        package.project.validate()?;
+        Ok(package)
+    }
+
+    /// Validated assembly from baked data using an explicit runtime layout policy.
+    pub fn from_baked_project_with_runtime_layout(
+        project: &Project,
+        layout: RuntimeLayout,
+    ) -> Result<Self, String> {
+        Self::from_baked_project(layout.project(project)?)
     }
 
     /// Start package assembly from scenes already baked by the project compiler.
