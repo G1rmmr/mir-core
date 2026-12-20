@@ -1,15 +1,13 @@
-<p align="center">
+<p align="left">
   <img src=".github/assets/mir-engine-header.gif" alt="MIR Engine" width="880">
 </p>
 
-<p align="center">
+<p align="left">
   <a href="https://github.com/G1rmmr/mir-core/actions/workflows/public-core.yml"><img src="https://github.com/G1rmmr/mir-core/actions/workflows/public-core.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/G1rmmr/mir-core/releases/latest"><img src="https://img.shields.io/github/v/release/G1rmmr/mir-core?sort=semver" alt="Release"></a>
-  <img src="https://img.shields.io/badge/rust-1.100%2B-orange" alt="Rust 1.100+">
-  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-MIR Engine is a 2D game engine written in Rust. MIR stands for Maker Identity Rendering:
+MIR Engine is a game engine written in Rust. MIR stands for Maker Identity Rendering:
 the game shows who made it.
 
 This repository is the open-source core. The editor is a separate product; you don't need
