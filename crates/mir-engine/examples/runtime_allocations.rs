@@ -1,4 +1,6 @@
 //! Count CPU allocator calls for a saved game and an input replay.
+#[path = "runtime_allocations/node_clone.rs"]
+mod node_clone;
 #[path = "runtime_allocations/queries.rs"]
 mod queries;
 
@@ -863,7 +865,9 @@ fn compare_gameplay_rules() -> Result<(), Box<dyn std::error::Error>> {
 /// A gun script fires a two-node bullet prefab every sixth tick into three slots, despawning
 /// the oldest bullet as it fires, so every other shot is refused while the slot frees at
 /// the next boundary. Bullets detach their component before the slot is reused.
-fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
+fn prefab_spawn_fixture(
+    trail_tags: &[&str],
+) -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use mir_engine::{ComponentDefinition, FieldDefinition, FieldType, Prefab};
     let mut project = Project::new("Prefab spawn allocation fixture".into(), "empty")?;
     project.settings.two_dimensional = true;
@@ -914,6 +918,18 @@ fn prefab_spawn_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::err
     });
     let mut trail = Entity::sprite("Trail", [-0.3, 0., 0.], [0.1; 3], [1., 0.5, 0., 1.]);
     trail.parent = Some(bullet.id);
+    // Both reserved rows have independently owned structured fields, and the system
+    // detaches both before the slot is reused. The child deliberately differs from
+    // the root so an incorrect copy between dense rows is detected.
+    trail.components.insert(
+        "Damage".into(),
+        [
+            ("amount".into(), serde_json::json!(7)),
+            ("channel".into(), serde_json::json!("trail residue")),
+            ("offset".into(), serde_json::json!([-3.5, 4.5])),
+            ("tags".into(), serde_json::json!(trail_tags)),
+        ].into(),
+    );
     let prefab = uuid::Uuid::from_u128(0xb011e7);
     project.prefabs.insert(
         prefab,
@@ -3255,10 +3271,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let source = args
         .next()
-        .ok_or("Expected game.json path, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-strip-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
+        .ok_or("Expected game.json path, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-spawn-mixed-fixture, --node-clone-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-strip-fixture, --large-island-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
     if source == "--compare-gameplay-rules" {
         return compare_gameplay_rules();
     }
+    let trail_tags: Option<&[&str]> = if source == "--prefab-spawn-fixture" {
+        Some(&["residue", "trail"])
+    } else if source == "--prefab-spawn-mixed-fixture" {
+        Some(&["residue"])
+    } else {
+        None
+    };
     let (game, trace) = if source == "--rapier-fixture" {
         rapier_fixture(3.)?
     } else if source == "--rapier-ccd-fixture" {
@@ -3269,8 +3292,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         user_events_fixture()?
     } else if source == "--script-v2-fixture" || source == "--script-v2-traps-fixture" {
         script_v2_fixture(source == "--script-v2-traps-fixture")?
-    } else if source == "--prefab-spawn-fixture" {
-        prefab_spawn_fixture()?
+    } else if let Some(trail_tags) = trail_tags {
+        prefab_spawn_fixture(trail_tags)?
+    } else if source == "--node-clone-fixture" {
+        node_clone::fixture()?
     } else if source == "--prefab-cascade-fixture" {
         prefab_cascade_fixture()?
     } else if source == "--prefab-scripts-fixture" {
@@ -3434,6 +3459,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut verified_templates = 0usize;
     let mut awaiting_detach = std::collections::HashSet::new();
     let mut detached_components = 0usize;
+    let mut spawned_slots = std::collections::HashSet::new();
+    let mut reused_slots = 0usize;
     // Times the cascade fixture's tag joined a bullet and was detached by its despawn.
     let mut tag_moves = [0usize; 2];
     let mut tag_parent = None;
@@ -3445,6 +3472,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut joint_samples = Vec::new();
     let mut island_farthest = (source == "--large-island-fixture").then_some(f32::NEG_INFINITY);
     let mut query_probe = (source == "--queries-fixture").then(queries::Probe::default);
+    let mut clone_probe =
+        (source == "--node-clone-fixture").then(|| node_clone::Probe::new(&game.project));
     let mut durations: Vec<std::time::Duration> =
         Vec::with_capacity(trace.iter().map(|row| row.ticks).sum());
     for row in trace {
@@ -3576,7 +3605,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut sample = Sample::default();
             let scene = sample.record(|| frame.update(&world, &view));
             black_box(&*scene);
-            if source == "--prefab-spawn-fixture" {
+            if let Some(probe) = &mut clone_probe {
+                probe.observe(scene, ticks.count)?;
+            }
+            if let Some(trail_tags) = trail_tags {
                 for row in &scene.entities {
                     if !row.components.contains_key("Damage") && awaiting_detach.remove(&row.id) {
                         detached_components += 1;
@@ -3585,11 +3617,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Verify the actual reactivated row, not a permanently live template.
                 for event in world.events.current() {
                     if let mir_engine::runtime::events::Event::Spawned { entity, .. } = event {
-                        let values = scene
+                        let (slot, root) = scene
                             .entities
                             .iter()
-                            .find(|row| row.id == *entity)
-                            .and_then(|row| row.components.get("Damage"))
+                            .enumerate()
+                            .find(|(_, row)| row.id == *entity)
+                            .ok_or("Missing spawned row in the reused frame")?;
+                        if !spawned_slots.insert(slot) {
+                            reused_slots += 1;
+                        }
+                        let values = root.components.get("Damage")
                             .ok_or("Missing spawned component in the reused frame")?;
                         if values["amount"] != 3
                             || values["channel"] != "charged spark"
@@ -3603,6 +3640,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         verified_templates += 1;
                         awaiting_detach.insert(*entity);
+                        let child = scene.entities.iter().find(|row| row.parent == Some(*entity))
+                            .ok_or("Missing spawned child in the reused frame")?;
+                        let values = child.components.get("Damage")
+                            .ok_or("Missing spawned child component")?;
+                        if values["amount"] != 7
+                            || values["channel"] != "trail residue"
+                            || values["offset"][0] != -3.5
+                            || values["offset"][1] != 4.5
+                            || values["tags"].as_array().is_none_or(|tags| {
+                                tags.len() != trail_tags.len()
+                                    || tags.iter().zip(trail_tags).any(|(tag, expected)| tag != *expected)
+                            })
+                        {
+                            return Err("Spawned child lost its independent component values".into());
+                        }
+                        verified_templates += 1;
+                        awaiting_detach.insert(child.id);
                     }
                 }
             }
@@ -3741,6 +3795,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(probe) = query_probe {
         probe.finish(&world, ticks.count)?;
+    }
+    if let Some(probe) = clone_probe {
+        probe.finish(&world, ticks.count, spawn_events)?;
     }
     if source == "--joint-fixture" {
         if changes.len() != 3
@@ -3971,22 +4028,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "script v2: {events} on_event, {collisions} on_collision, {sensors} on_sensor, {starts} on_start, {traps} trap diagnostics"
         );
     }
-    if source == "--prefab-spawn-fixture" {
+    if trail_tags.is_some() {
         let [spawned, despawned, rejected] = spawn_events;
         // This replay makes 120 requests in 720 ticks. A missed callback or
         // incorrect reuse of a full slot must fail even when allocations are zero.
-        if spawn_events != [90, 87, 30]
-            || verified_templates != spawned
-            || detached_components != spawned
+        if ticks.count != 720
+            || spawn_events != [90, 87, 30]
+            || reused_slots != 87
+            || verified_templates != spawned * 2
+            || detached_components != spawned * 2
             || !world.diagnostics.is_empty()
         {
             return Err(format!(
-                "The prefab spawn fixture did not cycle its slots: {spawned} spawned, {verified_templates} verified, {detached_components} detached, {despawned} despawned, {rejected} refused, diagnostics {:?}",
-                world.diagnostics.first()
+                "The prefab spawn fixture did not cycle its slots: {} ticks, {spawned} spawned, {verified_templates} verified, {detached_components} detached, {despawned} despawned, {rejected} refused, {reused_slots} reused, diagnostics {:?}",
+                ticks.count,
+                world.diagnostics.first(),
             )
             .into());
         }
-        println!("prefab spawns: {spawned} spawned, {detached_components} detached, {despawned} despawned, {rejected} refused");
+        println!("prefab spawns: {spawned} spawned, {detached_components} detached, {despawned} despawned, {rejected} refused, {reused_slots} reused");
     }
     if source == "--prefab-cascade-fixture" {
         let [spawned, despawned, rejected] = spawn_events;

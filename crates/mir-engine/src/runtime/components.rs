@@ -178,6 +178,20 @@ pub(crate) fn reset_fields(
     }
 }
 
+/// Detach order can put a short list in front of a long one. Exchange only
+/// inactive buffers before copying, so truncation doesn't drop strings that
+/// another node needs when it returns. The usual equal-length case never scans.
+fn reuse_list<'a>(from: &Value, to: &mut Value, spares: impl Iterator<Item = &'a mut Value>) {
+    if let (Value::Array(source), Value::Array(current)) = (from, to)
+        && source.len() != current.len()
+        && let Some(other) = spares
+            .filter_map(Value::as_array_mut)
+            .find(|items| items.len() == source.len())
+    {
+        std::mem::swap(current, other);
+    }
+}
+
 /// Copies `from` into `to`, reusing `to`'s strings and arrays.
 fn copy_value(from: &Value, to: &mut Value) {
     match (from, to) {
@@ -217,7 +231,7 @@ impl Column {
             _ => *out = self.value(row),
         }
     }
-    fn write(&mut self, row: usize, value: &Value) {
+    fn write(&mut self, row: usize, value: &Value, inserting: bool) {
         fn put<T>(values: &mut Vec<T>, row: usize, value: T) {
             if row == values.len() {
                 values.push(value);
@@ -236,7 +250,12 @@ impl Column {
                 }
             }
             (Self::Json(v), value) => {
-                if let Some(current) = v.get_mut(row) {
+                if let Some((current, rest)) = v[row..].split_first_mut() {
+                    // A new member is appended after the live prefix. For an
+                    // update, later rows may still belong to other entities.
+                    if inserting {
+                        reuse_list(value, current, rest.iter_mut());
+                    }
                     copy_value(value, current);
                 } else {
                     v.push(value.clone());
@@ -268,9 +287,20 @@ struct Table {
     fields: BTreeMap<String, Column>,
 }
 impl Table {
-    fn write_fields(&self, row: usize, fields: &mut BTreeMap<String, Value>) {
+    fn write_fields(&self, row: usize, fields: &mut Fields, spares: &mut [(String, Fields)]) {
         for (key, column) in &self.fields {
             if let Some(value) = fields.get_mut(key) {
+                if !spares.is_empty()
+                    && let Column::Json(items) = column
+                {
+                    // Match each field independently. One component may hold
+                    // several lists with different lengths.
+                    reuse_list(
+                        &items[row],
+                        value,
+                        spares.iter_mut().rev().filter_map(|(_, f)| f.get_mut(key)),
+                    );
+                }
                 column.copy_to(row, value);
             } else {
                 fields.insert(key.clone(), column.value(row));
@@ -293,12 +323,13 @@ impl Table {
         row: usize,
         spares: &mut ComponentSpares,
     ) -> (String, BTreeMap<String, Value>) {
-        match spares.take(name) {
-            Some((name, mut fields)) => {
-                self.write_fields(row, &mut fields);
-                (name, fields)
-            }
-            None => (name.to_owned(), self.record(row)),
+        if let Some(pool) = spares.0.get_mut(name)
+            && let Some((name, mut fields)) = pool.pop()
+        {
+            self.write_fields(row, &mut fields, pool);
+            (name, fields)
+        } else {
+            (name.to_owned(), self.record(row))
         }
     }
 }
@@ -591,19 +622,19 @@ impl Components {
                 .tables
                 .get_mut(name)
                 .expect("validated component table prepared when scene loaded");
-            let row = match table.members.index_of(handle) {
-                Some(row) => row,
+            let (row, inserting) = match table.members.index_of(handle) {
+                Some(row) => (row, false),
                 None => {
                     table
                         .members
                         .insert(handle, ())
                         .expect("validated world handle");
                     changed = true;
-                    table.members.index_of(handle).unwrap()
+                    (table.members.index_of(handle).unwrap(), true)
                 }
             };
             for (key, column) in &mut table.fields {
-                column.write(row, &fields[key]);
+                column.write(row, &fields[key], inserting);
             }
         }
         Ok(changed)
@@ -651,7 +682,7 @@ impl Components {
         for (name, table) in &self.tables {
             if let Some(row) = table.members.index_of(handle) {
                 if let Some(fields) = values.get_mut(name) {
-                    table.write_fields(row, fields);
+                    table.write_fields(row, fields, &mut []);
                 } else {
                     let (name, fields) = table.entry(name, row, spares);
                     values.insert(name, fields);
@@ -831,7 +862,7 @@ impl Components {
             for (row, (handle, _)) in table.members.iter().enumerate() {
                 let components = &mut entities[handle.slot()].components;
                 if let Some(fields) = components.get_mut(name) {
-                    table.write_fields(row, fields);
+                    table.write_fields(row, fields, &mut []);
                 } else {
                     let (name, fields) = table.entry(name, row, spares);
                     components.insert(name, fields);
@@ -846,6 +877,35 @@ mod tests {
     use super::*;
     use crate::{FieldDefinition, storage::GenerationalPool};
     use serde_json::json;
+
+    #[test]
+    fn list_reuse_never_takes_a_buffer_from_another_live_row() {
+        let short = json!(["a"]);
+        let long = json!(["b", "keep"]);
+        let mut column = Column::Json(vec![short.clone(), long.clone()]);
+        // The next row has the desired length but is still live.
+        column.write(0, &json!(["x", "y"]), false);
+        assert_eq!(column.value(1), long);
+
+        // Park both rows. The shorter list must leave the longer buffer intact.
+        column.write(0, &short, false);
+        column.remove(0, 1);
+        column.remove(0, 0);
+        let second_buffer = |column: &Column, row: usize| {
+            let Column::Json(values) = column else {
+                unreachable!()
+            };
+            values[row][1].as_str().unwrap().as_ptr()
+        };
+        let saved = second_buffer(&column, 0);
+        column.write(0, &short, true);
+        assert_eq!(second_buffer(&column, 1), saved);
+        column.write(1, &long, true);
+        assert_eq!(column.value(0), short);
+        assert_eq!(column.value(1), long);
+        assert_eq!(second_buffer(&column, 1), saved);
+    }
+
     #[test]
     fn whole_group_can_detach_and_reattach_without_losing_prepared_storage() {
         let definitions: BTreeMap<String, ComponentDefinition> = serde_json::from_value(json!({

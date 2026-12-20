@@ -979,6 +979,11 @@ impl Runtime {
                         self.stop_spawn_row(row);
                     }
                 }
+                // Columns reuse removed values last-in, first-out. Detach in
+                // reverse so activation finds each node's own string/list shape.
+                for row in rows.clone().rev() {
+                    self.detach_row_components(row);
+                }
                 for row in rows {
                     self.deactivate_row(row);
                 }
@@ -1003,6 +1008,13 @@ impl Runtime {
         spawner.released.push(slot);
     }
 
+    fn detach_row_components(&mut self, row: usize) {
+        let handle = self.row_handles[row];
+        if self.components.retain_members(handle, |_| false) {
+            self.membership_revision += 1;
+        }
+    }
+
     fn deactivate_row(&mut self, row: usize) {
         let handle = self.row_handles[row];
         self.time.forget(self.authored.entities[row].id, handle);
@@ -1013,9 +1025,6 @@ impl Runtime {
         self.animators.remove(handle);
         self.overrides.hidden.remove(handle);
         self.overrides.tint.remove(handle);
-        if self.components.replace(handle, &ComponentValues::new()) == Ok(true) {
-            self.membership_revision += 1;
-        }
         if let Some(at) = self.moving.iter().position(|m| m.handle == handle) {
             self.moving.remove(at);
         }
@@ -1345,6 +1354,7 @@ impl Runtime {
         }
         for row in self.authored_count..self.authored.entities.len() {
             if !self.authored.entities[row].id.is_nil() {
+                self.detach_row_components(row);
                 self.deactivate_row(row);
             }
         }
