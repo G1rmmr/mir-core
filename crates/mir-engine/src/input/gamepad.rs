@@ -188,6 +188,38 @@ impl Device {
         (samples, first)
     }
 
+    /// Stop every active vibration effect while preserving the input slot assignments.
+    pub fn stop_rumble(&mut self) {
+        for slot in &mut self.slots.0 {
+            if let Some(effect) = slot.effect.take() {
+                let _ = effect.stop();
+            }
+        }
+    }
+
+    /// Deliver a script's optional presentation output. Absent, suppressed and
+    /// unsupported pads are ignored without constructing errors or opening feedback.
+    pub fn request_rumble(&mut self, slot: usize, request: super::RumbleRequest) {
+        let Some(state) = self.slots.0.get(slot) else { return; };
+        if request.duration_ms == 0 || (request.strong == 0. && request.weak == 0.) {
+            if state.effect.is_some() {
+                let _ = self.rumble(slot, 0., 0., 0);
+            }
+            return;
+        }
+        if !state.connected || state.waiting {
+            return;
+        }
+        if !self.backend.as_ref().is_some_and(|backend| {
+            backend.gamepads().any(|(id, pad)| {
+                Some(usize::from(id)) == state.id && pad.is_ff_supported()
+            })
+        }) {
+            return;
+        }
+        let _ = self.rumble(slot, request.strong, request.weak, request.duration_ms);
+    }
+
     /// Replaces this slot's rumble outside the simulation. Finite motor levels
     /// are clamped to 0..=1 and duration to five seconds, with gilrs' 50 ms
     /// granularity. Zero duration or two zero levels stops the current effect.

@@ -11,6 +11,30 @@ use crate::runtime::Input;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// A local presentation request for one controller slot. It never enters saved game state.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct RumbleRequest {
+    /// Strong (low-frequency) motor level in 0..=1.
+    pub strong: f32,
+    /// Weak (high-frequency) motor level in 0..=1.
+    pub weak: f32,
+    /// Duration in milliseconds, at most 5000. Zero stops the effect.
+    pub duration_ms: u32,
+}
+
+impl RumbleRequest {
+    pub(crate) fn new(strong: f32, weak: f32, duration_ms: u32) -> Option<Self> {
+        if !strong.is_finite() || !weak.is_finite() {
+            return None;
+        }
+        Some(Self {
+            strong: strong.clamp(0., 1.),
+            weak: weak.clamp(0., 1.),
+            duration_ms: duration_ms.min(5000),
+        })
+    }
+}
+
 pub(crate) const BUILTIN_ACTIONS: [&str; 6] = ["left", "right", "up", "down", "jump", "dash"];
 
 /// The most input sources one action can hold.

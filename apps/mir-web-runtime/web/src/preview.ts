@@ -1,6 +1,6 @@
 import init, { create_viewport } from "./wasm/mir_web_runtime.js";
 import type { Viewport } from "./wasm/mir_web_runtime.js";
-import type { Atlas, DeviceEvent, Entity, FromWorker, GameFile, Project, Sound, StoredBinding, ToWorker } from "./protocol.js";
+import type { Atlas, DeviceEvent, Entity, FromWorker, GameFile, Project, RumbleBatch, RumbleRequest, Sound, StoredBinding, ToWorker } from "./protocol.js";
 const canvas = document.getElementById("game") as HTMLCanvasElement,
   status = document.getElementById("status")!;
 let viewport!: Viewport,
@@ -184,9 +184,12 @@ interface Slot {
 // Preserve slot assignments across disconnects. The first free slot is
 // assigned only to a new pad; a second player's pad never takes over slot 0.
 const slots = Array.from({length: 4}, (): Slot => ({ index: -1, id: "", active: false, actuator: null }));
-function stopPad(pad: Slot) {
+function stopRumble(pad: Slot) {
   try { pad.actuator?.reset?.()?.catch?.(() => {}); } catch {}
   pad.actuator = null;
+}
+function stopPad(pad: Slot) {
+  stopRumble(pad);
   pad.active = false;
 }
 function releasePad(slot: number) {
@@ -253,11 +256,19 @@ for (const type of ["gamepadconnected", "gamepaddisconnected"] as const) {
 export async function rumble(slot: number, strong: number, weak: number, durationMs: number) {
   const assigned = slots[slot];
   if (!Number.isInteger(slot) || !assigned?.active ||
-      document.hidden || !document.hasFocus() || ![strong, weak, durationMs].every(Number.isFinite)) return false;
+      document.hidden || !document.hasFocus() || debug.contains(document.activeElement) ||
+      ![strong, weak, durationMs].every(Number.isFinite)) return false;
   try {
     const pad = navigator.getGamepads?.()?.[assigned.index];
     const actuator = pad?.vibrationActuator;
     if (!pad?.connected || pad.id !== assigned.id || !actuator?.playEffect) return false;
+    if (durationMs <= 0 || (strong <= 0 && weak <= 0)) {
+      if (actuator.reset) {
+        assigned.actuator = null;
+        await actuator.reset();
+        return true;
+      }
+    }
     assigned.actuator = actuator;
     const clamp = (n: number) => Math.min(1, Math.max(0, n));
     const result = await actuator.playEffect("dual-rumble", {
@@ -266,6 +277,21 @@ export async function rumble(slot: number, strong: number, weak: number, duratio
     });
     return result === "complete";
   } catch { return false; }
+}
+// One request per slot per published frame; ignore output from a replaced scene.
+export function dispatchRumble(batches: RumbleBatch[], generation: number) {
+  if (!batches.length) return;
+  const latest: (RumbleRequest | null)[] = [null, null, null, null];
+  for (const [scene, requests] of batches) {
+    if (scene !== generation) continue;
+    for (let slot = 0; slot < latest.length; slot++) {
+      if (requests[slot]) latest[slot] = requests[slot];
+    }
+  }
+  for (let slot = 0; slot < latest.length; slot++) {
+    const request = latest[slot];
+    if (request) void rumble(slot, request.strong, request.weak, request.duration_ms);
+  }
 }
 interface SoundScene {
   ctx: AudioContext; delay: DelayNode; sounds: Record<string, string>;
@@ -526,7 +552,10 @@ try {
       tick = data.tick;
       if (paused !== data.paused) {
         paused = data.paused;
-        if(paused)void soundContext?.suspend().catch(console.warn);else resumeAudio();
+        if(paused){
+          slots.forEach(stopRumble);
+          void soundContext?.suspend().catch(console.warn);
+        }else resumeAudio();
         pauseButton.textContent = paused ? "계속 실행" : "일시정지";
         stepButton.disabled = !paused;
       }
@@ -564,6 +593,7 @@ try {
       }
       mix=opts.gains;
       if(audioGeneration!==opts.generation){
+        slots.forEach(stopRumble);
         audioGeneration=opts.generation;
         const active=[pending!.scene,...(pending!.flow?.scenes??[])].find(s=>s.id===opts.scene);
         if(active){
@@ -577,6 +607,7 @@ try {
           for (const cue of batch.sounds) void playSound(soundScene, cue.sound, cue.gain, false);
         }
       }
+      if (!paused) dispatchRumble(data.rumble ?? [], opts.generation);
       if(String(renderSize)!==String(opts.resolution)){renderSize=opts.resolution;resize();}
       Object.assign(view, fallbackView, data.camera ? JSON.parse(data.camera) : {});
       if(echoGain && data.echo!==echoMix){echoMix=data.echo;echoGain.gain.setTargetAtTime(echoMix*0.72,soundContext!.currentTime,0.012);}

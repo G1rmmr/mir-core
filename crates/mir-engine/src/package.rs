@@ -187,6 +187,8 @@ pub const PLAYER_LOCALIZATION: &str = "MIR_PLAYER_LOCALIZATION_1";
 pub const PLAYER_RUST_SCRIPTS: &str = "MIR_RUST_SCRIPT_ABI_1";
 /// Player marker for the `mir_v2` input-frame script imports.
 pub const PLAYER_SCRIPT_INPUT: &str = "MIR_SCRIPT_INPUT_1";
+/// Player marker for script-requested local controller output.
+pub const PLAYER_SCRIPT_RUMBLE: &str = "MIR_SCRIPT_RUMBLE_1";
 /// Player marker for custom named input actions beyond the legacy binding layout.
 pub const PLAYER_NAMED_INPUT: &str = "MIR_PLAYER_NAMED_INPUT_1";
 /// Player marker for bindings with more than two sources per action or keys beyond the
@@ -956,6 +958,13 @@ pub fn check_web_player_features(
             ));
         }
     }
+    if let Some(path) = script_with_imports(project, crate::script_vm::requires_rumble_host)
+        && !web_profile(wasm, javascript, PLAYER_SCRIPT_RUMBLE, "script_rumble_profile")
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_SCRIPT_RUMBLE}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
     check_web_script_input(project, wasm, javascript)
 }
 
@@ -1551,6 +1560,14 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     {
         return Err(format!(
             "{path} requires {PLAYER_SCRIPT_INPUT}. Rebuild the player template for Rust input frame imports."
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !includes(PLAYER_SCRIPT_RUMBLE)
+        && let Some(path) = script_with_imports(project, crate::script_vm::requires_rumble_host)
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_SCRIPT_RUMBLE}. Rebuild the player template for controller output."
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2188,6 +2205,23 @@ mod tests {
         sprite.visual.as_mut().unwrap().sort_order = -3;
         ordered.scene.entities.push(sprite);
         assert!(check_player_features(&old, &ordered).unwrap_err().contains(PLAYER_SPRITE_STYLES));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn script_rumble_requires_updated_players_without_requiring_device_reads() {
+        let mut project = Project::new("Rumble".into(), "empty").unwrap();
+        let module = wat::parse_str(r#"(module
+            (import "mir_v2" "rumble" (func (param i32 f32 f32 i32) (result i32))))"#).unwrap();
+        project.rust_modules.insert("scripts/rumble.rs".into(), STANDARD.encode(module));
+        let old = v4(PLAYER_RUST_SCRIPTS.as_bytes());
+        assert!(check_player_features(&old, &project).unwrap_err().contains(PLAYER_SCRIPT_RUMBLE));
+        let current = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_SCRIPT_RUMBLE}").as_bytes());
+        check_player_features(&current, &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_SCRIPT_RUMBLE, r#"(func (export "script_rumble_profile"))"#,
+            b"export function script_rumble_profile(){}", b"legacy",
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

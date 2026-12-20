@@ -40,6 +40,8 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
   let now = 0, tick!: () => void, draw!: () => void, ready: unknown;
   const calls: Call[] = [], pads: any[] = [];
   const fontLoads: unknown[] = [];
+  const published: any[] = [];
+  let requests: string | undefined;
   class PlaySession {
     [method: string]: any;
     record_presentation() {}
@@ -52,6 +54,11 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
     advance(_: number, input: string) { calls.push(["legacy", JSON.parse(input)]); }
   }
   if (!legacy) {
+    PlaySession.prototype.take_rumble_requests = () => {
+      const output = requests;
+      requests = undefined;
+      return output;
+    };
     for (const name of ["advance_frame", "key", "mouse_buttons", "touch", "pointer", "clear_pointer",
                         "wheel", "commit_text", "arrows", "pad", "disconnect_pad", "clear_input", "click"]) {
       PlaySession.prototype[name] = (...args: unknown[]) => calls.push([name, ...args]);
@@ -63,6 +70,7 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
     self, performance, clearInterval() {}, setInterval(fn: () => void) { tick = fn; },
     postMessage(data: { type: string; message?: string }) {
       if (data.type === "ready") ready = data;
+      if (data.type === "frame") published.push(data);
       if (data.type === "error") assert.fail(data.message);
     },
   }, {PlaySession});
@@ -98,7 +106,10 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
     set_ui_fonts(paths: string, assets: string) { fontLoads.push([JSON.parse(paths), JSON.parse(assets)]); },
   })});
   worker.onmessage!({data: ready});
-  return {canvas, window, document, calls, pads, preview, fontLoads, draw: () => draw(), step() { now += 17; tick(); }};
+  return {canvas, window, document, calls, pads, preview, fontLoads, published,
+    send(data: unknown) { self.onmessage!({data}); },
+    rumbleOutput(data: unknown) { requests = JSON.stringify(data); },
+    draw: () => draw(), step() { now += 17; tick(); }};
 }
 
 test("the renderer receives packaged fonts in project order", async () => {
@@ -165,6 +176,51 @@ test("slot holes do not move a player; rumble is opt-in and stops on blur", asyn
   assert.equal(await preview.rumble(1, 1, 1, 100), false);
   draw();
   assert.deepEqual(calls.at(-1), ["pad", 1, 1, .1, .5, -.2, -.4]);
+});
+
+test("worker delivers rumble once and suppresses manual debug steps", async () => {
+  const {published, rumbleOutput, send, step} = await browser();
+  const batch = [7, [{strong: .5, weak: .25, duration_ms: 100}, null, null, null]];
+  rumbleOutput(batch);
+  step();
+  assert.deepEqual(JSON.parse(JSON.stringify(published.at(-1).rumble)), [batch]);
+  step();
+  assert.equal(published.at(-1).rumble.length, 0);
+  send({type: "pause", paused: true});
+  rumbleOutput(batch);
+  send({type: "step"});
+  assert.equal(published.at(-1).rumble.length, 0);
+  send({type: "pause", paused: false});
+  step();
+  assert.equal(published.at(-1).rumble.length, 0);
+});
+
+test("script rumble coalesces per slot and discards replaced scenes", async () => {
+  const {pads, preview, draw} = await browser();
+  const effects: unknown[][] = [];
+  for (let index = 0; index < 2; index++) {
+    pads.push({index, connected: true, id: "pad-" + index, mapping: "standard",
+      axes: [], buttons: [], vibrationActuator: {
+        async playEffect(kind: string, params: {strongMagnitude: number}) {
+          effects.push([index, kind, params.strongMagnitude]); return "complete";
+        },
+        async reset() { effects.push([index, "reset"]); },
+      }});
+  }
+  draw();
+  const request = (strong: number) => ({strong, weak: 0, duration_ms: 100});
+  preview.dispatchRumble([
+    [0, [null, request(1)]],
+    [1, [request(.25), null]],
+    [1, [request(.75), request(.5)]],
+  ], 1);
+  assert.deepEqual(effects, [[0, "dual-rumble", .75], [1, "dual-rumble", .5]]);
+  preview.dispatchRumble([[1, [{strong: 0, weak: 0, duration_ms: 0}]]], 1);
+  assert.deepEqual(effects.at(-1), [0, "reset"]);
+  pads[1] = null;
+  draw();
+  preview.dispatchRumble([[1, [null, request(1)]]], 1);
+  assert.equal(effects.filter(([index, kind]) => index === 1 && kind === "dual-rumble").length, 1);
 });
 
 test("a replacement at the same pad index resets the old button state before sampling", async () => {

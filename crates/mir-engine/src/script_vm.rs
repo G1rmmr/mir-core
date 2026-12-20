@@ -89,6 +89,12 @@ pub(crate) fn requires_input_host(bytes: &[u8]) -> bool {
     imports_host(bytes, input::is_import)
 }
 
+/// Whether a guest requires the controller output ABI.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_rumble_host(bytes: &[u8]) -> bool {
+    imports_host(bytes, |name| name == "rumble")
+}
+
 /// Whether the guest uses the list extensions of the user-event ABI.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn requires_list_events_host(bytes: &[u8]) -> bool {
@@ -398,6 +404,10 @@ pub(crate) enum ScriptCommand {
         entity: EntityId,
         gain: f32,
     },
+    Rumble {
+        slot: usize,
+        request: crate::input::RumbleRequest,
+    },
     /// Time scale in thousandths for the next tick.
     SetTimeScale(u16),
     /// Pauses (`true`) or resumes the game.
@@ -664,6 +674,7 @@ impl FrameInputs {
                         inputs.text_commands = true;
                     }
                     "play_sound" => inputs.sound = true,
+                    "rumble" => {},
                     "event_spawn_rejected_reason" | "event_contact" => inputs.events = true,
                     // The spawner is lent to every `mir_v2` call; the pause flag is set on
                     // every call.
@@ -3812,6 +3823,21 @@ fn register_v2_presentation_imports(linker: &mut Linker<Host>) -> Result<(), Err
 fn register_v2_sound_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
     linker.func_wrap(
         IMPORT_MODULE_V2,
+        "rumble",
+        |mut c: Caller<Host>, slot: u32, strong: f32, weak: f32, duration: u32| -> Result<i32, Error> {
+            let slot = slot as usize;
+            if slot >= crate::input::PAD_SLOTS {
+                return Ok(0);
+            }
+            let Some(request) = crate::input::RumbleRequest::new(strong, weak, duration) else {
+                return Ok(0);
+            };
+            c.data_mut().push(ScriptCommand::Rumble { slot, request })?;
+            Ok(1)
+        },
+    )?;
+    linker.func_wrap(
+        IMPORT_MODULE_V2,
         "play_sound",
         |mut c: Caller<Host>, low: u64, high: u64, gain: f32| -> Result<i32, Error> {
             if !(0.0..=4.).contains(&gain) {
@@ -4304,6 +4330,7 @@ mod tests {
             ("clear_ui_text", "(param i64 i64)", |i| i.presentation),
             ("camera_follow", "(param i64 i64)", |i| i.presentation),
             ("camera_zoom", "(param f32)", |i| i.presentation),
+            ("rumble", "(param i32 f32 f32 i32) (result i32)", |i| !i.input && !i.sound),
             ("play_sound", "(param i64 i64 f32) (result i32)", |i| {
                 i.sound
             }),

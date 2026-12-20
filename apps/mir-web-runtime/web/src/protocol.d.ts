@@ -66,6 +66,13 @@ export interface SoundCueBatch {
   sounds: SoundCue[];
 }
 
+export interface RumbleRequest {
+  strong: number;
+  weak: number;
+  duration_ms: number;
+}
+export type RumbleBatch = [generation: number, requests: (RumbleRequest | null)[]];
+
 export type FromWorker =
   | { type: "ready"; frames: boolean }
   | {
@@ -80,6 +87,7 @@ export type FromWorker =
       echo: number;
       diagnostics: Diagnostic[];
       cues: SoundCueBatch[];
+      rumble: RumbleBatch[];
     }
   | { type: "breakpoint"; target: number | null }
   | { type: "sample"; samples: number; total: number; peak: number; tick: number; paused: boolean }

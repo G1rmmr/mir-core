@@ -574,6 +574,7 @@ mod host_v2 {
         pub fn camera_follow(lo: u64, hi: u64);
         pub fn camera_zoom(zoom: f32);
         pub fn play_sound(lo: u64, hi: u64, gain: f32) -> i32;
+        pub fn rumble(slot: u32, strong: f32, weak: f32, duration_ms: u32) -> i32;
         pub fn prefab(p: *const u8, n: usize, half: i32) -> u64;
         pub fn spawn(lo: u64, hi: u64, x: f32, y: f32, rotation: f32, vx: f32, vy: f32) -> i32;
         pub fn spawned(half: i32) -> u64;
@@ -2193,6 +2194,14 @@ impl Game {
     /// camera it has no effect.
     pub fn camera_zoom(&mut self, zoom: f32) {
         unsafe { host_v2::camera_zoom(zoom) }
+    }
+
+    /// Request local controller vibration for slot 0..4. Motor levels are clamped to
+    /// 0..=1 and duration to 5000 ms. Zero duration or two zero levels stops vibration.
+    /// Returns whether the request was accepted, independently of hardware availability.
+    /// Only the last successful request per slot in a tick is delivered to the live host.
+    pub fn rumble(&mut self, slot: usize, strong: f32, weak: f32, duration_ms: u32) -> bool {
+        slot < 4 && unsafe { host_v2::rumble(slot as u32, strong, weak, duration_ms) == 1 }
     }
 
     /// Play the entity's sound clip once at `gain` (0 to 4). Returns `false` when the entity

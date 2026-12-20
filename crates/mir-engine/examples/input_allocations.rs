@@ -102,6 +102,7 @@ fn install_guest(project: &mut Project) -> uuid::Uuid {
         (import "mir_v2" "input_pad" (func $pad (param i32 i32) (result f32)))
         (import "mir_v2" "input_touch" (func $touch (param i32 i32) (result i32)))
         (import "mir_v2" "input_text" (func $text (param i32 i32) (result i32)))
+        (import "mir_v2" "rumble" (func $rumble (param i32 f32 f32 i32) (result i32)))
         (import "mir_v1" "move_by" (func $move (param f32 f32 f32)))
         (memory (export "memory") 1)
         (data (i32.const 0) "aim")
@@ -120,6 +121,8 @@ fn install_guest(project: &mut Project) -> uuid::Uuid {
             ;; Four bytes of space must preserve only the first three-byte syllable.
             (if (i32.ne (call $text (i32.const 48) (i32.const 4))
                     (i32.mul (local.get $down) (i32.const 3))) (then unreachable))
+            (if (i32.eqz (call $rumble (i32.const 3) (f32.const 0.5) (f32.const 0.25) (i32.const 100)))
+                (then unreachable))
             (call $move (f32.const 0.125) (f32.const 0) (f32.const 0))))"#;
     let path = "scripts/witness.rs";
     project
@@ -223,6 +226,9 @@ fn main() -> Result<(), String> {
             let pressed = tick % 2 == 0;
             let frame = black_box(capture.sample(&project.settings.bindings, pressed));
             runtime.step_frame(1. / 60., &frame);
+            let requests = runtime.take_rumble_requests();
+            assert_eq!(requests[3].unwrap().duration_ms, 100);
+            assert!(requests[..3].iter().all(Option::is_none));
             trace.record(Action::Frame(frame))?;
             let sample = runtime.last_input();
             assert_eq!(sample.device.text(), if pressed { "미르" } else { "" });

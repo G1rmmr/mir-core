@@ -181,12 +181,15 @@ function input(disconnected = false) {
 // Preserve slot assignments across disconnects. The first free slot is
 // assigned only to a new pad; a second player's pad never takes over slot 0.
 const slots = Array.from({ length: 4 }, () => ({ index: -1, id: "", active: false, actuator: null }));
-function stopPad(pad) {
+function stopRumble(pad) {
     try {
         pad.actuator?.reset?.()?.catch?.(() => { });
     }
     catch { }
     pad.actuator = null;
+}
+function stopPad(pad) {
+    stopRumble(pad);
     pad.active = false;
 }
 function releasePad(slot) {
@@ -268,13 +271,21 @@ for (const type of ["gamepadconnected", "gamepaddisconnected"]) {
 export async function rumble(slot, strong, weak, durationMs) {
     const assigned = slots[slot];
     if (!Number.isInteger(slot) || !assigned?.active ||
-        document.hidden || !document.hasFocus() || ![strong, weak, durationMs].every(Number.isFinite))
+        document.hidden || !document.hasFocus() || debug.contains(document.activeElement) ||
+        ![strong, weak, durationMs].every(Number.isFinite))
         return false;
     try {
         const pad = navigator.getGamepads?.()?.[assigned.index];
         const actuator = pad?.vibrationActuator;
         if (!pad?.connected || pad.id !== assigned.id || !actuator?.playEffect)
             return false;
+        if (durationMs <= 0 || (strong <= 0 && weak <= 0)) {
+            if (actuator.reset) {
+                assigned.actuator = null;
+                await actuator.reset();
+                return true;
+            }
+        }
         assigned.actuator = actuator;
         const clamp = (n) => Math.min(1, Math.max(0, n));
         const result = await actuator.playEffect("dual-rumble", {
@@ -285,6 +296,25 @@ export async function rumble(slot, strong, weak, durationMs) {
     }
     catch {
         return false;
+    }
+}
+// One request per slot per published frame; ignore output from a replaced scene.
+export function dispatchRumble(batches, generation) {
+    if (!batches.length)
+        return;
+    const latest = [null, null, null, null];
+    for (const [scene, requests] of batches) {
+        if (scene !== generation)
+            continue;
+        for (let slot = 0; slot < latest.length; slot++) {
+            if (requests[slot])
+                latest[slot] = requests[slot];
+        }
+    }
+    for (let slot = 0; slot < latest.length; slot++) {
+        const request = latest[slot];
+        if (request)
+            void rumble(slot, request.strong, request.weak, request.duration_ms);
     }
 }
 let gameDebug = false, presentedSince = null, presentedCount = 0;
@@ -580,8 +610,10 @@ try {
             tick = data.tick;
             if (paused !== data.paused) {
                 paused = data.paused;
-                if (paused)
+                if (paused) {
+                    slots.forEach(stopRumble);
                     void soundContext?.suspend().catch(console.warn);
+                }
                 else
                     resumeAudio();
                 pauseButton.textContent = paused ? "계속 실행" : "일시정지";
@@ -622,6 +654,7 @@ try {
             }
             mix = opts.gains;
             if (audioGeneration !== opts.generation) {
+                slots.forEach(stopRumble);
                 audioGeneration = opts.generation;
                 const active = [pending.scene, ...(pending.flow?.scenes ?? [])].find(s => s.id === opts.scene);
                 if (active) {
@@ -640,6 +673,8 @@ try {
                         void playSound(soundScene, cue.sound, cue.gain, false);
                 }
             }
+            if (!paused)
+                dispatchRumble(data.rumble ?? [], opts.generation);
             if (String(renderSize) !== String(opts.resolution)) {
                 renderSize = opts.resolution;
                 resize();

@@ -489,6 +489,8 @@ pub struct Runtime {
     script_sounds: bool,
     /// Script sound cues the running tick still allows.
     script_sounds_left: u32,
+    // Presentation only: last successful request per slot in the current tick.
+    rumble: [Option<crate::input::RumbleRequest>; crate::input::PAD_SLOTS],
     /// Spawn slots of the project's spawnable prefabs; `None` when it spawns nothing.
     spawner: Option<Box<spawn::Spawner>>,
     /// Handle of every row, authored entities first, then the reserved spawn rows.
@@ -815,6 +817,7 @@ impl Runtime {
             caption.clear();
         }
         self.script_sounds_left = 0;
+        self.rumble.fill(None);
         let spawn_instances = self.spawn_instances;
         for (index, (_, id, instance)) in self.instances.iter_mut().enumerate() {
             instance.traps = Default::default();
@@ -1199,6 +1202,7 @@ impl Runtime {
             script_limits: project.settings.script_limits,
             script_sounds: false,
             script_sounds_left: 0,
+            rumble: [None; crate::input::PAD_SLOTS],
             spawner: spawner.map(Box::new),
             row_handles: Vec::with_capacity(rows),
             row_templates: Vec::with_capacity(spawn_rows.len()),
@@ -1525,6 +1529,12 @@ impl Runtime {
         InputFrame::from_input(input, self.events.names.iter().map(String::as_str))
     }
 
+    /// Consume this tick's local controller output once, without allocating.
+    /// Ignoring or consuming requests has no effect on gameplay or checkpoints.
+    pub fn take_rumble_requests(&mut self) -> [Option<crate::input::RumbleRequest>; crate::input::PAD_SLOTS] {
+        std::mem::take(&mut self.rumble)
+    }
+
     /// Number of declared custom input actions.
     pub fn action_count(&self) -> usize { self.events.names.len() }
 
@@ -1610,6 +1620,7 @@ impl Runtime {
     }
 
     fn step_with_movement(&mut self, dt: f32, input: InputFrame, movement: Option<&[(Uuid, [f32; 2])]>) {
+        self.rumble.fill(None);
         if !dt.is_finite() || dt <= 0. {
             return;
         }
@@ -1625,7 +1636,11 @@ impl Runtime {
         });
         // All callbacks, including those after a camera move, use this projection.
         self.events.script_input.world = pointer_world;
+        let generation = self.scene_generation;
         self.step_game(dt.min(1. / 30.), input, movement);
+        if self.scene_generation != generation {
+            self.rumble.fill(None);
+        }
         // A scene transition can replace the whole Runtime during step_game.
         self.last_input = input;
         self.pointer_world = pointer_world;

@@ -273,6 +273,9 @@ impl Player {
         self.controls.clear();
         self.record_checkpoint(mir_engine::runtime::checkpoint::Action::ToggleSettings);
         self.runtime.toggle_settings();
+        if self.runtime.options.opened {
+            self.gamepad_device.stop_rumble();
+        }
         self.set_ui_focus(self.default_menu_focus());
     }
 
@@ -1014,6 +1017,21 @@ impl ApplicationHandler for Player {
                             AllocationStage::Transition
                         });
                     }
+                    // Local presentation output: never drive hardware from playback,
+                    // debugger steps, allocation audits or an unfocused window.
+                    if !paused {
+                        let requests = self.runtime.take_rumble_requests();
+                        if self.window_focused && self.replay.is_empty()
+                            && self.debugger.is_none() && !self.bounded()
+                            && !self.verify_no_allocations && !self.runtime.options.opened
+                        {
+                            for (slot, request) in requests.into_iter().enumerate() {
+                                if let Some(request) = request {
+                                    self.gamepad_device.request_rumble(slot, request);
+                                }
+                            }
+                        }
+                    }
                     if options_open != self.runtime.options.opened || won != self.runtime.room_won()
                     {
                         self.set_ui_focus(self.default_menu_focus());
@@ -1023,6 +1041,7 @@ impl ApplicationHandler for Player {
                         debugger.advanced(started.elapsed());
                     }
                     if generation != self.runtime.scene_generation {
+                        self.gamepad_device.stop_rumble();
                         self.ui_actions.clear();
                         self.set_ui_focus(None);
                         self.prepare_scene_frame();
@@ -1869,6 +1888,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_LOCALIZATION,
                 mir_engine::package::PLAYER_RUST_SCRIPTS,
                 mir_engine::package::PLAYER_SCRIPT_INPUT,
+                mir_engine::package::PLAYER_SCRIPT_RUMBLE,
                 mir_engine::package::PLAYER_NAMED_INPUT,
                 mir_engine::package::PLAYER_INPUT_SOURCES,
                 mir_engine::package::PLAYER_PAD_MOUSE_INPUT,

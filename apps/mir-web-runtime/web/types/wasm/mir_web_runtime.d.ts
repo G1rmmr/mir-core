@@ -29,6 +29,10 @@ export class PlaySession {
     record_presentation(ms: number, frames: number, aspect: number): void;
     sound_cues(): string;
     step(dt: number, input: string): string;
+    /**
+     * Consume one tick's controller requests, tagged with its scene generation.
+     */
+    take_rumble_requests(): string | undefined;
     toggle_debug(): void;
     toggle_settings(): void;
     /**
@@ -86,6 +90,11 @@ export function scene_world_targets_profile(): string;
  * Version of the input imports available to compiled game scripts.
  */
 export function script_input_profile(): string;
+
+/**
+ * Capability for script-requested local controller output.
+ */
+export function script_rumble_profile(): string;
 
 /**
  * Capability advertised to the exporter for sprite mirroring, pivots and drawing styles.

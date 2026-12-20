@@ -82,6 +82,51 @@ settings, checkpoint restore and a won room. Run `cargo run --locked -p
 mir-engine --example input_allocations` to measure capture, paused controls
 and resumed stepping without tracing or hashing in the measured intervals.
 
+### Physical input verification (#7)
+
+Automated tests exercise requests and mock devices, but cannot establish motor
+output, OS IME behavior or physical touch. Use a project with two controller slots
+and a script using the following callback:
+
+```rust
+use mir_script::prelude::*;
+
+pub fn on_fixed_update(game: &mut Game) {
+    for slot in 0..4 {
+        if game.pad_pressed(slot, 0) {
+            let _ = game.rumble(slot, 0.6, 0.2, 200);
+        }
+        if game.pad_pressed(slot, 1) {
+            let _ = game.rumble(slot, 0.0, 0.0, 0);
+        }
+    }
+}
+```
+
+Record the OS, browser version (for web), controller models, package hash and
+player build. On each available configuration verify:
+
+- Connect two distinguishable force-feedback controllers. Press each south face
+  button in turn; only its own pad should vibrate. Disconnect/reconnect one while
+  the other stays connected. Check that no other controller changes slot and no
+  old request plays again; press again to verify reconnection.
+- Test stop, focus loss, scene change, settings and debug pause. Replay and
+  headless runs must not drive hardware. An unavailable/unsupported device is a
+  no-op. The native backend intentionally refuses ambiguous same-model devices
+  when it cannot identify a unique controller across both gilrs contexts.
+- With a real touch device, tap a bound zone, drag, cancel and release; verify
+  one-shot edges, no stuck input, and correct behavior with two touches.
+- In a focused text field with Korean IME, compose and commit Hangul, then leave
+  the field and use letter-key movement bindings. Composition must not drive
+  gameplay; committed text should arrive once and the keys work outside the field.
+- Run the same bindings through a current browser export. A legacy export can
+  still run a default-binding project, but must refuse unsupported extended
+  bindings and the new vibration import.
+
+Log observations separately for each device and platform, including skipped
+checks. The input allocation fixture checks the simulation and output queue,
+not the OS driver's effect allocation.
+
 For Renet sessions, start `mir-server serve-sessions` and wait for its listening address
 before running `session-token`. Renet rejects tokens issued before the server started.
 The matchmaking test uses `127.0.0.1:0` for both addresses so the OS picks a free port

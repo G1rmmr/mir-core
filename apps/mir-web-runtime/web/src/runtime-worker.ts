@@ -1,5 +1,5 @@
 import init, { PlaySession } from "./wasm/mir_web_runtime.js";
-import type { FromWorker, Held, LegacyInput, SoundCueBatch, ToWorker } from "./protocol.js";
+import type { FromWorker, Held, LegacyInput, RumbleBatch, SoundCueBatch, ToWorker } from "./protocol.js";
 
 const dt = 1 / 60;
 let session: PlaySession | null, timer: ReturnType<typeof setInterval>, previous: number, accumulator: number, tick: number;
@@ -8,6 +8,7 @@ let samples = 0, total = 0, peak = 0, since = 0;
 const neutral = (): LegacyInput => ({move_x:0, move_y:0, jump:false, dash:false});
 let clicks: string[] = [];
 let cues: SoundCueBatch[] = [];
+let rumble: RumbleBatch[] = [];
 let input = neutral(), local: Held = neutral();
 interface Taps { jump?: boolean; dash?: boolean; actions: Set<string> }
 const taps: Taps = {actions: new Set()}, localTaps: Taps = {actions: new Set()};
@@ -54,6 +55,9 @@ function step() {
   }
   const [generation, sounds]: [number, SoundCueBatch["sounds"]] = JSON.parse(session!.sound_cues());
   if (sounds.length) cues.push({ generation, sounds });
+  // Optional for compatible older runtimes. Consume even on a manual debug step.
+  const requests = session!.take_rumble_requests?.();
+  if (requests && !paused && frames) rumble.push(JSON.parse(requests) as RumbleBatch);
   if (profiling) {
     const elapsed = performance.now() - start;
     samples++;
@@ -68,8 +72,9 @@ function step() {
   }
 }
 function publish() {
-  postMessage({ type: "frame", scene: session!.frame_json(), camera: session!.play_camera(), tick, paused, options: JSON.parse(session!.presentation_options()), echo: session!.listener_echo(), diagnostics: JSON.parse(session!.diagnostics()), cues } satisfies FromWorker);
+  postMessage({ type: "frame", scene: session!.frame_json(), camera: session!.play_camera(), tick, paused, options: JSON.parse(session!.presentation_options()), echo: session!.listener_echo(), diagnostics: JSON.parse(session!.diagnostics()), cues, rumble: paused ? [] : rumble } satisfies FromWorker);
   cues = [];
+  rumble = [];
 }
 function advance() {
   const now = performance.now();
@@ -104,6 +109,7 @@ self.onmessage = ({ data }: MessageEvent<ToWorker>) => {
       session?.free();
       clearLegacyInput();
       cues = [];
+      rumble = [];
       frames = supportsFrames;
       session = new PlaySession(JSON.stringify(data.project));
       session.record_presentation(0,0,data.aspect);

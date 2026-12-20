@@ -302,6 +302,7 @@ pub(super) struct Sinks<'a> {
     spawner: &'a mut Option<Box<super::spawn::Spawner>>,
     next_id: &'a mut u64,
     cues: &'a mut Vec<crate::acoustics::SoundCue>,
+    rumble: &'a mut [Option<crate::input::RumbleRequest>; crate::input::PAD_SLOTS],
     gameplay: &'a mut Vec<crate::gameplay::Command>,
     scene: Option<&'a ScriptScene>,
     sounds_left: &'a mut u32,
@@ -336,6 +337,7 @@ macro_rules! sinks {
             spawner: &mut $rt.spawner,
             next_id: &mut $rt.gameplay.next_id,
             cues: &mut $rt.acoustics.mix.cues,
+            rumble: &mut $rt.rumble,
             gameplay: &mut $rt.gameplay.commands,
             scene: $rt.script_scene.as_deref(),
             sounds_left: &mut $rt.script_sounds_left,
@@ -469,6 +471,9 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
                 sinks.time.cancel_timer(def, target);
             }
             Command::Tween => {}
+            Command::Rumble { slot, request } => {
+                sinks.rumble[slot] = Some(request);
+            }
             Command::PlaySound { entity, gain } => {
                 if let Some(sound) = sinks.live_id(entity)
                     && sinks.cues.len() < sinks.cues.capacity()
@@ -3318,6 +3323,53 @@ pub(super) mod tests {
 
     fn install_module_text(project: &mut Project, path: &str, module: &str) {
         super::super::tests::install_module(project, path, module);
+    }
+
+    #[test]
+    fn rumble_is_bounded_transactional_and_independent_of_output_consumption() {
+        let (mut project, log) = log_project("Rumble");
+        let module = v2_module(
+            log,
+            r#"(import "mir_v2" "rumble" (func $rumble (param i32 f32 f32 i32) (result i32)))"#,
+            "",
+            &[("mir_fixed_update", r#"
+                (if (call $rumble (i32.const 4) (f32.const 1) (f32.const 0) (i32.const 100))
+                    (then unreachable))
+                (if (call $rumble (i32.const 0) (f32.const nan) (f32.const 0) (i32.const 100))
+                    (then unreachable))
+                (if (i32.eqz (call $rumble (i32.const 0) (f32.const 0.25) (f32.const 0) (i32.const 100)))
+                    (then unreachable))
+                (if (i32.eqz (call $rumble (i32.const 0) (f32.const 2) (f32.const -1) (i32.const 9000)))
+                    (then unreachable))
+                (if (i32.eqz (call $rumble (i32.const 3) (f32.const 0) (f32.const 0) (i32.const 0)))
+                    (then unreachable))
+                (if (i32.and (local.get $flags) (i32.const 1)) (then unreachable))
+            "#)],
+        );
+        scripted(&mut project, "Player", "scripts/rumble.rs", &module);
+        let mut live = Runtime::new(&project).unwrap();
+        let mut headless = Runtime::new(&project).unwrap();
+        let expected = [
+            crate::input::RumbleRequest::new(1., 0., 5000),
+            None,
+            None,
+            crate::input::RumbleRequest::new(0., 0., 0),
+        ];
+        for _ in 0..3 {
+            live.step_frame(1. / 60., &InputFrame::default());
+            headless.step_frame(1. / 60., &InputFrame::default());
+            assert_eq!(live.take_rumble_requests(), expected);
+            assert_eq!(live.take_rumble_requests(), [None; 4]);
+            assert_eq!(checkpoint::state_hash(&live).unwrap(), checkpoint::state_hash(&headless).unwrap());
+        }
+        assert!(live.diagnostics.is_empty(), "{:?}", live.diagnostics);
+        // A forced trap after staging requests must not deliver them.
+        live.step(1. / 60., Input { jump: true, ..Default::default() });
+        assert_eq!(live.take_rumble_requests(), [None; 4]);
+        assert!(!live.diagnostics.is_empty());
+        // Nor should an ignored/invalid tick replay old output.
+        headless.step_frame(0., &InputFrame::default());
+        assert_eq!(headless.take_rumble_requests(), [None; 4]);
     }
 
     #[test]

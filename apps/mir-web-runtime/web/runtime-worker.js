@@ -6,6 +6,7 @@ let samples = 0, total = 0, peak = 0, since = 0;
 const neutral = () => ({ move_x: 0, move_y: 0, jump: false, dash: false });
 let clicks = [];
 let cues = [];
+let rumble = [];
 let input = neutral(), local = neutral();
 const taps = { actions: new Set() }, localTaps = { actions: new Set() };
 function forget(taps) {
@@ -53,6 +54,10 @@ function step() {
     const [generation, sounds] = JSON.parse(session.sound_cues());
     if (sounds.length)
         cues.push({ generation, sounds });
+    // Optional for compatible older runtimes. Consume even on a manual debug step.
+    const requests = session.take_rumble_requests?.();
+    if (requests && !paused && frames)
+        rumble.push(JSON.parse(requests));
     if (profiling) {
         const elapsed = performance.now() - start;
         samples++;
@@ -67,8 +72,9 @@ function step() {
     }
 }
 function publish() {
-    postMessage({ type: "frame", scene: session.frame_json(), camera: session.play_camera(), tick, paused, options: JSON.parse(session.presentation_options()), echo: session.listener_echo(), diagnostics: JSON.parse(session.diagnostics()), cues });
+    postMessage({ type: "frame", scene: session.frame_json(), camera: session.play_camera(), tick, paused, options: JSON.parse(session.presentation_options()), echo: session.listener_echo(), diagnostics: JSON.parse(session.diagnostics()), cues, rumble: paused ? [] : rumble });
     cues = [];
+    rumble = [];
 }
 function advance() {
     const now = performance.now();
@@ -105,6 +111,7 @@ self.onmessage = ({ data }) => {
             session?.free();
             clearLegacyInput();
             cues = [];
+            rumble = [];
             frames = supportsFrames;
             session = new PlaySession(JSON.stringify(data.project));
             session.record_presentation(0, 0, data.aspect);

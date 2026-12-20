@@ -58,6 +58,12 @@ pub fn touch_input_profile() -> String {
     mir_engine::package::PLAYER_TOUCH_INPUT.into()
 }
 
+/// Capability for script-requested local controller output.
+#[wasm_bindgen]
+pub fn script_rumble_profile() -> String {
+    mir_engine::package::PLAYER_SCRIPT_RUMBLE.into()
+}
+
 /// Version of the input imports available to compiled game scripts.
 #[wasm_bindgen]
 pub fn script_input_profile() -> String {
@@ -210,6 +216,14 @@ impl PlaySession {
     /// Step without serializing input, resolving action names or allocating a key list per tick.
     pub fn advance_frame(&mut self, dt: f32) {
         self.runtime.step_frame(dt, &self.input.next());
+    }
+    /// Consume one tick's controller requests, tagged with its scene generation.
+    pub fn take_rumble_requests(&mut self) -> Option<String> {
+        let requests = self.runtime.take_rumble_requests();
+        (!self.runtime.options.opened && requests.iter().any(Option::is_some)).then(|| {
+            serde_json::to_string(&(self.runtime.scene_generation, requests))
+                .expect("validated finite rumble requests")
+        })
     }
     pub fn clear_input(&mut self) {
         self.input.clear();
