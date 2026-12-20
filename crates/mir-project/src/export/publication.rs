@@ -12,9 +12,8 @@ use uuid::Uuid;
 const LOCK_MAGIC: &[u8; 8] = b"MIRPUB01";
 
 fn lock_path(output: &Path) -> Result<PathBuf, String> {
-    let parent = output.parent().ok_or("Choose a game data filename")?;
     let key = format!("{:x}", Sha256::digest(output.as_os_str().as_encoded_bytes()));
-    Ok(parent.join(format!(".mir-publication-{key}.lock")))
+    Ok(std::env::temp_dir().join(format!("mir-game-publication-{key}.lock")))
 }
 
 fn open_lock(output: &Path) -> Result<File, String> {
@@ -24,7 +23,7 @@ fn open_lock(output: &Path) -> Result<File, String> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     #[cfg(windows)]
     {
@@ -93,9 +92,10 @@ impl Publication {
             .canonicalize()
             .map_err(|error| error.to_string())?
             .join(name);
-        // A global temp directory can be owned by an unrelated OS user and
-        // block every export. All writers to this output use its own sidecar.
-        // Keep the inode even after publishing; unlinking it would split locks.
+        // A shared subdirectory of the OS temp directory can be owned by an
+        // unrelated account and block every export. Use a direct, destination-
+        // specific temp file instead, outside the output folder so failed builds
+        // can clean up newly created directories. Keep the inode to avoid split locks.
         let mut lock = open_lock(&output)?;
         lock.lock().map_err(|error| error.to_string())?;
         if lock.metadata().map_err(|error| error.to_string())?.len() != 0 {
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_sidecars_are_independent_and_unrelated_files_are_preserved() {
+    fn destination_locks_are_independent_and_unrelated_files_are_preserved() {
         let directory = tempfile::tempdir().unwrap();
         let directory = directory.path().canonicalize().unwrap();
         let first = directory.join("one.json");
@@ -252,6 +252,8 @@ mod tests {
         assert!(Publication::begin(&second, id).is_err());
         assert_eq!(fs::read(&sidecar).unwrap(), b"not owned by MIR");
         drop(publication);
+        fs::remove_file(lock_path(&first).unwrap()).unwrap();
+        fs::remove_file(sidecar).unwrap();
     }
 
     #[cfg(unix)]
@@ -265,5 +267,6 @@ mod tests {
         std::os::unix::fs::symlink(&victim, lock_path(&output).unwrap()).unwrap();
         assert!(Publication::begin(&output, Uuid::new_v4()).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
+        fs::remove_file(lock_path(&output).unwrap()).unwrap();
     }
 }

@@ -396,7 +396,11 @@ fn web_and_linux_exports_write_the_public_shell_and_bundle() {
     assert!(contains(&bytes, b"Game/THIRD-PARTY-NOTICES.txt"));
     assert_notices(&bytes);
 
-    let missing = Command::new(env!("CARGO_BIN_EXE_mir"))
+    // The installed SDK finds a player adjacent to the CLI. Isolate the
+    // executable to test the genuinely missing-template path on every OS.
+    let isolated = temp.path().join(Path::new(env!("CARGO_BIN_EXE_mir")).file_name().unwrap());
+    fs::copy(env!("CARGO_BIN_EXE_mir"), &isolated).unwrap();
+    let missing = Command::new(&isolated)
         .args([
             os("export"),
             plain.as_os_str(),

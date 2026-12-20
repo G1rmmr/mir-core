@@ -67,9 +67,10 @@ mir run my-game
 Native export for the current platform uses the installed adjacent player; web
 export uses the bundled browser runtime when available. Other native targets still
 need their matching release template. An exported game needs no Rust compiler.
-Game package builds use a hidden `.mir-publication-*.lock` sidecar next to the
-output to coordinate concurrent writers without a shared system temp directory.
-Do not remove it during a build or publish concurrently with older MIR versions.
+Game package builds use a destination-specific lock in the OS temporary directory
+without requiring a shared MIR-owned subdirectory. Do not remove locks during
+a build or publish concurrently with older MIR versions. Use one verification
+account and a consistent OS temp directory for any given shared output.
 
 ### Build from source
 
