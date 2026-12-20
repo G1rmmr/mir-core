@@ -8,6 +8,15 @@ if defined smoke goto smoke
 
 set "logdir=logs\audit-%RANDOM%-%RANDOM%"
 mkdir "%logdir%" || goto log_error
+rem Preserve the identity of the exact binary and inputs alongside both raw audits.
+rem The strict exit code alone cannot authenticate a physical-machine result.
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; 'Windows: ' + [System.Environment]::OSVersion.VersionString; 'Machine architecture: ' + $env:PROCESSOR_ARCHITECTURE; 'UTC: ' + [DateTime]::UtcNow.ToString('o'); Get-FileHash -Algorithm SHA256 -LiteralPath @($env:player, 'fixtures\persist-game.json', 'fixtures\persist-replay.json', 'fixtures\nightwatch-game.json', 'fixtures\nightwatch-replay.json') | ForEach-Object { $_.Hash + '  ' + $_.Path }" > "%logdir%\manifest.txt" 2>&1
+if errorlevel 1 (
+    type "%logdir%\manifest.txt"
+    echo FAIL - Could not identify the exact audit binary and inputs.
+    popd
+    exit /b 1
+)
 set "failed=0"
 call :audit persist 720
 if errorlevel 1 set "failed=1"
