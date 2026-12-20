@@ -27,4 +27,13 @@ still allocate. In `view.rs`, the IME retains and compares native input-source
 identifiers while enabled. As before, an absent identifier compares equal
 to an empty one.
 
+In the Windows backend, disabling IME explicitly cancels the native
+composition with `ImmNotifyIME(NI_COMPOSITIONSTR, CPS_CANCEL)` before
+disassociating its context. The state is marked disabled before native calls
+that may synchronously dispatch callbacks. A delayed `WM_IME_ENDCOMPOSITION`
+cannot recover a result after IME is disabled; the Hangul result fallback is
+retained only for an enabled composition. During preedit, dispatch a left
+press to the application before changing mouse capture so a text-field hit
+test can cancel the abandoned composition first.
+
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.

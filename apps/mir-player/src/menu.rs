@@ -230,6 +230,27 @@ mod tests {
     }
 
     #[test]
+    fn abandoning_a_field_rejects_the_native_cancel_commit() {
+        let mut entry = TextEntry::default();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        assert!(entry.select(Some(first)));
+        assert!(entry.allow_ime(true));
+        entry.update_preedit("한");
+        assert!(entry.commit()); // Explicitly confirmed text is accepted.
+        entry.update_preedit("글");
+        assert!(entry.select(None));
+        assert!(entry.allow_ime(false));
+        assert!(entry.preedit.is_empty());
+        // A native END callback during disassociation must not publish 글.
+        assert!(!entry.commit());
+        assert!(entry.select(Some(second)));
+        assert!(entry.allow_ime(true));
+        entry.update_preedit("새");
+        assert!(entry.commit()); // The next field still accepts valid input.
+    }
+
+    #[test]
     fn korean_preedit_cancels_and_only_a_focused_window_accepts_commit() {
         let mut entry = TextEntry::default();
         assert!(!entry.commit());

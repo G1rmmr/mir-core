@@ -5,10 +5,11 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Globalization::HIMC;
 use windows_sys::Win32::UI::Input::Ime::{
-    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
     ImmSetCandidateWindow, ImmSetCompositionWindow, ATTR_TARGET_CONVERTED,
-    ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPATTR,
-    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
+    ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL,
+    GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
+    NI_COMPOSITIONSTR,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
@@ -135,6 +136,17 @@ impl ImeContext {
         unsafe {
             ImmSetCompositionWindow(self.himc, &composition_form);
             ImmSetCandidateWindow(self.himc, &candidate_form);
+        }
+    }
+
+    /// Cancel the current composition instead of letting disassociation complete it.
+    pub unsafe fn cancel_composition(hwnd: HWND) {
+        if !unsafe { Self::system_has_ime() } {
+            return;
+        }
+        let context = unsafe { Self::current(hwnd) };
+        if context.himc != 0 {
+            unsafe { ImmNotifyIME(context.himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0) };
         }
     }
 

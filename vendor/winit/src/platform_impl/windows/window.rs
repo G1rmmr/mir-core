@@ -65,7 +65,7 @@ use crate::platform_impl::platform::ime::ImeContext;
 use crate::platform_impl::platform::keyboard::KeyEventBuilder;
 use crate::platform_impl::platform::monitor::{self, MonitorHandle};
 use crate::platform_impl::platform::window_state::{
-    CursorFlags, SavedWindow, WindowFlags, WindowState,
+    CursorFlags, ImeState, SavedWindow, WindowFlags, WindowState,
 };
 use crate::platform_impl::platform::{util, Fullscreen, SelectedCursor, WindowId};
 use crate::window::{
@@ -923,7 +923,21 @@ impl Window {
         let window = self.window;
         let state = self.window_state.clone();
         self.thread_executor.execute_in_thread(move || unsafe {
-            state.lock().unwrap().ime_allowed = allowed;
+            // ImmNotifyIME and ImmAssociateContextEx can dispatch IME messages.
+            // Publish the disabled state first and release the lock before calling
+            // either API so cancellation callbacks cannot commit into a new field.
+            let cancel = {
+                let mut state = state.lock().unwrap();
+                let cancel = state.ime_allowed && !allowed;
+                state.ime_allowed = allowed;
+                if !allowed {
+                    state.ime_state = ImeState::Disabled;
+                }
+                cancel
+            };
+            if cancel {
+                ImeContext::cancel_composition(window);
+            }
             ImeContext::set_ime_allowed(window, allowed);
         })
     }

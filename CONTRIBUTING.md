@@ -57,6 +57,13 @@ python3 scripts/third-party-licenses.py --check
 python3 scripts/check-public-files.py
 ```
 
+When bumping the workspace version, also refresh the independent
+`examples/headless-runner/Cargo.lock` (for example with
+`cargo metadata --manifest-path examples/headless-runner/Cargo.toml
+--format-version 1`). Review the lockfile diff and run the standalone
+`--locked` build and render-feature check before pushing. The workspace
+lockfile alone does not cover this example.
+
 The runtime boundary check resolves each of the four runtime roots independently
 using the checked-in lockfile. It checks all 47 target/feature combinations,
 including native default, minimal and optional feature profiles, wasm32, and

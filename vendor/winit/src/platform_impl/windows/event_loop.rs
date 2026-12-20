@@ -1579,12 +1579,16 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_IME_ENDCOMPOSITION => {
-            let ime_allowed_or_composing = {
-                let w = userdata.window_state_lock();
-                w.ime_allowed || w.ime_state != ImeState::Disabled
+            let (ime_allowed, recover_hangul_result) = {
+                let mut w = userdata.window_state_lock();
+                let recover = w.ime_allowed && w.ime_state == ImeState::Preedit;
+                w.ime_state = ImeState::Disabled;
+                (w.ime_allowed, recover)
             };
-            if ime_allowed_or_composing {
-                if userdata.window_state_lock().ime_state == ImeState::Preedit {
+            // A programmatic cancellation can deliver END after IME is disabled.
+            // Do not read a stale result from the former context in that case.
+            if ime_allowed {
+                if recover_hangul_result {
                     // Windows Hangul IME sends WM_IME_COMPOSITION after WM_IME_ENDCOMPOSITION, so
                     // trying receiving composing result and commit if exists.
                     let ime_context = unsafe { ImeContext::current(window) };
@@ -1599,8 +1603,6 @@ unsafe fn public_window_callback_inner(
                         });
                     }
                 }
-
-                userdata.window_state_lock().ime_state = ImeState::Disabled;
 
                 userdata.send_event(Event::WindowEvent {
                     window_id: RootWindowId(WindowId(window)),
@@ -1783,7 +1785,13 @@ unsafe fn public_window_callback_inner(
             use crate::event::MouseButton::Left;
             use crate::event::WindowEvent::MouseInput;
 
-            unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
+            let composing = {
+                let w = userdata.window_state_lock();
+                w.ime_allowed && w.ime_state == ImeState::Preedit
+            };
+            if !composing {
+                unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
+            }
 
             update_modifiers(window, userdata);
 
@@ -1791,6 +1799,14 @@ unsafe fn public_window_callback_inner(
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
             });
+            if composing {
+                // Let the application hit-test the click and cancel an abandoned
+                // field before a native capture transition can end the composition.
+                // Keep the ordinary mouse capture ordering for non-IME input.
+                userdata.window_state_lock().mouse.capture_count += 1;
+                // SetCapture can dispatch window messages, so release the lock first.
+                unsafe { SetCapture(window) };
+            }
             result = ProcResult::Value(0);
         },
 
