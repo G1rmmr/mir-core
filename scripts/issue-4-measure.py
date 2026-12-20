@@ -30,6 +30,11 @@ metrics = re.compile(
     r"first reused frame|remaining reused frames): (\d+) samples, (\d+) calls, "
     r"(\d+) requested bytes$", re.MULTILINE)
 startup = ("scene load", "deployment preparation")
+allocation_errors = {
+    "simulation": ("simulation",),
+    "display frame": ("remaining reused frames",),
+    "scene change": ("scene transition ticks", "first reused frame"),
+}
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--exe", type=pathlib.Path,
@@ -60,7 +65,7 @@ def measure(case):
         result = subprocess.run([executable, fixture, *flags], env=env, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return {}, str(error)
+        return {}, None, str(error)
     expected = {
         "scene load": 1, "deployment preparation": 2, "scene transition ticks": changes,
         "simulation": ticks, "play camera": ticks + changes,
@@ -72,15 +77,23 @@ def measure(case):
     pool = [line for line in result.stderr.splitlines() if line.startswith("MIR physics pool")]
     expected_pool = ([f"MIR physics pool threads=4 warmed={warmed} epa={epa}"]
                      if fixture in physics else [])
-    # Keep every strict flag in both experimental arms. Only a reported
-    # simulation allocation may explain a nonzero exit in these controls.
+    # A cold worker may start during any measured phase. Report the original
+    # strict exit separately, and require the corresponding counter as proof.
+    # The production path and every non-physics control must pass all phases.
     allocating = {group for group, pair in samples.items() if group not in startup and any(pair)}
-    diagnostic = (mode != "warm" and allocating == {"simulation"} and result.returncode == 1
-                  and 'Error: "Expected zero simulation allocations:' in result.stderr)
+    verdict = re.search(r'^Error: "Expected zero (simulation|display frame|scene change) allocations:',
+                        result.stderr, re.MULTILINE)
+    diagnostic = (result.returncode == 1 and verdict and (
+        (mode == "cold" and any(group in allocating for group in allocation_errors[verdict[1]]))
+        or (mode == "broadcast" and verdict[1] == "simulation" and allocating == {"simulation"})))
+    if mode == "cold" and result.returncode == 0:
+        # The example's flags do not gate the camera or the initial display.
+        diagnostic = allocating <= {"play camera", "first reused frame"}
     if (pool != expected_pool or len(rows) != len(expected) or counts != expected
             or ((result.returncode or allocating) and not diagnostic)):
-        return samples, f"exit={result.returncode}, expected pool={expected_pool}\n{result.stdout}\n{result.stderr}"
-    return samples, None
+        return samples, result.returncode, (
+            f"exit={result.returncode}, expected pool={expected_pool}\n{result.stdout}\n{result.stderr}")
+    return samples, result.returncode, None
 
 
 arms = list(modes) if args.compare_warmup else ["warm"]
@@ -88,6 +101,8 @@ total = args.rounds * (len(controls) + len(physics) * len(arms))
 print(f"{sys.platform}: {total} runs, {args.workers} parallel processes, "
       f"sha256={hashlib.sha256(executable.read_bytes()).hexdigest()}", flush=True)
 failures = collections.Counter()
+strict_exits = collections.Counter()
+allocating_runs = collections.Counter()
 summaries = collections.defaultdict(lambda: collections.defaultdict(list))
 with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
     for batch, start in enumerate(range(0, args.rounds, args.workers)):
@@ -100,23 +115,28 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             for mode in (order if fixture in physics else ["warm"]):
                 key = mode, fixture
                 summary = summaries[key]
-                for samples, error in pool.map(measure, [key] * size):
+                for samples, status, error in pool.map(measure, [key] * size):
                     if error:
                         if not failures[key]:
                             print(f"{mode} {fixture} first failure: {error}", flush=True)
                         failures[key] += 1
+                    if status:
+                        strict_exits[key] += 1
+                    if any(any(pair) for group, pair in samples.items() if group not in startup):
+                        allocating_runs[key] += 1
                     for group, pair in samples.items():
                         summary[group].append(pair)
 
 for (mode, fixture), summary in summaries.items():
     label = mode if fixture in physics else "no physics pool"
-    allocations = sum(any(pair) for pair in summary["simulation"])
     print(f"{label} {fixture}: validation failures={failures[mode, fixture]}, "
-          f"simulation allocations in {allocations}/{args.rounds} runs")
+          f"nonzero strict exits={strict_exits[mode, fixture]}/{args.rounds}, "
+          f"runtime-allocating runs={allocating_runs[mode, fixture]}/{args.rounds}")
     for group, pairs in summary.items():
         if pairs:
             calls, sizes = zip(*pairs)
-            print(f"  {group}: {min(calls)}..{max(calls)} calls, {min(sizes)}..{max(sizes)} bytes")
+            print(f"  {group}: {sum(map(any, pairs))} allocating runs, "
+                  f"{min(calls)}..{max(calls)} calls, {min(sizes)}..{max(sizes)} bytes")
 print(f"{sum(failures.values())} failed validations over {total} runs")
 if failures:
     sys.exit(1)
