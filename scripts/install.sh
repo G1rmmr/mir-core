@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install a verified, versioned MIR SDK without Git or a native compiler.
 set -euo pipefail
-version=v0.8.6
+version=v0.8.7
 prefix="${HOME}/.local/share/mir"
 assets=""
 toolchain=1

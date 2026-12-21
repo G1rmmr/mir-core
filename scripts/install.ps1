@@ -1,7 +1,7 @@
 # Install a verified, versioned MIR SDK without Git or a native compiler.
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.8.6',
+    [string]$Version = 'v0.8.7',
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'MIR'),
     [string]$AssetsDir = '',
     [switch]$NoToolchain
