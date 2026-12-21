@@ -932,6 +932,8 @@ impl Window {
                 state.ime_allowed = allowed;
                 if !allowed {
                     state.ime_state = ImeState::Disabled;
+                    // A different field can re-enable IME in this same mouse callback.
+                    state.pending_ime_result = None;
                 }
                 cancel
             };

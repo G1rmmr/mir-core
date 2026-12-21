@@ -10,7 +10,7 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, Ra
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use std::{mem, panic, ptr};
 
@@ -131,6 +131,43 @@ impl WindowData {
 
     fn window_state_lock(&self) -> MutexGuard<'_, WindowState> {
         self.window_state.lock().unwrap()
+    }
+}
+
+// Only the focused window on the input thread can own a native composition.
+// Keep the result on the window so disabling IME cancels it, even on refocus.
+struct PendingImeEnd {
+    window: HWND,
+    state: Weak<Mutex<WindowState>>,
+}
+
+impl EventLoopRunner<UserEventPlaceholder> {
+    fn send_ime_end(&self, window: HWND, text: Option<String>) {
+        let send = |ime| {
+            self.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(window)),
+                event: WindowEvent::Ime(ime),
+            });
+        };
+        if let Some(text) = text {
+            send(Ime::Preedit(String::new(), None));
+            send(Ime::Commit(text));
+        }
+        send(Ime::Disabled);
+    }
+
+    fn flush_ime_end(&self, clicked: Option<HWND>) {
+        let Some(pending) = self.pending_ime_end.take() else { return };
+        if clicked.is_some() && clicked != Some(pending.window) {
+            self.pending_ime_end.set(Some(pending));
+            return;
+        }
+        if let Some(state) = pending.state.upgrade() {
+            let text = state.lock().unwrap().pending_ime_result.take();
+            if text.is_some() {
+                self.send_ime_end(pending.window, text);
+            }
+        }
     }
 }
 
@@ -404,20 +441,30 @@ impl<T: 'static> EventLoop<T> {
         let mut msg: MSG = unsafe { mem::zeroed() };
 
         loop {
-            unsafe {
-                if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
-                    break;
-                }
-
+            let has_message = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) } != 0;
+            if has_message {
                 let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
                     callback(&mut msg as *mut _ as *mut _)
                 } else {
                     false
                 };
                 if !handled {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    // Enter delivers a queued END. A mouse press can send END
+                    // synchronously while PeekMessageW is still retrieving input.
+                    runner.queued_ime_end.set(
+                        (msg.message == WM_IME_ENDCOMPOSITION).then_some(msg.hwnd),
+                    );
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    runner.queued_ime_end.set(None);
+                    if msg.message == WM_LBUTTONDOWN {
+                        runner.flush_ime_end(Some(msg.hwnd));
+                    }
                 }
+            } else {
+                runner.flush_ime_end(None);
             }
 
             if let Err(payload) = runner.take_panic_error() {
@@ -429,7 +476,7 @@ impl<T: 'static> EventLoop<T> {
                 break;
             }
 
-            if runner.interrupt_msg_dispatch.get() {
+            if !has_message || runner.interrupt_msg_dispatch.get() {
                 break;
             }
         }
@@ -1122,6 +1169,11 @@ unsafe fn public_window_callback_inner(
 ) -> LRESULT {
     let mut result = ProcResult::DefWindowProc(wparam);
 
+    // Finish a previous composition before processing fresh keyboard input.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_IME_STARTCOMPOSITION) {
+        userdata.event_loop_runner.flush_ime_end(None);
+    }
+
     // Send new modifiers before sending key events.
     let mods_changed_callback = || match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
@@ -1259,6 +1311,7 @@ unsafe fn public_window_callback_inner(
 
         WM_DESTROY => {
             use crate::event::WindowEvent::Destroyed;
+            userdata.window_state_lock().pending_ime_result = None;
             unsafe { RevokeDragDrop(window) };
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -1588,26 +1641,23 @@ unsafe fn public_window_callback_inner(
             // A programmatic cancellation can deliver END after IME is disabled.
             // Do not read a stale result from the former context in that case.
             if ime_allowed {
-                if recover_hangul_result {
-                    // Windows Hangul IME sends WM_IME_COMPOSITION after WM_IME_ENDCOMPOSITION, so
-                    // trying receiving composing result and commit if exists.
-                    let ime_context = unsafe { ImeContext::current(window) };
-                    if let Some(text) = unsafe { ime_context.get_composed_text() } {
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),
-                        });
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: WindowEvent::Ime(Ime::Commit(text)),
-                        });
-                    }
+                // Hangul sends the result after END. Read it while the native
+                // context still owns it, but let a pending click hit-test first.
+                let text = if recover_hangul_result {
+                    unsafe { ImeContext::current(window).get_composed_text() }
+                } else {
+                    None
+                };
+                let runner = &userdata.event_loop_runner;
+                if text.is_some() && runner.queued_ime_end.get() != Some(window) {
+                    userdata.window_state_lock().pending_ime_result = text;
+                    runner.pending_ime_end.set(Some(PendingImeEnd {
+                        window,
+                        state: Arc::downgrade(&userdata.window_state),
+                    }));
+                } else {
+                    runner.send_ime_end(window, text);
                 }
-
-                userdata.send_event(Event::WindowEvent {
-                    window_id: RootWindowId(WindowId(window)),
-                    event: WindowEvent::Ime(Ime::Disabled),
-                });
             }
 
             result = ProcResult::DefWindowProc(wparam);
