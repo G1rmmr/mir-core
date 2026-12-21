@@ -2451,11 +2451,14 @@ impl Project {
         }
     }
 
-    /// Creates the project an author starts from: [`Project::new`] with the physics model
-    /// new projects get. That model is still `v1`; tests and tools that need a fixed
-    /// baseline keep using [`Project::new`].
+    /// Creates a new authored project with physics v2 explicitly selected.
+    /// Legacy files with no physics version and fixed-baseline tools using
+    /// [`Project::new`] retain v1 and its existing serialization and replay hashes.
     pub fn create_for_authoring(name: String, template: &str) -> Result<Self, String> {
-        Self::new(name, template)
+        let mut project = Self::new(name, template)?;
+        project.settings.physics.version = PhysicsVersion::V2;
+        project.validate()?;
+        Ok(project)
     }
 
     /// Creates a validated project from the `empty`, `starter-2d`, `platformer-2d` or `scene-flow-2d` template; other templates are rejected.

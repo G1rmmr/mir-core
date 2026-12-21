@@ -457,7 +457,7 @@ fn physics(project: &Project) -> Value {
         "gravity": project.settings.physics.gravity,
         "command_examples": physics_command_examples(project.scene.id),
         "versions": {
-            "v1": "The default when physics.version is omitted. Bodies move by axis-swept boxes. A scene with rapier_props simulates its dynamic bodies without a player controller or goal rule in Rapier; rapier_player_push lets platformer players push them.",
+            "v1": "Legacy files omit physics.version and continue to use v1. New authored projects explicitly select v2. Bodies move by axis-swept boxes. A scene with rapier_props simulates its dynamic bodies without a player controller or goal rule in Rapier; rapier_player_push lets platformer players push them.",
             "v2": "Each scene world gets one Rapier world. Static bodies and tiles are fixed colliders. Dynamic bodies simulate translation and rotation. A player with a dynamic body uses a kinematic character controller.",
         },
         "joint": {

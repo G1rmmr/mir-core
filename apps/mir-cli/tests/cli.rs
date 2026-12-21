@@ -155,7 +155,7 @@ fn new_check_build_and_headless_run_a_fresh_project() {
 }
 
 #[test]
-fn all_authoring_templates_round_trip_after_physics_v2_switch() {
+fn all_new_authoring_templates_default_to_physics_v2_and_round_trip() {
     use mir_engine::{package::GamePackage, runtime::checkpoint::game_id, PhysicsVersion};
     use mir_project::project::ProjectSession;
 
@@ -164,7 +164,6 @@ fn all_authoring_templates_round_trip_after_physics_v2_switch() {
         let root = temp.path().join(template);
         let path = root.as_os_str();
         ok(&[os("new"), path, os("--template"), os(template)]);
-        ok(&[os("physics"), path, os("v2")]);
         assert_eq!(ok(&[os("physics"), path]).trim(), "v2");
         let session = ProjectSession::open(&root).unwrap();
         let project = &session.editor.project;
@@ -207,10 +206,7 @@ fn physics_changes_gravity_and_version_atomically() {
         assert_eq!(output.status.code(), Some(1), "{error}");
         assert!(error.to_lowercase().contains("gravity"), "{error}");
     };
-    // New projects stay on v1 until the cross-platform replay gate is met.
-    assert_eq!(version(), "v1");
-    assert_eq!(gravity(), "0,-9.8");
-    ok(&[os("physics"), path, os("v2")]);
+    // New authored projects use v2; switching back to v1 still works.
     assert_eq!(version(), "v2");
     assert_eq!(gravity(), "0,-9.8");
     ok(&[os("physics"), path, os("v1")]);
@@ -389,11 +385,25 @@ fn web_and_linux_exports_write_the_public_shell_and_bundle() {
     template[18] = 62;
     template.extend_from_slice(mir_engine::package::NATIVE_BUNDLE_CAPABILITY.as_bytes());
     template.extend_from_slice(mir_engine::package::PLAYER_PACKAGE_V4.as_bytes());
-    // A capability-free template accepts only games that need no optional player features.
+    // Old templates must reject the new default; add the v2 marker before testing optional features.
     let template_path = temp.path().join("mir-player-linux-x64");
     fs::write(&template_path, &template).unwrap();
     let plain = temp.path().join("plain");
     ok(&[os("new"), plain.as_os_str(), os("--template"), os("empty")]);
+    let old = mir(&[
+        os("export"),
+        plain.as_os_str(),
+        os("--target"),
+        os("linux"),
+        os("-o"),
+        temp.path().join("old-template").as_os_str(),
+        os("--template"),
+        template_path.as_os_str(),
+    ]);
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stderr).contains("Rebuild the player template"));
+    template.extend_from_slice(mir_engine::package::PLAYER_PHYSICS_V2.as_bytes());
+    fs::write(&template_path, &template).unwrap();
     let refused_dir = temp.path().join("refused");
     let refused = mir(&[
         os("export"),
@@ -485,6 +495,7 @@ fn windows_and_macos_exports_carry_third_party_notices() {
     windows[60..64].copy_from_slice(&128u32.to_le_bytes());
     windows[128..132].copy_from_slice(b"PE\0\0");
     windows.extend_from_slice(mir_engine::package::PLAYER_PACKAGE_V4.as_bytes());
+    windows.extend_from_slice(mir_engine::package::PLAYER_PHYSICS_V2.as_bytes());
     let template = temp.path().join("mir-player.exe");
     fs::write(&template, &windows).unwrap();
     let out = temp.path().join("windows");
@@ -511,6 +522,7 @@ fn windows_and_macos_exports_carry_third_party_notices() {
     mac[12] = 2;
     mac.extend_from_slice(mir_engine::package::NATIVE_BUNDLE_CAPABILITY.as_bytes());
     mac.extend_from_slice(mir_engine::package::PLAYER_PACKAGE_V4.as_bytes());
+    mac.extend_from_slice(mir_engine::package::PLAYER_PHYSICS_V2.as_bytes());
     let template = temp.path().join("mir-player-macos-arm64");
     fs::write(&template, &mac).unwrap();
     let out = temp.path().join("macos");
