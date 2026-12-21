@@ -36,10 +36,12 @@ retained only for an enabled composition. During preedit, dispatch a left
 press to the application before changing mouse capture so a text-field hit
 test can cancel the abandoned composition first.
 
-Microsoft Korean IME can send a synchronous `WM_IME_ENDCOMPOSITION` before
-the message pump retrieves the left press. Hold that result on the window
-until the press has been hit-tested, new keyboard input begins, or the queue
-drains. Disabling IME clears the result even if the same click focuses a new
-field. Queued end messages, including Enter, still commit in order.
+Microsoft Korean IME can deliver `GCS_RESULTSTR` followed by a synchronous
+`WM_IME_ENDCOMPOSITION` before the message pump retrieves a left press.
+Both that result and the result recovered from a synchronous end are held
+on the window until the press has been hit-tested, new input begins, or the
+queue drains. Disabling IME drops the result even if the same click focuses
+a new field. A continuing syllable flushes the previous result before its
+preedit. Enter still commits once, before the next key is processed.
 
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.

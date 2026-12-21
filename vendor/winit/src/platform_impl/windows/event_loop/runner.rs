@@ -14,7 +14,7 @@ use crate::platform_impl::platform::event_loop::{WindowData, GWL_USERDATA};
 use crate::platform_impl::platform::get_window_long;
 use crate::window::WindowId;
 
-use super::{ControlFlow, PendingImeEnd};
+use super::{ControlFlow, PendingImeResult};
 
 pub(crate) type EventLoopRunnerShared<T> = Rc<EventLoopRunner<T>>;
 
@@ -30,7 +30,7 @@ pub(crate) struct EventLoopRunner<T: 'static> {
     pub(super) interrupt_msg_dispatch: Cell<bool>,
 
     pub(super) queued_ime_end: Cell<Option<HWND>>,
-    pub(super) pending_ime_end: Cell<Option<PendingImeEnd>>,
+    pub(super) pending_ime_result: Cell<Option<PendingImeResult>>,
 
     control_flow: Cell<ControlFlow>,
     exit: Cell<Option<i32>>,
@@ -69,7 +69,7 @@ impl<T> EventLoopRunner<T> {
             thread_msg_target,
             interrupt_msg_dispatch: Cell::new(false),
             queued_ime_end: Cell::new(None),
-            pending_ime_end: Cell::new(None),
+            pending_ime_result: Cell::new(None),
             runner_state: Cell::new(RunnerState::Uninitialized),
             control_flow: Cell::new(ControlFlow::default()),
             exit: Cell::new(None),
@@ -113,7 +113,7 @@ impl<T> EventLoopRunner<T> {
             thread_msg_target: _,
             interrupt_msg_dispatch,
             queued_ime_end,
-            pending_ime_end,
+            pending_ime_result,
             runner_state,
             panic_error,
             control_flow: _,
@@ -124,7 +124,7 @@ impl<T> EventLoopRunner<T> {
         } = self;
         interrupt_msg_dispatch.set(false);
         queued_ime_end.set(None);
-        pending_ime_end.set(None);
+        pending_ime_result.set(None);
         runner_state.set(RunnerState::Uninitialized);
         panic_error.set(None);
         exit.set(None);
