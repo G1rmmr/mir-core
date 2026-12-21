@@ -58,6 +58,12 @@ pub fn touch_input_profile() -> String {
     mir_engine::package::PLAYER_TOUCH_INPUT.into()
 }
 
+/// Capability for pathless kinematic placement in compiled game scripts.
+#[wasm_bindgen]
+pub fn physics_teleport_profile() -> String {
+    mir_engine::package::PLAYER_PHYSICS_TELEPORT.into()
+}
+
 /// Capability for script-requested local controller output.
 #[wasm_bindgen]
 pub fn script_rumble_profile() -> String {

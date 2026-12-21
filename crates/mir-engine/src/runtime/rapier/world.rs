@@ -20,6 +20,8 @@ mod joints;
 pub(super) mod one_way;
 mod platform;
 pub(in crate::runtime) mod queries;
+#[cfg(test)]
+mod strips_tests;
 
 use super::{Preparation, angle_of, coordinates};
 use crate::runtime::{EntityId, Runtime, events::ContactInfo, physics::parent_matrix};
@@ -112,10 +114,16 @@ struct Row {
     /// Handedness baked into explicit collider geometry at load. A visual box has
     /// no local offset and is invariant under reflection.
     initial_mirror: Option<bool>,
+    /// Visual dimensions for an implicit box; explicit shapes keep world units.
+    implicit_size: Option<[f32; 3]>,
+    fixed_mass: Option<f32>,
     reversed: bool,
     /// A kinematic row that entered the world, or that a persistent node carried in over,
     /// jumps to the game's transform at the next step instead of being driven there.
     teleport: bool,
+    /// A successful script callback explicitly selected a pathless placement.
+    /// This is independent of the compulsory placement of newly admitted rows.
+    script_teleport: bool,
     /// Whether the row is in the world. Authored rows always are; reserved rows are while
     /// spawned or loaded.
     active: bool,
@@ -134,6 +142,45 @@ impl Row {
     fn parts(&self) -> std::ops::Range<usize> {
         let first = self.first_part as usize;
         first..first + self.part_count as usize
+    }
+
+    fn implicit_half(&self, matrix: glam::Mat4, current: Vector) -> Option<Vector> {
+        let size = self.implicit_size?;
+        let half = if matches!(self.kind, Kind::Character(_)) {
+            Vector::from_array(crate::fields::collider_size(matrix, size).map(|v| (v * 0.5).max(MIN_HALF)))
+        } else {
+            body_half(matrix, size)
+        };
+        // Rotation and world/local round trips can change the length by a few ulps.
+        // Avoid dirtying mass/BVH data on every tick of ordinary rotation.
+        let same = (half - current).abs().cmple(current.max(half) * 1e-6).all();
+        Some(if same { current } else { half })
+    }
+
+    /// Called before casts and the solver. The implicit cuboid owns its buffer.
+    /// Shared explicit geometry is never mutated.
+    fn sync_size(&self, matrix: glam::Mat4, parts: &[Part], world: &mut PhysicsWorld) -> bool {
+        if self.implicit_size.is_none() {
+            return false;
+        }
+        let handle = parts[self.first_part as usize].collider;
+        let current = world.colliders[handle].shape().as_cuboid().unwrap().half_extents;
+        let half = self.implicit_half(matrix, current).unwrap();
+        if current == half {
+            return false;
+        }
+        let collider = &mut world.colliders[handle];
+        collider.shape_mut().as_cuboid_mut().unwrap().half_extents = half;
+        if let Some(mass) = self.fixed_mass {
+            // Keep the total authored mass while updating the shape's inertia.
+            collider.set_density(mass / collider.volume());
+        }
+        if let Kind::Dynamic(handle) = self.kind {
+            // Shape/mass changes must take effect before queued impulses.
+            world.bodies[handle].recompute_mass_properties_from_colliders(&world.colliders);
+            world.bodies[handle].wake_up(true);
+        }
+        true
     }
 
     /// A carried transform can have the opposite handedness from the authored copy.
@@ -164,7 +211,8 @@ impl Row {
 struct Character {
     row: usize,
     body: RigidBodyHandle,
-    geometry: [character::Geometry; 2],
+    // An implicit box queries the live collider and never shares its Arc.
+    geometry: Option<[character::Geometry; 2]>,
     controller: KinematicCharacterController,
     grounded: bool,
     /// Whether the character controller moved the character this tick, from where its body
@@ -213,6 +261,9 @@ pub(in crate::runtime) struct PhysicsV2 {
     /// Index in `rows` of each storage slot, `u32::MAX` for slots without a body.
     by_slot: Vec<u32>,
     characters: Vec<Character>,
+    /// Stable authored run identities keyed by the load-time collider handle.
+    /// Rapier snapshots preserve the handles on rewind.
+    tile_runs: Vec<(ColliderHandle, crate::tilemap::GroundRunId)>,
     hits: Vec<CharacterHit>,
     /// A character move had more collisions than `hits` holds.
     dropped_hits: bool,
@@ -220,10 +271,16 @@ pub(in crate::runtime) struct PhysicsV2 {
 }
 
 /// Collider of a body without `mir.collider`: the visual size times the transform's scale.
+fn body_half(matrix: glam::Mat4, size: [f32; 3]) -> Vector {
+    Vector::new(
+        (matrix.x_axis.truncate().length() * size[0] * 0.5).max(MIN_HALF),
+        (matrix.y_axis.truncate().length() * size[1] * 0.5).max(MIN_HALF),
+    )
+}
+
 fn body_shape(matrix: glam::Mat4, size: [f32; 3]) -> ColliderBuilder {
-    let half_x = (matrix.x_axis.truncate().length() * size[0] * 0.5).max(MIN_HALF);
-    let half_y = (matrix.y_axis.truncate().length() * size[1] * 0.5).max(MIN_HALF);
-    ColliderBuilder::cuboid(half_x, half_y)
+    let half = body_half(matrix, size);
+    ColliderBuilder::cuboid(half.x, half.y)
 }
 
 /// A collider a row inserts, and where it sits in the entity's frame.
@@ -443,6 +500,7 @@ impl PhysicsV2 {
         let from = Vector::new(start.x, start.y);
         let row = &mut self.rows[state.row];
         let reflected = row.sync_reflection(matrix, &self.parts, world);
+        let resized = row.sync_size(matrix, &self.parts, world);
         let body = &mut world.bodies[state.body];
         let moved = (body.translation() - from).length_squared() > 1e-10;
         let angle = coordinates(matrix).1;
@@ -454,15 +512,16 @@ impl PhysicsV2 {
         if turned {
             body.set_rotation(Rotation::from_angle(angle), true);
         }
-        if moved || turned || reflected {
+        if moved || turned || reflected || resized {
             for part in &self.parts[row.parts()] {
                 part.refresh_query(world);
             }
         }
         state.swept = true;
         let world = &*world;
-        let (shape, pose) = state.geometry[usize::from(row.reversed)]
-            .query(world, state.body, from);
+        let (shape, pose) = character::query_geometry(
+            state.geometry.as_ref(), state.body, row, &self.parts, world, from,
+        );
         // All parts share their body's material, including any collider overrides.
         let player = &world.colliders[self.parts[row.first_part as usize].collider];
         let (desired, riding) = platform::transport(
@@ -587,6 +646,7 @@ impl PhysicsV2 {
             Kind::Kinematic(body) => {
                 world.bodies[body].set_enabled(active);
                 row.teleport = active;
+                row.script_teleport = false;
             }
         }
     }
@@ -602,6 +662,23 @@ impl PhysicsV2 {
             && matches!(row.kind, Kind::Kinematic(_))
         {
             row.teleport = true;
+        }
+    }
+
+    /// Whether the script's generational handle names an active non-character
+    /// kinematic body in this world.
+    pub(in crate::runtime) fn accepts_teleport(&self, entity: EntityId) -> bool {
+        self.row(entity.slot()).is_some_and(|row| {
+            row.active && row.entity == entity && matches!(row.kind, Kind::Kinematic(_))
+        })
+    }
+
+    /// Set or cancel the explicit placement mode. Ordinary script position writes
+    /// cannot cancel the compulsory placement of a newly admitted row.
+    pub(in crate::runtime) fn script_placement(&mut self, entity: EntityId, teleport: bool) {
+        if self.accepts_teleport(entity) {
+            let index = self.by_slot[entity.slot()] as usize;
+            self.rows[index].script_teleport = teleport;
         }
     }
 
@@ -688,6 +765,14 @@ impl PhysicsV2 {
         }
         for character in &self.characters {
             out.write_all(&[u8::from(character.grounded)])?;
+        }
+        // The pathless placement mode can survive paused ticks; identical poses
+        // may then lead to different future motion. Keep legacy hashes unchanged.
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.active && row.script_teleport {
+                out.write_all(b"script_teleport")?;
+                out.write_all(&(index as u64).to_le_bytes())?;
+            }
         }
         self.loads.hash_state(out)?;
         self.joints.hash_state(world, out)
@@ -837,16 +922,28 @@ impl Runtime {
                 first_part,
                 part_count,
                 initial_mirror: source.collider.as_ref().map(|_| crate::collider::mirrored(matrix)),
+                implicit_size: source.collider.is_none().then_some(body.size),
+                fixed_mass: None,
                 reversed: false,
                 teleport: false,
+                script_teleport: false,
                 active: true,
                 authored: true,
                 angular_velocity: 0.,
                 initial_velocity: [0.; 2],
             });
         }
-        for &(center, size, restitution, friction) in &self.tile_colliders {
-            world.insert_collider(
+        let mut tile_runs = Vec::with_capacity(self.tile_colliders.len());
+        let mut tile_boxes = self.tile_colliders.iter();
+        crate::tilemap::for_each_ground_run_identified(
+            &self.authored.tiles,
+            &self.authored.layers,
+            &mut Vec::new(),
+            |id, _, _| {
+            // Use the same load-time boxes as v1 and all other scene consumers.
+            let &(center, size, restitution, friction) =
+                tile_boxes.next().expect("one run identity per tile collider");
+            let handle = world.insert_collider(
                 ColliderBuilder::cuboid(size[0] * 0.5, size[1] * 0.5)
                 .restitution(restitution)
                 .friction(friction)
@@ -856,7 +953,10 @@ impl Runtime {
                 .translation(Vector::new(center[0], center[1])),
                 None,
             );
-        }
+            tile_runs.push((handle, id));
+        });
+        debug_assert!(tile_boxes.next().is_none());
+        tile_runs.sort_unstable_by_key(|(handle, _)| handle.into_raw_parts());
         // Colliders on dynamic, kinematic and character bodies, for the pair estimate.
         let mut moving = 0_usize;
         let dynamic = |body: &crate::Body, center: Vector, angle: f32| {
@@ -915,7 +1015,7 @@ impl Runtime {
                 );
                 let shapes = &parts[first as usize..(first + count) as usize];
                 characters.push(Character {
-                    geometry: [false, true].map(|flip| character::Geometry::prepare(shapes, &world, flip)),
+                    geometry: source.collider.as_ref().map(|_| [false, true].map(|flip| character::Geometry::prepare(shapes, &world, flip))),
                     controller: character::controller(player.tuning, source.collider.is_some()),
                     row: rows.len(),
                     body: handle,
@@ -949,8 +1049,11 @@ impl Runtime {
                 first_part,
                 part_count,
                 initial_mirror: source.collider.as_ref().map(|_| crate::collider::mirrored(matrix)),
+                implicit_size: source.collider.is_none().then_some(size),
+                fixed_mass: if matches!(kind, Kind::Dynamic(_)) && source.collider.is_none() { body.mass } else { None },
                 reversed: false,
                 teleport: false,
+                script_teleport: false,
                 active: true,
                 authored: true,
                 angular_velocity: body.angular_velocity.to_radians(),
@@ -1038,25 +1141,29 @@ impl Runtime {
                 first_part,
                 part_count,
                 initial_mirror: source.collider.as_ref().map(|_| crate::collider::mirrored(matrix)),
+                implicit_size: source.collider.is_none().then_some(size),
+                fixed_mass: if matches!(kind, Kind::Dynamic(_)) && source.collider.is_none() { body.mass } else { None },
                 reversed: false,
                 teleport: false,
+                script_teleport: false,
                 active: false,
                 authored: false,
                 angular_velocity: body.angular_velocity.to_radians(),
                 initial_velocity: body.initial_velocity,
             });
         }
-        // A wide plank can contact a whole polyline at once. Keep the usual per-mover
-        // budget and share the extra room for one full strip across the world. Charging
-        // every mover for the full strip would also multiply every pooled island's size.
+        // A wide plank can contact a whole polyline at once, and several planks can
+        // land on different polylines in the same step. Keep the usual per-mover
+        // budget and share the room for all the remaining segments across the world.
+        // This adds the segment count once to the pair/island budget instead of
+        // multiplying it by the number of moving colliders.
         const USUAL_SEGMENTS: usize = 56;
         let colliders = world.colliders.len();
         let segments = world
             .colliders
             .iter()
             .filter(|(_, collider)| collider.shape().as_segment().is_some())
-            .count()
-            .min(*crate::collider::POLYLINE_POINTS.end());
+            .count();
         let per_mover = 8 + segments.min(USUAL_SEGMENTS);
         let extra = segments.saturating_sub(USUAL_SEGMENTS);
         let pairs = moving
@@ -1083,6 +1190,7 @@ impl Runtime {
             parts,
             by_slot,
             characters,
+            tile_runs,
             hits: Vec::with_capacity(CHARACTER_HITS),
             dropped_hits: false,
             reported_hits: false,
@@ -1096,7 +1204,11 @@ impl Runtime {
         // A fixed collider (a floor, a polyline segment) may neighbour every moving
         // collider in the broad phase, and a moving one some fixed colliders and segments
         // too.
-        let neighbors = moving.saturating_add(per_mover).min(64) + extra;
+        // One mover may span several adjoining strips. Broad-phase preparation
+        // caps fixed-collider adjacency separately, so a static segment does not
+        // reserve a list of its fixed neighbors.
+        let neighbors = moving.saturating_add(per_mover).min(64).saturating_add(extra)
+            .min(colliders.saturating_sub(1));
         physics.prepare(Preparation::Counts {
             pairs,
             disabled,
@@ -1106,6 +1218,12 @@ impl Runtime {
         #[cfg(feature = "zero-alloc")]
         {
             physics.fresh = Some(Box::new(physics.world().snapshot()));
+            let world = physics.world.as_deref_mut().unwrap();
+            for row in &physics.rows {
+                if row.implicit_size.is_some() {
+                    world.colliders.detach_shape(physics.parts[row.first_part as usize].collider);
+                }
+            }
         }
         if self.gameplay.enabled() {
             let read = std::rc::Rc::get_mut(&mut self.gameplay.read)
@@ -1137,6 +1255,7 @@ impl Runtime {
             for row in &mut physics.rows {
                 row.active = row.authored;
                 row.teleport = false;
+                row.script_teleport = false;
                 row.reversed = false;
             }
             for character in &mut physics.characters {
@@ -1176,7 +1295,8 @@ impl Runtime {
                     let matrix = parent_matrix(row.entity, &self.parents, &self.transforms)
                         * self.transforms.get(row.entity).unwrap().matrix();
                     let (center, angle) = coordinates(matrix);
-                    let changed = row.sync_reflection(matrix, &physics.parts, world);
+                    let changed = row.sync_reflection(matrix, &physics.parts, world)
+                        | row.sync_size(matrix, &physics.parts, world);
                     for part in parts {
                         let (offset, local) = part.local_pose(row.reversed);
                         let (translation, angle) = place(center, angle, offset, local);
@@ -1199,7 +1319,8 @@ impl Runtime {
                 Kind::Dynamic(handle) if row.active => {
                     let matrix = parent_matrix(row.entity, &self.parents, &self.transforms)
                         * self.transforms.get(row.entity).unwrap().matrix();
-                    let reflected = row.sync_reflection(matrix, &physics.parts, world);
+                    let reflected = row.sync_reflection(matrix, &physics.parts, world)
+                        | row.sync_size(matrix, &physics.parts, world);
                     let (center, angle) = coordinates(matrix);
                     let velocity =
                         Vector::from_array(*self.velocities.get(row.entity).unwrap());
@@ -1225,6 +1346,15 @@ impl Runtime {
                         }
                     }
                 }
+                Kind::Character(_) if row.active && row.implicit_size.is_some() => {
+                    let matrix = parent_matrix(row.entity, &self.parents, &self.transforms)
+                        * self.transforms.get(row.entity).unwrap().matrix();
+                    if row.sync_size(matrix, &physics.parts, world) {
+                        for part in &physics.parts[row.parts()] {
+                            part.refresh_query(world);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1239,12 +1369,19 @@ impl Runtime {
             let matrix = parent_matrix(row.entity, &self.parents, &self.transforms)
                 * self.transforms.get(row.entity).unwrap().matrix();
             row.sync_reflection(matrix, &physics.parts, world);
+            if row.sync_size(matrix, &physics.parts, world) && !physics.characters.is_empty() {
+                for part in &physics.parts[row.parts()] {
+                    part.refresh_query(world);
+                }
+            }
             let (center, angle) = coordinates(matrix);
             let velocity = Vector::from_array(*self.velocities.get(row.entity).unwrap());
             let body = &mut world.bodies[handle];
-            if std::mem::take(&mut row.teleport) {
-                // Entered the world (a spawn, a scene entry) or carried in as a persistent
-                // node: start at the transform. A script's move is driven instead.
+            let place = std::mem::take(&mut row.teleport);
+            let script_teleport = std::mem::take(&mut row.script_teleport);
+            if place || script_teleport {
+                // Newly admitted rows and explicit script teleports start at the
+                // requested transform, so only voluntary velocity drives the step.
                 body.set_position(Pose::new(center, angle), true);
             }
             body.set_next_kinematic_position(Pose::new(
@@ -1478,6 +1615,111 @@ mod tests {
 
     fn position(runtime: &Runtime, index: usize) -> [f32; 3] {
         runtime.snapshot().entities[index].transform.position
+    }
+
+    #[test]
+    fn v2_implicit_boxes_resize_across_ticks_and_rewind_without_sharing() {
+        use std::sync::Arc;
+        let mut project = room();
+        project.scene.entities[0].transform.position = [-3., 8., 0.];
+        project.scene.entities[0].body.as_mut().unwrap().gravity = 0.;
+        let mut parent = Entity::sprite("Parent", [20., 0., 0.], [1.; 3], [1.; 4]);
+        parent.group = true;
+        parent.visual = None;
+        let mut child = fixed("Child", [0., 0.], [1.; 2]);
+        child.parent = Some(parent.id);
+        let mut dynamic = Entity::sprite("Density", [40., 0., 0.], [1.; 3], [1.; 4]);
+        dynamic.body = Some(Body { gravity: 0., ..Default::default() });
+        let mut fixed_mass = Entity::sprite("Mass", [50., 0., 0.], [1.; 3], [1.; 4]);
+        fixed_mass.body = Some(Body { gravity: 0., mass: Some(3.), ..Default::default() });
+        let mut platform = Entity::sprite("Platform", [60., 0., 0.], [1.; 3], [1.; 4]);
+        platform.body = Some(Body { kind: BodyKind::Kinematic, ..Default::default() });
+        let mut explicit = fixed("Explicit", [70., 0.], [1.; 2]);
+        explicit.collider = Some(crate::Collider2D {
+            shapes: vec![crate::ColliderShape::Box {
+                size: [1.; 2], offset: [0.; 2], angle: 0.,
+            }],
+            ..Default::default()
+        });
+        let parent_id = parent.id;
+        let child_id = child.id;
+        let dynamic_id = dynamic.id;
+        let fixed_mass_id = fixed_mass.id;
+        let platform_id = platform.id;
+        let explicit_id = explicit.id;
+        let player_id = project.scene.entities[0].id;
+        project.scene.entities.extend([parent, child, dynamic, fixed_mass, platform, explicit]);
+        project.validate().unwrap();
+        let mut runtime = Runtime::new(&project).unwrap();
+        let ids = [player_id, child_id, dynamic_id, fixed_mass_id, platform_id, explicit_id];
+        let handles = ids.map(|id| runtime.entity_handle(id).unwrap());
+        let parent = runtime.entity_handle(parent_id).unwrap();
+        let geometry = |rt: &Runtime, handle: super::EntityId| {
+            let physics = rt.physics_v2.as_ref().unwrap();
+            let row = physics.row(handle.slot()).unwrap();
+            let collider = &physics.world().colliders[physics.parts[row.first_part as usize].collider];
+            (
+                collider.shape().as_cuboid().unwrap().half_extents.to_array(),
+                Arc::as_ptr(&collider.shared_shape().0),
+                Arc::strong_count(&collider.shared_shape().0),
+            )
+        };
+        let pointers = handles.map(|handle| geometry(&runtime, handle).1);
+        let mut before = super::queries::Snapshot::new(runtime.physics_v2.as_ref().unwrap(), 0);
+        before.push_body(
+            runtime.physics_v2.as_ref().unwrap(), handles[1].slot(), runtime.world_matrix(handles[1]),
+            child_id, 1, false,
+        );
+        for factor in [3., 0.5, 2.] {
+            for handle in [handles[0], parent, handles[2], handles[3], handles[4], handles[5]] {
+                runtime.transforms.get_mut(handle).unwrap().scale = [factor, 2., 1.];
+            }
+            if factor == 3. {
+                // Live queries read ECS scale immediately; the older script snapshot stays immutable.
+                let p = [21., 0.];
+                assert_eq!(
+                    runtime.raycast_hit(p, p, 1, uuid::Uuid::nil()).unwrap().entity,
+                    child_id,
+                );
+                assert!(before.raycast_hit(p, p, 1, uuid::Uuid::nil()).is_none());
+            }
+            run(&mut runtime, 1, Input::default());
+            for (i, handle) in handles.into_iter().enumerate() {
+                let (half, ptr, owners) = geometry(&runtime, handle);
+                assert_eq!(half, if i == 5 { [0.5, 0.5] } else { [factor * 0.5, 1.] });
+                if i != 5 {
+                    assert_eq!(owners, 1, "live cuboid must remain unique");
+                    assert!(std::ptr::addr_eq(ptr, pointers[i]), "resizing replaced the shape allocation");
+                }
+            }
+            let physics = runtime.physics_v2.as_ref().unwrap();
+            let mass = |handle: super::EntityId| {
+                let super::Kind::Dynamic(body) = physics.row(handle.slot()).unwrap().kind else {
+                    panic!("expected dynamic body")
+                };
+                physics.world().bodies[body].mass()
+            };
+            assert!((mass(handles[2]) - 2. * factor).abs() < 1e-4);
+            assert!((mass(handles[3]) - 3.).abs() < 1e-4);
+        }
+        runtime.rewind_native();
+        for (i, handle) in handles.into_iter().enumerate() {
+            let (half, ptr, _) = geometry(&runtime, handle);
+            assert_eq!(half, [0.5; 2]);
+            #[cfg(feature = "zero-alloc")]
+            assert!(std::ptr::addr_eq(ptr, pointers[i]), "rewind lost the reusable shape buffer");
+            #[cfg(not(feature = "zero-alloc"))]
+            let _ = (i, ptr);
+        }
+        // Resizing after a rewind also reuses the same allocation.
+        runtime.transforms.get_mut(parent).unwrap().scale = [3., 2., 1.];
+        run(&mut runtime, 1, Input::default());
+        let (half, ptr, _) = geometry(&runtime, handles[1]);
+        assert_eq!(half, [1.5, 1.]);
+        #[cfg(feature = "zero-alloc")]
+        assert!(std::ptr::addr_eq(ptr, pointers[1]));
+        #[cfg(not(feature = "zero-alloc"))]
+        let _ = ptr;
     }
 
     #[test]

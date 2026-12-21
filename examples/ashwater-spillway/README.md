@@ -24,4 +24,12 @@ MIR Editor에서 `mir.project.toml`을 열고 **Play**를 누른다. 16:9 화면
 
 `replay.json`은 좁은 발판을 밟고 상자를 밀어서 통과한 뒤 호수의 네 발판과 수문을 건너는 60Hz 입력 기록이다. Windows에서 선반의 17프레임과 미는 동작의 4프레임을 확인했다. 240틱에 같은 시점의 무접촉 실행보다 첫 상자가 4.8 월드 단위 더 오른쪽에 있었다. 1,250틱에 신호기에 도착하고 1,276틱에 선반과 상자가 초기화됐다.
 
+`replay-v2.json`은 동일한 지형·물체를 물리 v2에서 통과하는 별도 60Hz 기록이다. 상자를 밀고 호수의 네 발판을 건너 수문과 신호기에 도착하며, 1,313틱의 도착 이벤트에서 종료한다. macOS ARM64 릴리스 빌드에서 실제 도달을 확인했다. 원래 v1 프로젝트와 리플레이를 보존하려면 프로젝트를 복사한 다음 다음 명령을 실행한다.
+
+```sh
+mir physics path/to/ashwater-copy v2
+mir replay path/to/ashwater-copy path/to/ashwater-copy/replay-v2.json \
+  --expect 915b0916c5fd682e47d379e408dff04481e9cbe5933c6ba6a0a93b4174b1cdee
+```
+
 `preview.png`는 상자를 미는 순간을 Windows의 Vulkan 렌더러로 렌더링한 화면이다.

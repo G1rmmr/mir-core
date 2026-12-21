@@ -583,6 +583,33 @@ impl Collider {
         self.shape = shape;
     }
 
+    /// MIR: give a collider its own shape allocation before play. Its shape has
+    /// not changed, so this must not dirty the broad-phase or the mass properties.
+    pub(crate) fn detach_shape(&mut self) {
+        self.shape.make_mut();
+    }
+
+    /// MIR: retain an exclusively owned cuboid's allocation during a rewind.
+    /// Snapshots and other holders of a shared shape remain immutable.
+    pub(crate) fn restore_from(&mut self, src: &Self) {
+        let owned_box = src.shape.as_cuboid().copied().is_some_and(|source| {
+            let Some(dst) = alloc::sync::Arc::get_mut(&mut self.shape.0)
+                .and_then(|shape| shape.as_cuboid_mut())
+            else {
+                return false;
+            };
+            *dst = source;
+            true
+        });
+        if owned_box {
+            let held = core::mem::replace(&mut self.shape, src.shape.clone());
+            self.clone_from(src);
+            self.shape = held;
+        } else {
+            self.clone_from(src);
+        }
+    }
+
     /// Returns the shape as a `SharedShape` (reference-counted shape).
     ///
     /// Use `shape()` for the trait object, this for the concrete type.

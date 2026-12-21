@@ -49,6 +49,27 @@ pub struct QueryHit {
 // triggers and sprites can meet exact physics shapes too.
 type Endpoint = (Option<usize>, glam::Mat4, [f32; 2]);
 
+enum ShapeRef<'a> {
+    Shared(&'a SharedShape),
+    Box(Cuboid),
+}
+
+impl ShapeRef<'_> {
+    fn shape(&self) -> &dyn Shape {
+        match self {
+            Self::Shared(shape) => shape.as_ref(),
+            Self::Box(shape) => shape,
+        }
+    }
+
+    fn snapshot(&self) -> Geometry {
+        match self {
+            Self::Shared(shape) => Geometry::Part((*shape).clone()),
+            Self::Box(shape) => Geometry::Box(*shape),
+        }
+    }
+}
+
 impl PhysicsV2 {
     /// Visit prepared parts without constructing a compound. Select the mirror
     /// from the ECS matrix even if the next Rapier sync has not run yet.
@@ -56,7 +77,7 @@ impl PhysicsV2 {
         &self,
         slot: usize,
         matrix: glam::Mat4,
-        mut visit: impl FnMut(Pose, &SharedShape, bool) -> bool,
+        mut visit: impl FnMut(Pose, ShapeRef<'_>, bool) -> bool,
     ) -> bool {
         let Some(row) = self.row(slot).filter(|r| r.active) else {
             return false;
@@ -72,9 +93,16 @@ impl PhysicsV2 {
         let world = self.world();
         for part in &self.parts[row.parts()] {
             let collider = &world.colliders[part.collider];
-            let shape = match &part.orientations {
-                Some(pair) => &pair[usize::from(reversed)],
-                None => collider.shared_shape(),
+            // Use the ECS pose and scale, including changes not yet sent to Rapier.
+            // An inline box also keeps script snapshots from sharing the live Arc.
+            let shape = if row.implicit_size.is_some() {
+                let current = collider.shape().as_cuboid().unwrap().half_extents;
+                ShapeRef::Box(Cuboid::new(row.implicit_half(matrix, current).unwrap()))
+            } else {
+                ShapeRef::Shared(match &part.orientations {
+                    Some(pair) => &pair[usize::from(reversed)],
+                    None => collider.shared_shape(),
+                })
             };
             let (offset, local) = part.local_pose(reversed);
             let (center, angle) = place(center, angle, offset, local);
@@ -91,7 +119,7 @@ impl PhysicsV2 {
         mut visit: impl FnMut(Pose, &dyn Shape) -> bool,
     ) -> bool {
         if let Some(slot) = slot.filter(|&s| self.row(s).is_some()) {
-            return self.visit_parts(slot, matrix, |at, shape, _| visit(at, shape.as_ref()));
+            return self.visit_parts(slot, matrix, |at, shape, _| visit(at, shape.shape()));
         }
         let at = Pose::new(Vector::new(matrix.w_axis.x, matrix.w_axis.y), 0.);
         visit(at, &Cuboid::new(Vector::from_array(half)))
@@ -334,17 +362,17 @@ fn cast(
 }
 
 // A script view holds references to load-time shapes, never to the live world.
-// Tile cuboids fit inline so updating the snapshot does not create shape Arcs.
+// Implicit and tile cuboids fit inline, without allocating or sharing mutable Arcs.
 enum Geometry {
     Part(SharedShape),
-    Tile(Cuboid),
+    Box(Cuboid),
 }
 
 impl Geometry {
     fn shape(&self) -> &dyn Shape {
         match self {
             Self::Part(shape) => shape.as_ref(),
-            Self::Tile(tile) => tile,
+            Self::Box(shape) => shape,
         }
     }
 }
@@ -403,8 +431,8 @@ impl Snapshot {
                 self.leaves.push(Leaf {
                     target: Target { slot, id, layer },
                     pose,
-                    geometry: Geometry::Part(shape.clone()),
-                    bounds: shape.compute_aabb(&pose),
+                    geometry: shape.snapshot(),
+                    bounds: shape.shape().compute_aabb(&pose),
                 });
             }
             false
@@ -417,7 +445,7 @@ impl Snapshot {
         self.leaves.push(Leaf {
             target: Target::TILE,
             pose: Pose::new(center, 0.),
-            geometry: Geometry::Tile(Cuboid::new(half)),
+            geometry: Geometry::Box(Cuboid::new(half)),
             bounds: Aabb::from_half_extents(center, half),
         });
     }
@@ -557,14 +585,27 @@ impl Search {
     }
 }
 
-impl WorldRead {
+impl Snapshot {
     fn cast_query(&self, mut search: Search) -> Option<QueryHit> {
-        for leaf in &self.queries.as_ref()?.leaves {
+        for leaf in &self.leaves {
             if search.accepts(leaf.target) {
                 search.consider(leaf.target, &leaf.pose, leaf.geometry.shape(), leaf.bounds);
             }
         }
         search.best.map(|(_, _, hit)| hit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn raycast_hit(
+        &self, from: [f32; 2], to: [f32; 2], mask: u32, ignore: Uuid,
+    ) -> Option<QueryHit> {
+        self.cast_query(Search::new(None, from, to, mask, ignore)?)
+    }
+}
+
+impl WorldRead {
+    fn cast_query(&self, search: Search) -> Option<QueryHit> {
+        self.queries.as_ref()?.cast_query(search)
     }
 
     pub(crate) fn raycast_hit(
@@ -621,7 +662,7 @@ impl Runtime {
                 self.world_matrix(row.entity),
                 |pose, shape, sensor| {
                     if !sensor {
-                        search.consider(target, &pose, shape.as_ref(), shape.compute_aabb(&pose));
+                        search.consider(target, &pose, shape.shape(), shape.shape().compute_aabb(&pose));
                     }
                     false
                 },

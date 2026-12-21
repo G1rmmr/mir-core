@@ -354,6 +354,9 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
         match command {
             Command::Move(delta) => {
                 if let Some(transform) = handle.and_then(|h| sinks.transforms.get_mut(h)) {
+                    if let (Some(physics), Some(entity)) = (sinks.physics.as_deref_mut(), handle) {
+                        physics.script_placement(entity, false);
+                    }
                     for (p, d) in transform.position.iter_mut().zip(delta) {
                         *p = (*p + d).clamp(-1_000_000., 1_000_000.);
                     }
@@ -379,6 +382,17 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
             Command::SetPosition { entity, value } => {
                 if let Some(transform) = sinks.transforms.get_mut(entity) {
                     transform.position = value;
+                    if let Some(physics) = sinks.physics.as_deref_mut() {
+                        physics.script_placement(entity, false);
+                    }
+                }
+            }
+            Command::TeleportKinematic { entity, value } => {
+                if let Some(transform) = sinks.transforms.get_mut(entity) {
+                    transform.position = value;
+                    if let Some(physics) = sinks.physics.as_deref_mut() {
+                        physics.script_placement(entity, true);
+                    }
                 }
             }
             Command::SetRotation { entity, value } => {
@@ -523,6 +537,15 @@ fn validate_commands(sinks: &Sinks, frame: &Frame, writes_own: bool) -> Result<(
             };
             return Err(format!(
                 "Command rejected: {name} on entity {id} requires an active dynamic body without a player controller in physics v2"
+            ));
+        }
+        if let Command::TeleportKinematic { entity, .. } = *command
+            && (sinks.transforms.get(entity).is_none()
+                || !sinks.physics.as_deref().is_some_and(|physics| physics.accepts_teleport(entity)))
+        {
+            let id = sinks.live_id(entity).unwrap_or_default();
+            return Err(format!(
+                "Command rejected: teleport_kinematic on entity {id} requires an active kinematic body in physics v2"
             ));
         }
         if let Command::SetField {
@@ -2929,6 +2952,142 @@ pub(super) mod tests {
         assert!(world.diagnostics.last().unwrap().message.ends_with(
             "(1 of 3 consecutive traps). Further traps of this script are not reported."
         ));
+    }
+
+    #[test]
+    fn kinematic_teleport_is_pathless_and_last_position_command_wins() {
+        let (mut project, log) = log_project("Kinematic placement");
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let mut lift = Entity::sprite("Lift", [0.; 3], [1.; 3], [1.; 4]);
+        lift.script = Some(PATH.into());
+        lift.body = Some(Body {
+            kind: BodyKind::Kinematic,
+            gravity: 0.,
+            initial_velocity: [2., 0.],
+            ..Default::default()
+        });
+        let lift_id = lift.id;
+        let mut prop = Entity::sprite("Prop", [0.99, 0., 0.], [1.; 3], [1.; 4]);
+        prop.body = Some(Body { gravity: 0., ..Default::default() });
+        let prop_id = prop.id;
+        let mut sensor = Entity::empty("Midpoint", [3., 0., 0.]);
+        sensor.gameplay.sensor = Some(crate::gameplay::Sensor {
+            size: [0.5, 2.],
+            mask: u32::MAX,
+        });
+        let sensor_id = sensor.id;
+        project.scene.entities.extend([lift, prop, sensor]);
+
+        let teleport = "(call $teleport (i64.const 0) (i64.const 0) (f32.const 6) (f32.const 0) (f32.const 0))";
+        let move_to = "(call $set (i64.const 0) (i64.const 0) (f32.const 6) (f32.const 0) (f32.const 0))";
+        for (commands, pathless) in [
+            (teleport.to_string(), true),
+            (format!("{move_to} {teleport}"), true),
+            (format!("{teleport} {move_to}"), false),
+            (move_to.to_string(), false),
+        ] {
+            let module = v2_module(
+                log,
+                r#"(import "mir_v2" "teleport_kinematic" (func $teleport (param i64 i64 f32 f32 f32)))"#,
+                "",
+                &[("mir_start", &commands)],
+            );
+            install(&mut project, &module);
+            let mut world = Runtime::new(&project).unwrap();
+            world.step(1. / 60., Input::default());
+            assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+            let lift_x = world.entity_position_2d(lift_id).unwrap()[0];
+            assert!((lift_x - (6. + 2. / 60.)).abs() < 1e-4, "{lift_x}");
+            let prop_x = world.entity_position_2d(prop_id).unwrap()[0];
+            if pathless {
+                assert!((prop_x - 0.99).abs() < 1e-4, "prop swept to {prop_x}");
+                assert!(!world.events.current().iter().any(|event| {
+                    matches!(event, Event::Sensor { sensor, entity, .. }
+                        if *sensor == sensor_id && *entity == lift_id)
+                }));
+            } else {
+                assert!(prop_x > 1.02, "ordinary movement must still push: {prop_x}");
+            }
+        }
+    }
+
+    #[test]
+    fn kinematic_teleport_pending_while_paused_is_hashed_and_replayed() {
+        use crate::runtime::checkpoint::{self, Action, Trace};
+        let (mut project, log) = log_project("Paused placement");
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let mut platform = Entity::sprite("Platform", [0.; 3], [1.; 3], [1.; 4]);
+        platform.script = Some(PATH.into());
+        platform.gameplay.while_paused = true;
+        platform.body = Some(Body { kind: BodyKind::Kinematic, ..Default::default() });
+        let id = platform.id;
+        project.scene.entities.push(platform);
+        let module = v2_module(
+            log,
+            r#"(import "mir_v2" "teleport_kinematic" (func $teleport (param i64 i64 f32 f32 f32)))
+               (import "mir_v2" "set_game_paused" (func $pause (param i32) (result i32)))
+               (import "mir_v2" "tick" (func $tick (result i64)))"#,
+            "",
+            &[("mir_fixed_update", r#"
+                (if (i64.eq (call $tick) (i64.const 1))
+                    (then (drop (call $pause (i32.const 1)))))
+                (if (i64.eq (call $tick) (i64.const 2))
+                    (then
+                        (call $teleport (i64.const 0) (i64.const 0)
+                            (f32.const 6) (f32.const 0) (f32.const 0))))
+                (if (i64.eq (call $tick) (i64.const 3))
+                    (then (drop (call $pause (i32.const 0)))))"#)],
+        );
+        install(&mut project, &module);
+        let mut world = Runtime::new(&project).unwrap();
+        let mut trace = Trace::default();
+        for _ in 0..2 {
+            world.step(1. / 60., Input::default());
+            trace.record(Action::Tick(Input::default())).unwrap();
+        }
+        assert!(world.game_paused());
+        assert_eq!(world.entity_position_2d(id), Some([6., 0.]));
+        let pending = checkpoint::state_hash(&world).unwrap();
+        let game = checkpoint::game_id(&project).unwrap();
+        let bytes = checkpoint::encode(&game, 1, &trace, &world).unwrap();
+        let (_, _, mut restored) = checkpoint::restore(&project, &game, &bytes).unwrap();
+        assert_eq!(checkpoint::state_hash(&restored).unwrap(), pending);
+        // Same visible transform, different requested physical movement.
+        let handle = world.entity_handle(id).unwrap();
+        world.physics_v2.as_deref_mut().unwrap().script_placement(handle, false);
+        assert_ne!(checkpoint::state_hash(&world).unwrap(), pending);
+        world.physics_v2.as_deref_mut().unwrap().script_placement(handle, true);
+        for _ in 0..3 {
+            world.step(1. / 60., Input::default());
+            restored.step(1. / 60., Input::default());
+            assert_eq!(checkpoint::state_hash(&world).unwrap(), checkpoint::state_hash(&restored).unwrap());
+        }
+        assert!(!world.game_paused());
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+    }
+
+    #[test]
+    fn kinematic_teleport_rejects_invalid_targets_atomically() {
+        let (mut project, log) = log_project("Invalid placement");
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let mut actor = Entity::sprite("Actor", [0.; 3], [1.; 3], [1.; 4]);
+        actor.script = Some(PATH.into());
+        actor.body = Some(Body { gravity: 0., ..Default::default() });
+        let actor_id = actor.id;
+        project.scene.entities.push(actor);
+        let module = v2_module(
+            log,
+            r#"(import "mir_v2" "teleport_kinematic" (func $teleport (param i64 i64 f32 f32 f32)))"#,
+            "",
+            &[("mir_start", "(call $log (f32.const 1)) (call $teleport (i64.const 0) (i64.const 0) (f32.const 6) (f32.const 0) (f32.const 0))")],
+        );
+        install(&mut project, &module);
+        let mut world = Runtime::new(&project).unwrap();
+        world.step(1. / 60., Input::default());
+        assert_eq!(logged(&world, log), 0.);
+        assert_eq!(world.entity_position_2d(actor_id).unwrap(), [0.; 2]);
+        assert_eq!(world.diagnostics.len(), 1);
+        assert!(world.diagnostics[0].message.contains("requires an active kinematic body"));
     }
 
     #[test]

@@ -6,6 +6,18 @@ mod listener;
 mod physics;
 mod rapier;
 pub use rapier::world::queries::{QueryHit, QueryShape};
+/// Geometric tile contact sampled from a physics v2 character's live collider.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TileContact {
+    /// Identity of the contacted merged run, scoped to the active scene.
+    pub run: crate::tilemap::GroundRunId,
+    /// Contact point on the tile run, in world units.
+    pub point: [f32; 2],
+    /// Unit normal outward from the tile toward the character.
+    pub normal: [f32; 2],
+    /// Signed separation in world units. Negative values indicate penetration.
+    pub distance: f32,
+}
 mod pressure_plates;
 pub mod door_sequence;
 pub mod navigation;

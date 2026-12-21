@@ -361,6 +361,7 @@ mod host_v2 {
         pub fn rotation(lo: u64, hi: u64, component: u32) -> f32;
         pub fn scale(lo: u64, hi: u64, axis: u32) -> f32;
         pub fn set_position(lo: u64, hi: u64, x: f32, y: f32, z: f32);
+        pub fn teleport_kinematic(lo: u64, hi: u64, x: f32, y: f32, z: f32);
         pub fn apply_force(lo: u64, hi: u64, x: f32, y: f32);
         pub fn apply_impulse(lo: u64, hi: u64, x: f32, y: f32);
         pub fn raycast_hit(x: f32, y: f32, tx: f32, ty: f32, mask: u32, out: *mut u32) -> i32;
@@ -1864,6 +1865,16 @@ impl Game {
     pub fn set_position(&mut self, entity: EntityId, position: [f32; 3]) {
         let (lo, hi) = id_halves(entity);
         unsafe { host_v2::set_position(lo, hi, position[0], position[1], position[2]) }
+    }
+
+    /// Place an active physics v2 kinematic body at a local position without sweeping
+    /// through the path it would have followed with `set_position`. Finite components
+    /// must be within ±1,000,000. Velocity is retained and acts from the destination.
+    /// The last successful position or movement command before the physics step
+    /// determines the movement mode. Invalid targets reject the entire callback.
+    pub fn teleport_kinematic(&mut self, entity: EntityId, position: [f32; 3]) {
+        let (lo, hi) = id_halves(entity);
+        unsafe { host_v2::teleport_kinematic(lo, hi, position[0], position[1], position[2]) }
     }
 
     /// Apply a world-space force at the center of mass for the next active physics step.

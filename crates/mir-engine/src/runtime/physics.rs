@@ -656,6 +656,82 @@ mod jump_tests {
     }
 
     #[test]
+    fn v2_character_tile_contacts_survive_rest_and_replay() {
+        use crate::runtime::{TileContact, events::Event};
+        use crate::tilemap::{GroundRunId, Layer, Tile};
+
+        let mut project = level(CharacterTuning::default());
+        // The floor is one merged run, while the wall belongs to another row.
+        project.scene.entities.pop();
+        project.scene.entities[0].transform.position = [0.5, 0.7, 0.];
+        project.scene.entities[0].gameplay.report_contacts = true;
+        project.scene.tiles = (-2..=4).map(|x| Tile {
+            cell: [x, -1], layer: Layer::Ground, texture: None, region: None,
+        }).chain([Tile {
+            cell: [2, 0], layer: Layer::Ground, texture: None, region: None,
+        }]).collect();
+        project.validate().unwrap();
+        let id = project.scene.entities[0].id;
+        let floor = GroundRunId { layer: None, row: -1, first_column: -2, last_column: 4 };
+        let wall = GroundRunId { layer: None, row: 0, first_column: 2, last_column: 2 };
+        let mut runtime = Runtime::new(&project).unwrap();
+        let mut trace = checkpoint::Trace::default();
+        let mut step = |runtime: &mut Runtime, input: Input| {
+            trace.record(checkpoint::Action::Tick(input.clone())).unwrap();
+            runtime.step(DT, input);
+            // This query adds no entity collision events for anonymous tile runs.
+            assert!(!runtime.events.current().iter().any(|event| matches!(event, Event::Collision { .. })));
+        };
+        let contacts = |runtime: &Runtime| {
+            let mut contacts: Vec<TileContact> = Vec::new();
+            assert!(runtime.visit_character_tile_contacts(id, |contact| contacts.push(contact)));
+            contacts.sort_by_key(|contact| contact.run);
+            contacts
+        };
+        assert!(contacts(&runtime).is_empty());
+        for _ in 0..30 {
+            step(&mut runtime, Input::default());
+        }
+        let rest = contacts(&runtime);
+        assert_eq!(rest.len(), 1, "{rest:?}");
+        assert_eq!(rest[0].run, floor);
+        assert!(rest[0].normal[1] > 0.99, "{rest:?}");
+        assert!((rest[0].point[1]).abs() < 0.001, "{rest:?}");
+
+        for _ in 0..30 {
+            step(&mut runtime, Input { move_x: 1., ..Default::default() });
+        }
+        for _ in 0..5 {
+            step(&mut runtime, Input::default());
+        }
+        let corner = contacts(&runtime);
+        assert_eq!(corner.iter().map(|hit| hit.run).collect::<Vec<_>>(), [floor, wall]);
+        assert!(corner[1].normal[0] < -0.99, "{corner:?}");
+        let game = checkpoint::game_id(&project).unwrap();
+        let bytes = checkpoint::encode(&game, 1, &trace, &runtime).unwrap();
+        let (_, _, restored) = checkpoint::restore(&project, &game, &bytes).unwrap();
+        assert_eq!(contacts(&restored), corner);
+
+        for _ in 0..15 {
+            runtime.step(DT, Input { move_x: -1., ..Default::default() });
+        }
+        assert_eq!(contacts(&runtime).iter().map(|hit| hit.run).collect::<Vec<_>>(), [floor]);
+        runtime.rewind();
+        assert!(contacts(&runtime).is_empty());
+        assert!(!runtime.visit_character_tile_contacts(Uuid::nil(), |_| unreachable!()));
+
+        project.scene.entities[0].gameplay.collision_mask &= !1;
+        let mut filtered = Runtime::new(&project).unwrap();
+        for _ in 0..30 {
+            filtered.step(DT, Input::default());
+        }
+        assert!(contacts(&filtered).is_empty());
+        project.settings.physics.version = PhysicsVersion::V1;
+        let v1 = Runtime::new(&project).unwrap();
+        assert!(!v1.visit_character_tile_contacts(id, |_| unreachable!()));
+    }
+
+    #[test]
     fn walking_off_a_ledge_allows_one_jump_until_the_coyote_window_expires() {
         let project = level(CharacterTuning {
             coyote_time: 0.5,

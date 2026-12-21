@@ -261,6 +261,8 @@ pub const PLAYER_PHYSICS_V2: &str = "MIR_PHYSICS_V2_1";
 pub const PLAYER_PHYSICS_DYNAMICS: &str = "MIR_PHYSICS_DYNAMICS_1";
 /// Player support for shape-aware sensors, goals, queries and contact details.
 pub const PLAYER_PHYSICS_QUERIES: &str = "MIR_PHYSICS_QUERIES_1";
+/// Player capability for the pathless kinematic placement script import.
+pub const PLAYER_PHYSICS_TELEPORT: &str = "MIR_PHYSICS_TELEPORT_1";
 /// Player marker for latched pressure plates and pushable props.
 pub const PLAYER_INTERACTIVE_PROPS: &str = "MIR_PLAYER_INTERACTIVE_PROPS_1";
 /// Player marker for smooth (filtered) sprite sampling.
@@ -958,6 +960,13 @@ pub fn check_web_player_features(
             ));
         }
     }
+    if let Some(path) = script_with_imports(project, crate::script_vm::requires_teleport_host)
+        && !web_profile(wasm, javascript, PLAYER_PHYSICS_TELEPORT, "physics_teleport_profile")
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_PHYSICS_TELEPORT}. Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
+    }
     if let Some(path) = script_with_imports(project, crate::script_vm::requires_rumble_host)
         && (!web_profile(wasm, javascript, PLAYER_SCRIPT_RUMBLE, "script_rumble_profile")
             || !javascript.windows(b"take_rumble_requests(".len())
@@ -1562,6 +1571,14 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     {
         return Err(format!(
             "{path} requires {PLAYER_SCRIPT_INPUT}. Rebuild the player template for Rust input frame imports."
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !includes(PLAYER_PHYSICS_TELEPORT)
+        && let Some(path) = script_with_imports(project, crate::script_vm::requires_teleport_host)
+    {
+        return Err(format!(
+            "{path} requires {PLAYER_PHYSICS_TELEPORT}. Rebuild the player template for kinematic teleport."
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2207,6 +2224,25 @@ mod tests {
         sprite.visual.as_mut().unwrap().sort_order = -3;
         ordered.scene.entities.push(sprite);
         assert!(check_player_features(&old, &ordered).unwrap_err().contains(PLAYER_SPRITE_STYLES));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn kinematic_teleport_requires_updated_players() {
+        let mut project = Project::new("Teleport".into(), "empty").unwrap();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let module = wat::parse_str(r#"(module
+            (import "mir_v2" "teleport_kinematic" (func (param i64 i64 f32 f32 f32))))"#).unwrap();
+        project.rust_modules.insert("scripts/teleport.rs".into(), STANDARD.encode(module));
+        let old = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_PHYSICS_V2}").as_bytes());
+        assert!(check_player_features(&old, &project).unwrap_err().contains(PLAYER_PHYSICS_TELEPORT));
+        let current = [&old, PLAYER_PHYSICS_TELEPORT.as_bytes()].concat();
+        check_player_features(&current, &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_PHYSICS_TELEPORT, r#"(func (export "physics_teleport_profile"))"#,
+            b"export function physics_teleport_profile(){}",
+            b"export function old_physics_teleport_profile(){}",
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

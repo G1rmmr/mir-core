@@ -174,13 +174,14 @@ jobs:
           for fixture in --rapier-fixture --rapier-ccd-fixture --gameplay-fixture --logic-fixture --user-events-fixture; do
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation
           done
-          for fixture in --physics-v2-fixture --collider-shapes-fixture --collider-strip-fixture --prefab-spawn-fixture --prefab-spawn-mixed-fixture --node-clone-fixture --large-island-fixture --large-island-contacts-fixture; do
+          for fixture in --physics-v2-fixture --collider-shapes-fixture --collider-strip-fixture --collider-two-strips-fixture --collider-four-strips-fixture --collider-bridge-strips-fixture --prefab-spawn-fixture --prefab-spawn-mixed-fixture --node-clone-fixture --large-island-fixture --large-island-contacts-fixture; do
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display
           done
+          cargo run --locked -p mir-engine --example runtime_allocations -- --tile-contact-fixture --require-zero-simulation --require-zero-display
       - name: Zero allocations on scene transitions
         # Restarts, scene changes and world rewinds must not allocate either.
         run: |
-          for fixture in --rapier-restart-fixture --persist-restart-fixture --persist-components-fixture --room-restart-fixture --scene-flow-fixture --persist-fixture --physics-v2-restart-fixture; do
+          for fixture in --rapier-restart-fixture --persist-restart-fixture --persist-components-fixture --room-restart-fixture --scene-flow-fixture --persist-fixture --physics-v2-restart-fixture --collider-scale-fixture; do
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display --require-zero-transitions
           done
       - name: Zero allocations in input routing and paused controls
@@ -188,6 +189,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Compare large physics islands across worker counts
+        # Reuse the allocation job's build. True serial and release measurements
+        # remain separate controls; one parallel worker still uses the parallel build.
+        run: |
+          cargo tree --locked -p mir-engine -e features -i rapier2d > "$RUNNER_TEMP/physics-features.txt"
+          python scripts/issue-6-physics.py --parallel-only --parallel-exe target/debug/examples/runtime_allocations --parallel-features "$RUNNER_TEMP/physics-features.txt" --rounds 1
       - name: Compare worker warm-up under parallel process load
         # Three batches let every warm-up mode run first once.
         run: |

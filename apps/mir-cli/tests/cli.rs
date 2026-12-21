@@ -155,6 +155,42 @@ fn new_check_build_and_headless_run_a_fresh_project() {
 }
 
 #[test]
+fn all_authoring_templates_round_trip_after_physics_v2_switch() {
+    use mir_engine::{package::GamePackage, runtime::checkpoint::game_id, PhysicsVersion};
+    use mir_project::project::ProjectSession;
+
+    let temp = tempfile::tempdir().unwrap();
+    for template in ["empty", "starter-2d", "platformer-2d", "scene-flow-2d"] {
+        let root = temp.path().join(template);
+        let path = root.as_os_str();
+        ok(&[os("new"), path, os("--template"), os(template)]);
+        ok(&[os("physics"), path, os("v2")]);
+        assert_eq!(ok(&[os("physics"), path]).trim(), "v2");
+        let session = ProjectSession::open(&root).unwrap();
+        let project = &session.editor.project;
+        assert_eq!(project.settings.physics.version, PhysicsVersion::V2);
+        assert!(std::iter::once(&project.scene)
+            .chain(&project.flow.scenes)
+            .all(|scene| !scene.rapier_props && !scene.rapier_player_push));
+        let expected = game_id(project).unwrap();
+        drop(session);
+        let reopened = ProjectSession::open(&root).unwrap();
+        assert_eq!(game_id(&reopened.editor.project).unwrap(), expected);
+        drop(reopened);
+
+        let package_path = temp.path().join(format!("{template}.json"));
+        ok(&[os("build"), path, os("-o"), package_path.as_os_str()]);
+        let package = GamePackage::from_json(&fs::read(&package_path).unwrap()).unwrap();
+        assert_eq!(package.project.settings.physics.version, PhysicsVersion::V2);
+        let project_hash = hash(&ok(&[os("run"), path, os("--headless"), os("--ticks"), os("120")]));
+        let package_hash = hash(&ok(&[
+            os("run"), package_path.as_os_str(), os("--headless"), os("--ticks"), os("120"),
+        ]));
+        assert_eq!(project_hash, package_hash, "{template}");
+    }
+}
+
+#[test]
 fn physics_changes_gravity_and_version_atomically() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Gravity");
@@ -1344,6 +1380,77 @@ fn ashwater_v2_hash_is_pinned() {
 
 const ASHWATER_V2_600: &str = "fcd7c50a08f97be7e901de701ac4899c7493594521ef25ba67257421647f07f8";
 const ASHWATER_V2_FULL: &str = "d794112091c7def89f5a8e22a8d9f917815317f0d5a9e78680f5d08a63f30d8e";
+
+/// The v2 input route actually reaches the beacon with the original level geometry.
+/// Keep the legacy replay and its v2 hash regression above independent of this route.
+#[test]
+fn ashwater_v2_winning_replay_is_pinned() {
+    use mir_engine::runtime::{Runtime, checkpoint, events::Event, exposure_trace};
+    use mir_project::{compiler::{Entry, PackagePlan}, project::ProjectSession};
+    use uuid::Uuid;
+
+    const PLAYER: Uuid = Uuid::from_u128(0x0af5d37828a45eec98669730a20ee2db);
+    const BEACON: Uuid = Uuid::from_u128(0x831c2c80b40d50f096cb0fc30489c374);
+    const WIN_TICK: usize = 1313;
+    const WIN_HASH: &str = "915b0916c5fd682e47d379e408dff04481e9cbe5933c6ba6a0a93b4174b1cdee";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = example("ashwater-spillway", temp.path());
+    let legacy = fs::read(root.join("replay.json")).unwrap();
+    let replay = root.join("replay-v2.json");
+    let inputs = exposure_trace::read_inputs(fs::File::open(&replay).unwrap()).unwrap();
+    assert_eq!(inputs.len(), WIN_TICK);
+
+    let mut session = ProjectSession::open(&root).unwrap();
+    // Exercise the in-memory edit, then independently the CLI's persisted switch.
+    assert_eq!(session.editor.project.settings.physics.version, mir_engine::PhysicsVersion::V1);
+    session.editor.apply(&mir_editor_core::Transaction {
+        request_id: Uuid::new_v4(),
+        project_id: session.editor.project.id,
+        base_revision: session.editor.revision,
+        label: "Physics v2".into(),
+        operations: vec![mir_editor_core::Edit::SetPhysicsVersion {
+            version: mir_engine::PhysicsVersion::V2,
+        }],
+    }).unwrap();
+    let (game, _) = PackagePlan::new(&session.editor.project, Entry::Export)
+        .unwrap().build(&session.root).unwrap();
+    drop(session);
+
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    let game_id = checkpoint::game_id(&game.project).unwrap();
+    let mut trace = checkpoint::Trace::default();
+    let mut restored: Option<Runtime> = None;
+    let won = |runtime: &Runtime| runtime.events.current().iter().any(|event| {
+        matches!(event, Event::GoalReached { player, goal } if *player == PLAYER && *goal == BEACON)
+    });
+    for (tick, input) in inputs.iter().enumerate() {
+        exposure_trace::step(&mut runtime, &inputs, tick);
+        trace.record(checkpoint::Action::Tick(input.clone())).unwrap();
+        assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
+        assert_eq!(won(&runtime), tick + 1 == WIN_TICK, "tick {}", tick + 1);
+        if let Some(restored) = restored.as_mut() {
+            exposure_trace::step(restored, &inputs, tick);
+            assert_eq!(won(restored), tick + 1 == WIN_TICK);
+        }
+        if tick + 1 == 600 {
+            let bytes = checkpoint::encode(&game_id, 1, &trace, &runtime).unwrap();
+            let (_, _, world) = checkpoint::restore(&game.project, &game_id, &bytes).unwrap();
+            assert_eq!(checkpoint::state_hash(&world).unwrap(), checkpoint::state_hash(&runtime).unwrap());
+            restored = Some(world);
+        }
+    }
+    assert!(runtime.player_outcome(PLAYER).unwrap().1);
+    assert_eq!(checkpoint::state_hash(&runtime).unwrap(), WIN_HASH);
+    assert_eq!(checkpoint::state_hash(&restored.unwrap()).unwrap(), WIN_HASH);
+
+    ok(&[os("physics"), root.as_os_str(), os("v2")]);
+    assert_eq!(hash(&ok(&[os("replay"), root.as_os_str(), replay.as_os_str(), os("--expect"), os(WIN_HASH)])), WIN_HASH);
+    let package = temp.path().join("ashwater-v2.json");
+    ok(&[os("build"), root.as_os_str(), os("-o"), package.as_os_str()]);
+    assert_eq!(hash(&ok(&[os("replay"), package.as_os_str(), replay.as_os_str(), os("--expect"), os(WIN_HASH)])), WIN_HASH);
+    assert_eq!(fs::read(root.join("replay.json")).unwrap(), legacy);
+}
 
 #[test]
 fn canonical_layout_build_is_explicit_and_preserves_legacy() {

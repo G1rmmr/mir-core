@@ -320,6 +320,22 @@ pub fn ground_runs(tiles: &[Tile], layers: &[LayerInfo]) -> Vec<([f32; 3], [f32;
     out
 }
 
+/// Scene-local identity of a merged horizontal tile collider. The cell range
+/// is inclusive. All solid unit-grid layers share one grid (`layer: None`);
+/// every sprite grid has its own layer. Reordering tiles or layers does not
+/// change this identity, but editing the occupied cells may change the range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroundRunId {
+    /// Sprite-grid layer, or the shared unit grid.
+    pub layer: Option<Layer>,
+    /// Y cell coordinate.
+    pub row: i16,
+    /// Lowest X cell coordinate in the merged run.
+    pub first_column: i16,
+    /// Highest X cell coordinate in the merged run.
+    pub last_column: i16,
+}
+
 /// Zero groups the shared unit grid. The other keys are one-based layer indices.
 pub(crate) type SolidCell = (usize, Cell);
 
@@ -328,6 +344,15 @@ pub(crate) fn for_each_ground_run(
     layers: &[LayerInfo],
     cells: &mut Vec<SolidCell>,
     mut visit: impl FnMut([f32; 3], [f32; 2]),
+) {
+    for_each_ground_run_identified(tiles, layers, cells, |_, center, size| visit(center, size));
+}
+
+pub(crate) fn for_each_ground_run_identified(
+    tiles: &[Tile],
+    layers: &[LayerInfo],
+    cells: &mut Vec<SolidCell>,
+    mut visit: impl FnMut(GroundRunId, [f32; 3], [f32; 2]),
 ) {
     cells.clear();
     cells.extend(tiles.iter().filter_map(|t| {
@@ -347,6 +372,12 @@ pub(crate) fn for_each_ground_run(
         let (origin, pitch) = grid.map_or(([0.; 2], [1.; 2]), |g| (g.origin, g.pitch));
         let width = run.len() as f32 * pitch[0];
         visit(
+            GroundRunId {
+                layer: key.checked_sub(1).map(|i| layers[i].id),
+                row: y,
+                first_column: x,
+                last_column: run.last().unwrap().1[0],
+            },
             [
                 origin[0] + f32::from(x) * pitch[0] + width / 2.,
                 origin[1] + (f32::from(y) + 0.5) * pitch[1],
@@ -500,8 +531,40 @@ mod tests {
         assert_eq!(runs[0].1, [0.75, 0.125]);
         assert!((runs[0].0[0] + 5.375).abs() < 0.00001);
         assert!((runs[0].0[1] + 0.4875).abs() < 0.00001);
+        let mut ids = Vec::new();
+        for_each_ground_run_identified(&tiles, &layers, &mut Vec::new(), |id, _, _| ids.push(id));
+        assert_eq!(ids, [GroundRunId {
+            layer: Some(layer), row: 0, first_column: -1, last_column: 1,
+        }]);
         layers[2].grid.as_mut().unwrap().pitch[0] = f32::MAX;
         assert!(validate_layers(&layers).is_err());
+    }
+    #[test]
+    fn shared_grid_run_identity_is_independent_of_layer_and_cell_order() {
+        let mut layers = defaults();
+        let mut extra = layers.iter().find(|layer| layer.id == Layer::Ground).unwrap().clone();
+        extra.id = Layer::Custom(14);
+        extra.name = "More solid tiles".into();
+        layers.push(extra);
+        let tile = |x, layer| Tile { cell: [x, -2], layer, texture: None, region: None };
+        let mut tiles = vec![
+            tile(-2, Layer::Ground),
+            tile(-1, Layer::Custom(14)),
+            tile(-1, Layer::Ground), // duplicate cell from overlapping layers
+            tile(0, Layer::Ground),
+        ];
+        let identify = |tiles: &[Tile], layers: &[LayerInfo]| {
+            let mut ids = Vec::new();
+            for_each_ground_run_identified(tiles, layers, &mut Vec::new(), |id, _, _| ids.push(id));
+            ids
+        };
+        let ids = identify(&tiles, &layers);
+        assert_eq!(ids, [GroundRunId {
+            layer: None, row: -2, first_column: -2, last_column: 0,
+        }]);
+        tiles.reverse();
+        layers.reverse();
+        assert_eq!(identify(&tiles, &layers), ids);
     }
     #[test]
     fn transparent_atlas_cells_and_nondivisible_sizes() {

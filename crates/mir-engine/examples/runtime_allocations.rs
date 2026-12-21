@@ -3,6 +3,12 @@
 mod node_clone;
 #[path = "runtime_allocations/queries.rs"]
 mod queries;
+#[path = "runtime_allocations/multi_strip.rs"]
+mod multi_strip;
+#[path = "runtime_allocations/scale.rs"]
+mod scale;
+#[path = "runtime_allocations/tile_contacts.rs"]
+mod tile_contacts;
 
 use mir_engine::{
     Body, BodyKind, Entity, Project,
@@ -115,7 +121,7 @@ struct Transition {
     restart: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Replay {
     ticks: usize,
     #[serde(flatten)]
@@ -2387,6 +2393,7 @@ const FORCE_PROBE: uuid::Uuid = uuid::Uuid::from_u128(0xf02ce);
 const SWEEP_PROBE: uuid::Uuid = uuid::Uuid::from_u128(0xf02cf);
 const LARGE_ISLAND_TAIL: uuid::Uuid = uuid::Uuid::from_u128(0x151a);
 const LARGE_ISLAND_FLOOR: uuid::Uuid = uuid::Uuid::from_u128(0x151b);
+const LARGE_ISLAND_STOP: uuid::Uuid = uuid::Uuid::from_u128(0x151c);
 
 /// A single island of 128 dynamic bodies whose initially separated shapes
 /// contact after the simulation starts.
@@ -2395,11 +2402,21 @@ fn large_island_fixture(
 ) -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use mir_engine::{Joint2D, JointKind};
     let mut project = Project::new("Large physics island allocation fixture".into(), "empty")?;
+    // The state hash includes the scene and entity IDs. Fix them before creating
+    // any joint so fresh processes compare the same world, rather than fresh UUIDs.
+    let base = if floor_contacts { 0x152000 } else { 0x151000 };
+    project.id = uuid::Uuid::from_u128(base);
+    project.scene.id = uuid::Uuid::from_u128(base + 1);
     project.settings.two_dimensional = true;
     project.settings.physics.version = mir_engine::PhysicsVersion::V2;
     let y = if floor_contacts { 3. } else { 0. };
     for index in 0..128 {
         let mut link = Entity::sprite("Link", [index as f32 * 0.3, y, 0.], [0.25; 3], [1.; 4]);
+        link.id = if index == 127 {
+            LARGE_ISLAND_TAIL
+        } else {
+            uuid::Uuid::from_u128(base + 2 + index as u128)
+        };
         link.body = Some(Body {
             gravity: if floor_contacts { 9.8 } else { 0. },
             initial_velocity: if floor_contacts { [0., 0.] } else { [2., 0.] },
@@ -2412,9 +2429,6 @@ fn large_island_fixture(
                 ..Joint2D::new(JointKind::Fixed, previous.id)
             });
         }
-        if index == 127 {
-            link.id = LARGE_ISLAND_TAIL;
-        }
         project.scene.entities.push(link);
     }
     let mut stop = if floor_contacts {
@@ -2423,7 +2437,10 @@ fn large_island_fixture(
         floor.gameplay.report_contacts = true;
         floor
     } else {
-        Entity::sprite("Stop", [40., 0., 0.], [0.3, 2., 1.], [1.; 4])
+        let mut stop = Entity::sprite("Stop", [40., 0., 0.], [0.3, 2., 1.], [1.; 4]);
+        stop.id = LARGE_ISLAND_STOP;
+        stop.gameplay.report_contacts = true;
+        stop
     };
     stop.body = Some(Body { kind: BodyKind::Static, ..Default::default() });
     project.scene.entities.push(stop);
@@ -3282,7 +3299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let source = args
         .next()
-        .ok_or("Expected game.json path, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-spawn-mixed-fixture, --node-clone-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-strip-fixture, --large-island-fixture, --large-island-contacts-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
+        .ok_or("Expected game.json path, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-spawn-mixed-fixture, --node-clone-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --tile-contact-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-scale-fixture, --collider-strip-fixture, --collider-two-strips-fixture, --collider-four-strips-fixture, --collider-bridge-strips-fixture, --large-island-fixture, --large-island-contacts-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
     if source == "--compare-gameplay-rules" {
         return compare_gameplay_rules();
     }
@@ -3333,6 +3350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         physics_v2_restart_fixture()?
     } else if source == "--character-fixture" {
         character_fixture()?
+    } else if source == "--tile-contact-fixture" {
+        tile_contacts::fixture()?
     } else if source == "--joint-fixture" {
         joint_fixture()?
     } else if source == "--large-island-fixture" || source == "--large-island-contacts-fixture" {
@@ -3341,8 +3360,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queries::fixture()?
     } else if source == "--collider-shapes-fixture" {
         collider_shapes_fixture()?
+    } else if source == "--collider-scale-fixture" {
+        scale::fixture()?
     } else if source == "--collider-strip-fixture" {
         collider_strip_fixture()?
+    } else if let Some(layout) = multi_strip::Layout::from_flag(&source) {
+        multi_strip::fixture(layout)?
     } else {
         let game = GamePackage::from_json(&std::fs::read(&source)?)?;
         let trace = serde_json::from_slice(&std::fs::read(
@@ -3373,11 +3396,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let (mut require_zero_simulation, mut require_zero_display, mut require_zero_transitions) =
         (false, false, false);
-    let (mut tick_timings, mut print_hash) = (false, false);
+    let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
     for option in &options {
         match option.to_str() {
             Some("--tick-timings") => tick_timings = true,
             Some("--print-hash") => print_hash = true,
+            Some("--hash-trace") => hash_trace = true,
             Some("--render") if cfg!(feature = "render") => {}
             Some("--audio") if cfg!(feature = "native-audio") => {}
             Some("--require-zero-simulation") => require_zero_simulation = true,
@@ -3485,11 +3509,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut island_floor_contacts = (source == "--large-island-contacts-fixture")
         .then(|| std::collections::HashSet::with_capacity(128));
     let mut first_floor_tick = None;
+    let mut first_stop_tick = None;
     let mut query_probe = (source == "--queries-fixture").then(queries::Probe::default);
+    let mut scale_probe = (source == "--collider-scale-fixture").then(scale::Probe::default);
+    let mut multi_strip_probe = multi_strip::Layout::from_flag(&source).map(multi_strip::Probe::new);
     let mut clone_probe =
         (source == "--node-clone-fixture").then(|| node_clone::Probe::new(&game.project));
     let mut durations: Vec<std::time::Duration> =
         Vec::with_capacity(trace.iter().map(|row| row.ticks).sum());
+    if print_hash || hash_trace {
+        use sha2::{Digest, Sha256};
+        use mir_engine::runtime::checkpoint::{game_id, state_hash};
+        println!("game id: {}", game_id(&game.project)?);
+        println!("input hash: {}", hex::encode(Sha256::digest(serde_json::to_vec(&trace)?)));
+        println!("initial state hash: {}", state_hash(&world)?);
+    }
     for row in trace {
         for _ in 0..row.ticks {
             let input = row.input.clone();
@@ -3505,6 +3539,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if query_probe.is_some() {
                     queries::query(&world)?;
                 }
+                if let Some(probe) = &multi_strip_probe {
+                    probe.before_step(&mut world, ticks.count + transitions.count + 1)?;
+                }
                 if let Some(tick @ 1..=60) = joint_tick {
                     if tick == 1 && !world.apply_impulse(FORCE_PROBE, [0., 4.]) {
                         return Err("Impulse rejected in the joint fixture");
@@ -3517,6 +3554,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 world.step(1. / 60., input);
+                if source == "--tile-contact-fixture" {
+                    tile_contacts::verify(&world, ticks.count + transitions.count + 1)?;
+                }
                 Ok(())
             });
             TRACE_TICK.store(0, Ordering::Relaxed);
@@ -3524,6 +3564,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let elapsed = started.elapsed();
             if tick_timings && before == world.scene_generation {
                 durations.push(elapsed);
+            }
+            // Diagnostics run outside the allocation and tick timing samples. Use
+            // a separate execution when investigating the first divergent tick.
+            if hash_trace {
+                println!("state hash at tick {}: {}",
+                    ticks.count + transitions.count + 1,
+                    mir_engine::runtime::checkpoint::state_hash(&world)?);
             }
             if joint_tick == Some(60) {
                 joint_samples.push(joint_sample(&world)?);
@@ -3534,6 +3581,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(probe) = &mut query_probe {
                 probe.observe(&world, ticks.count + transitions.count + 1)?;
+            }
+            if let Some(probe) = &mut scale_probe {
+                probe.observe(&world, before)?;
+            }
+            if let Some(probe) = &mut multi_strip_probe {
+                probe.observe(&world, ticks.count + transitions.count + 1);
             }
             if let Some(tick @ 1..=2) = joint_tick {
                 let [x, y] = world.entity_position_2d(SWEEP_PROBE).ok_or("Missing sweep probe")?;
@@ -3562,6 +3615,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for event in world.events.current() {
                 match event {
+                    mir_engine::runtime::events::Event::Collision {
+                        entities,
+                        entered: true,
+                        ..
+                    } if source == "--large-island-fixture"
+                        && entities.contains(&LARGE_ISLAND_STOP) =>
+                    {
+                        first_stop_tick.get_or_insert(ticks.count + 1);
+                    }
                     mir_engine::runtime::events::Event::Collision {
                         entities,
                         entered: true,
@@ -3818,13 +3880,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             durations.last().unwrap().as_secs_f64() * 1000.
         );
     }
-    if print_hash {
+    if print_hash || hash_trace {
         println!(
             "state hash: {}",
             mir_engine::runtime::checkpoint::state_hash(&world)?
         );
     }
     if let Some(probe) = query_probe {
+        probe.finish(&world, ticks.count)?;
+    }
+    if let Some(probe) = scale_probe {
+        probe.finish(&world)?;
+    }
+    if let Some(probe) = multi_strip_probe {
         probe.finish(&world, ticks.count)?;
     }
     if let Some(probe) = clone_probe {
@@ -3860,6 +3928,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         println!("characters: step, snap, slope, coyote time, buffered and short jumps, one-way landing and compound rider verified");
+    }
+    if source == "--tile-contact-fixture" {
+        if ticks.count != 150 || !world.diagnostics.is_empty() {
+            return Err("Tile contact fixture did not complete 150 ticks cleanly".into());
+        }
+        println!("tiles: resting floor, compound deduplication, corner contacts, and exit verified");
     }
     if source == "--physics-v2-fixture" || source == "--physics-v2-restart-fixture" {
         let scene = world.snapshot();
@@ -4338,10 +4412,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if let Some(farthest) = island_farthest {
-        if ticks.count != 600 || !(39.5..40.).contains(&farthest) || !world.diagnostics.is_empty() {
+        let first = first_stop_tick.ok_or("No wall contacts in the large island fixture")?;
+        if ticks.count != 600 || first <= 1 || !(39.5..40.).contains(&farthest) || !world.diagnostics.is_empty() {
             return Err(format!("Large island did not reach the stop: max tail x={farthest}, {:?}", world.diagnostics).into());
         }
-        println!("Large island: 128 dynamic bodies, maximum tail x={farthest:.3}");
+        println!("Large island: 128 dynamic bodies, maximum tail x={farthest:.3}, first wall contact at tick {first}");
     }
     if let Some(contacts) = island_floor_contacts {
         let first = first_floor_tick.ok_or("No floor contacts in the large island fixture")?;

@@ -374,8 +374,8 @@ fn collider_shapes() -> Value {
         ],
         "notes": [
             "Physics v2 only. Requires a 2D body. A player controller can use a dynamic body with one to eight solid shapes. Players cannot use sensors, polylines or one_way.",
-            "Coordinates are world units from the entity's origin, turned with its rotation; the transform scale does not apply, except that a negative scale on one axis mirrors the shapes. Shapes take the scale the entity has at load; flipping it during play does not mirror them again.",
-            "A body without mir.collider collides as the box of its visual size times its scale.",
+            "Explicit collider coordinates are world units from the entity's origin, turned with its rotation; scaling does not change their dimensions, and a negative world-scale determinant mirrors the shapes.",
+            "A body without mir.collider collides as the box of its visual size times its world scale. In v2 this box updates during play when its size changes, including parent transforms.",
             "one_way defaults to false. On a solid static or kinematic body, set it to true to let characters and dynamic bodies pass from below and land on upward-facing surfaces (+Y).",
             "sensor: true makes the shapes pass through bodies; sensor events are not reported yet.",
             "Sensors, raycasts and goal checks still use the entity's box.",

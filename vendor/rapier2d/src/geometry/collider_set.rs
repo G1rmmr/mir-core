@@ -56,17 +56,26 @@ pub struct ColliderSet {
 
 impl ColliderSet {
     /// Makes this set a copy of `src` (MIR patch, see `crate::data::restore`). A collider
-    /// clone only shares its shape, so rewriting one does not allocate.
+    /// clone only shares its shape, so rewriting one does not allocate. An exclusively
+    /// owned cuboid keeps its allocation for later resizing.
     pub(crate) fn restore_from(&mut self, src: &Self) {
         let Self {
             colliders,
             modified_colliders,
             removed_colliders,
         } = self;
-        colliders.restore_from_with(&src.colliders, Collider::clone_from);
+        colliders.restore_from_with(&src.colliders, Collider::restore_from);
         modified_colliders.restore_from(&src.modified_colliders);
         removed_colliders.clone_from(&src.removed_colliders);
     }
+    /// MIR: detach a collider's shape from its load-time snapshot without
+    /// marking the geometry as changed. Call during world preparation only.
+    pub fn detach_shape(&mut self, handle: ColliderHandle) {
+        if let Some(collider) = self.get_mut_internal(handle) {
+            collider.detach_shape();
+        }
+    }
+
     /// Creates a new empty collection of colliders.
     pub fn new() -> Self {
         ColliderSet {

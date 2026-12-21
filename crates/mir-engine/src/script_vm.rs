@@ -77,6 +77,12 @@ pub(crate) fn requires_dynamics_host(bytes: &[u8]) -> bool {
     imports_host(bytes, |name| matches!(name, "apply_force" | "apply_impulse"))
 }
 
+/// Explicit kinematic teleport is an optional script ABI extension.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_teleport_host(bytes: &[u8]) -> bool {
+    imports_host(bytes, |name| name == "teleport_kinematic")
+}
+
 /// Detect optional physics query imports even without an authored collider.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn requires_queries_host(bytes: &[u8]) -> bool {
@@ -360,6 +366,10 @@ pub(crate) enum ScriptCommand {
         entity: EntityId,
         value: [f32; 3],
     },
+    TeleportKinematic {
+        entity: EntityId,
+        value: [f32; 3],
+    },
     SetRotation {
         entity: EntityId,
         value: [f32; 4],
@@ -636,7 +646,7 @@ impl FrameInputs {
                         inputs.actions |= name == "input_action";
                     }
                     "position" | "rotation" | "scale" | "has_transform" | "set_position"
-                    | "set_rotation" | "set_scale" => inputs.transforms = true,
+                    | "set_rotation" | "set_scale" | "teleport_kinematic" => inputs.transforms = true,
                     "query_begin" | "query_entity" => inputs.query = true,
                     "field_number" | "field_boolean" | "field_vec2" | "field_color"
                     | "has_field" | "set_field_number" | "set_field_boolean" | "set_field_vec2"
@@ -2945,6 +2955,17 @@ fn register_v2_transform_imports(linker: &mut Linker<Host>) -> Result<(), Error>
     )?;
     linker.func_wrap(
         module,
+        "teleport_kinematic",
+        |mut c: Caller<Host>, low: u64, high: u64, x: f32, y: f32, z: f32| -> Result<(), Error> {
+            let value = [x, y, z];
+            check_transform(&value, MAX_TRANSFORM)?;
+            let host = c.data_mut();
+            let entity = target(&host.frame, low, high)?;
+            host.push(ScriptCommand::TeleportKinematic { entity, value })
+        },
+    )?;
+    linker.func_wrap(
+        module,
         "set_rotation",
         |mut c: Caller<Host>,
          low: u64,
@@ -4251,6 +4272,7 @@ mod tests {
                 i.transforms
             }),
             ("set_scale", "(param i64 i64 f32 f32 f32)", |i| i.transforms),
+            ("teleport_kinematic", "(param i64 i64 f32 f32 f32)", |i| i.transforms),
             ("apply_force", "(param i64 i64 f32 f32)", |i| !i.transforms),
             ("apply_impulse", "(param i64 i64 f32 f32)", |i| !i.transforms),
             ("raycast_hit", "(param f32 f32 f32 f32 i32 i32) (result i32)", |i| i.world_read),

@@ -66,3 +66,5 @@ The `--collider-strip-fixture` exercises both the mixed-shape slope and a plank
 over 255 segments in the same simulation.
 
 [Upstream repository](https://github.com/dimforge/rapier)
+
+Implicit visual boxes now get a unique live cuboid allocation at world preparation using `ColliderSet::detach_shape`. Rewind copies the source cuboid value into an exclusively owned destination shape while restoring the collider state; query snapshots store implicit and tile cuboids inline. Shared explicit shapes retain the original snapshot behavior. This permits repeated resizing without copy-on-write allocations.

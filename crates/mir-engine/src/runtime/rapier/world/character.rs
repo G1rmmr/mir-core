@@ -42,6 +42,23 @@ impl Geometry {
     }
 }
 
+pub(super) fn query_geometry<'a>(
+    geometry: Option<&'a [Geometry; 2]>,
+    body: RigidBodyHandle,
+    row: &Row,
+    parts: &[Part],
+    world: &'a PhysicsWorld,
+    center: Vector,
+) -> (&'a dyn Shape, Pose) {
+    if let Some(geometry) = geometry {
+        return geometry[usize::from(row.reversed)].query(world, body, center);
+    }
+    let collider = &world.colliders[parts[row.first_part as usize].collider];
+    let mut pose = *world.bodies[body].position();
+    pose.translation = center;
+    (collider.shape(), pose)
+}
+
 // The standalone headless example can link the upstream crate without MIR's
 // patches. It already uses the legacy slope algorithm.
 #[cfg(not(feature = "zero-alloc"))]
@@ -82,6 +99,83 @@ pub(super) fn controller(
 }
 
 impl PhysicsV2 {
+    /// Visits nearby tile runs from the current rigid-body pose. Work is done
+    /// only on demand. Inspect individual parts so a compound body reports a run
+    /// once without constructing a compound shape or a temporary contact list.
+    fn visit_tile_contacts(
+        &self,
+        slot: usize,
+        mut visit: impl FnMut(crate::runtime::TileContact),
+    ) -> bool {
+        use crate::runtime::TileContact;
+
+        let Some(row) = self.row(slot).filter(|row| row.active) else {
+            return false;
+        };
+        let Kind::Character(body) = row.kind else {
+            return false;
+        };
+        let world = self.world();
+        let body_pose = world.bodies[body].position();
+        let parts = &self.parts[row.parts()];
+        let active_parts = || {
+            parts.iter()
+                .map(|part| &world.colliders[part.collider])
+                .filter(|collider| collider.is_enabled() && !collider.is_sensor())
+                .map(|collider| {
+                    let pose = body_pose * collider.position_wrt_parent().unwrap();
+                    (collider, pose)
+                })
+        };
+        let Some(bounds) = active_parts()
+            .map(|(collider, pose)| collider.shape().compute_aabb(&pose))
+            .reduce(|bounds, next| bounds.merged(&next))
+        else {
+            return true;
+        };
+        let queries = world.broad_phase.as_query_pipeline(
+            world.narrow_phase.query_dispatcher(),
+            &world.bodies,
+            &world.colliders,
+            QueryFilter::new().exclude_sensors().exclude_rigid_body(body),
+        );
+        for (handle, tile) in queries.intersect_aabb_conservative(bounds.loosened(RESTING_GAP)) {
+            let Ok(index) = self.tile_runs.binary_search_by_key(&handle.into_raw_parts(), |(h, _)| {
+                h.into_raw_parts()
+            }) else {
+                continue;
+            };
+            if !tile.is_enabled() {
+                continue;
+            }
+            let mut nearest = None::<rapier2d::parry::query::Contact>;
+            for (part, pose) in active_parts() {
+                if !part.collision_groups().test(tile.collision_groups()) {
+                    continue;
+                }
+                let Ok(Some(sample)) = contact(
+                    &pose, part.shape(), tile.position(), tile.shape(), RESTING_GAP,
+                ) else {
+                    continue;
+                };
+                if sample.dist <= RESTING_GAP
+                    && nearest.is_none_or(|previous| sample.dist < previous.dist)
+                {
+                    nearest = Some(sample);
+                }
+            }
+            if let Some(sample) = nearest {
+                visit(TileContact {
+                    run: self.tile_runs[index].1,
+                    point: sample.point2.to_array(),
+                    normal: sample.normal2.to_array(),
+                    distance: sample.dist,
+                });
+            }
+        }
+        true
+    }
+
     /// A sweep doesn't report a wall alongside a stationary character. Test each actual
     /// surface at the final pose, including slopes and platform targets. Report a row
     /// just once even when several of its parts touch several character parts.
@@ -95,8 +189,10 @@ impl PhysicsV2 {
     ) {
         let world = self.world();
         let state = &self.characters[character];
-        let geometry = &state.geometry[usize::from(self.rows[state.row].reversed)];
-        let (shape, pose) = geometry.query(world, state.body, Vector::new(center.x, center.y));
+        let (shape, pose) = query_geometry(
+            state.geometry.as_ref(), state.body,
+            &self.rows[state.row], &self.parts, world, Vector::new(center.x, center.y),
+        );
         let bounds = shape.compute_aabb(&pose).loosened(RESTING_GAP);
         for row in &self.rows {
             if !row.active || !matches!(row.kind, Kind::Fixed | Kind::Kinematic(_)) {
@@ -135,5 +231,30 @@ impl PhysicsV2 {
                 touching(row.entity.slot(), sample);
             }
         }
+    }
+}
+
+impl Runtime {
+    /// Visits tiles presently touching a physics v2 character, including the
+    /// controller's resting gap. Returns false for an absent entity, a non-
+    /// character body, or physics v1. A valid character may have no contacts.
+    ///
+    /// Samples the loaded or last synchronized physical pose, including paused
+    /// or rewound worlds. Reports each merged run once even when multiple
+    /// character parts meet it. The closest part wins; equal distances preserve
+    /// authored part order. Delivery order between different runs is unspecified;
+    /// compare or sort their stable scene-local IDs if order matters. No contact
+    /// events are generated and no entity IDs are invented for tiles.
+    pub fn visit_character_tile_contacts(
+        &self,
+        id: uuid::Uuid,
+        visit: impl FnMut(crate::runtime::TileContact),
+    ) -> bool {
+        let Some(entity) = self.resolve(id) else {
+            return false;
+        };
+        self.physics_v2.as_deref().is_some_and(|physics| {
+            physics.visit_tile_contacts(entity.slot(), visit)
+        })
     }
 }

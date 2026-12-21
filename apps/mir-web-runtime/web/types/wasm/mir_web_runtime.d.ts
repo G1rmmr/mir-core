@@ -82,6 +82,11 @@ export function input_sources_profile(): string;
 export function pad_mouse_input_profile(): string;
 
 /**
+ * Capability for pathless kinematic placement in compiled game scripts.
+ */
+export function physics_teleport_profile(): string;
+
+/**
  * Capability for layered scene content and cross-scene authored targets.
  */
 export function scene_world_targets_profile(): string;
