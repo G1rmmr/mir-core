@@ -7,6 +7,7 @@ mod cursor;
 mod event;
 mod event_handler;
 mod event_loop;
+mod ime_startup;
 mod ffi;
 mod menu;
 mod monitor;

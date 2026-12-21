@@ -22,6 +22,7 @@ use super::event::{
     code_to_key, code_to_location, create_key_event, event_mods, lalt_pressed, ralt_pressed,
     scancode_to_physicalkey, KeyEventExtra,
 };
+use super::ime_startup::ImeStartup;
 use super::window::WinitWindow;
 use super::DEVICE_ID;
 use crate::dpi::{LogicalPosition, LogicalSize};
@@ -120,6 +121,7 @@ pub struct ViewState {
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
     ime_state: Cell<ImeState>,
+    ime_startup: RefCell<ImeStartup>,
     input_source: RefCell<Option<Retained<NSString>>>,
 
     /// True iff the application wants IME events.
@@ -275,6 +277,8 @@ declare_class!(
         ) {
             // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
+            self.ivars().ime_startup.borrow_mut().other_callback();
+            if !self.ivars().ime_allowed.get() { return; }
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let (marked_text, string) = if string.is_kind_of::<NSAttributedString>() {
@@ -337,7 +341,9 @@ declare_class!(
         #[method(unmarkText)]
         fn unmark_text(&self) {
             trace_scope!("unmarkText");
+            self.ivars().ime_startup.borrow_mut().other_callback();
             *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+            if !self.ivars().ime_allowed.get() { return; }
 
             let input_context = self.inputContext().expect("input context");
             input_context.discardMarkedText();
@@ -405,6 +411,8 @@ declare_class!(
                 unsafe { &*string }.to_string()
             };
 
+            self.ivars().ime_startup.borrow_mut().insert(&string);
+            if !self.ivars().ime_allowed.get() { return; }
             let is_control = string.chars().next().is_some_and(|c| c.is_control());
 
             // Commit only if we have marked text.
@@ -420,6 +428,7 @@ declare_class!(
         #[method(doCommandBySelector:)]
         fn do_command_by_selector(&self, _command: Sel) {
             trace_scope!("doCommandBySelector:");
+            self.ivars().ime_startup.borrow_mut().other_callback();
             // We shouldn't forward any character from just committed text, since we'll end up sending
             // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
             // which is not desired given it was used to confirm IME input.
@@ -469,8 +478,34 @@ declare_class!(
             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
             // is not handled by IME and should be handled by the application)
             if self.ivars().ime_allowed.get() {
+                // winit#3095 / #4744: Apple Korean can insert the first raw jamo
+                // instead of starting preedit. Retry only that exact callback once.
+                let source = self.current_input_source();
+                let source_name = source.as_ref().map(|s| s.to_string()).unwrap_or_default();
+                let characters = unsafe { event.characters() }.map(|s| s.to_string()).unwrap_or_default();
+                let mods = event_mods(&event).state();
+                let eligible = old_ime_state == ImeState::Disabled
+                    && !unsafe { self.hasMarkedText() }
+                    && !unsafe { event.isARepeat() }
+                    && !mods.intersects(ModifiersState::SUPER | ModifiersState::CONTROL | ModifiersState::ALT)
+                    && self.ime_retry_has_focus();
+                let serial = self.ivars().ime_startup.borrow_mut().begin(&source_name, &characters, eligible);
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                let current_source = self.current_input_source();
+                let same_source = match (source.as_deref(), current_source.as_deref()) {
+                    (Some(previous), Some(current)) => unsafe { previous.isEqualToString(current) },
+                    (None, None) => true,
+                    _ => false,
+                };
+                let same_context = self.ivars().ime_allowed.get()
+                    && self.ivars().ime_state.get() == ImeState::Disabled
+                    && !unsafe { self.hasMarkedText() }
+                    && same_source && self.ime_retry_has_focus();
+                let retry = self.ivars().ime_startup.borrow_mut().finish(serial, same_context);
+                if retry {
+                    unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                }
 
                 // If the text was committed we must treat the next keyboard event as IME related.
                 if self.ivars().ime_state.get() == ImeState::Committed {
@@ -805,6 +840,7 @@ impl WinitView {
             phys_modifiers: Default::default(),
             tracking_rect: Default::default(),
             ime_state: Default::default(),
+            ime_startup: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
             forward_key_to_app: Default::default(),
@@ -852,6 +888,11 @@ impl WinitView {
         !matches!(self.ivars().ime_state.get(), ImeState::Disabled)
     }
 
+    fn ime_retry_has_focus(&self) -> bool {
+        let window = self.window();
+        window.isKeyWindow() && window.firstResponder().is_some_and(|responder| *responder == ***self)
+    }
+
     fn current_input_source(&self) -> Option<Retained<NSString>> {
         self.inputContext().expect("input context").selectedKeyboardInputSource()
     }
@@ -882,6 +923,7 @@ impl WinitView {
         if self.ivars().ime_allowed.get() == ime_allowed {
             return;
         }
+        self.ivars().ime_startup.borrow_mut().reset();
         self.ivars().ime_allowed.set(ime_allowed);
         if self.ivars().ime_allowed.get() {
             return;
@@ -894,6 +936,8 @@ impl WinitView {
             self.ivars().ime_state.set(ImeState::Disabled);
             self.queue_event(WindowEvent::Ime(Ime::Disabled));
         }
+        // Discard the native composition after disarming callbacks.
+        self.inputContext().expect("input context").discardMarkedText();
     }
 
     pub(super) fn set_ime_cursor_area(&self, position: NSPoint, size: NSSize) {
