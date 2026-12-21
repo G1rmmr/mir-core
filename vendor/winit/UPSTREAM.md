@@ -44,4 +44,14 @@ queue drains. Disabling IME drops the result even if the same click focuses
 a new field. A continuing syllable flushes the previous result before its
 preedit. Enter still commits once, before the next key is processed.
 
+The macOS backend also ports the narrowly scoped first-key Korean IME retry
+from [winit#4744](https://github.com/rust-windowing/winit/pull/4744)
+(kijoong-kim, revision `5c5c4db9`). When Apple Korean returns one matching raw
+compatibility jamo during an eligible initial key, the retained event is
+interpreted once more before ordinary keyboard dispatch. The policy rejects
+changed focus/source, other callbacks, nested dispatch, repeats and shortcuts;
+it does not synthesize text or rewrite committed content. Disabling IME also
+discards the native marked text after disarming the client, preventing delayed
+callbacks from reviving an abandoned field.
+
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.
