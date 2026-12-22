@@ -253,8 +253,9 @@ runtime projection is not a per-frame operation.
 
 Use `mir build <project> --canonical-layout -o <new-game.json>` to opt in to a
 separate portable package. Keep the deployed legacy package and original saves.
-Canonical V1 treats a positions-only flow as a single-scene game; legacy
-routing remains unchanged. Cache entries are separated by layout policy, and
+Both layouts treat a scene graph containing only canvas positions as a
+single-scene game. Legacy packages still serialize those positions and retain
+their existing game identity. Cache entries are separated by layout policy, and
 canonical build reports distinguish the source digest from the projected
 project digest. Do not enable this mode by default for existing released games.
 

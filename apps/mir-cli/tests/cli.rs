@@ -1499,6 +1499,7 @@ fn migrate_checkpoint_copies_verified_data_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();
     let mut project = Project::new("Recovery".into(), "empty").unwrap();
     project.settings.editor_grid_2d = Some(2.);
+    project.flow.positions.insert(project.scene.id, [12., 42.]);
     let legacy = GamePackage::new(project);
     let canonical = GamePackage::new_with_runtime_layout(&legacy.project, RuntimeLayout::CanonicalV1).unwrap();
     let old_id = checkpoint::game_id(&legacy.project).unwrap();

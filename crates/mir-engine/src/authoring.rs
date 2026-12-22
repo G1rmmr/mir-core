@@ -29,12 +29,16 @@ pub struct SceneGraph {
 impl SceneGraph {
     /// Returns true when the graph has no start, scenes, links, positions or additive sets.
     pub fn is_empty(&self) -> bool {
-        self.start.is_none()
-            && self.start_loading.is_none()
-            && self.scenes.is_empty()
-            && self.links.is_empty()
-            && self.positions.is_empty()
-            && self.additive.is_empty()
+        !self.has_routing() && self.positions.is_empty()
+    }
+
+    /// Whether play needs a scene catalog. Editor canvas positions do not select a route.
+    pub(crate) fn has_routing(&self) -> bool {
+        self.start.is_some()
+            || self.start_loading.is_some()
+            || !self.scenes.is_empty()
+            || !self.links.is_empty()
+            || !self.additive.is_empty()
     }
 }
 /// Scenes that may be open additively while `base` is the primary scene. Any subset of
