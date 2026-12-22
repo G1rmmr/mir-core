@@ -587,7 +587,7 @@ pub fn migrate_layout_checkpoint(
 ) -> Result<Vec<u8>, String> {
     let projected = crate::package::RuntimeLayout::CanonicalV1.project(legacy)?;
     canonical.validate()?;
-    if legacy.flow.is_empty() != canonical.flow.is_empty() {
+    if legacy.flow.has_routing() != canonical.flow.has_routing() {
         return Err("Layout checkpoint migration cannot change scene routing".into());
     }
     // Compare the full typed documents as well as their wire form (e.g. signed zero).
@@ -835,14 +835,40 @@ mod tests {
         assert!(restore(&old, &game_id(&old).unwrap(), &no_hash).is_ok());
         assert!(migrate_layout_checkpoint(&old, &new, &no_hash).is_err());
 
-        let mut positions_only = old;
-        positions_only.flow.start = None;
-        let empty = canonical(&positions_only);
-        assert!(!positions_only.flow.is_empty() && empty.flow.is_empty());
-        let runtime = Runtime::new(&positions_only).unwrap();
-        let bytes = encode(&game_id(&positions_only).unwrap(), 2, &trace, &runtime).unwrap();
-        let error = migrate_layout_checkpoint(&positions_only, &empty, &bytes).unwrap_err();
+        let mut unrouted = new;
+        unrouted.flow.start = None;
+        let error = migrate_layout_checkpoint(&old, &unrouted, &bytes).unwrap_err();
         assert!(error.contains("scene routing"), "{error}");
+    }
+
+    #[test]
+    fn layout_checkpoint_migrates_positions_without_scene_routing() {
+        let mut old = layout_project();
+        old.flow.start = None;
+        let new = canonical(&old);
+        assert!(!old.flow.is_empty() && new.flow.is_empty());
+        assert!(Runtime::from_current_scene(&old).unwrap().session.router.is_none());
+        let mut original = Runtime::new(&old).unwrap();
+        assert!(original.session.router.is_none());
+        let old_id = game_id(&old).unwrap();
+        let new_id = game_id(&new).unwrap();
+        let mut trace = Trace::default();
+        let input = Input { move_x: 1., ..Default::default() };
+        trace.record(Action::Tick(input.clone())).unwrap();
+        original.step(1. / 60., input);
+        let bytes = encode(&old_id, 2, &trace, &original).unwrap();
+        let migrated = migrate_layout_checkpoint(&old, &new, &bytes).unwrap();
+        assert_eq!(version(&migrated), VERSION);
+        let (generation, restored_trace, mut restored) = restore(&new, &new_id, &migrated).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(json_bytes(&trace).unwrap(), json_bytes(&restored_trace).unwrap());
+        for move_x in [0., -1., 1.] {
+            let input = Input { move_x, ..Default::default() };
+            original.step(1. / 60., input.clone());
+            restored.step(1. / 60., input);
+            verify_canonical_state(&original, &restored).unwrap();
+        }
+        assert!(restore(&old, &old_id, &bytes).is_ok());
     }
 
     #[test]

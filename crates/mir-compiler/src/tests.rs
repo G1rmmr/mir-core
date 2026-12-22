@@ -885,6 +885,37 @@ fn legacy_layout_identity_restores_frozen_replay_checkpoint() {
 }
 
 #[test]
+fn frozen_v2_checkpoint_migrates_from_a_positions_only_graph() {
+    use mir_engine::{package::RuntimeLayout, runtime::{checkpoint, exposure_trace}};
+    let baseline = GamePackage::from_json(IDENTITY_BASELINE).unwrap();
+    let bytes = include_bytes!("../tests/fixtures/identity-baseline/legacy-checkpoint.json");
+    assert!(!baseline.project.flow.positions.is_empty());
+    let (compiled, _, _) = PackagePlan::new(
+        &baseline.project, Target::portable(Entry::Export).with_runtime_layout(RuntimeLayout::CanonicalV1),
+    ).unwrap().build(&MemoryInputs::load(), &PackageCache::default(), &Cancellation::default()).unwrap();
+    let canonical = &compiled.project;
+    assert!(canonical.flow.is_empty());
+    let migrated = checkpoint::migrate_layout_checkpoint(&baseline.project, canonical, bytes).unwrap();
+    let identity = checkpoint::game_id(canonical).unwrap();
+    let (generation, _, mut restored) = checkpoint::restore(canonical, &identity, &migrated).unwrap();
+    assert_eq!(generation, 1);
+
+    let mut from_start = Runtime::new(canonical).unwrap();
+    let recording = exposure_trace::read_inputs(IDENTITY_REPLAY).unwrap();
+    for tick in 0..recording.len() {
+        exposure_trace::step(&mut from_start, &recording, tick);
+        if tick > 2 {
+            exposure_trace::step(&mut restored, &recording, tick);
+        }
+        if tick >= 2 {
+            assert_eq!(checkpoint::state_hash(&restored).unwrap(), checkpoint::state_hash(&from_start).unwrap(), "tick {}", tick + 1);
+        }
+    }
+    let counter = *canonical.settings.game_variables.keys().next().unwrap();
+    assert_eq!(restored.game_variable(counter), Some(7.));
+}
+
+#[test]
 fn legacy_layout_identity_restores_frozen_named_progress() {
     use mir_engine::runtime::checkpoint;
     let package = GamePackage::from_json(include_bytes!("../tests/fixtures/identity-baseline/named-game.json")).unwrap();

@@ -549,7 +549,7 @@ impl Runtime {
     /// scene 0.5 s later) or start scene when set, or at the current scene otherwise.
     pub fn new(project: &Project) -> Result<Self, String> {
         project.validate()?;
-        if project.flow.is_empty() {
+        if !project.flow.has_routing() {
             return Self::from_single_scene(project);
         }
         let mut catalog = Box::new(project.clone());
@@ -576,7 +576,7 @@ impl Runtime {
         runtime
             .session
             .enter(session::scene_index(project, project.scene.id), false);
-        if !project.flow.is_empty() {
+        if project.flow.has_routing() {
             runtime.session.router = Some(Box::new(project.clone()));
         } else if runtime.puzzle.can_restart(&runtime.goals) {
             runtime.session.room_restart = Some(Box::new(project.clone()));
