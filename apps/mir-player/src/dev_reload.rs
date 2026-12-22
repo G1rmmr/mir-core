@@ -1,6 +1,6 @@
 //! Opt-in development protocol only. A complete package is staged by mir dev before
 //! publication. Runtime and render resources are prepared before replacing the live game.
-use super::{Player, controls, menu, player_renderer};
+use super::{Player, controls, menu};
 use mir_engine::{
     package::{GamePackage, MAX_PACKAGE_BYTES},
     runtime::{PresentationFrame, Runtime},
@@ -15,6 +15,8 @@ use std::{
 pub(super) struct Session {
     root: PathBuf,
     attempted: u64,
+    active: u64,
+    presented: u64,
     next_poll: Instant,
 }
 impl Session {
@@ -22,6 +24,8 @@ impl Session {
         Self {
             root,
             attempted: 1,
+            active: 1,
+            presented: 0,
             next_poll: Instant::now(),
         }
     }
@@ -50,6 +54,18 @@ impl Session {
 }
 
 impl Player {
+    pub(super) fn report_dev_presentation(&mut self) {
+        use winit::raw_window_handle::HasWindowHandle;
+        let (Some(dev), Some(window), Some(renderer)) =
+            (&mut self.dev, &self.window, &self.renderer) else { return; };
+        if dev.presented == dev.active { return; }
+        dev.presented = dev.active;
+        eprintln!("mir-player dev: presented generation {} pid={} window={:?} native={:?} backend={:?} frames={}",
+            dev.active, std::process::id(), window.id(),
+            window.window_handle().map(|handle| handle.as_raw()),
+            renderer.adapter_backend, renderer.presented_frames);
+    }
+
     pub(super) fn poll_dev_reload(&mut self) {
         let Some((generation, path)) = self.dev.as_mut().and_then(Session::next) else {
             return;
@@ -69,9 +85,10 @@ impl Player {
         })();
         self.dev.as_ref().unwrap().acknowledge(generation);
         match result {
-            Ok(()) => eprintln!(
-                "mir-player dev: applied generation {generation}; restarted game state, kept window"
-            ),
+            Ok(()) => {
+                self.dev.as_mut().unwrap().active = generation;
+                eprintln!("mir-player dev: applied generation {generation}; restarted game state, kept window");
+            }
             Err(error) => eprintln!(
                 "mir-player dev: rejected generation {generation}: {error}; retained prior game"
             ),
@@ -88,18 +105,10 @@ impl Player {
             .as_ref()
             .ok_or("Development window not available")?
             .clone();
-        // Prepare resources for a replacement on this window without mutating the live runtime.
-        let mut renderer = player_renderer(
-            &window,
-            self.graphics_api,
-            self.graphics_preferences.saved(),
-            None,
-        )?;
-        renderer.set_material_programs_enabled(!self.graphics_baseline);
-        renderer.load_streamed_textures(&game)?;
-        renderer.prepare_frame_reuse();
-        renderer.prepare_deployment(&runtime, &self.view, self.graphics_baseline)?;
-        renderer.presented_frames = self.frames;
+        // Keep the exact native surface and device; only game-specific resources
+        // change. A rejected package leaves the previous renderer intact.
+        self.renderer.as_mut().ok_or("Development renderer unavailable")?
+            .replace_development_package(&game, &runtime, &self.view, self.graphics_baseline)?;
         let frame_scene = runtime.active_scene().id;
         let mut spare_frames: Vec<_> = project
             .scenes()
@@ -148,9 +157,6 @@ impl Player {
         self.text_entry = menu::TextEntry::default();
         self.composition_caption.clear();
         self.material_warnings.clear();
-        self.graphics_preferences
-            .renderer_started(renderer.adapter_backend);
-        self.renderer = Some(renderer);
         self.renderer_recovery_attempted = false;
         self.game = game;
         self.project = project;

@@ -1211,6 +1211,7 @@ impl ApplicationHandler for Player {
                     }
                     self.frames = frames;
                     self.last_presentation = now;
+                    if self.dev.is_some() { self.report_dev_presentation(); }
                 }
                 if self.bounded() {
                     if self.run_complete() {

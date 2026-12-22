@@ -1,7 +1,5 @@
-#![cfg(unix)]
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -34,7 +32,8 @@ fn read(path: &Path) -> String {
 fn dev_keeps_successful_generation_on_failure_recovers_and_unlocks() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("game");
-    let player = temp.path().join("player.sh");
+    let player = temp.path().join(format!("player{}", std::env::consts::EXE_SUFFIX));
+    let player_source = temp.path().join("player.rs");
     let signal = temp.path().join("stop");
     let marker = temp.path().join("directory");
     let log = temp.path().join("dev.log");
@@ -48,20 +47,38 @@ fn dev_keeps_successful_generation_on_failure_recovers_and_unlocks() {
             .unwrap()
             .success()
     );
-    // The fake player verifies the coordinator/publication protocol without native GPU
-    // or UI. It exits when the parent dies or the test asks it to close.
+    // A native, portable fixture exercises the same process/argument/publication
+    // protocol on Windows, macOS and Linux without depending on a shell or GPU.
     fs::write(
-        &player,
-        r#"#!/bin/sh
-printf '%s' "$3" > "$MIR_TEST_DIRECTORY"
-while [ ! -e "$MIR_TEST_STOP" ] && [ -d "$3" ] && kill -0 "$PPID" 2>/dev/null; do
-  cat "$3/generation" > "$3/ack"
-  sleep 0.05
-done
+        &player_source,
+        r#"use std::{env, fs, path::PathBuf, thread, time::{Duration, Instant}};
+fn main() {
+    let session = PathBuf::from(env::args_os().nth(3).unwrap());
+    let marker = PathBuf::from(env::var_os("MIR_TEST_DIRECTORY").unwrap());
+    let stop = PathBuf::from(env::var_os("MIR_TEST_STOP").unwrap());
+    fs::write(marker, session.to_str().unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !stop.exists() && session.is_dir() && Instant::now() < deadline {
+        if let Ok(generation) = fs::read(session.join("generation")) {
+            let _ = fs::write(session.join("ack"), generation);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 "#,
     )
     .unwrap();
-    fs::set_permissions(&player, fs::Permissions::from_mode(0o700)).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    assert!(
+        Command::new(rustc)
+            .args(["--edition=2021", "--crate-name", "dev_player_fixture"])
+            .arg(&player_source)
+            .arg("-o")
+            .arg(&player)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut dev = Process(
         Command::new(exe)
             .arg("dev")

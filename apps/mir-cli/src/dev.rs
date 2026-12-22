@@ -144,6 +144,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let mut last_attempt = None;
     let mut observed = None;
     let mut last_error = None;
+    let mut last_stale = None;
     eprintln!(
         "mir dev: watching {}; close the player to end the session",
         root.display()
@@ -202,6 +203,9 @@ pub(super) fn run(args: Args) -> Result<()> {
                     .editor
                     .project
                     .clone();
+                if last_stale.is_none() {
+                    eprintln!("mir dev: preparing revision {revision}");
+                }
                 let build = PackagePlan::new(&document, Entry::Play)
                     .and_then(|p| p.build_with_cache(&root, &mut cache))
                     .and_then(|(game, _)| game.to_json());
@@ -211,12 +215,21 @@ pub(super) fn run(args: Args) -> Result<()> {
                             .lock()
                             .map_err(|_| "Development session is unavailable")?;
                         // Never publish stale or partly saved source snapshots.
-                        if stamp(&root).ok().as_ref() != Some(&key.0)
-                            || session.editor.revision != revision
-                            || session.verify_baseline().is_err()
-                        {
+                        let stale = if stamp(&root).ok().as_ref() != Some(&key.0) {
+                            Some("source files changed during build".to_string())
+                        } else if session.editor.revision != revision {
+                            Some("project revision changed during build".to_string())
+                        } else {
+                            session.verify_baseline().err()
+                        };
+                        if let Some(reason) = stale {
+                            if last_stale.as_ref() != Some(&reason) {
+                                eprintln!("mir dev: waiting for stable package: {reason}");
+                            }
+                            last_stale = Some(reason);
                             last_attempt = None;
                         } else {
+                            last_stale = None;
                             generation = generation
                                 .checked_add(1)
                                 .ok_or("Development generation exhausted")?;
