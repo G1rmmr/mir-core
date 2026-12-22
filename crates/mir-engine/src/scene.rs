@@ -2962,9 +2962,9 @@ impl Project {
             }
             texture.validate()?;
             pixels += u64::from(texture.width) * u64::from(texture.height);
-        }
-        if pixels > crate::texture::MAX_TEXTURE_PIXELS {
-            return Err("Textures exceed the 64 MiB decoded image budget".into());
+            if pixels > crate::texture::MAX_TEXTURE_PIXELS {
+                return Err(format!("Textures exceed the 64 MiB decoded image budget: {} ({pixels} pixels)", texture.path()));
+            }
         }
         if self.schema_version != SCHEMA_VERSION {
             return Err("Unsupported project schema version".into());

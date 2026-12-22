@@ -83,12 +83,53 @@ export PATH="$PWD/target/release:$PATH"
 
 mir new my-game                       # templates: starter-2d (default), platformer-2d, empty
 mir check my-game
+mir check my-game --json              # structured source diagnostics
+mir ide my-game                       # rust-analyzer project configuration
+mir dev my-game                       # keep a development player open across saved edits
+mir build my-game --report --json      # package dependencies and budget report
 mir run my-game                       # opens a window
 mir run my-game --headless --ticks 600
 
 mir replay examples/pressure-plate-room examples/pressure-plate-room/replay.json
 mir export my-game --target linux -o dist --template target/release/mir-player
 ```
+
+For editor-less Rust development, install rust-analyzer and Rust's `rust-src`
+component for the MIR compiler toolchain. `mir ide` produces a standalone
+`rust-project.json` graph for the embedded game SDK and the actual Wasm target.
+It never replaces an existing configuration: when it differs, the command
+prints an alternative configuration under `.mir/ide/`. Link that path using
+rust-analyzer's `linkedProjects` setting to use the updated graph.
+
+`mir check --json` writes a JSON object to stdout with `schema_version`,
+`ok`, `project` and `diagnostics`. Diagnostics contain a severity, code,
+project-relative file, entity UUID(s) when known, and one-based line and
+column ranges when the compiler or reader can locate them. Unknown positions
+are null. The process exits unsuccessfully on errors; warnings do not fail
+the check. Plain `mir check` still uses its original text output.
+
+For native development, `mir dev` watches the project source directories, debounces
+saves, and keeps the last successful game while an invalid edit is being fixed.
+A successful source change restarts the game state inside the existing player
+window; state-preserving hot reload is a separate feature. Close the player to
+end the session. Use `mir dev my-game --mcp --allow scripts,build,run` when
+starting an MCP stdio client alongside the watcher: both paths use one project
+lock and revision. An external edit that conflicts with an unsaved recovery
+draft is refused; end the session before resolving such a draft. Normal
+`mir run` and exported games do not watch files.
+
+`mir build --report` lists dependencies and cache reuse alongside actual package
+budgets. Add `--json` for machine-readable output. Authored pixels, packed pixels,
+embedded PNG bytes and serialized package bytes are separate limits; the selected
+project entity capacity is distinguished from this engine build's ceiling.
+
+For deterministic `mir replay` and `mir run --headless`, set `--input-end stop`
+to stop when recorded input ends, `--input-end neutral` to continue with neutral
+input, or `--input-end loop` to repeat the recording. CLI playback defaults to
+`loop` for compatibility, while MCP `run` defaults to `neutral`; use its
+`input_end` parameter to choose the same policy. Both report the policy and
+the actual ticks completed. With an explicit policy an empty recording stops
+at tick zero under `stop`, or supplies neutral input under `neutral` and `loop`.
 
 `--target` takes `windows`, `linux`, `macos` or `web`. Windows exports are one EXE. Linux
 and macOS exports are a TAR with `Game/mir-game` or `Game.app` inside. Every export ships

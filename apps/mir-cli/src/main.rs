@@ -1,5 +1,8 @@
 //! `mir`: create, check, build, run, export and replay MIR projects without the editor,
 //! and serve a project's tools to MCP clients.
+mod build_report;
+mod dev;
+
 use mir_engine::{
     Project,
     authoring::FrameClip,
@@ -19,12 +22,14 @@ MIR command-line tools
 
 Usage:
   mir new <dir> [--name <name>] [--template <starter-2d|empty|...>]
-  mir check <project>
-  mir build <project> [-o <game.json>] [--canonical-layout]
+  mir check <project> [--json]
+  mir ide <project>
+  mir build <project> [-o <game.json>] [--canonical-layout] [--report [--json]]
+  mir dev <project> [--player <mir-player>] [--mcp [--allow <permissions>]]
   mir run <project|game.json> [--inputs <replay.json>] [--frames <n>] [--player <mir-player>]
-  mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>]
+  mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>] [--input-end <stop|neutral|loop>]
   mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player>]
-  mir replay <project|game.json> <replay.json> [--ticks <n>] [--expect <state-hash>]
+  mir replay <project|game.json> <replay.json> [--ticks <n>] [--expect <state-hash>] [--input-end <stop|neutral|loop>]
   mir migrate-checkpoint <legacy-game.json> <canonical-game.json> <checkpoint-copy> -o <new-copy>
   mir physics <project> [v1|v2] [--gravity <x,y>]
   mir physics <project> --show-gravity
@@ -38,6 +43,10 @@ Use --show-gravity to read its world acceleration. Set it with --gravity 0,-9.8
 (the default). Custom gravity requires v2 and each axis must be in -1000..1000.
 Switching to v2 turns off every scene's rapier_props and rapier_player_push; bodies then
 move differently, so replays and checkpoints recorded with the other model no longer match.
+
+For fixed-tick replay and headless run, --input-end selects what happens after
+recorded input ends: stop, continue with neutral inputs, or loop (the CLI default).
+MCP run uses input_end with the same choices but defaults to neutral.
 
 mir mcp serves the project's tools to an MCP client on stdin and stdout. Writing script
 source, compiling scripts, running the game and exporting stay off unless --allow names
@@ -135,11 +144,13 @@ fn run(raw: Vec<OsString>) -> Result<()> {
             Ok(())
         }
         "new" => new(Args::parse(rest, &["--name", "--template"], &[])?),
-        "check" => check(Args::parse(rest, &[], &[])?),
-        "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout"])?),
+        "check" => check(Args::parse(rest, &[], &["--json"])?),
+        "ide" => ide::generate(Args::parse(rest, &[], &[])?),
+        "dev" => dev::run(Args::parse(rest, &["--player", "--allow"], &["--mcp"])?),
+        "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout", "--report", "--json"])?),
         "run" => play(Args::parse(
             rest,
-            &["--ticks", "--frames", "--inputs", "--player"],
+            &["--ticks", "--frames", "--inputs", "--player", "--input-end"],
             &["--headless"],
         )?),
         "export" => export(Args::parse(
@@ -147,7 +158,7 @@ fn run(raw: Vec<OsString>) -> Result<()> {
             &["--target", "-o", "--output", "--runtime", "--template"],
             &[],
         )?),
-        "replay" => replay(Args::parse(rest, &["--ticks", "--expect"], &[])?),
+        "replay" => replay(Args::parse(rest, &["--ticks", "--expect", "--input-end"], &[])?),
         "migrate-checkpoint" => migrate_checkpoint(Args::parse(rest, &["-o", "--output"], &[])?),
         "mcp" => mcp(Args::parse(rest, &["--allow"], &[])?),
         "physics" => physics(Args::parse(rest, &["--gravity"], &["--show-gravity"])?),
@@ -340,6 +351,9 @@ fn physics(args: Args) -> Result<()> {
 
 fn check(args: Args) -> Result<()> {
     args.exact(1)?;
+    if args.has("--json") {
+        return ide::check(args);
+    }
     let session = open(&args.path(0, "project folder")?)?;
     let mut project = session.editor.project.clone();
     drop(session);
@@ -369,8 +383,23 @@ fn check(args: Args) -> Result<()> {
     Err(format!("{} problem(s) found", diagnostics.len()))
 }
 
+mod ide;
+
 fn build(args: Args) -> Result<()> {
+    let result = build_inner(&args);
+    if args.has("--report") && args.has("--json") {
+        if let Err(error) = &result {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+        }
+    }
+    result
+}
+
+fn build_inner(args: &Args) -> Result<()> {
     args.exact(1)?;
+    if args.has("--json") && !args.has("--report") {
+        return Err("--json requires --report".into());
+    }
     let root = project_root(&args.path(0, "project folder")?);
     open(&root)?;
     let output = args
@@ -389,8 +418,11 @@ fn build(args: Args) -> Result<()> {
     };
     let report = in_folder(parent, |_| compiler::compile_saved_project_with_runtime_layout(
         &root, &output, layout, &compiler::Cancellation::default(),
-    ))?;
+    )).map_err(|error| format!("{}: {error}", output.display()))?;
     let report = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    if args.has("--report") {
+        return build_report::print(&report, args.has("--json"));
+    }
     let count = |key: &str| report[key].as_object().map_or(0, |map| map.len());
     println!(
         "Built {} ({} scene(s), {} texture(s), {} script module(s))",
@@ -479,13 +511,15 @@ fn simulate(
     game: &GamePackage,
     recording: Option<&Path>,
     ticks: Option<usize>,
+    explicit_policy: Option<exposure_trace::InputEndPolicy>,
 ) -> Result<(usize, String)> {
     game.validate()?;
     let mut runtime = Runtime::new(&game.project)?;
     let frames = if let Some(path) = recording {
-        exposure_trace::read_bound_frames(
+        exposure_trace::read_bound_frames_with_empty(
             open_recording(path)?,
             &game.project.settings.bindings,
+            explicit_policy.is_some(),
             |_| Ok(()),
             |name, segment| {
                 eprintln!(
@@ -498,19 +532,24 @@ fn simulate(
     };
     let ticks = ticks.unwrap_or(frames.len());
     let neutral = InputFrame::default();
-    let mut inputs = frames.iter().cycle();
+    let policy = explicit_policy.unwrap_or(exposure_trace::InputEndPolicy::Loop);
     exposure_trace::check_diagnostics(&runtime, 0, "mir")?;
-    for tick in 0..ticks {
-        runtime.step_frame(
-            FrameClip::EXPOSURE_TICK_SECONDS,
-            inputs.next().unwrap_or(&neutral),
-        );
+    let mut completed = 0;
+    for (tick, input) in policy.frames(frames.iter(), ticks, &neutral).enumerate() {
+        runtime.step_frame(FrameClip::EXPOSURE_TICK_SECONDS, input);
+        completed = tick + 1;
         for notice in runtime.tick_diagnostics().iter().filter(|diagnostic| !diagnostic.is_error()) {
             eprintln!("mir notice at tick {}: {notice}", tick + 1);
         }
         exposure_trace::check_diagnostics(&runtime, tick + 1, "mir")?;
     }
-    Ok((ticks, state_hash(&runtime)?))
+    Ok((completed, state_hash(&runtime)?))
+}
+
+fn input_end(args: &Args) -> Result<Option<exposure_trace::InputEndPolicy>> {
+    args.value("--input-end")
+        .map(|value| value.to_string_lossy().parse())
+        .transpose()
 }
 
 fn play(args: Args) -> Result<()> {
@@ -522,10 +561,15 @@ fn play(args: Args) -> Result<()> {
             return Err("--frames counts presented frames; use --ticks with --headless".into());
         }
         let ticks = args.ticks()?.unwrap_or(600);
+        let policy = input_end(&args)?;
         let game = load_game(&target)?;
-        let (_, hash) = simulate(&game, recording, Some(ticks))?;
-        println!("Ran {} for {ticks} ticks: state {hash}", game.project.name);
+        let (ticks, hash) = simulate(&game, recording, Some(ticks), policy)?;
+        let policy = policy.unwrap_or(exposure_trace::InputEndPolicy::Loop);
+        println!("Ran {} for {ticks} ticks (input-end={policy}): state {hash}", game.project.name);
         return Ok(());
+    }
+    if args.has("--input-end") {
+        return Err("--input-end applies to deterministic replay or run --headless".into());
     }
     if args.has("--ticks") {
         return Err(
@@ -746,10 +790,12 @@ fn replay(args: Args) -> Result<()> {
             }
         })
         .transpose()?;
+    let policy = input_end(&args)?;
     let game = load_game(&args.path(0, "project folder or game package")?)?;
     let recording = args.path(1, "input recording")?;
-    let (ticks, hash) = simulate(&game, Some(&recording), args.ticks()?)?;
-    println!("{ticks} ticks: state {hash}");
+    let (ticks, hash) = simulate(&game, Some(&recording), args.ticks()?, policy)?;
+    let policy = policy.unwrap_or(exposure_trace::InputEndPolicy::Loop);
+    println!("{ticks} ticks (input-end={policy}): state {hash}");
     if let Some(expected) = expected {
         if expected != hash {
             return Err(format!(

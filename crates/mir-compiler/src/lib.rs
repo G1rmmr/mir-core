@@ -1,6 +1,7 @@
 //! Plans and assembles game data from an immutable snapshot and explicit input providers.
 #![forbid(unsafe_code)]
 mod scenes;
+mod budgets;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mir_engine::{
@@ -48,6 +49,20 @@ pub enum Entry {
     Export,
 }
 
+/// Guest compiler cache reuse and actual compilation calls for one build.
+#[derive(Clone, Default, Serialize)]
+pub struct RustBuildReport {
+    pub sdk_reused: bool,
+    pub rustc_invocations: usize,
+    pub reused_modules: BTreeSet<String>,
+}
+
+/// Compiled guest modules with optional provider-specific cache evidence.
+pub struct CompiledRust {
+    pub modules: BTreeMap<String, Vec<u8>>,
+    pub report: Option<RustBuildReport>,
+}
+
 /// Input implementations may use files, preloaded bytes or a separate guest compiler.
 pub trait Inputs {
     fn png(&self, texture: &TextureAsset) -> Result<Vec<u8>, String>;
@@ -60,6 +75,16 @@ pub trait Inputs {
         &self,
         sources: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Vec<u8>>, String>;
+
+    /// Providers without incremental compilation can retain the original adapter.
+    fn rust_modules_with_report(
+        &self,
+        sources: &BTreeMap<String, String>,
+        cancellation: &Cancellation,
+    ) -> Result<CompiledRust, String> {
+        cancellation.checkpoint()?;
+        Ok(CompiledRust { modules: self.rust_modules(sources)?, report: None })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -195,10 +220,16 @@ struct GuestRecord {
     source_sha256: String,
     sha256: String,
     bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reused: Option<bool>,
 }
 
 #[derive(Serialize)]
 pub struct BuildReport {
+    budgets: budgets::BuildBudgets,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    portable_package_bytes: Option<budgets::Budget>,
+    unused_texture_paths: BTreeMap<Uuid, String>,
     entry: Entry,
     target: &'static str,
     first_scene: Uuid,
@@ -221,6 +252,15 @@ pub struct BuildReport {
     unused_textures: Vec<Uuid>,
     sounds: BTreeMap<String, SoundRecord>,
     guests: BTreeMap<String, GuestRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rust_build: Option<RustBuildReport>,
+}
+
+impl BuildReport {
+    /// Record the exact serialized size of a successfully published portable package.
+    pub fn record_portable_size(&mut self, bytes: usize) {
+        self.portable_package_bytes = Some(budgets::Budget::new(bytes as u64, mir_engine::package::MAX_PACKAGE_BYTES as u64));
+    }
 }
 
 /// Spawnable prefabs with animations and materials baked and editor links removed.
@@ -321,9 +361,12 @@ impl<'a> PackagePlan<'a> {
         }
         let mut guests = BTreeMap::new();
         let mut rust_modules = BTreeMap::new();
+        let mut rust_build = None;
         if document.scripts.keys().any(|path| path.ends_with(".rs")) {
             cancellation.checkpoint()?;
-            for (path, bytes) in inputs.rust_modules(&document.scripts)? {
+            let compiled = inputs.rust_modules_with_report(&document.scripts, cancellation)?;
+            rust_build = compiled.report;
+            for (path, bytes) in compiled.modules {
                 let source = document.scripts.get(&path)
                     .ok_or_else(|| format!("Unknown Rust module: {path}"))?;
                 if bytes.is_empty() || bytes.len() > mir_engine::MAX_RUST_MODULE_BYTES {
@@ -341,6 +384,7 @@ impl<'a> PackagePlan<'a> {
                         source_sha256: sha256(source.as_bytes()),
                         sha256: sha256(&bytes),
                         bytes: bytes.len(),
+                        reused: rust_build.as_ref().map(|report| report.reused_modules.contains(&path)),
                     },
                 );
                 rust_modules.insert(path, STANDARD.encode(&bytes));
@@ -423,9 +467,7 @@ impl<'a> PackagePlan<'a> {
                     texture.name
                 ));
             }
-            remaining = remaining
-                .checked_sub(bytes.len())
-                .ok_or("Packaged PNGs exceed 32 MiB")?;
+            remaining = budgets::consume_png(remaining, bytes.len(), &texture.path())?;
             let prior = pngs
                 .get(&texture.sha256)
                 .or_else(|| previous.pngs.get(&texture.sha256))
@@ -504,6 +546,9 @@ impl<'a> PackagePlan<'a> {
         }
         cancellation.checkpoint()?;
         let report = BuildReport {
+            budgets: budgets::BuildBudgets::new(document, &game),
+            portable_package_bytes: None,
+            unused_texture_paths: unused_textures.iter().map(|id| (*id, document.textures[id].path())).collect(),
             entry: self.target.entry,
             target: if self.target.template.is_some() {
                 "native_template"
@@ -529,6 +574,7 @@ impl<'a> PackagePlan<'a> {
             unused_textures,
             sounds,
             guests,
+            rust_build,
         };
         Ok((
             game,

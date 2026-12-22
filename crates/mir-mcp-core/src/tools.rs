@@ -10,7 +10,11 @@ use mir_engine::{
     Entity, Project,
     authoring::FrameClip,
     input::{Bindings, InputFrame},
-    runtime::{Diagnostic, Input, Runtime, checkpoint::state_hash, exposure_trace::MAX_TICKS},
+    runtime::{
+        Diagnostic, Input, Runtime,
+        checkpoint::state_hash,
+        exposure_trace::{InputEndPolicy, MAX_TICKS},
+    },
 };
 use mir_project::{
     assets, compiler, confined, platform::Platform, project::ProjectSession, read_limited,
@@ -325,6 +329,7 @@ pub fn catalog() -> Vec<Value> {
                 "ticks": {"type": "integer", "minimum": 1, "maximum": MAX_TICKS},
                 "scene": {"type": "string", "enum": ["start", "editing"], "description": "start plays from the game's start scene (default); editing plays the editing scene."},
                 "inputs": {"type": "array", "maxItems": MAX_INPUT_SEGMENTS, "items": {"type": "object"}, "description": "Each segment has ticks plus either a v2 frame or the named fields move_x, move_y, jump, dash, actions and clicked_button. Undeclared action names are ignored and reported in warnings. See describe_schema topic \"input\"."},
+                "input_end": {"type": "string", "enum": ["stop", "neutral", "loop"], "default": "neutral", "description": "When the last recorded tick is consumed: stop early, supply neutral inputs (default), or loop the recording. For empty input, stop runs zero ticks and neutral/loop supply neutral inputs."},
                 "inspect": {"type": "array", "maxItems": MAX_INSPECTED, "items": id, "description": "Entities to report after the last tick."},
             }),
             &["ticks"],
@@ -1102,6 +1107,8 @@ struct Run {
     #[serde(default)]
     inputs: Vec<Segment>,
     #[serde(default)]
+    input_end: InputEndPolicy,
+    #[serde(default)]
     inspect: Vec<Uuid>,
 }
 
@@ -1155,19 +1162,15 @@ fn run(document: &Document, run: Run) -> Result<Value, String> {
     };
     let mut completed = 0;
     let mut diagnostics = runtime.diagnostics.iter().map(diagnostic).collect::<Vec<_>>();
-    // Unlike cyclic CLI playback, a short MCP recording ends in neutral input.
     let neutral = InputFrame::default();
-    let mut frames = inputs
+    let frames = inputs
         .iter()
         .flat_map(|(ticks, frame)| std::iter::repeat_n(frame, *ticks));
-    for tick in 0..run.ticks {
+    for (tick, frame) in run.input_end.frames(frames, run.ticks, &neutral).enumerate() {
         if runtime.first_error().is_some() {
             break;
         }
-        runtime.step_frame(
-            FrameClip::EXPOSURE_TICK_SECONDS,
-            frames.next().unwrap_or(&neutral),
-        );
+        runtime.step_frame(FrameClip::EXPOSURE_TICK_SECONDS, frame);
         completed = tick + 1;
         diagnostics.extend(runtime.tick_diagnostics().iter().map(diagnostic));
     }
@@ -1186,6 +1189,7 @@ fn run(document: &Document, run: Run) -> Result<Value, String> {
         "revision": document.revision,
         "scene": runtime.active_scene().id,
         "ticks": completed,
+        "input_end": run.input_end,
         "stopped_on_error": runtime.first_error().is_some(),
         "state_hash": state_hash(&runtime)?,
         "won": runtime.room_won(),

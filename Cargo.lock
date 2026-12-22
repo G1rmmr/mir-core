@@ -2190,6 +2190,7 @@ dependencies = [
  "mir-compiler",
  "mir-editor-core",
  "mir-engine",
+ "proc-macro2",
  "rustix 1.1.6",
  "serde",
  "serde_json",

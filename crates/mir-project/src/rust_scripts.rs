@@ -1,8 +1,12 @@
 //! Compile the authored snapshot for Play and export. The player only loads Wasm.
+pub mod ide;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mir_engine::{MAX_RUST_MODULE_BYTES, Project, runtime::Diagnostic};
-use std::{collections::BTreeMap, ffi::OsString, fs, path::Path, process::Command};
+use mir_engine::{Project, runtime::Diagnostic};
+use std::{collections::BTreeMap, ffi::OsString, path::Path, process::Command};
 use syn::visit::{self, Visit};
+
+mod cache;
+pub(crate) use cache::{CachePublication, compile_cached};
 
 /// Source used both for the Wasm library and for rust-analyzer in an IDE draft.
 pub const SDK_SOURCE: &str = include_str!("../../../crates/mir-script/src/lib.rs");
@@ -196,10 +200,19 @@ fn compiler() -> OsString {
     "rustc".into()
 }
 
-fn compile(dir: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(compiler())
+const COMMON_ARGS: &[&str] = &["--edition=2024", "--target", "wasm32-unknown-unknown", "-C", "opt-level=s", "-C", "panic=abort"];
+const SDK_ARGS: &[&str] = &["--crate-name", "mir_script", "--crate-type", "rlib", "sdk.rs", "-o", "libmir_script.rlib"];
+const MODULE_ARGS: &[&str] = &[
+    "--crate-type", "cdylib", "--extern", "mir_script=libmir_script.rlib",
+    "-C", "strip=symbols", "-C", "link-arg=-zstack-size=65536",
+    // MIR restores the shadow stack pointer after a trap.
+    "-C", "link-arg=--export=__stack_pointer", "game.rs", "-o", "game.wasm",
+];
+
+fn compile_with(compiler: &std::ffi::OsStr, dir: &Path, args: &[&str]) -> Result<(), String> {
+    let output = Command::new(compiler)
         .current_dir(dir)
-        .args(["--edition=2024", "--target", "wasm32-unknown-unknown", "-C", "opt-level=s", "-C", "panic=abort"])
+        .args(COMMON_ARGS)
         .args(args)
         .output()
         .map_err(|err| format!("Could not start rustc ({err}). Install Rust with the wasm32-unknown-unknown target or set MIR_SCRIPT_RUSTC."))?;
@@ -227,70 +240,14 @@ pub fn prepare(project: &mut Project) -> Result<(), Diagnostic> {
 pub fn compile_modules(
     scripts: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, Diagnostic> {
-    let mut sources = scripts
-        .iter()
-        .filter(|(path, _)| path.ends_with(".rs"))
-        .peekable();
-    let Some(&(first, _)) = sources.peek() else {
-        return Ok(BTreeMap::new());
-    };
-    let report = |path: &str, message: String| Diagnostic {
-        severity: mir_engine::runtime::DiagnosticSeverity::Error,
-        entity: None,
-        file: path.into(),
-        message,
-    };
-    let dir = tempfile::tempdir().map_err(|e| report(first, e.to_string()))?;
-    let dir = dir.path();
-    fs::write(dir.join("sdk.rs"), SDK_SOURCE).map_err(|e| report(first, e.to_string()))?;
-    compile(
-        dir,
-        &[
-            "--crate-name",
-            "mir_script",
-            "--crate-type",
-            "rlib",
-            "sdk.rs",
-            "-o",
-            "libmir_script.rlib",
-        ],
-    )
-    .map_err(|e| report(first, e))?;
-    let mut modules = BTreeMap::new();
-    for (path, source) in sources {
-        let build = || -> Result<Vec<u8>, String> {
-            let wrapper = wrappers(source)?;
-            fs::write(dir.join("script.rs"), source).map_err(|e| e.to_string())?;
-            fs::write(dir.join("game.rs"), wrapper).map_err(|e| e.to_string())?;
-            compile(
-                dir,
-                &[
-                    "--crate-type",
-                    "cdylib",
-                    "--extern",
-                    "mir_script=libmir_script.rlib",
-                    "-C",
-                    "strip=symbols",
-                    "-C",
-                    "link-arg=-zstack-size=65536",
-                    // MIR restores the shadow stack pointer after a trap.
-                    "-C",
-                    "link-arg=--export=__stack_pointer",
-                    "game.rs",
-                    "-o",
-                    "game.wasm",
-                ],
-            )?;
-            crate::read_limited(&dir.join("game.wasm"), MAX_RUST_MODULE_BYTES as u64)
-        };
-        modules.insert(path.clone(), build().map_err(|e| report(path, e))?);
-    }
-    Ok(modules)
+    compile_cached(None, scripts, &mir_compiler::Cancellation::default())
+        .map(|built| built.compiled.modules)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn wrapper_exposes_only_authored_roles_and_excludes_external_build_inputs() {

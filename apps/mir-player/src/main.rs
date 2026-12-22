@@ -28,6 +28,7 @@ mod controls;
 #[cfg(windows)]
 mod crash;
 mod debugger;
+mod dev_reload;
 mod gamepad;
 mod graphics;
 mod menu;
@@ -57,6 +58,7 @@ fn is_x11(event_loop: &ActiveEventLoop) -> bool {
 }
 
 struct Player {
+    dev: Option<dev_reload::Session>,
     debugger: Option<debugger::Debugger>,
     #[cfg(feature = "audio")]
     audio: mir_engine::audio::GameAudio,
@@ -1305,6 +1307,7 @@ impl ApplicationHandler for Player {
                 }
             }
         }
+        if self.dev.is_some() && self.renderer.is_some() { self.poll_dev_reload(); }
         let direct_redraw = is_x11(event_loop) || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
         if self.bounded() {
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
@@ -1391,6 +1394,7 @@ fn presentation_capacity(frame_limit: Option<u64>, replay_tick_limit: Option<usi
 
 #[derive(Default)]
 struct Options {
+    dev_session: Option<PathBuf>,
     help: bool,
     benchmark_fx: bool,
     benchmark_budget_ms: Option<f64>,
@@ -1436,6 +1440,10 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => options.help = true,
+                Some("--dev-session") => {
+                    if options.dev_session.is_some() { return Err("Duplicate --dev-session".into()); }
+                    options.dev_session = Some(args.next().ok_or("--dev-session requires a directory")?.into());
+                }
                 Some("--graphics-api") => {
                     let value = args
                         .next()
@@ -1954,6 +1962,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.probe_graphics {
         return graphics::probe(options.graphics_baseline, options.graphics_api).map_err(Into::into);
     }
+    if options.dev_session.is_some() && (!options.is_interactive() || options.profile_inputs.is_some()
+        || options.record_inputs.is_some() || options.project.is_none() || options.checkpoint_dir.is_some()
+        || options.save_slot.is_some()) {
+        return Err("--dev-session is only for an interactive development package without recording or checkpoints".into());
+    }
     let game = load_project(&options)?;
     if let Some(source) = &options.import_checkpoint {
         if options.save_slot.is_some() && game.project.settings.save.is_none() {
@@ -1999,7 +2012,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (checkpoint, restored) = match options.checkpoint_dir {
         // A game-input replay always starts from the authored state. Never
         // open a save slot or enable F6/F9 during recording.
-        _ if recording.is_some() || (options.profile_inputs.is_some() && options.save_replay_tick.is_none() && options.checkpoint_dir.is_none()) => (None, None),
+        _ if options.dev_session.is_some() || recording.is_some() || (options.profile_inputs.is_some() && options.save_replay_tick.is_none() && options.checkpoint_dir.is_none()) => (None, None),
         Some(path) => {
             let path = match &options.save_slot {
                 Some(name) => path.join(format!("slot-{name}")),
@@ -2051,6 +2064,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         entity.ui.as_ref().is_some_and(|ui| ui.kind == mir_engine::UiKind::TextField)
     });
     let mut player = Player {
+        dev: options.dev_session.map(dev_reload::Session::new),
         debugger: debugger::Debugger::connect(),
         graphics_preferences: graphics::GraphicsPreferences::load(project.id),
         checkpoint,
