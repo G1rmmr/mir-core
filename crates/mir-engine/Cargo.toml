@@ -41,7 +41,7 @@ bytemuck = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rapier2d = { version = "0.36", features = ["enhanced-determinism"] }
-wasmi = { version = "0.46", default-features = false, features = ["std"] }
+wasmi = { version = "0.47", default-features = false, features = ["std"] }
 web-sys = { version = "0.3", optional = true, features = ["Window", "Document", "HtmlCanvasElement", "CanvasRenderingContext2d", "TextMetrics", "ImageData"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
