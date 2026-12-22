@@ -127,9 +127,12 @@ For deterministic `mir replay` and `mir run --headless`, set `--input-end stop`
 to stop when recorded input ends, `--input-end neutral` to continue with neutral
 input, or `--input-end loop` to repeat the recording. CLI playback defaults to
 `loop` for compatibility, while MCP `run` defaults to `neutral`; use its
-`input_end` parameter to choose the same policy. Both report the policy and
-the actual ticks completed. With an explicit policy an empty recording stops
-at tick zero under `stop`, or supplies neutral input under `neutral` and `loop`.
+`input_end` parameter to choose the same policy. Both report the actual ticks
+completed. MCP also reports the effective policy. An explicitly selected CLI
+policy is reported on stderr; a default CLI invocation preserves both legacy
+stdout and stderr.
+With an explicit policy an empty recording stops at tick zero under `stop`,
+or supplies neutral input under `neutral` and `loop`.
 
 `--target` takes `windows`, `linux`, `macos` or `web`. Windows exports are one EXE. Linux
 and macOS exports are a TAR with `Game/mir-game` or `Game.app` inside. Every export ships

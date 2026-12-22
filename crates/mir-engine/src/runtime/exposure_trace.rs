@@ -17,9 +17,12 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputEndPolicy {
+    /// Finish playback as soon as the recorded input ends.
     Stop,
+    /// Supply neutral input for the remaining requested ticks.
     #[default]
     Neutral,
+    /// Repeat the original input, or supply neutral input if it is empty.
     Loop,
 }
 

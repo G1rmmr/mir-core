@@ -183,9 +183,16 @@ fn cli_input_end(
         String::from_utf8_lossy(&result.stderr)
     );
     let stdout = String::from_utf8(result.stdout).unwrap();
-    let (description, hash) = stdout.trim().rsplit_once(": state ").unwrap();
-    let (description, policy) = description.rsplit_once(" (input-end=").unwrap();
-    let policy = policy.strip_suffix(')').unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let reported_policy = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Input end policy: "));
+    assert_eq!(reported_policy, policy);
+    let policy = reported_policy.unwrap_or("loop");
+    let mut lines = stdout.lines();
+    let final_line = lines.next().unwrap();
+    assert!(lines.next().is_none(), "Unexpected replay stdout: {stdout}");
+    let (description, hash) = final_line.rsplit_once(": state ").unwrap();
     let completed = description
         .strip_suffix(" ticks")
         .unwrap()
@@ -194,6 +201,15 @@ fn cli_input_end(
         .unwrap()
         .parse::<usize>()
         .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if headless {
+        assert!(description.starts_with("Ran "));
+        assert!(description.ends_with(&format!(" for {completed} ticks")));
+    } else {
+        // The standalone runner and existing tools consume this exact final line.
+        assert_eq!(final_line, format!("{completed} ticks: state {hash}"));
+    }
     (completed, policy.to_string(), hash.to_string())
 }
 

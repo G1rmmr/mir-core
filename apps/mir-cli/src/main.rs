@@ -564,8 +564,10 @@ fn play(args: Args) -> Result<()> {
         let policy = input_end(&args)?;
         let game = load_game(&target)?;
         let (ticks, hash) = simulate(&game, recording, Some(ticks), policy)?;
-        let policy = policy.unwrap_or(exposure_trace::InputEndPolicy::Loop);
-        println!("Ran {} for {ticks} ticks (input-end={policy}): state {hash}", game.project.name);
+        if let Some(policy) = policy {
+            eprintln!("Input end policy: {policy}");
+        }
+        println!("Ran {} for {ticks} ticks: state {hash}", game.project.name);
         return Ok(());
     }
     if args.has("--input-end") {
@@ -794,8 +796,11 @@ fn replay(args: Args) -> Result<()> {
     let game = load_game(&args.path(0, "project folder or game package")?)?;
     let recording = args.path(1, "input recording")?;
     let (ticks, hash) = simulate(&game, Some(&recording), args.ticks()?, policy)?;
-    let policy = policy.unwrap_or(exposure_trace::InputEndPolicy::Loop);
-    println!("{ticks} ticks (input-end={policy}): state {hash}");
+    if let Some(policy) = policy {
+        eprintln!("Input end policy: {policy}");
+    }
+    // Preserve legacy stdout and clean stderr when no policy is requested.
+    println!("{ticks} ticks: state {hash}");
     if let Some(expected) = expected {
         if expected != hash {
             return Err(format!(
