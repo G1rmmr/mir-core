@@ -363,6 +363,8 @@ jobs:
 
   merge-gate:
     # The main ruleset requires this check. A cancelled or skipped required job fails the gate.
+    # Keep push summaries distinct so cancelling a push run cannot mask the PR gate.
+    name: ${{ github.event_name == 'pull_request' && 'merge-gate' || 'public-core-summary' }}
     if: ${{ always() }}
     needs: [boundary, platforms, allocations, engine-only, web-shell, docs, legal, dco]
     runs-on: ubuntu-24.04
