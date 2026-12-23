@@ -114,6 +114,7 @@ A successful source change restarts the game state inside the existing player
 window; state-preserving hot reload is a separate feature. Close the player to
 end the session. A cleanup process removes the temporary packages when the
 `mir dev` process exits, including if that process is forcibly terminated.
+The development player closes when it detects that the session folder is gone.
 Use `mir dev my-game --mcp --allow scripts,build,run` when
 starting an MCP stdio client alongside the watcher: both paths use one project
 lock and revision. An external edit that conflicts with an unsaved recovery
