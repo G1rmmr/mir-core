@@ -46,7 +46,7 @@ jobs:
             target: linux
           - os: windows-2022
             target: windows
-          - os: macos-15
+          - os: macos-26
             target: macos
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -154,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: [ubuntu-24.04, macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
