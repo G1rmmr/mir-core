@@ -23,5 +23,6 @@ mir-project = { path = "../../crates/mir-project" }
 mir-mcp-core = { path = "../../crates/mir-mcp-core" }
 mir-editor-core = { path = "../../crates/mir-editor-core" }
 serde_json.workspace = true
+sha2 = "0.11"
 tempfile = "3"
 uuid.workspace = true

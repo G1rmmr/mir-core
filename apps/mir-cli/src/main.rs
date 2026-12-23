@@ -2,6 +2,7 @@
 //! and serve a project's tools to MCP clients.
 mod build_report;
 mod dev;
+mod replay_diff;
 
 use mir_engine::{
     Project,
@@ -30,6 +31,7 @@ Usage:
   mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>] [--input-end <stop|neutral|loop>]
   mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player>]
   mir replay <project|game.json> <replay.json> [--ticks <n>] [--expect <state-hash>] [--input-end <stop|neutral|loop>]
+  mir replay diff <before> <after> <replay.json> [--ticks <n>] [--input-end <stop|neutral|loop>] [--entity <name|uuid>] [--variable <name|uuid>] [--json]
   mir migrate-checkpoint <legacy-game.json> <canonical-game.json> <checkpoint-copy> -o <new-copy>
   mir physics <project> [v1|v2] [--gravity <x,y>]
   mir physics <project> --show-gravity
@@ -159,6 +161,9 @@ fn run(raw: Vec<OsString>) -> Result<()> {
             &["--target", "-o", "--output", "--runtime", "--template"],
             &[],
         )?),
+        "replay" if rest.first().is_some_and(|arg| arg == "diff") => replay_diff::run(
+            Args::parse(rest.into_iter().skip(1).collect(), &["--ticks", "--input-end", "--entity", "--variable"], &["--json"])?
+        ),
         "replay" => replay(Args::parse(rest, &["--ticks", "--expect", "--input-end"], &[])?),
         "migrate-checkpoint" => migrate_checkpoint(Args::parse(rest, &["-o", "--output"], &[])?),
         "mcp" => mcp(Args::parse(rest, &["--allow"], &[])?),

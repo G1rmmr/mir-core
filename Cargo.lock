@@ -2083,6 +2083,7 @@ dependencies = [
  "mir-mcp-core",
  "mir-project",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "uuid",
 ]

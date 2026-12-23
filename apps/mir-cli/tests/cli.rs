@@ -1550,3 +1550,47 @@ fn migrate_checkpoint_copies_verified_data_without_overwriting() {
     assert!(!denied.exists());
     assert_eq!(fs::read(&source).unwrap(), &original[..original.len() - 1]);
 }
+
+#[test]
+fn replay_diff_equal_and_stop_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = example("pressure-plate-room", temp.path());
+    let recording = root.join("replay.json");
+    let report: serde_json::Value = serde_json::from_str(&ok(&[
+        os("replay"), os("diff"), root.as_os_str(), root.as_os_str(), recording.as_os_str(),
+        os("--ticks"), os("3"), os("--input-end"), os("stop"), os("--json"),
+        os("--entity"), os("Player"),
+    ])).unwrap();
+    assert_eq!(report["different"], false);
+    assert_eq!(report["completed_ticks"], 3);
+    assert_eq!(report["input_end"], "stop");
+    assert_eq!(report["first_hash_difference"], serde_json::Value::Null);
+    assert_eq!(report["final_hashes"]["before"], report["final_hashes"]["after"]);
+}
+
+#[test]
+#[ignore = "requires rustc with the wasm32-unknown-unknown target"]
+fn replay_diff_shooter_cooldown() {
+    let temp = tempfile::tempdir().unwrap();
+    let before = example("top-down-shooter", temp.path());
+    let after = temp.path().join("changed");
+    copy_tree(&before, &after);
+    let ship = after.join("scripts/ship.rs");
+    let source = fs::read_to_string(&ship).unwrap();
+    assert!(source.contains("COOLDOWN: f64 = 8.0"));
+    fs::write(&ship, source.replace("COOLDOWN: f64 = 8.0", "COOLDOWN: f64 = 6.0")).unwrap();
+    let recording = before.join("replay.json");
+    let output = mir(&[
+        os("replay"), os("diff"), before.as_os_str(), after.as_os_str(), recording.as_os_str(),
+        os("--ticks"), os("40"), os("--entity"), os("Bullet"), os("--json"),
+    ]);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(report["first_hash_difference"]["tick"], 27, "{report}");
+    assert_eq!(report["first_entity_count_differences"]["Bullet"], serde_json::json!({
+        "tick": 28, "before": 1, "after": 2
+    }), "{report}");
+    assert_eq!(report["completed_ticks"], 40);
+    assert_eq!(report["different"], true);
+}
