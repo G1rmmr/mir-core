@@ -360,3 +360,31 @@ jobs:
             echo "Sign off each commit with git commit -s (or git rebase --signoff $BASE) and push again." >&2
             exit 1
           fi
+
+  merge-gate:
+    # The main ruleset requires this check. A cancelled or skipped required job fails the gate.
+    if: ${{ always() }}
+    needs: [boundary, platforms, allocations, engine-only, web-shell, docs, legal, dco]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all checks for this event
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          jobs = json.loads(os.environ["JOB_RESULTS"])
+          event = os.environ["GITHUB_EVENT_NAME"]
+          failed = []
+          for name, job in jobs.items():
+              expected = "skipped" if name == "dco" and event != "pull_request" else "success"
+              actual = job["result"]
+              print(f"{name}: {actual} (expected {expected})")
+              if actual != expected:
+                  failed.append(name)
+          if failed:
+              raise SystemExit(f"Required checks did not pass: {', '.join(failed)}")
+          PY
