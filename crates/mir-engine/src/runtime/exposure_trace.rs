@@ -10,6 +10,71 @@ use uuid::Uuid;
 pub const MAX_TICKS: usize = 36_000;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 
+/// What fixed-tick playback does when its recording is exhausted.
+///
+/// An empty recording stops immediately under Stop; otherwise it supplies neutral
+/// frames. Loop repeats the original recording, never its neutral tail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputEndPolicy {
+    /// Finish playback as soon as the recorded input ends.
+    Stop,
+    /// Supply neutral input for the remaining requested ticks.
+    #[default]
+    Neutral,
+    /// Repeat the original input, or supply neutral input if it is empty.
+    Loop,
+}
+
+impl std::fmt::Display for InputEndPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stop => "stop",
+            Self::Neutral => "neutral",
+            Self::Loop => "loop",
+        })
+    }
+}
+
+impl std::str::FromStr for InputEndPolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "stop" => Ok(Self::Stop),
+            "neutral" => Ok(Self::Neutral),
+            "loop" => Ok(Self::Loop),
+            _ => Err("Input end policy must be stop, neutral or loop".into()),
+        }
+    }
+}
+
+impl InputEndPolicy {
+    /// Resolve at most `ticks` frames, without allocating or expanding a compact
+    /// recording. The caller keeps the neutral frame alive for the iterator.
+    pub fn frames<'a>(
+        self,
+        frames: impl Iterator<Item = &'a InputFrame> + Clone,
+        ticks: usize,
+        neutral: &'a InputFrame,
+    ) -> impl Iterator<Item = &'a InputFrame> {
+        let mut frames = frames.fuse();
+        let original = frames.clone();
+        std::iter::from_fn(move || match frames.next() {
+            Some(frame) => Some(frame),
+            None => match self {
+                Self::Stop => None,
+                Self::Neutral => Some(neutral),
+                Self::Loop => {
+                    frames = original.clone();
+                    Some(frames.next().unwrap_or(neutral))
+                }
+            },
+        })
+        .take(ticks)
+    }
+}
+
 /// Animation state and presentation values of one exposure-timed sprite at a tick.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpriteSample {
@@ -181,7 +246,7 @@ pub fn read_inputs(reader: impl Read) -> Result<Vec<Input>, String> {
 
 /// Validates the recording duration without expanding named payloads in memory.
 pub fn input_count(reader: impl Read) -> Result<usize, String> {
-    expand(reader, |_| Ok(())).map(|ticks| ticks.len())
+    expand(reader, false, |_| Ok(())).map(|ticks| ticks.len())
 }
 
 /// Validate each unexpanded segment before clamping and repeating it.
@@ -190,7 +255,7 @@ pub fn read_inputs_checked(
     reader: impl Read,
     mut validate: impl FnMut(&Input) -> Result<(), String>,
 ) -> Result<Vec<Input>, String> {
-    expand(reader, |mut input| {
+    expand(reader, false, |mut input| {
         validate(&input)?;
         input.move_x = super::input_axis(input.move_x);
         input.move_y = super::input_axis(input.move_y);
@@ -204,7 +269,7 @@ pub fn read_frames_checked(
     reader: impl Read,
     mut convert: impl FnMut(&Input) -> Result<InputFrame, String>,
 ) -> Result<Vec<InputFrame>, String> {
-    expand(reader, |input| convert(&input))
+    expand(reader, false, |input| convert(&input))
 }
 
 /// Bind all inputs before publishing the first tick. Named legacy actions can be
@@ -213,21 +278,33 @@ pub fn read_frames_checked(
 pub fn read_bound_frames(
     reader: impl Read,
     bindings: &Bindings,
+    validate: impl FnMut(&Input) -> Result<(), String>,
+    warn: impl FnMut(&str, usize),
+) -> Result<Vec<InputFrame>, String> {
+    read_bound_frames_with_empty(reader, bindings, false, validate, warn)
+}
+
+/// Explicit playback policies can accept a well-formed, zero-length recording;
+/// legacy readers retain their existing nonempty-trace validation.
+pub fn read_bound_frames_with_empty(
+    reader: impl Read,
+    bindings: &Bindings,
+    allow_empty: bool,
     mut validate: impl FnMut(&Input) -> Result<(), String>,
     mut warn: impl FnMut(&str, usize),
 ) -> Result<Vec<InputFrame>, String> {
     let action_count = bindings.custom_actions().count();
     let mut missing = BTreeMap::new();
     let mut segment = 0;
-    let frames = read_frames_checked(reader, |input| {
+    let frames = expand(reader, allow_empty, |input| {
         segment += 1;
-        validate(input)?;
+        validate(&input)?;
         for name in bindings.undeclared_actions(&input.actions) {
             if !missing.contains_key(name) {
                 missing.insert(name.to_owned(), segment);
             }
         }
-        let frame = InputFrame::from_input(input, bindings.custom_actions());
+        let frame = InputFrame::from_input(&input, bindings.custom_actions());
         frame.validate(action_count)?;
         Ok(frame)
     })?;
@@ -291,6 +368,7 @@ fn read_runs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FrameRun>, D:
 
 fn expand<T: Clone>(
     reader: impl Read,
+    allow_empty: bool,
     mut convert: impl FnMut(Input) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
     #[derive(Deserialize)]
@@ -352,7 +430,7 @@ fn expand<T: Clone>(
             append(segment.ticks, segment.input)?;
         }
     }
-    if inputs.is_empty() {
+    if inputs.is_empty() && !allow_empty {
         return Err("Empty input trace".into());
     }
     Ok(inputs)

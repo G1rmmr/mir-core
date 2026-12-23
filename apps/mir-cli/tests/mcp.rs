@@ -133,6 +133,230 @@ fn new_project(temp: &Path, name: &str, template: &str) -> std::path::PathBuf {
     root
 }
 
+fn cli_build_for_input_end(root: &Path, package: &Path) {
+    let result = mir(&[
+        "build".as_ref(),
+        root.as_os_str(),
+        "-o".as_ref(),
+        package.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn cli_input_end(
+    package: &Path,
+    trace: &Path,
+    ticks: usize,
+    policy: Option<&str>,
+    headless: bool,
+) -> (usize, String, String) {
+    let ticks = ticks.to_string();
+    let mut args = if headless {
+        vec![
+            "run".as_ref(),
+            package.as_os_str(),
+            "--headless".as_ref(),
+            "--inputs".as_ref(),
+            trace.as_os_str(),
+        ]
+    } else {
+        vec!["replay".as_ref(), package.as_os_str(), trace.as_os_str()]
+    };
+    args.extend([
+        std::ffi::OsStr::new("--ticks"),
+        std::ffi::OsStr::new(&ticks),
+    ]);
+    if let Some(policy) = policy {
+        args.extend([
+            std::ffi::OsStr::new("--input-end"),
+            std::ffi::OsStr::new(policy),
+        ]);
+    }
+    let result = mir(&args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let reported_policy = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Input end policy: "));
+    assert_eq!(reported_policy, policy);
+    let policy = reported_policy.unwrap_or("loop");
+    let mut lines = stdout.lines();
+    let final_line = lines.next().unwrap();
+    assert!(lines.next().is_none(), "Unexpected replay stdout: {stdout}");
+    let (description, hash) = final_line.rsplit_once(": state ").unwrap();
+    let completed = description
+        .strip_suffix(" ticks")
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if headless {
+        assert!(description.starts_with("Ran "));
+        assert!(description.ends_with(&format!(" for {completed} ticks")));
+    } else {
+        // The standalone runner and existing tools consume this exact final line.
+        assert_eq!(final_line, format!("{completed} ticks: state {hash}"));
+    }
+    (completed, policy.to_string(), hash.to_string())
+}
+
+#[test]
+fn explicit_input_end_handles_boundaries_and_empty_recordings_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = new_project(temp.path(), "Input end", "platformer-2d");
+    let package = temp.path().join("game.json");
+    cli_build_for_input_end(&root, &package);
+    let trace = temp.path().join("inputs.json");
+    let mut client = Client::start(&root, Some("run"), json!({}));
+    let inputs = json!([
+        {"ticks": 100, "move_x": 1, "move_y": 0, "jump": false},
+        {"ticks": 140, "move_x": -1, "move_y": 0, "jump": false}
+    ]);
+    std::fs::write(&trace, inputs.to_string()).unwrap();
+    for (ticks, policy) in [
+        (239, "stop"),
+        (240, "stop"),
+        (270, "stop"),
+        (270, "neutral"),
+        (270, "loop"),
+    ] {
+        let (completed, selected, hash) =
+            cli_input_end(&package, &trace, ticks, Some(policy), false);
+        let mcp = client.call(
+            "run",
+            json!({"ticks": ticks, "inputs": inputs, "input_end": policy}),
+        );
+        assert_eq!(
+            completed,
+            if policy == "stop" {
+                ticks.min(240)
+            } else {
+                ticks
+            }
+        );
+        assert_eq!(mcp["ticks"], completed);
+        assert_eq!(mcp["input_end"], selected);
+        assert_eq!(mcp["state_hash"], hash);
+        assert_eq!(
+            cli_input_end(&package, &trace, ticks, Some(policy), true),
+            (completed, selected, hash)
+        );
+    }
+    assert_eq!(
+        cli_input_end(&package, &trace, 270, None, false),
+        cli_input_end(&package, &trace, 270, Some("loop"), false)
+    );
+    let mcp_default = client.call("run", json!({"ticks": 270, "inputs": inputs}));
+    assert_eq!(mcp_default["input_end"], "neutral");
+    assert_eq!(
+        mcp_default["state_hash"],
+        cli_input_end(&package, &trace, 270, Some("neutral"), false).2
+    );
+    for empty in ["[]", "{\"version\":2,\"segments\":[]}"] {
+        std::fs::write(&trace, empty).unwrap();
+        for policy in ["stop", "neutral", "loop"] {
+            let (completed, selected, hash) =
+                cli_input_end(&package, &trace, 1, Some(policy), false);
+            let mcp = client.call(
+                "run",
+                json!({"ticks": 1, "inputs": [], "input_end": policy}),
+            );
+            assert_eq!(completed, usize::from(policy != "stop"));
+            assert_eq!(mcp["ticks"], completed);
+            assert_eq!(mcp["input_end"], selected);
+            assert_eq!(mcp["state_hash"], hash);
+        }
+        // Legacy empty trace files are still rejected.
+        let legacy = mir(&["replay".as_ref(), package.as_os_str(), trace.as_os_str()]);
+        assert!(!legacy.status.success());
+        assert!(String::from_utf8_lossy(&legacy.stderr).contains("Empty input trace"));
+    }
+    assert!(
+        client
+            .try_call("run", json!({"ticks": 1, "input_end": "invalid"}))
+            .is_err()
+    );
+    let invalid = mir(&[
+        "replay".as_ref(),
+        package.as_os_str(),
+        trace.as_os_str(),
+        "--input-end".as_ref(),
+        "invalid".as_ref(),
+    ]);
+    assert!(!invalid.status.success());
+    client.disconnect();
+}
+
+#[test]
+#[ignore = "requires rustc with the wasm32-unknown-unknown target"]
+fn shooter_input_end_matches_cli_and_mcp_at_240_and_270_ticks() {
+    fn copy_dir(source: &Path, target: &Path) {
+        std::fs::create_dir_all(target).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let destination = target.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &destination);
+            } else {
+                std::fs::copy(entry.path(), destination).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("top-down-shooter");
+    copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/top-down-shooter"),
+        &root,
+    );
+    let package = temp.path().join("game.json");
+    cli_build_for_input_end(&root, &package);
+    let trace = root.join("replay.json");
+    let inputs: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    let mut client = Client::start(&root, Some("run"), json!({}));
+    for ticks in [240, 270] {
+        for policy in ["stop", "neutral", "loop"] {
+            let (completed, selected, hash) =
+                cli_input_end(&package, &trace, ticks, Some(policy), false);
+            let mcp = client.call(
+                "run",
+                json!({"ticks": ticks, "inputs": inputs, "input_end": policy}),
+            );
+            assert_eq!(mcp["ticks"], completed);
+            assert_eq!(mcp["input_end"], selected);
+            assert_eq!(mcp["state_hash"], hash);
+        }
+    }
+    let legacy_mcp = client.call("run", json!({"ticks": 270, "inputs": inputs}));
+    let mut padded = inputs.clone();
+    padded.as_array_mut().unwrap().push(json!({
+        "ticks": 30, "move_x": 0, "move_y": 0, "jump": false
+    }));
+    let padded_trace = temp.path().join("padded.json");
+    std::fs::write(&padded_trace, padded.to_string()).unwrap();
+    assert_eq!(
+        legacy_mcp["state_hash"],
+        cli_input_end(&package, &padded_trace, 270, None, false).2
+    );
+    assert_ne!(
+        legacy_mcp["state_hash"],
+        cli_input_end(&package, &trace, 270, None, false).2
+    );
+    client.disconnect();
+}
+
 #[test]
 fn an_agent_builds_a_scene_without_the_editor_and_the_files_persist() {
     let temp = tempfile::tempdir().unwrap();

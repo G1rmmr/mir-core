@@ -1,3 +1,4 @@
+pub mod diagnostics;
 use mir_editor_core::Editor;
 use mir_engine::{ComponentDefinition, Project, ProjectSettings, SystemDefinition};
 use serde::{Deserialize, Serialize};
@@ -942,6 +943,39 @@ pub fn discard_conflicting_recovery(path: &Path) -> Result<String, String> {
 }
 
 impl ProjectSession {
+    /// Reload external saves without releasing the session lock or overwriting a draft.
+    /// A changed document invalidates Undo and advances the shared MCP revision.
+    pub fn refresh_saved_files(&mut self) -> Result<bool, String> {
+        if self.verify_baseline().is_ok() {
+            return Ok(false);
+        }
+        if self.recovered || self.recovery_conflict || self.editor.revision != self.editor.saved_revision {
+            return Err("External changes conflict with unsaved recovery; save or resolve the draft before reloading".into());
+        }
+        let version = disk_schema_version(&self.root)?;
+        let (project, graph) = read_project_files(&self.root, None)?;
+        if project.id != self.editor.project.id {
+            return Err("Project identity changed; end the development session and reopen it".into());
+        }
+        let baseline = project_hashes(&self.root, &project, graph)?;
+        // An external writer does not share the lock. Do not associate a document
+        // read before a rename/save with the hashes read after it.
+        let (confirmed, confirmed_graph) = read_project_files(&self.root, None)?;
+        if confirmed != project || confirmed_graph != graph {
+            return Err("Project files changed while reloading; waiting for a stable save".into());
+        }
+        let mut editor = Editor::new(project)?;
+        let revision = self.editor.revision.checked_add(1).ok_or("Project revision exhausted")?;
+        editor.revision = revision;
+        editor.saved_revision = revision;
+        checked_baseline(&self.root, &baseline, None)?;
+        self.editor = editor;
+        self.baseline = baseline;
+        self.asset_history.clear();
+        self.migrated_from = version.filter(|&v| v < mir_engine::SCHEMA_VERSION);
+        Ok(true)
+    }
+
     pub fn verify_baseline(&self) -> Result<(), String> {
         checked_baseline(&self.root, &self.baseline, None).map(|_| ())
     }

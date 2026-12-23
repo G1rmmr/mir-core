@@ -27,6 +27,7 @@ directories = "6"
 toml = "0.8"
 tempfile = "3"
 syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 tar = "0.4"
 tracing = "0.1"
 

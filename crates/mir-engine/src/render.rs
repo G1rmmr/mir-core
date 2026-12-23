@@ -960,7 +960,6 @@ impl Renderer {
             height,
             device.limits().max_texture_dimension_2d,
         )?;
-        let format = config.format;
         if let Some(s) = &surface {
             // Surface::configure reports through the device error handler.
             // Return an initialization error so the player can try its next backend.
@@ -981,6 +980,22 @@ impl Renderer {
                 return Err(format!("Cannot configure the rendering surface: {error}"));
             }
         }
+        Ok(Self::from_device(
+            surface, config, device, queue, device_lost,
+            (adapter_name, adapter_backend, sprite_views),
+        ))
+    }
+
+    fn from_device(
+        surface: Option<wgpu::Surface<'static>>,
+        config: wgpu::SurfaceConfiguration,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        (adapter_name, adapter_backend, sprite_views): (String, wgpu::Backend, SpriteViews),
+    ) -> Self {
+        let format = config.format;
+        let required_features = device.features();
         let offscreen = surface
             .is_none()
             .then(|| Self::color_target(&device, &config));
@@ -1250,7 +1265,7 @@ impl Renderer {
         let viewport_timer = required_features
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| timing::ViewportTimer::new(&device));
-        Ok(Self {
+        Self {
             surface,
             offscreen_view: offscreen
                 .as_ref()
@@ -1335,7 +1350,7 @@ impl Renderer {
             adapter_name,
             adapter_backend,
             presented_frames: 0,
-        })
+        }
     }
     fn upload_texture(
         device: &wgpu::Device,
@@ -1674,6 +1689,44 @@ impl Renderer {
     pub fn set_ui_fonts(&mut self, fonts: Vec<Vec<u8>>) -> Result<(), String> {
         self.ui_fonts = crate::ui_raster::GameFonts::new(fonts)?;
         self.controls.clear();
+        Ok(())
+    }
+
+    /// Stage a development package on the existing presentation device and commit
+    /// only after all fallible resource preparation succeeds. The native surface
+    /// (including its configured swapchain) is never recreated or reconfigured.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replace_development_package(
+        &mut self,
+        game: &crate::package::GamePackage,
+        runtime: &crate::runtime::Runtime,
+        view: &View,
+        baseline: bool,
+    ) -> Result<(), String> {
+        if self.surface.is_none() || self.is_device_lost() {
+            return Err("Development presentation surface is unavailable".into());
+        }
+        let mut staged = Self::from_device(
+            None, self.config.clone(), self.device.clone(), self.queue.clone(),
+            self.device_lost.clone(),
+            (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
+        );
+        staged.set_material_programs_enabled(!baseline);
+        staged.load_streamed_textures(game)?;
+        // Reuse the one configured surface; DXGI and CAMetalLayer must not have
+        // competing swapchains/layers for the same native window. Preparation
+        // renders to scratch targets, not the visible surface.
+        self.wait_for_gpu();
+        staged.offscreen_view = None;
+        staged.offscreen = None;
+        staged.surface = self.surface.take();
+        staged.prepare_frame_reuse();
+        if let Err(error) = staged.prepare_deployment(runtime, view, baseline) {
+            self.surface = staged.surface.take();
+            return Err(error);
+        }
+        staged.presented_frames = self.presented_frames;
+        *self = staged;
         Ok(())
     }
 

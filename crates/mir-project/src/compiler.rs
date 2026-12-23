@@ -3,6 +3,7 @@
 use crate::project;
 use mir_engine::{Project, package::{GamePackage, RuntimeLayout}, texture::TextureAsset};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
@@ -29,11 +30,15 @@ struct SharedCache {
 
 static SHARED_CACHE: LazyLock<Mutex<SharedCache>> = LazyLock::new(Mutex::default);
 
-struct LocalInputs(PathBuf);
+struct LocalInputs(PathBuf, RefCell<crate::rust_scripts::CachePublication>);
 
 impl LocalInputs {
     fn new(root: &Path) -> Result<Self, String> {
-        root.canonicalize().map(Self).map_err(|e| e.to_string())
+        root.canonicalize().map(|root| Self(root, RefCell::default())).map_err(|e| e.to_string())
+    }
+
+    fn publish_rust_cache(&self) {
+        self.1.take().publish(&self.0);
     }
 }
 
@@ -56,6 +61,17 @@ impl Inputs for LocalInputs {
     ) -> Result<BTreeMap<String, Vec<u8>>, String> {
         crate::rust_scripts::compile_modules(sources)
             .map_err(|error| format!("{}: {}", error.file, error.message))
+    }
+
+    fn rust_modules_with_report(
+        &self,
+        sources: &BTreeMap<String, String>,
+        cancellation: &Cancellation,
+    ) -> Result<mir_compiler::CompiledRust, String> {
+        let built = crate::rust_scripts::compile_cached(Some(&self.0), sources, cancellation)
+            .map_err(|error| format!("{}: {}", error.file, error.message))?;
+        self.1.replace(built.pending);
+        Ok(built.compiled)
     }
 }
 
@@ -117,6 +133,7 @@ impl<'a> PackagePlan<'a> {
             let mut cache = SHARED_CACHE.lock().unwrap();
             if request == cache.latest_request {
                 cache.completed = Arc::new(fresh);
+                inputs.publish_rust_cache();
             }
             Ok((game, report))
         })
@@ -127,9 +144,10 @@ impl<'a> PackagePlan<'a> {
         root: &Path,
         previous: &mut PackageCache,
     ) -> Result<(GamePackage, BuildReport), String> {
+        let inputs = LocalInputs::new(root)?;
         let (game, report, fresh) =
-            self.0
-                .build(&LocalInputs::new(root)?, previous, &Cancellation::default())?;
+            self.0.build(&inputs, previous, &Cancellation::default())?;
+        inputs.publish_rust_cache();
         *previous = fresh;
         Ok((game, report))
     }

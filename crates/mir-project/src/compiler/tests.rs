@@ -127,3 +127,94 @@ fn a_damaged_source_does_not_replace_the_saved_export() {
     assert!(error.contains("damaged"), "{error}");
     assert_eq!(std::fs::read(&output).unwrap(), last_success);
 }
+
+#[test]
+#[ignore = "requires rustc with the wasm32-unknown-unknown target"]
+fn rust_sdk_and_module_cache_reuses_only_unchanged_build_inputs() {
+    use mir_engine::runtime::{Input, Runtime, checkpoint::state_hash};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut project = Project::new("Wasm cache".into(), "empty").unwrap();
+    let a = "scripts/ship.rs";
+    let b = "scripts/other.rs";
+    let ship = "use mir_script::prelude::*; pub fn on_fixed_update(game: &mut Game) { game.move_by(1.0, 0.0, 0.0); }";
+    let other = "use mir_script::prelude::*; pub fn on_fixed_update(game: &mut Game) { game.move_by(0.0, 1.0, 0.0); }";
+    project.scripts.insert(a.into(), ship.into());
+    project.scripts.insert(b.into(), other.into());
+    let png = add_png(root, &mut project, "Before.png", [20, 20, 20, 255]);
+    let mut entity = Entity::sprite("Ship", [0.; 3], [1.; 3], [1.; 4]);
+    entity.script = Some(a.into());
+    entity.visual.as_mut().unwrap().texture = Some(png);
+    project.scene.entities.push(entity);
+    let mut entity = Entity::sprite("Other", [1.; 3], [1.; 3], [1.; 4]);
+    entity.script = Some(b.into());
+    project.scene.entities.push(entity);
+    let build = |document: &Project| {
+        let start = std::time::Instant::now();
+        let (game, report) = PackagePlan::new(document, Entry::Export).unwrap()
+            // Simulate independent CLI invocations, including an empty scene/PNG cache.
+            .build_with_cache(root, &mut PackageCache::default()).unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        eprintln!("Wasm build {:?} ({}ms)", report["rust_build"], start.elapsed().as_millis());
+        (game, report)
+    };
+    let (cold, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 3);
+    let (warm, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 0);
+    assert_eq!(cold.to_json().unwrap(), warm.to_json().unwrap());
+
+    let png = add_png(root, &mut project, "After.png", [20, 30, 20, 255]);
+    project.scene.entities[0].visual.as_mut().unwrap().texture = Some(png);
+    let (_, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 0);
+
+    project.scripts.insert(a.into(), ship.replace("1.0", "2.0"));
+    let (incremental, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 1);
+    assert_eq!(report["rust_build"]["sdk_reused"], true);
+    assert_eq!(report["guests"][a]["reused"], false);
+    assert_eq!(report["guests"][b]["reused"], true);
+
+    // A rejected script must not publish the earlier successful module from this request.
+    let mut failed = project.clone();
+    failed.scripts.insert(a.into(), ship.replace("1.0", "3.0"));
+    failed.scripts.insert(b.into(), "use mir_script::prelude::*; pub fn on_fixed_update(_: &mut Game) { unknown(); }".into());
+    assert!(PackagePlan::new(&failed, Entry::Export).unwrap().build(root).is_err());
+    let (_, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 0);
+
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    assert!(PackagePlan::new(&failed, Entry::Export).unwrap()
+        .build_with_cancellation(root, &cancellation).is_err());
+    let (_, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 0);
+
+    // Corrupt only the cached ship. Its module is rebuilt, not the SDK or other script.
+    let script_slots = std::fs::read_dir(root.join(".mir/cache/rust-v1")).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    let slot = script_slots.iter().find(|e| {
+        let bytes = std::fs::read(e.path()).unwrap();
+        bytes.get(128..).is_some_and(|payload| {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            STANDARD.encode(payload) == incremental.project.rust_modules[a]
+        }) && e.file_name() != "sdk"
+    }).unwrap();
+    std::fs::write(slot.path(), b"interrupted write").unwrap();
+    let (restored, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 1);
+    assert_eq!(incremental.to_json().unwrap(), restored.to_json().unwrap());
+
+    // Cold rebuild of identical authored data and replay must remain deterministic.
+    std::fs::remove_dir_all(root.join(".mir/cache/rust-v1")).unwrap();
+    let (full, report) = build(&project);
+    assert_eq!(report["rust_build"]["rustc_invocations"], 3);
+    assert_eq!(incremental.to_json().unwrap(), full.to_json().unwrap());
+    let replay_hash = |game: &GamePackage| {
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        for _ in 0..240 { runtime.step(1. / 60., Input::default()); }
+        state_hash(&runtime).unwrap()
+    };
+    assert_eq!(replay_hash(&incremental), replay_hash(&full));
+}
