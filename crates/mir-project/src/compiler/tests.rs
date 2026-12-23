@@ -218,3 +218,31 @@ fn rust_sdk_and_module_cache_reuses_only_unchanged_build_inputs() {
     };
     assert_eq!(replay_hash(&incremental), replay_hash(&full));
 }
+
+#[test]
+fn development_png_alias_is_transactional_and_does_not_change_export() {
+    use mir_engine::texture::{DecodedTexture, encode_png};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut project = Project::new("Preview".into(), "starter-2d").unwrap();
+    let id = add_png(root, &mut project, "sprite.png", [255, 0, 0, 255]);
+    project.scene.entities[0].visual.as_mut().unwrap().texture = Some(id);
+    let original = project.textures[&id].clone();
+    let alias = root.join(format!("assets/dev/{id}.png"));
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    let mut cache = PackageCache::default();
+    let (baseline, _) = build_development_with_cache(&project, root, &mut cache).unwrap();
+    let bytes = encode_png(&DecodedTexture { width: 1, height: 1, rgba: vec![0, 255, 0, 255] }).unwrap();
+    std::fs::write(&alias, &bytes).unwrap();
+    let (updated, _) = build_development_with_cache(&project, root, &mut cache).unwrap();
+    assert_eq!(updated.texture_rgba(id).unwrap().rgba, vec![0, 255, 0, 255]);
+    assert_ne!(updated.project.textures[&id].sha256, original.sha256);
+    assert_eq!(project.textures[&id], original);
+    let (export, _) = PackagePlan::new(&project, Entry::Export).unwrap().build(root).unwrap();
+    assert_eq!(export.texture_bytes(id).unwrap(), baseline.texture_bytes(id).unwrap());
+    std::fs::write(&alias, b"broken").unwrap();
+    assert!(build_development_with_cache(&project, root, &mut cache).is_err());
+    std::fs::remove_file(&alias).unwrap();
+    let (restored, _) = build_development_with_cache(&project, root, &mut cache).unwrap();
+    assert_eq!(restored.texture_bytes(id).unwrap(), baseline.texture_bytes(id).unwrap());
+}

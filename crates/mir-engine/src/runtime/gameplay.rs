@@ -648,6 +648,36 @@ impl Runtime {
         self.gameplay.variable(id)
     }
 
+    /// Validate a development-only batch before staging replacement render resources.
+    /// The caller must invoke this between fixed steps, never while recording a replay.
+    /// Values are existing variables; no insertion, allocation or world reconstruction occurs.
+    pub fn can_apply_development_tuning(&self, changes: &[(Uuid, f64)]) -> bool {
+        changes.iter().all(|(id, value)| {
+            crate::gameplay::valid_value(*value)
+                && self.prepared_worlds().all(|world| world.gameplay.values.contains_key(id))
+        })
+    }
+
+    /// Apply an already classified development tuning batch at a fixed-step boundary.
+    /// Returns false without changing anything when any variable or value is invalid.
+    pub fn apply_development_tuning(&mut self, changes: &[(Uuid, f64)]) -> bool {
+        if !self.can_apply_development_tuning(changes) {
+            return false;
+        }
+        for (id, value) in changes {
+            *self.gameplay.values.get_mut(id).expect("validated variable") = *value;
+            for entry in self.session.cached_scenes.iter_mut().flatten() {
+                *entry.world.gameplay.values.get_mut(id).expect("validated cached variable") = *value;
+            }
+            for project in [&mut self.session.router, &mut self.session.room_restart].into_iter().flatten() {
+                if let Some(variable) = project.settings.game_variables.get_mut(id) {
+                    variable.initial = *value;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn refresh_gameplay_view(&mut self) {
         if !self.gameplay.enabled {
             return;
@@ -922,6 +952,37 @@ mod tests {
         direction::{Action, Cue, Sequence, Trigger, VariableCondition},
         runtime::{Input, checkpoint},
     };
+
+    #[test]
+    fn development_tuning_preserves_ticks_position_and_progress_and_rejects_invalid_batch() {
+        let mut project = Project::new("Tuning".into(), "starter-2d").unwrap();
+        let tuning = Uuid::from_u128(8);
+        let score = Uuid::from_u128(9);
+        project.settings.game_variables.insert(tuning, Variable { name: "tuning_speed".into(), initial: 4. });
+        project.settings.game_variables.insert(score, Variable { name: "score".into(), initial: 0. });
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let actor = project.scene.entities[0].id;
+        for _ in 0..30 {
+            runtime.step(1. / 60., Input { move_x: 1., ..Default::default() });
+        }
+        runtime.gameplay.values.insert(score, 10.);
+        let elapsed = runtime.elapsed;
+        let position = runtime.entity_position_2d(actor);
+        let generation = runtime.scene_generation;
+        let hash = checkpoint::state_hash(&runtime).unwrap();
+        assert!(!runtime.apply_development_tuning(&[(tuning, 8.), (Uuid::nil(), 1.)]));
+        assert!(!runtime.apply_development_tuning(&[(tuning, f64::NAN)]));
+        assert_eq!(checkpoint::state_hash(&runtime).unwrap(), hash);
+        assert!(runtime.apply_development_tuning(&[(tuning, 8.)]));
+        assert_eq!(runtime.game_variable(tuning), Some(8.));
+        assert_eq!(runtime.game_variable(score), Some(10.));
+        assert_eq!(runtime.scene_generation, generation);
+        assert_eq!(runtime.elapsed, elapsed);
+        assert_eq!(runtime.entity_position_2d(actor), position);
+        runtime.step(1. / 60., Input::default());
+        assert!(runtime.elapsed > elapsed);
+    }
 
     #[test]
     fn repeated_manifolds_cannot_spend_the_budget_of_other_entity_pairs() {

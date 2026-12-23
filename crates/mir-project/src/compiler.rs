@@ -30,11 +30,11 @@ struct SharedCache {
 
 static SHARED_CACHE: LazyLock<Mutex<SharedCache>> = LazyLock::new(Mutex::default);
 
-struct LocalInputs(PathBuf, RefCell<crate::rust_scripts::CachePublication>);
+struct LocalInputs(PathBuf, RefCell<crate::rust_scripts::CachePublication>, BTreeMap<String, Vec<u8>>);
 
 impl LocalInputs {
     fn new(root: &Path) -> Result<Self, String> {
-        root.canonicalize().map(|root| Self(root, RefCell::default())).map_err(|e| e.to_string())
+        root.canonicalize().map(|root| Self(root, RefCell::default(), BTreeMap::new())).map_err(|e| e.to_string())
     }
 
     fn publish_rust_cache(&self) {
@@ -44,6 +44,9 @@ impl LocalInputs {
 
 impl Inputs for LocalInputs {
     fn png(&self, texture: &TextureAsset) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.2.get(&texture.sha256) {
+            return Ok(bytes.clone());
+        }
         crate::assets::read_texture_png(&self.0, texture)
     }
 
@@ -151,6 +154,52 @@ impl<'a> PackagePlan<'a> {
         *previous = fresh;
         Ok((game, report))
     }
+}
+
+/// Build a private development preview with optional editable PNG aliases.
+/// `assets/dev/<texture UUID>.png` is a source override for that exact logical
+/// texture. The content-addressed store, manifest and ordinary exports remain unchanged.
+pub fn build_development_with_cache(
+    document: &Project,
+    root: &Path,
+    previous: &mut PackageCache,
+) -> Result<(GamePackage, BuildReport), String> {
+    let mut inputs = LocalInputs::new(root)?;
+    let mut document = document.clone();
+    let mut remaining = mir_engine::package::MAX_PACKAGED_TEXTURE_BYTES;
+    for (id, texture) in &mut document.textures {
+        let relative = format!("assets/dev/{id}.png");
+        match std::fs::symlink_metadata(inputs.0.join(&relative)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{relative}: {error}")),
+            Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+                return Err(format!("{relative}: expected a regular PNG file"));
+            }
+            Ok(_) => {}
+        }
+        // The watcher does not follow symlinks; reject symlinked source folders too.
+        for folder in ["assets", "assets/dev"] {
+            if std::fs::symlink_metadata(inputs.0.join(folder)).map_err(|e| e.to_string())?.file_type().is_symlink() {
+                return Err(format!("{folder}: development source folder cannot be a symlink"));
+            }
+        }
+        let path = project::confined(&inputs.0, &relative, false)?;
+        let bytes = project::read_limited(&path, mir_engine::texture::MAX_TEXTURE_BYTES as u64)?;
+        let mut replacement = TextureAsset::from_png(texture.name.clone(), &bytes)
+            .map_err(|error| format!("{relative}: {error}"))?;
+        replacement.folder.clone_from(&texture.folder);
+        if !inputs.2.contains_key(&replacement.sha256) {
+            remaining = remaining.checked_sub(bytes.len())
+                .ok_or_else(|| format!("{relative}: development PNG overrides exceed 32 MiB"))?;
+            inputs.2.insert(replacement.sha256.clone(), bytes);
+        }
+        *texture = replacement;
+    }
+    let plan = mir_compiler::PackagePlan::new(&document, Target::portable(Entry::Play))?;
+    let (game, report, fresh) = plan.build(&inputs, previous, &Cancellation::default())?;
+    inputs.publish_rust_cache();
+    *previous = fresh;
+    Ok((game, report))
 }
 
 /// Read a saved project through MIR's normal project reader, then release its session
