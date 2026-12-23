@@ -19,6 +19,12 @@ pub(super) struct Session {
     presented: u64,
     next_poll: Instant,
 }
+
+pub(super) enum Update {
+    Ended,
+    Package(u64, PathBuf),
+}
+
 impl Session {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
@@ -29,21 +35,24 @@ impl Session {
             next_poll: Instant::now(),
         }
     }
-    fn next(&mut self) -> Option<(u64, PathBuf)> {
+    pub(super) fn next(&mut self) -> Option<Update> {
         let now = Instant::now();
         if now < self.next_poll {
             return None;
         }
         self.next_poll = now + Duration::from_millis(200);
-        let generation = fs::read_to_string(self.root.join("generation"))
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
+        // The independent cleanup process removes the session even when the
+        // coordinator is killed. A missing or unreadable marker alone is not EOF.
+        let generation = match fs::read_to_string(self.root.join("generation")) {
+            Ok(value) => value.parse::<u64>().ok()?,
+            Err(_) if matches!(self.root.try_exists(), Ok(false)) => return Some(Update::Ended),
+            Err(_) => return None,
+        };
         if generation <= self.attempted {
             return None;
         }
         self.attempted = generation;
-        Some((
+        Some(Update::Package(
             generation,
             self.root.join(format!("game-{generation}.json")),
         ))
@@ -66,10 +75,7 @@ impl Player {
             renderer.adapter_backend, renderer.presented_frames);
     }
 
-    pub(super) fn poll_dev_reload(&mut self) {
-        let Some((generation, path)) = self.dev.as_mut().and_then(Session::next) else {
-            return;
-        };
+    pub(super) fn apply_dev_reload(&mut self, generation: u64, path: PathBuf) {
         let result = (|| {
             let mut bytes = Vec::new();
             fs::File::open(path)
@@ -173,5 +179,36 @@ impl Player {
         self.sync_ime();
         window.request_redraw();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_session_directory_removal_ends_development_play() {
+        let folder = tempfile::tempdir().unwrap();
+        let marker = folder.path().join("generation");
+        let mut session = Session::new(folder.path().to_owned());
+        let mut poll = || {
+            session.next_poll = Instant::now();
+            session.next()
+        };
+
+        fs::write(&marker, "1").unwrap();
+        assert!(poll().is_none());
+        fs::remove_file(&marker).unwrap();
+        assert!(poll().is_none());
+        fs::write(&marker, "invalid").unwrap();
+        assert!(poll().is_none());
+        fs::write(&marker, "2").unwrap();
+        assert!(matches!(
+            poll(),
+            Some(Update::Package(2, path)) if path == folder.path().join("game-2.json")
+        ));
+        assert!(poll().is_none());
+        folder.close().unwrap();
+        assert!(matches!(poll(), Some(Update::Ended)));
     }
 }

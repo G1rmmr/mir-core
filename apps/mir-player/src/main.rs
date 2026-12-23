@@ -1308,7 +1308,19 @@ impl ApplicationHandler for Player {
                 }
             }
         }
-        if self.dev.is_some() && self.renderer.is_some() { self.poll_dev_reload(); }
+        if self.renderer.is_some()
+            && let Some(update) = self.dev.as_mut().and_then(dev_reload::Session::next)
+        {
+            match update {
+                dev_reload::Update::Ended => {
+                    event_loop.exit();
+                    return;
+                }
+                dev_reload::Update::Package(generation, path) => {
+                    self.apply_dev_reload(generation, path)
+                }
+            }
+        }
         let direct_redraw = is_x11(event_loop) || cfg!(target_os = "macos") || (cfg!(windows) && self.bounded());
         if self.bounded() {
             let deadline = self.last_presentation + SMOKE_PRESENT_TIMEOUT;
