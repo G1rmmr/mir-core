@@ -1,6 +1,8 @@
 //! Development-only coordinator: owns the project lock, serializes builds and shares
 //! its revision with an optional stdio MCP connection. No watcher in normal run.
 use super::{Args, Result, find_player, open};
+mod session_folder;
+pub(super) use session_folder::{SESSION_FOLDER_COMMAND, maintain_session_folder};
 use mir_mcp_core::{Permission, debug::Debugger, server, tools};
 use mir_project::{
     compiler::{Entry, PackageCache, PackagePlan},
@@ -112,7 +114,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let root = session.root.clone();
     let shared = Arc::new(Mutex::new(session));
     let finished = Arc::new(AtomicBool::new(false));
-    let folder = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let folder = session_folder::SessionFolder::start()?;
     if mcp {
         let session_for_mcp = shared.clone();
         let finished = finished.clone();

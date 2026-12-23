@@ -19,6 +19,7 @@ impl Budget {
 
 #[derive(Serialize)]
 pub(super) struct BuildBudgets {
+    project_document_bytes: Budget,
     authored_texture_pixels: Budget,
     packaged_texture_pixels: Budget,
     authored_texture_count: Budget,
@@ -36,7 +37,7 @@ fn decoded_len(encoded: &str) -> u64 {
     ((encoded.len() / 4) * 3 - padding) as u64
 }
 impl BuildBudgets {
-    pub(super) fn new(document: &Project, game: &GamePackage) -> Self {
+    pub(super) fn new(document: &Project, game: &GamePackage, project_document_bytes: usize) -> Self {
         let inline_pixels = game
             .textures
             .keys()
@@ -58,6 +59,10 @@ impl BuildBudgets {
             .chain(game.atlas.pages.iter().map(|p| decoded_len(&p.png)))
             .sum();
         Self {
+            project_document_bytes: Budget::new(
+                project_document_bytes as u64,
+                mir_engine::package::MAX_PROJECT_BYTES as u64,
+            ),
             authored_texture_pixels: Budget::new(
                 document
                     .textures

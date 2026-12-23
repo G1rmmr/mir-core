@@ -32,7 +32,9 @@ fn read(path: &Path) -> String {
 fn dev_keeps_successful_generation_on_failure_recovers_and_unlocks() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("game");
-    let player = temp.path().join(format!("player{}", std::env::consts::EXE_SUFFIX));
+    let player = temp
+        .path()
+        .join(format!("player{}", std::env::consts::EXE_SUFFIX));
     let player_source = temp.path().join("player.rs");
     let signal = temp.path().join("stop");
     let marker = temp.path().join("directory");
@@ -79,19 +81,25 @@ fn main() {
             .unwrap()
             .success()
     );
-    let mut dev = Process(
-        Command::new(exe)
-            .arg("dev")
-            .arg(&project)
-            .arg("--player")
-            .arg(&player)
-            .env("MIR_TEST_DIRECTORY", &marker)
-            .env("MIR_TEST_STOP", &signal)
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-    );
+    let start = || {
+        Process(
+            Command::new(exe)
+                .arg("dev")
+                .arg(&project)
+                .arg("--player")
+                .arg(&player)
+                .env("MIR_TEST_DIRECTORY", &marker)
+                .env("MIR_TEST_STOP", &signal)
+                .env("TMPDIR", temp.path())
+                .env("TEMP", temp.path())
+                .env("TMP", temp.path())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut dev = start();
     wait_for(|| !read(&marker).is_empty());
     let session = std::path::PathBuf::from(read(&marker));
     wait_for(|| read(&session.join("generation")) == "1");
@@ -118,6 +126,25 @@ fn main() {
     wait_for(|| dev.0.try_wait().unwrap().is_some());
     assert!(dev.0.wait().unwrap().success());
     assert!(!session.exists());
+    assert!(
+        Command::new(exe)
+            .arg("check")
+            .arg(&project)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(&signal).unwrap();
+    let mut dev = start();
+    wait_for(|| !read(&marker).is_empty());
+    let session = std::path::PathBuf::from(read(&marker));
+    wait_for(|| session.join("game-1.json").is_file());
+    dev.0.kill().unwrap();
+    assert!(!dev.0.wait().unwrap().success());
+    wait_for(|| !session.exists());
     assert!(
         Command::new(exe)
             .arg("check")

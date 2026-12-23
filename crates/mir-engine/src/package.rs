@@ -467,6 +467,16 @@ impl GamePackage {
     fn has_assets(&self) -> bool {
         !self.textures.is_empty() || !self.sounds.is_empty() || !self.ui_fonts.is_empty() || !self.atlas.is_empty()
     }
+    /// Maximum size of the JSON written by [Self::to_json] for this package.
+    pub fn portable_json_size_limit(&self) -> usize {
+        if self.has_assets()
+            || self.archive.as_ref().is_some_and(|archive| !archive.index().ranges.is_empty())
+        {
+            MAX_PACKAGE_BYTES
+        } else {
+            MAX_PROJECT_BYTES
+        }
+    }
     /// Validates the package for export: version, project, compiled Rust scripts, size budgets, exact texture and sound sets, and protected exposure pixels.
     pub fn validate(&self) -> Result<(), String> {
         self.check(true)

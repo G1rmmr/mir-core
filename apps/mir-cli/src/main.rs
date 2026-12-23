@@ -147,6 +147,7 @@ fn run(raw: Vec<OsString>) -> Result<()> {
         "check" => check(Args::parse(rest, &[], &["--json"])?),
         "ide" => ide::generate(Args::parse(rest, &[], &[])?),
         "dev" => dev::run(Args::parse(rest, &["--player", "--allow"], &["--mcp"])?),
+        dev::SESSION_FOLDER_COMMAND if rest.is_empty() => dev::maintain_session_folder(),
         "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout", "--report", "--json"])?),
         "run" => play(Args::parse(
             rest,

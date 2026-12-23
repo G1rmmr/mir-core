@@ -112,7 +112,9 @@ For native development, `mir dev` watches the project source directories, deboun
 saves, and keeps the last successful game while an invalid edit is being fixed.
 A successful source change restarts the game state inside the existing player
 window; state-preserving hot reload is a separate feature. Close the player to
-end the session. Use `mir dev my-game --mcp --allow scripts,build,run` when
+end the session. A cleanup process removes the temporary packages when the
+`mir dev` process exits, including if that process is forcibly terminated.
+Use `mir dev my-game --mcp --allow scripts,build,run` when
 starting an MCP stdio client alongside the watcher: both paths use one project
 lock and revision. An external edit that conflicts with an unsaved recovery
 draft is refused; end the session before resolving such a draft. Normal
@@ -120,8 +122,10 @@ draft is refused; end the session before resolving such a draft. Normal
 
 `mir build --report` lists dependencies and cache reuse alongside actual package
 budgets. Add `--json` for machine-readable output. Authored pixels, packed pixels,
-embedded PNG bytes and serialized package bytes are separate limits; the selected
-project entity capacity is distinguished from this engine build's ceiling.
+embedded PNG bytes, the 8 MiB project document, and portable output bytes have
+separate budgets. A plain project JSON output uses the document's 8 MiB limit,
+while an asset package has a 64 MiB output limit. The report also shows the
+selected project entity capacity and this engine build's ceiling.
 
 For deterministic `mir replay` and `mir run --headless`, set `--input-end stop`
 to stop when recorded input ends, `--input-end neutral` to continue with neutral

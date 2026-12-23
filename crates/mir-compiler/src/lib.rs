@@ -227,6 +227,8 @@ struct GuestRecord {
 #[derive(Serialize)]
 pub struct BuildReport {
     budgets: budgets::BuildBudgets,
+    #[serde(skip)]
+    portable_json_limit: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     portable_package_bytes: Option<budgets::Budget>,
     unused_texture_paths: BTreeMap<Uuid, String>,
@@ -259,7 +261,10 @@ pub struct BuildReport {
 impl BuildReport {
     /// Record the exact serialized size of a successfully published portable package.
     pub fn record_portable_size(&mut self, bytes: usize) {
-        self.portable_package_bytes = Some(budgets::Budget::new(bytes as u64, mir_engine::package::MAX_PACKAGE_BYTES as u64));
+        self.portable_package_bytes = Some(budgets::Budget::new(
+            bytes as u64,
+            self.portable_json_limit as u64,
+        ));
     }
 }
 
@@ -545,8 +550,10 @@ impl<'a> PackagePlan<'a> {
             }
         }
         cancellation.checkpoint()?;
+        let project_json = serde_json::to_vec(&game.project).map_err(|error| error.to_string())?;
         let report = BuildReport {
-            budgets: budgets::BuildBudgets::new(document, &game),
+            budgets: budgets::BuildBudgets::new(document, &game, project_json.len()),
+            portable_json_limit: game.portable_json_size_limit(),
             portable_package_bytes: None,
             unused_texture_paths: unused_textures.iter().map(|id| (*id, document.textures[id].path())).collect(),
             entry: self.target.entry,
@@ -559,7 +566,7 @@ impl<'a> PackagePlan<'a> {
             first_scene: self.first_scene,
             preserved_scenes: scene_build.scenes.keys().copied().collect(),
             exposure_player_capability: scene_build.has_exposures.then_some(PLAYER_EXPOSURE_TIMING),
-            project_sha256: hash_value(&game.project)?,
+            project_sha256: sha256(&project_json),
             runtime_layout: (self.target.layout != RuntimeLayout::Legacy).then_some(self.target.layout),
             source_project_sha256: if self.target.layout != RuntimeLayout::Legacy {
                 Some(hash_value(self.document)?)
