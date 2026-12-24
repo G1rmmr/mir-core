@@ -53,7 +53,7 @@ gilrs = "0.11"
 oddio = { version = "0.7", optional = true }
 rapier2d = { version = "0.36", features = ["parallel", "enhanced-determinism"] }
 rayon = "1"
-wasmtime = { version = "51.0.2", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "reexport-wasmparser"] }
+wasmtime = { version = "52.0.0", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation", "reexport-wasmparser"] }
 pollster = { version = "0.4", optional = true }
 tracy-client = { version = "0.19.1", optional = true, default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 rodio = { version = "0.20.1", optional=true, default-features = false, features = ["symphonia-wav", "symphonia-flac", "symphonia-mp3", "vorbis"] }
