@@ -19,6 +19,7 @@ class Surface {
     }
   }
   contains(node: unknown) { return node === this; }
+  replaceChildren(..._children: unknown[]) {}
 }
 
 async function load(name: string, globals: object, wasm: Record<string, unknown>): Promise<any> {
@@ -41,19 +42,21 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
   const calls: Call[] = [], pads: any[] = [];
   const fontLoads: unknown[] = [];
   const published: any[] = [];
-  let requests: string | undefined;
+  const rendered: Call[] = [];
+  let requests: string | undefined, camera: string | undefined, particleDraws: string | undefined;
   class PlaySession {
     [method: string]: any;
     record_presentation() {}
     sound_cues() { return "[0,[]]"; }
     frame_json() { return "{}"; }
-    play_camera() {}
+    play_camera() { return camera; }
     presentation_options() { return "{}"; }
     listener_echo() {}
     diagnostics() { return "[]"; }
     advance(_: number, input: string) { calls.push(["legacy", JSON.parse(input)]); }
   }
   if (!legacy) {
+    PlaySession.prototype.particle_draws_json = () => particleDraws;
     PlaySession.prototype.take_rumble_requests = () => {
       const output = requests;
       requests = undefined;
@@ -102,11 +105,15 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
     setInterval() {}, requestAnimationFrame(fn: () => void) { draw = fn; }, devicePixelRatio: 2,
     fetch: async () => ({ok: true, json: async () => packageData}),
   }, {create_viewport: async () => ({
-    resize() {}, retain_textures() {}, render() {}, pick: () => null,
+    resize() {}, retain_textures() {}, render(scene: string, view: string) { rendered.push(["plain", scene, view]); },
+    ...(!legacy ? {render_with_particles(scene: string, view: string, particles: string) { rendered.push(["particles", scene, view, particles]); }} : {}),
+    pick: () => null,
     set_ui_fonts(paths: string, assets: string) { fontLoads.push([JSON.parse(paths), JSON.parse(assets)]); },
   })});
   worker.onmessage!({data: ready});
-  return {canvas, window, document, calls, pads, preview, fontLoads, published,
+  return {canvas, window, document, calls, pads, preview, fontLoads, published, rendered,
+    frameData(nextCamera?: string, nextParticles?: string) { camera = nextCamera; particleDraws = nextParticles; },
+    deliverFrame() { worker.onmessage!({data: published.at(-1)}); },
     send(data: unknown) { self.onmessage!({data}); },
     rumbleOutput(data: unknown) { requests = JSON.stringify(data); },
     draw: () => draw(), step() { now += 17; tick(); }};
@@ -120,6 +127,37 @@ test("the renderer receives packaged fonts in project order", async () => {
     ui_fonts: assets,
   });
   assert.deepEqual(fontLoads, [[paths, assets]]);
+});
+
+test("worker transfers particle sidecars and camera cuts clear optional view fields", async () => {
+  const {published, rendered, draw, step, frameData, deliverFrame} = await browser();
+  const camera = '{"mode":"2d","grid":false,"camera_id":"camera-a","framing":{"layer_mask":9223372036854775811},"effects":{"exposure_ev":1},"overlays":[{"camera_id":"camera-b"}]}';
+  const particles = '[{"owner":"source","offset":[0,1],"size":0.5,"color":[1,1,1,1]}]';
+  frameData(camera, particles);
+  step();
+  assert.equal(published.at(-1).particleDraws, particles);
+  assert.equal(published.at(-1).camera, camera);
+  deliverFrame(); draw();
+  assert.deepEqual(rendered.at(-1), ["particles", "{}", camera, particles]);
+
+  const neutral = '{"mode":"2d","grid":false}';
+  frameData(neutral);
+  step(); deliverFrame(); draw();
+  assert.deepEqual(rendered.at(-1), ["plain", "{}", neutral]);
+
+  frameData();
+  step(); deliverFrame(); draw();
+  const fallback = JSON.parse(rendered.at(-1)![2]);
+  for (const field of ["camera_id", "framing", "effects", "overlays"]) assert.equal(fallback[field], undefined);
+  assert.equal(fallback.grid, false);
+});
+
+test("legacy worker and viewport still render frames without a particle sidecar", async () => {
+  const {published, rendered, step, deliverFrame, draw} = await browser(true);
+  step();
+  assert.equal(published.at(-1).particleDraws, undefined);
+  deliverFrame(); draw();
+  assert.equal(rendered.at(-1)![0], "plain");
 });
 
 test("browser samples reach the fixed-step worker with canvas coordinates and committed text", async () => {

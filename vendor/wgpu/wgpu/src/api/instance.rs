@@ -61,9 +61,7 @@ impl Instance {
     /// `InstanceDescriptor::backends` does not need to be a subset of this,
     /// but any backend that is not in this set, will not be picked.
     ///
-    /// TODO: Right now it's otherwise not possible yet to opt-out of all features on some platforms.
-    /// See <https://github.com/gfx-rs/wgpu/issues/3514>
-    /// * Windows/Linux/Android: always enables Vulkan and GLES with no way to opt out
+    /// The MIR vendored build does not enable GLES by default on native platforms.
     pub const fn enabled_backend_features() -> Backends {
         let mut backends = Backends::empty();
 
@@ -75,19 +73,13 @@ impl Instance {
                 backends = backends.union(Backends::DX12);
             }
 
-            // Windows, Android, Linux currently always enable Vulkan and OpenGL.
-            // See <https://github.com/gfx-rs/wgpu/issues/3514>
-            if cfg!(target_os = "windows") || cfg!(unix) {
-                backends = backends.union(Backends::VULKAN).union(Backends::GL);
-            }
-
-            // Vulkan on Mac/iOS is only available through vulkan-portability.
-            if cfg!(target_vendor = "apple") && cfg!(feature = "vulkan-portability") {
+            if cfg!(any(windows, all(unix, not(target_vendor = "apple"))))
+                || cfg!(feature = "vulkan-portability")
+            {
                 backends = backends.union(Backends::VULKAN);
             }
 
-            // GL on Mac is only available through angle.
-            if cfg!(target_os = "macos") && cfg!(feature = "angle") {
+            if cfg!(any(feature = "angle", feature = "webgl")) {
                 backends = backends.union(Backends::GL);
             }
         } else {

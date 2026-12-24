@@ -1025,6 +1025,7 @@ impl Runtime {
         self.animators.remove(handle);
         self.overrides.hidden.remove(handle);
         self.overrides.tint.remove(handle);
+        self.overrides.camera_effects.remove(handle);
         if let Some(at) = self.moving.iter().position(|m| m.handle == handle) {
             self.moving.remove(at);
         }

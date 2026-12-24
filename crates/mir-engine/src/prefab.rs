@@ -870,6 +870,9 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
                 "Prefab {name} may declare at most {MAX_PREFAB_INSTANCES} instances"
             ));
         }
+        if prefab.entities.iter().any(|entity| entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some())) {
+            return Err(format!("Prefab {name} cannot reference a scene camera viewport texture"));
+        }
         // The nodes must place on their own: no outside references, root first, and valid
         // as the entities of a scene.
         materialize(

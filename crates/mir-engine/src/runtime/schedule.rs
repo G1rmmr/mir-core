@@ -252,6 +252,9 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         cx.game_ticks = rt.time.game_ticks();
         cx.paused = paused || rt.time.paused();
         rt.elapsed += cx.dt;
+        for (index, pool) in &mut rt.particle_pools {
+            pool.advance(rt.authored.entities[*index].emitter.as_ref().unwrap(), cx.game_ticks);
+        }
         Continue
     }),
     system("timers", Input, &[], |rt, _| {
@@ -447,6 +450,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
                 state.advance(target, cx.real_dt);
             }
         }
+        rt.advance_secondary_cameras(cx.real_dt);
         Continue
     }),
 ];

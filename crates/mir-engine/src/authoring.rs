@@ -397,6 +397,34 @@ pub struct Material2D {
     /// Linear RGB multipliers for roughness, metallic and emission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter_map: Option<Uuid>,
+    /// Tangent-space normal map encoded in raw RGB, with +X right, +Y up and +Z toward the viewer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<Uuid>,
+    /// Optional additional color texture sampled in original-image UV by WGSL v2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_texture: Option<Uuid>,
+    /// Four finite user shader parameters in [-1024, 1024], defaulting to zero.
+    #[serde(skip_serializing_if = "Material2D::default_parameters")]
+    pub user_parameters: [f32; 4],
+}
+impl Material2D {
+    fn default_parameters(parameters: &[f32; 4]) -> bool { *parameters == [0.; 4] }
+
+    /// Textures bound in addition to the sprite color image.
+    pub fn maps(self) -> [Option<Uuid>; 3] {
+        [self.parameter_map, self.normal_map, self.extra_texture]
+    }
+
+    /// Whether the new material inputs differ from the legacy defaults.
+    pub fn uses_extended_inputs(self) -> bool {
+        self.normal_map.is_some() || self.extra_texture.is_some()
+            || !Self::default_parameters(&self.user_parameters)
+    }
+
+    /// Whether material user values fit the portable input range.
+    pub fn valid_parameters(self) -> bool {
+        self.user_parameters.iter().all(|v| (-1024. ..=1024.).contains(v))
+    }
 }
 impl Default for Material2D {
     fn default() -> Self {
@@ -406,6 +434,9 @@ impl Default for Material2D {
             metallic: 0.,
             emission: 0.,
             parameter_map: None,
+            normal_map: None,
+            extra_texture: None,
+            user_parameters: [0.; 4],
         }
     }
 }

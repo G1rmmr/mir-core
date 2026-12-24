@@ -1,6 +1,6 @@
 # Third-party licenses
 
-Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`,
+Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-native-io`,
 `mir-editor-core`, `mir-compiler`, `mir-project`, `mir-mcp-core`, `mir-cli`, `mir-player`,
 `mir-server`, `mir-web-runtime`) as normal or build dependencies on any target platform.
 Generated from `Cargo.lock` by `scripts/third-party-licenses.py`; do not edit by hand.
@@ -11,16 +11,16 @@ texts of these crates. `mir export` writes `THIRD-PARTY-NOTICES.txt` next to eve
 with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 ([generated copy](crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt)).
 
-510 crates.
+507 crates.
 
 | License | Crates |
 | --- | ---: |
 | MIT OR Apache-2.0 | 243 |
-| MIT | 70 |
+| MIT | 69 |
 | Apache-2.0 OR MIT | 29 |
 | Apache-2.0 WITH LLVM-exception | 25 |
-| MIT/Apache-2.0 | 23 |
-| Apache-2.0 | 21 |
+| MIT/Apache-2.0 | 24 |
+| Apache-2.0 | 18 |
 | Unicode-3.0 | 18 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 11 |
 | MPL-2.0 | 10 |
@@ -29,8 +29,8 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | BSD-3-Clause | 5 |
 | Unlicense OR MIT | 5 |
 | ISC | 4 |
-| MIT OR Apache-2.0 OR Zlib | 4 |
 | BSD-2-Clause | 3 |
+| MIT OR Apache-2.0 OR Zlib | 3 |
 | Zlib | 3 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | BSD-2-Clause OR MIT OR Apache-2.0 | 2 |
@@ -40,6 +40,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | MIT OR Zlib OR Apache-2.0 | 2 |
 | Unlicense/MIT | 2 |
 | (Apache-2.0 OR MIT) AND BSD-3-Clause | 1 |
+| (MIT OR Apache-2.0) AND BSD-3-Clause | 1 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | Apache-2.0 / MIT | 1 |
@@ -182,13 +183,10 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | gilrs | 0.11.2 | Apache-2.0/MIT | https://gitlab.com/gilrs-project/gilrs |
 | gilrs-core | 0.6.8 | Apache-2.0/MIT | https://gitlab.com/gilrs-project/gilrs |
 | gimli | 0.33.0 | MIT OR Apache-2.0 | https://github.com/gimli-rs/gimli |
-| gl_generator | 0.14.0 | Apache-2.0 | https://github.com/brendanzab/gl-rs/ |
 | glam | 0.30.10 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glam | 0.33.12 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glamx | 0.3.1 | MIT OR Apache-2.0 | https://github.com/dimforge/glamx |
 | glob | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/glob |
-| glow | 0.16.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/grovesNL/glow |
-| glutin_wgl_sys | 0.6.1 | Apache-2.0 | https://github.com/rust-windowing/glutin |
 | gpu-alloc | 0.6.2 | MIT OR Apache-2.0 | https://github.com/zakarumych/gpu-alloc |
 | gpu-alloc-types | 0.3.1 | MIT OR Apache-2.0 | https://github.com/zakarumych/gpu-alloc |
 | gpu-allocator | 0.27.0 | MIT OR Apache-2.0 | https://github.com/Traverse-Research/gpu-allocator |
@@ -231,7 +229,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 | https://github.com/timothee-haudebourg/khronos-egl |
-| khronos_api | 3.1.0 | Apache-2.0 | https://github.com/brendanzab/gl-rs/ |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | leb128fmt | 0.1.0 | MIT OR Apache-2.0 | https://github.com/bluk/leb128fmt |
 | lewton | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustAudio/lewton |
@@ -435,6 +432,8 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | tracing | 0.1.44 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-attributes | 0.1.31 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
+| tracy-client | 0.19.1 | MIT/Apache-2.0 | https://github.com/nagisa/rust_tracy_client |
+| tracy-client-sys | 0.31.0 | (MIT OR Apache-2.0) AND BSD-3-Clause | https://github.com/nagisa/rust_tracy_client |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 | https://github.com/servo/unicode-bidi |
@@ -460,10 +459,10 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | wasm-bindgen-macro-support | 0.2.129 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support |
 | wasm-bindgen-shared | 0.2.129 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared |
 | wasm-encoder | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-encoder |
-| wasmi | 0.46.0 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
-| wasmi_collections | 0.46.0 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
-| wasmi_core | 0.46.0 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
-| wasmi_ir | 0.46.0 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
+| wasmi | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
+| wasmi_collections | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
+| wasmi_core | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
+| wasmi_ir | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
 | wasmparser | 0.228.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmparser | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmprinter | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmprinter |
@@ -545,7 +544,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | xcursor | 0.3.11 | MIT | https://github.com/esposm03/xcursor-rs |
 | xkbcommon-dl | 0.4.2 | MIT | https://github.com/rust-windowing/xkbcommon-dl |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/notgull/xkeysym |
-| xml-rs | 0.8.29 | MIT | https://github.com/kornelski/xml-rs |
 | yazi | 0.2.2 | Apache-2.0 OR MIT | https://github.com/dfrg/yazi |
 | yoke | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |

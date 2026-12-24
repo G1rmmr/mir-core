@@ -106,12 +106,38 @@ impl Transform {
 
 /// Geometry drawn for a [`Visual`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
     /// Flat quad. Bodies, UI controls, textures and 2D projects require it.
     Sprite,
     /// 3D box; rejected in 2D projects.
     Cube,
+    /// A solid line with flat end caps. Geometry uses XY coordinates before visual size and entity transform.
+    Line {
+        /// First endpoint in local shape units.
+        from: [f32; 2],
+        /// Last endpoint in local shape units.
+        to: [f32; 2],
+        /// Positive stroke width in local shape units.
+        width: f32,
+    },
+    /// An open solid stroke with flat end caps and bounded miter joins.
+    Polyline {
+        /// Between 2 and 32 ordered local points. Immutable shared storage avoids cloning heap data during play.
+        points: std::sync::Arc<[[f32; 2]]>,
+        /// Positive stroke width in local shape units.
+        width: f32,
+    },
+    /// A filled simple (possibly concave) polygon, without holes.
+    Polygon {
+        /// Between 3 and 32 ordered local points in either winding; do not repeat the first point at the end.
+        points: std::sync::Arc<[[f32; 2]]>,
+    },
+    /// A filled circle centered on the origin before visual size and entity transform.
+    Circle {
+        /// Positive radius in local shape units.
+        radius: f32,
+    },
 }
 
 /// How a sprite's colour combines with what is already drawn behind it.
@@ -206,11 +232,18 @@ pub struct Visual {
     pub shape: Shape,
     /// RGBA color, each channel 0 to 1.
     pub color: [f32; 4],
-    /// Width, height and depth in world units, each greater than 0 and at most 10000.
+    /// For sprites and cubes, width, height and depth in world units. For planar shapes,
+    /// per-axis geometry multiplier (use [1, 1, 1] for authored local coordinates).
+    /// Each component is greater than 0 and at most 10000.
     pub size: [f32; 3],
-    /// Texture asset drawn on a sprite; cubes cannot have one.
+    /// Texture asset drawn on a sprite; other geometry cannot have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<Uuid>,
+    /// Live output of an active camera in the same scene, identified by the camera entity UUID.
+    /// Samples the previous completed frame, initially black. Exclusive with PNG textures,
+    /// material assets, animation, repeat and nine-slice. Supports world sprites and HUD panels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_texture: Option<Uuid>,
 }
 
 /// Simulation mode of a [`RigidBody2D`].
@@ -550,7 +583,7 @@ pub struct Entity {
     /// Dash ability; requires a player controller and a visual.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub dash: Option<crate::effects::Dash2D>,
-    /// 2D light source; a scene allows at most four.
+    /// 2D light source. The configured project budget selects lights in scene order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<crate::effects::Light2D>,
     /// Draws the sprite with the glow material.
@@ -751,6 +784,9 @@ pub struct Emitter {
     pub speed: f32,
     /// Particle lifetime in seconds, 0.01 to 30. Defaults to 1.
     pub lifetime: f32,
+    /// When present, uses the fixed-tick particle pool instead of the legacy looping sprite effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<ParticleSystem2D>,
 }
 
 impl Default for Emitter {
@@ -759,8 +795,153 @@ impl Default for Emitter {
             particles: 16,
             speed: 2.,
             lifetime: 1.,
+            system: None,
         }
     }
+}
+
+/// Maximum reserved modern particle slots across all emitters in a scene.
+pub const MAX_PARTICLE_SLOTS: usize = 4096;
+
+/// A deterministic particle birth region expressed in emitter-local world units.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ParticleShape2D {
+    /// Emit from the origin.
+    #[default]
+    Point,
+    /// Uniform positions inside a circle.
+    Disk {
+        /// Radius in local world units.
+        radius: f32,
+    },
+    /// Uniform positions inside a rectangle.
+    Rectangle {
+        /// Positive X and Y extents from the center.
+        half_extents: [f32; 2],
+    },
+}
+
+/// A one-shot emission on an emitter's local game-tick timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleBurst {
+    /// Birth tick, starting at 1 (60 ticks per second).
+    pub tick: u32,
+    /// Number of births attempted at the specified tick.
+    pub count: u16,
+}
+
+/// A key on the piecewise-linear particle size curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleSizeKey {
+    /// Normalized particle age, 0 to 1.
+    pub age: f32,
+    /// Multiplier of the source sprite size, 0 to 100.
+    pub value: f32,
+}
+
+/// A key on the piecewise-linear particle color curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleColorKey {
+    /// Normalized particle age, 0 to 1.
+    pub age: f32,
+    /// RGBA multipliers of the source sprite color, 0 to 1.
+    pub value: [f32; 4],
+}
+
+/// Opt-in continuous/burst particle emitter with bounded local-space storage.
+/// Existing emitters without this setting keep their original visual behavior.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ParticleSystem2D {
+    /// Maximum simultaneously live particles, 1 to 4096. New births are dropped when full.
+    pub capacity: u16,
+    /// Continuous births per second, 0 to 4096; zero permits burst-only emitters.
+    pub rate: u16,
+    /// Up to 32 one-shot bursts, in strictly increasing local tick order.
+    pub bursts: Vec<ParticleBurst>,
+    /// Region in which particles are born.
+    pub shape: ParticleShape2D,
+    /// Constant local-space acceleration in world units per second squared.
+    pub gravity: [f32; 2],
+    /// Piecewise-linear size multipliers, up to 16 keys with ages 0 and 1 at the ends.
+    pub size_curve: Vec<ParticleSizeKey>,
+    /// Piecewise-linear color multipliers, up to 16 keys with ages 0 and 1 at the ends.
+    pub color_curve: Vec<ParticleColorKey>,
+}
+impl Default for ParticleSystem2D {
+    fn default() -> Self {
+        Self {
+            capacity: 128,
+            rate: 32,
+            bursts: Vec::new(),
+            shape: ParticleShape2D::Point,
+            gravity: [0.; 2],
+            size_curve: vec![
+                ParticleSizeKey { age: 0., value: 0.15 },
+                ParticleSizeKey { age: 1., value: 0.15 },
+            ],
+            color_curve: vec![
+                ParticleColorKey { age: 0., value: [1.; 4] },
+                ParticleColorKey { age: 1., value: [1., 1., 1., 0.] },
+            ],
+        }
+    }
+}
+impl ParticleSystem2D {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        fn positive(n: f32) -> bool { (0.0001..=1000.).contains(&n) }
+        fn ages<I: Iterator<Item = f32>>(mut keys: I, len: usize) -> bool {
+            if !(2..=16).contains(&len) || keys.next() != Some(0.) {
+                return false;
+            }
+            let mut last = 0.;
+            for age in keys {
+                if !age.is_finite() || age <= last || age > 1. {
+                    return false;
+                }
+                last = age;
+            }
+            last == 1.
+        }
+        let shape_valid = match self.shape {
+            ParticleShape2D::Point => true,
+            ParticleShape2D::Disk { radius } => positive(radius),
+            ParticleShape2D::Rectangle { half_extents } => half_extents.into_iter().all(positive),
+        };
+        if !(1..=MAX_PARTICLE_SLOTS as u16).contains(&self.capacity)
+            || self.rate > MAX_PARTICLE_SLOTS as u16
+            || self.bursts.len() > 32
+            || self.bursts.iter().any(|b| b.tick == 0 || b.count == 0 || b.count as usize > MAX_PARTICLE_SLOTS)
+            || self.bursts.windows(2).any(|b| b[0].tick >= b[1].tick)
+            || !shape_valid
+            || self.gravity.iter().any(|g| !(-1000. ..=1000.).contains(g))
+            || !ages(self.size_curve.iter().map(|k| k.age), self.size_curve.len())
+            || self.size_curve.iter().any(|k| !(0. ..=100.).contains(&k.value))
+            || !ages(self.color_curve.iter().map(|k| k.age), self.color_curve.len())
+            || self.color_curve.iter().any(|k| k.value.iter().any(|v| !(0. ..=1.).contains(v)))
+        {
+            return Err("Invalid particle system capacity, emission, shape, gravity or lifetime curve".into());
+        }
+        Ok(())
+    }
+}
+
+/// Transient particle render data. It has no entity ID of its own or gameplay components.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticleDraw {
+    /// Sprite entity supplying the transform, texture, color and draw layer.
+    pub owner: Uuid,
+    /// Local-space displacement from the emitter.
+    pub offset: [f32; 2],
+    /// Sprite size multiplier.
+    pub size: f32,
+    /// RGBA multiplier of the emitter sprite.
+    pub color: [f32; 4],
 }
 
 /// Kind of UI control.
@@ -1027,6 +1208,7 @@ impl Entity {
                 size,
                 color,
                 texture: None,
+                viewport_texture: None,
             }),
             ..Self::empty_with_id(id, name, position)
         }
@@ -1037,6 +1219,12 @@ impl Entity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
+    /// Transient, render-only particle instances. Never written to scene documents or checkpoints.
+    #[serde(skip)]
+    pub particle_draws: Vec<ParticleDraw>,
+    /// Presentation-only fixed-tick material time in seconds.
+    #[serde(skip)]
+    pub material_time: f32,
     /// Post-process effect stack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_process: Vec<crate::material::PostEffect>,
@@ -1302,6 +1490,10 @@ pub struct ProjectSettings {
     /// Editor 2D grid spacing in world units, 0.01 to 10000.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_grid_2d: Option<f32>,
+    /// Maximum simultaneous 2D lights, 0 to 16. Excess lights do not illuminate the scene.
+    /// Lights are selected in scene order; 0 disables illumination, and the default is 4.
+    #[serde(skip_serializing_if = "is_default_light_limit")]
+    pub light_limit: usize,
     /// Maximum entities per scene, a power of two. Defaults to [`MAX_ENTITIES`].
     pub max_entities: usize,
     /// Maximum custom components, a power of two. Defaults to [`MAX_COMPONENTS`].
@@ -1478,6 +1670,10 @@ impl ScriptLimits {
         )
     }
 }
+fn is_default_light_limit(limit: &usize) -> bool {
+    *limit == crate::effects::DEFAULT_LIGHT_LIMIT
+}
+
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
@@ -1494,6 +1690,7 @@ impl Default for ProjectSettings {
             icon: None,
             game_icons: BTreeMap::new(),
             editor_grid_2d: None,
+            light_limit: crate::effects::DEFAULT_LIGHT_LIMIT,
             max_entities: MAX_ENTITIES,
             max_components: MAX_COMPONENTS,
             max_systems: MAX_SYSTEMS,
@@ -1645,6 +1842,9 @@ impl ProjectSettings {
     }
     /// Checks bindings, localization, icon sizes, title, grid spacing, capacities against the build limits, the ICO icon, the script limits and the time capacities.
     pub fn validate(&self) -> Result<(), String> {
+        if self.light_limit > crate::effects::MAX_LIGHT_LIMIT {
+            return Err(format!("2D light limit must be 0 to {}", crate::effects::MAX_LIGHT_LIMIT));
+        }
         self.bindings.validate()?;
         if self.physics.version == PhysicsVersion::V1 && self.physics.gravity != DEFAULT_GRAVITY {
             return Err("Custom project gravity requires physics v2".into());
@@ -2476,6 +2676,8 @@ impl Project {
             name,
             settings: ProjectSettings::default(),
             scene: Scene {
+                particle_draws: Vec::new(),
+                material_time: 0.,
                 post_process: Vec::new(),
                 audio_mix: Default::default(),
                 sequences: Vec::new(),
@@ -2614,7 +2816,8 @@ impl Project {
                 || !(0.0..=1.).contains(&asset.surface.metallic)
                 || !(0.0..=8.).contains(&asset.surface.emission)
                 || asset.texture.is_some_and(|id| !self.textures.contains_key(&id))
-                || asset.surface.parameter_map.is_some_and(|id| !self.textures.contains_key(&id))
+                || !asset.surface.valid_parameters()
+                || asset.surface.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id))
             {
                 return Err(format!("Invalid shared material {}", asset.name));
             }
@@ -2736,6 +2939,31 @@ impl Project {
                 }
             }
         }
+        let primary = self.scene.game_camera().map(|(entity, _)| entity.id);
+        for entity in &self.scene.entities {
+            let Some(visual) = &entity.visual else { continue };
+            let Some(source) = visual.viewport_texture else { continue };
+            let eligible = self.scene.entities.iter().any(|camera| {
+                camera.id == source && camera.camera.is_some_and(|camera| {
+                    Some(source) == primary || camera.framing.viewport.is_some()
+                })
+            });
+            if !self.settings.two_dimensional || source.is_nil() || !eligible {
+                return Err(format!("{} / {}: viewport texture needs an active camera in the same 2D scene", self.scene.name, entity.name));
+            }
+            if visual.shape != Shape::Sprite
+                || visual.texture.is_some() || visual.material.is_some()
+                || visual.material_asset.is_some() || visual.material_program.is_some()
+                || visual.animation.is_some() || entity.animation_set.is_some()
+                || entity.animation_asset.is_some() || visual.region.is_some()
+                || visual.is_sliced() || visual.repeats()
+                || entity.water.is_some() || entity.light.is_some() || entity.emitter.is_some()
+                || entity.disc_material || entity.glow || entity.gameplay.persist
+                || entity.ui.as_ref().is_some_and(|ui| ui.kind != UiKind::Panel)
+            {
+                return Err(format!("{} / {}: viewport texture needs a world sprite or HUD panel without a PNG, material, animation, slicing, repeat, emitter, special shading or persistence", self.scene.name, entity.name));
+            }
+        }
         self.validate_texture_regions(catalog)?;
         for (id, clip) in &self.scene.tile_clips {
             if !self.textures.contains_key(id) {
@@ -2801,15 +3029,16 @@ impl Project {
                     && (!(0.0..=1.).contains(&m.roughness)
                         || !(0.0..=1.).contains(&m.metallic)
                         || !(0.0..=8.).contains(&m.emission)
-                        || m.parameter_map.is_some_and(|id| !self.textures.contains_key(&id)))
+                        || !m.valid_parameters()
+                        || m.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id)))
                 {
                     return Err("Invalid material parameters".into());
                 }
                 if v.material.or(shared.map(|asset| asset.surface))
-                    .is_some_and(|surface| surface.parameter_map.is_some())
+                    .is_some_and(|surface| surface.maps().into_iter().any(|m| m.is_some()) || surface.uses_extended_inputs())
                     && (v.shape != Shape::Sprite || entity.ui.is_some() || entity.water.is_some())
                 {
-                    return Err("Material parameter maps require a regular world sprite".into());
+                    return Err("Material maps and user parameters require a regular world sprite".into());
                 }
                 let inherited = shared
                     .filter(|_| v.material_program.is_none())
@@ -2855,17 +3084,8 @@ impl Project {
         {
             return Err("Invalid tile map capacity, duplicate cell or unknown tile texture".into());
         }
-        if self
-            .scene
-            .entities
-            .iter()
-            .filter(|e| e.light.is_some())
-            .count()
-            > 4
-        {
-            return Err("Maximum four 2D lights".into());
-        }
         let mut particles = 0;
+        let mut particle_slots = 0;
         for e in &self.scene.entities {
             if let Some(sequence) = &e.door_sequence {
                 particles += usize::from(sequence.particles);
@@ -2931,7 +3151,15 @@ impl Project {
                 {
                     return Err("Emitter needs a sprite, 1-64 particles, lifetime 0.01-30 s and speed 0-100".into());
                 }
-                particles += usize::from(fx.particles);
+                if let Some(system) = &fx.system {
+                    if e.dash.is_some() || e.ui.is_some() {
+                        return Err("Particle pools require a world sprite without a dash or UI control".into());
+                    }
+                    system.validate()?;
+                    particle_slots += usize::from(system.capacity);
+                } else {
+                    particles += usize::from(fx.particles);
+                }
             }
             if e.disc_material
                 && !e
@@ -2942,7 +3170,7 @@ impl Project {
                 return Err("Disc material requires an untextured sprite".into());
             }
         }
-        if particles > 512 {
+        if particles > 512 || particle_slots > MAX_PARTICLE_SLOTS {
             return Err("Scene particle budget exceeded".into());
         }
         if self.textures.len() > crate::texture::MAX_TEXTURES {
@@ -3081,6 +3309,14 @@ impl Project {
         {
             return Err("Only one camera can be primary in a scene".into());
         }
+        let explicit = self.scene.entities.iter().filter(|e| {
+            e.camera.is_some_and(|camera| camera.framing.viewport.is_some())
+        }).count();
+        let primary_explicit = self.scene.game_camera()
+            .is_some_and(|(_, camera)| camera.framing.viewport.is_some());
+        if explicit + usize::from(!primary_explicit) > crate::camera::MAX_SCREEN_CAMERAS {
+            return Err("A scene can composite at most four Camera2D viewports".into());
+        }
         let mut parents = BTreeMap::new();
         for e in &self.scene.entities {
             if e.parallax
@@ -3093,7 +3329,7 @@ impl Project {
                 && (visual.shape != Shape::Sprite || !self.textures.contains_key(&id))
             {
                 return Err(
-                    "Sprite references an undefined texture, or a Cube has a texture".into(),
+                    "Sprite references an undefined texture, or a non-sprite visual has a texture".into(),
                 );
             }
             if let Some(sound) = &e.sound {
@@ -3144,6 +3380,13 @@ impl Project {
                 return Err("Invalid visual size or color".into());
             }
             if let Some(v) = &e.visual {
+                v.shape.validate_geometry().map_err(|error| format!("{}: {error}", e.name))?;
+                if v.shape.is_planar_primitive() && (v.animation.is_some() || v.region.is_some()
+                    || v.flip_x || e.glow || e.light.is_some() || e.dash.is_some()
+                    || e.motion_clips().is_some())
+                {
+                    return Err(format!("{}: planar shape visuals do not support sprite animation, texture regions, mirrors, glow, light visuals or dash ribbons", e.name));
+                }
                 if v.pivot.iter().any(|x| !x.is_finite() || x.abs() > 100.) {
                     return Err("A sprite pivot must be finite and between -100 and 100".into());
                 }
@@ -3296,11 +3539,13 @@ impl Project {
                     ));
                 }
 
-                if e.visual.as_ref().is_none_or(|v| v.shape != Shape::Sprite)
-                    || t.rotation[..2].iter().any(|v| v.abs() > 0.0001)
+                if e.visual.as_ref().is_none_or(|v| {
+                    v.shape != Shape::Sprite
+                        && !(v.shape.is_planar_primitive() && v2 && e.collider.is_some())
+                }) || t.rotation[..2].iter().any(|v| v.abs() > 0.0001)
                 {
                     return Err(
-                        "The initial 2D physics implementation requires Sprite bodies rotating in the XY plane"
+                        "2D physics requires a Sprite or a planar visual with an explicit physics v2 collider, rotating in the XY plane"
                             .into(),
                     );
                 }
@@ -3341,11 +3586,13 @@ impl Project {
                     .map_err(|error| format!("{}: mir.joint {error}", e.name))?;
             }
             if let Some(camera) = e.camera {
+                camera.effects.validate().map_err(|error| format!("{}: {error}", e.name))?;
                 if !(0.2..=500.).contains(&camera.zoom)
                     || !(0.0..=100.).contains(&camera.follow_speed)
                 {
                     return Err("Camera zoom must be 0.2-500 and follow speed must be 0-100".into());
                 }
+                camera.framing.validate()?;
                 if camera
                     .target
                     .is_some_and(|id| id == e.id || !parents.contains_key(&id))
@@ -3896,11 +4143,14 @@ impl WorldTransforms {
         self.resolved[index] = Some(matrix);
         matrix
     }
+    #[cfg(feature = "render")]
+    pub(crate) fn entity_index(&self, id: Uuid) -> Option<usize> {
+        self.indices.get(&id).copied()
+    }
     pub(crate) fn at(&self, index: usize) -> Mat4 {
         self.resolved[index].unwrap()
     }
     /// Index of the topmost parent of the entity at `index`, or `index` itself.
-    #[cfg(feature = "render")]
     pub(crate) fn root(&self, scene: &Scene, mut index: usize) -> usize {
         for _ in 0..128 {
             match scene.entities[index].parent.and_then(|id| self.indices.get(&id)) {
@@ -3910,6 +4160,30 @@ impl WorldTransforms {
         }
         index
     }
+    /// Rebase a presentation scene from the primary camera to another view. Inherited
+    /// parallax layers translate as a unit, including children without their own factor.
+    pub(crate) fn apply_camera_parallax(&mut self, scene: &Scene, delta: glam::Vec2) {
+        if delta == glam::Vec2::ZERO { return; }
+        for (index, matrix) in self.resolved.iter_mut().enumerate() {
+            let mut ancestor = index;
+            let mut factor = glam::Vec2::ONE;
+            for _ in 0..128 {
+                let entity = &scene.entities[ancestor];
+                if let Some(value) = entity.parallax {
+                    factor = value.into();
+                    break;
+                }
+                match entity.parent.and_then(|id| self.indices.get(&id).copied()) {
+                    Some(parent) => ancestor = parent,
+                    None => break,
+                }
+            }
+            if let Some(matrix) = matrix {
+                matrix.w_axis += (delta * (glam::Vec2::ONE - factor)).extend(0.).extend(0.);
+            }
+        }
+    }
+
     #[cfg(feature = "render")]
     pub(crate) fn apply_draw_layers(&mut self, scene: &Scene) {
         for (entity, matrix) in scene.entities.iter().zip(&mut self.resolved) {
@@ -4512,6 +4786,33 @@ mod field_type_tests {
     }
 
     #[test]
+    fn viewport_texture_reference_survives_round_trip_and_clears_when_deleted() {
+        let mut project = Project::new("Monitor".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut camera = Entity::empty("Camera", [0.; 3]);
+        camera.camera = Some(crate::camera::Camera2D::default());
+        let id = camera.id;
+        let mut sprite = Entity::sprite("Monitor", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().viewport_texture = Some(id);
+        let mut panel = Entity::ui_control(UiKind::Panel, [0.; 3]);
+        panel.visual.as_mut().unwrap().viewport_texture = Some(id);
+        project.scene.entities.extend([camera, sprite, panel]);
+        project.validate().unwrap();
+        let bytes = serde_json::to_vec(&project).unwrap();
+        let mut decoded: Project = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(project, decoded);
+        assert!(decoded.render_texture_ids().is_empty());
+        decoded.scene.entities[1].visual.as_mut().unwrap().region =
+            Some(crate::texture::TextureRegion { x: 0, y: 0, width: 1, height: 1 });
+        assert!(decoded.validate().is_err());
+        decoded.scene.entities[1].visual.as_mut().unwrap().region = None;
+        decoded.scene.delete_with_references(BTreeSet::from([id]), &decoded.components).unwrap();
+        assert!(decoded.scene.entities.iter().all(|e| e.visual.as_ref().unwrap().viewport_texture.is_none()));
+        decoded.validate().unwrap();
+        assert!(!serde_json::to_string(&decoded).unwrap().contains("viewport_texture"));
+    }
+
+    #[test]
     fn scenes_require_entity_fields_in_the_scene_and_texture_assets_in_the_project() {
         let mut project = Project::new("Fields".into(), "starter-2d").unwrap();
         project.components.insert(
@@ -4735,6 +5036,11 @@ pub(crate) fn clear_references(
             && camera.target.is_some_and(|id| removed.contains(&id))
         {
             camera.target = None;
+        }
+        if let Some(visual) = &mut entity.visual
+            && visual.viewport_texture.is_some_and(|id| removed.contains(&id))
+        {
+            visual.viewport_texture = None;
         }
         if let Some(plate) = &mut entity.pressure_plate {
             for link in [&mut plate.actor, &mut plate.door] {

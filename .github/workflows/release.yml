@@ -10,8 +10,14 @@ jobs:
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -26,6 +32,28 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2
             exit 1
           fi
+      - name: Require an annotated tag on a CI-verified main commit
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
+          commit=$(git rev-parse HEAD)
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$commit"
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          run_id=$(gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/public-core.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$commit" -F per_page=10 \
+            --jq '.workflow_runs[0] | select(.status == "completed" and .conclusion == "success") | .id')
+          if [[ -z "$run_id" ]]; then
+            echo "Public core must pass on main at $commit before release; rerun after CI succeeds." >&2
+            exit 1
+          fi
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=latest&per_page=100" \
+            --jq '[.jobs[] | select(.name == "public-core-summary" and .conclusion == "success")] | length')
+          test "$passed" = 1
 
   build:
     needs: gate
@@ -56,6 +84,8 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -133,6 +163,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Build matching browser player
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -162,6 +194,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -174,8 +207,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The annotated tag object holds the release notes; make sure it is local.
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          # Use the annotated tag from this checkout; never replace it with a
+          # potentially changed remote tag after the release gate has run.
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
           cp crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt LICENSE-MIT LICENSE-APACHE dist/
           cp scripts/install.sh scripts/install.ps1 dist/
           cd dist

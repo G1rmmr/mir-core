@@ -72,7 +72,9 @@ function step() {
   }
 }
 function publish() {
-  postMessage({ type: "frame", scene: session!.frame_json(), camera: session!.play_camera(), tick, paused, options: JSON.parse(session!.presentation_options()), echo: session!.listener_echo(), diagnostics: JSON.parse(session!.diagnostics()), cues, rumble: paused ? [] : rumble } satisfies FromWorker);
+  const scene = session!.frame_json();
+  const particleDraws = session!.particle_draws_json?.();
+  postMessage({ type: "frame", scene, particleDraws, camera: session!.play_camera(), tick, paused, options: JSON.parse(session!.presentation_options()), echo: session!.listener_echo(), diagnostics: JSON.parse(session!.diagnostics()), cues, rumble: paused ? [] : rumble } satisfies FromWorker);
   cues = [];
   rumble = [];
 }

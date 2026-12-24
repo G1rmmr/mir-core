@@ -105,6 +105,7 @@ pub mod texture;
 pub mod tilemap;
 pub mod time;
 
+mod shape_geometry;
 pub use scene::*;
 pub use collider::{Collider2D, ColliderShape};
 pub use joint::{Joint2D, JointKind};

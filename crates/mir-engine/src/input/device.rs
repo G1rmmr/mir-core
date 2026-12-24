@@ -278,6 +278,13 @@ impl DeviceInput {
         if width == 0 || height == 0 {
             return None;
         }
+        if view.has_overlays() || view.framing.has_projection() {
+            return view.pointer_world_2d(
+                x as f32 / u16::MAX as f32 * width as f32,
+                y as f32 / u16::MAX as f32 * height as f32,
+                u32::from(width), u32::from(height),
+            );
+        }
         let zoom = view.zoom.clamp(0.2, 500.);
         Some([
             view.center[0]

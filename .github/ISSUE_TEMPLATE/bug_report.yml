@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible MIR Core defect (not a security vulnerability).
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security vulnerabilities, follow [SECURITY.md](https://github.com/G1rmmr/mir-core/blob/main/SECURITY.md).
+        The separate MIR Editor interface is outside this repository's scope.
+  - type: input
+    id: version
+    attributes:
+      label: MIR version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture, relevant graphics/input/audio backend or browser; omit identifying device data.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal project, commands, steps or sanitized replay required to reproduce the defect.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Sanitized logs, error messages, state hashes or screenshots. Do not include secrets or private paths.

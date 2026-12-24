@@ -88,7 +88,7 @@ impl SmokeRoom {
             max_compute_workgroups_per_dimension: GRID[0].div_ceil(8),
             ..Limits::downlevel_webgl2_defaults()
         };
-        Renderer::initialize_adapter_with_limits(adapter, surface, width, height, false, limits)
+        Renderer::initialize_adapter_with_limits(adapter, surface, width, height, super::TimingMode::Disabled, limits)
             .await
     }
 
@@ -370,7 +370,7 @@ impl SmokeRoom {
         };
         let frame_view = frame
             .as_ref()
-            .map(|frame| frame.texture.create_view(&Default::default()));
+            .map(|frame| renderer.surface_texture_view(frame));
         let view = frame_view
             .as_ref()
             .or(renderer.offscreen_view.as_ref())

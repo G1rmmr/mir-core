@@ -1,4 +1,4 @@
-use super::{render_command::ArcRenderCommand, BasePass};
+use super::{compute_command::ArcComputeCommand, render_command::ArcRenderCommand, BasePass};
 use crate::lock::{rank, Mutex};
 use crate::track::Tracker;
 use std::ops::{Deref, DerefMut};
@@ -20,6 +20,7 @@ pub(crate) struct CommandAllocator {
     free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
     free_trackers: Arc<Mutex<Vec<Tracker>>>,
     render_pass: Mutex<Option<BasePass<ArcRenderCommand>>>,
+    compute_pass: Mutex<Option<BasePass<ArcComputeCommand>>>,
 }
 
 impl CommandAllocator {
@@ -29,6 +30,7 @@ impl CommandAllocator {
             largest_recording: Default::default(),
             free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
             render_pass: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, None),
+            compute_pass: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, None),
             free_trackers: Arc::new(Mutex::new(
                 rank::COMMAND_ALLOCATOR_FREE_ENCODERS,
                 Vec::new(),
@@ -144,6 +146,31 @@ impl CommandAllocator {
         pass.string_data.clear();
         pass.push_constant_data.clear();
         *self.render_pass.lock() = Some(pass);
+    }
+
+    pub(crate) fn acquire_compute_pass(&self, label: &crate::Label) -> BasePass<ArcComputeCommand> {
+        let cached = self.compute_pass.lock().take();
+        if let Some(mut pass) = cached {
+            match label.as_deref() {
+                Some(text) => {
+                    let name = pass.label.get_or_insert_with(String::new);
+                    name.clear();
+                    name.push_str(text);
+                }
+                None => pass.label = None,
+            }
+            pass
+        } else {
+            BasePass::new(label)
+        }
+    }
+
+    pub(crate) fn release_compute_pass(&self, mut pass: BasePass<ArcComputeCommand>) {
+        pass.commands.clear();
+        pass.dynamic_offsets.clear();
+        pass.string_data.clear();
+        pass.push_constant_data.clear();
+        *self.compute_pass.lock() = Some(pass);
     }
 
     pub(crate) fn command_list(&self) -> super::CommandList {

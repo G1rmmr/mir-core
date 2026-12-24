@@ -574,6 +574,7 @@ mod host_v2 {
         pub fn clear_ui_text(lo: u64, hi: u64);
         pub fn camera_follow(lo: u64, hi: u64);
         pub fn camera_zoom(zoom: f32);
+        pub fn camera_set_effects(lo: u64, hi: u64, exposure_ev: f32, red: f32, green: f32, blue: f32, blur_radius: u32);
         pub fn play_sound(lo: u64, hi: u64, gain: f32) -> i32;
         pub fn rumble(slot: u32, strong: f32, weak: f32, duration_ms: u32) -> i32;
         pub fn prefab(p: *const u8, n: usize, half: i32) -> u64;
@@ -2205,6 +2206,14 @@ impl Game {
     /// camera it has no effect.
     pub fn camera_zoom(&mut self, zoom: f32) {
         unsafe { host_v2::camera_zoom(zoom) }
+    }
+
+    /// Set a live camera's exposure (-16..=16 EV), RGB gains (0..=16) and Gaussian
+    /// blur radius (0..=32 render pixels). Neutral values are (0, [1; 3], 0).
+    /// Invalid arguments or a target without a camera reject the callback.
+    pub fn camera_set_effects(&mut self, camera: EntityId, exposure_ev: f32, gain_rgb: [f32; 3], blur_radius: u32) {
+        let (lo, hi) = id_halves(camera);
+        unsafe { host_v2::camera_set_effects(lo, hi, exposure_ev, gain_rgb[0], gain_rgb[1], gain_rgb[2], blur_radius) }
     }
 
     /// Request local controller vibration for slot 0..4. Motor levels are clamped to

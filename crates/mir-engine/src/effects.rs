@@ -100,6 +100,11 @@ impl GraphicsEffect {
         }
     }
 }
+/// Number of active lights in an unconfigured project.
+pub const DEFAULT_LIGHT_LIMIT: usize = 4;
+/// Maximum simultaneous 2D lights supported by the portable uniform/shadow layout.
+pub const MAX_LIGHT_LIMIT: usize = 16;
+
 pub(crate) const SHADOW_SAMPLES: usize = 512;
 
 /// Polar shadow map of one light: the distance to the nearest blocker for each sample direction.
@@ -284,11 +289,11 @@ fn convex_outline(width: u32, height: u32, opaque: impl Fn(u32, u32) -> bool) ->
     hull
 }
 // A polar shadow map stores the distance to the nearest occluding segment for each angular sample.
-/// Builds a shadow map for each light in the scene without sprite outlines, so sprites block as boxes or discs.
+/// Builds shadow maps for the first four lights without sprite outlines, so sprites block as boxes or discs.
 pub fn shadow_maps(scene: &Scene) -> Vec<ShadowMap> {
     shadow_maps_with(scene, &Silhouettes::new())
 }
-/// Builds a shadow map for each light, using the given outlines for full textures.
+/// Builds shadow maps for the default light budget, using the given outlines for full textures.
 /// A sheet region uses its local shape here, since a full-image hull cannot
 /// recover holes in a particular frame. The renderer has pixel masks for that.
 pub fn shadow_maps_with(scene: &Scene, textures: &Silhouettes) -> Vec<ShadowMap> {
@@ -403,6 +408,25 @@ pub(crate) struct OccluderScratch {
     ground_cells: Vec<crate::tilemap::SolidCell>,
 }
 impl OccluderScratch {
+    // Procedural body visuals may need several convex occluders. Reserve at package load, including
+    // inactive rows, so their wall Vecs never grow when one of these shapes enters a scene.
+    #[cfg(feature = "render")]
+    pub(crate) fn reserve_planar_walls(&mut self, count: usize) -> Result<(), String> {
+        self.walls.try_reserve_exact(count.saturating_sub(self.walls.len()))
+            .map_err(|error| error.to_string())?;
+        while self.walls.len() < count {
+            self.walls.push(Wall::default());
+        }
+        for wall in &mut self.walls[..count] {
+            // A circle has a 20-point occlusion outline; other pieces have at most four.
+            if wall.outline.capacity() < 20 {
+                wall.outline.try_reserve_exact(20 - wall.outline.len())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     // Only the renderer's deployment preparation calls this.
     #[cfg(all(feature = "render", not(target_arch = "wasm32")))]
     pub(crate) fn reserve_animated_outlines(&mut self, textures: &Silhouettes) {
@@ -487,6 +511,38 @@ impl OccluderScratch {
                 if v.color[3] <= 0.001 {
                     continue;
                 }
+                let mut albedo = v.indirect_albedo();
+                if v.unlit {
+                    albedo.fill(0.);
+                } else if scene.monochrome_materials && sprite.light.is_none() {
+                    let y = luminance([albedo[0], albedo[1], albedo[2]]);
+                    albedo.fill(y);
+                }
+                if v.shape.is_planar_primitive() {
+                    let matrix = matrix_at(sprite_index);
+                    let size = Vec2::new(v.size[0], v.size[1]);
+                    if let crate::Shape::Circle { radius } = &v.shape {
+                        write_wall(index as u32 + 2, albedo, &circle, matrix, size * (2. * *radius));
+                    } else {
+                        // Transport rasterizes convex walls. Use the same triangle/quad pieces
+                        // as rendering, instead of treating a concave polygon as one convex hull.
+                        v.shape.planar_quads(|quad| {
+                            let [a, b, c, d] = quad;
+                            if matches!(v.shape, crate::Shape::Polyline { .. }) {
+                                for triangle in [[a,b,c], [a,c,d]] {
+                                    let [u, v, w] = triangle;
+                                    if (v - u).perp_dot(w - u) != 0. {
+                                        write_wall(index as u32 + 2, albedo, &triangle, matrix, size);
+                                    }
+                                }
+                            } else {
+                                let len = if c == d { 3 } else { 4 };
+                                write_wall(index as u32 + 2, albedo, &quad[..len], matrix, size);
+                            }
+                        });
+                    }
+                    continue;
+                }
                 // A nine-sliced or repeating sprite does not stretch its traced outline evenly.
                 let outline = v
                     .texture
@@ -507,13 +563,6 @@ impl OccluderScratch {
                 }
                 let width = if v.flip_x { -v.size[0] } else { v.size[0] };
                 let height = if v.flip_y { -v.size[1] } else { v.size[1] };
-                let mut albedo = v.indirect_albedo();
-                if v.unlit {
-                    albedo.fill(0.);
-                } else if scene.monochrome_materials && sprite.light.is_none() {
-                    let y = luminance([albedo[0], albedo[1], albedo[2]]);
-                    albedo.fill(y);
-                }
                 write_wall(
                     index as u32 + 2,
                     albedo,
@@ -546,7 +595,7 @@ impl OccluderScratch {
         count
     }
 }
-/// Builds a shadow map for each light entity, in scene order, against `walls`.
+/// Builds shadow maps for the default light budget, in scene order, against `walls`.
 ///
 /// A light is not blocked by its own entity's wall.
 pub fn light_maps(
@@ -555,7 +604,8 @@ pub fn light_maps(
     walls: &[Wall],
 ) -> Vec<ShadowMap> {
     let mut maps = Vec::new();
-    light_maps_into(scene, |i| world[&scene.entities[i].id], walls, &mut maps);
+    let count = light_maps_into(scene, |i| world[&scene.entities[i].id], walls, &mut maps, DEFAULT_LIGHT_LIMIT);
+    maps.truncate(count);
     maps
 }
 pub(crate) fn light_maps_into(
@@ -563,9 +613,11 @@ pub(crate) fn light_maps_into(
     matrix_at: impl Fn(usize) -> glam::Mat4,
     walls: &[Wall],
     maps: &mut Vec<ShadowMap>,
+    limit: usize,
 ) -> usize {
     let mut count = 0;
     for (index, e) in scene.entities.iter().enumerate() {
+        if count == limit.min(MAX_LIGHT_LIMIT) { break; }
         let Some(light) = e.light.as_ref() else {
             continue;
         };
@@ -656,6 +708,36 @@ pub(crate) fn light_maps_into(
 mod tests {
     use super::*;
     use crate::{Body, Entity, Project};
+    #[test]
+    fn project_light_budget_selects_first_active_lights_without_growth() {
+        let mut project = Project::new("Budget".into(), "empty").unwrap();
+        assert!(serde_json::to_value(&project.settings).unwrap().get("light_limit").is_none());
+        project.settings.light_limit = 6;
+        project.scene.entities.clear();
+        for index in 0..8 {
+            let mut light = Entity::empty("Lamp", [index as f32, 0., 0.]);
+            light.light = Some(Light2D::default());
+            project.scene.entities.push(light);
+        }
+        project.validate().unwrap();
+        let mut maps: Vec<_> = (0..6).map(|_| ShadowMap {
+            depths: Vec::with_capacity(SHADOW_SAMPLES),
+            blockers: Vec::with_capacity(SHADOW_SAMPLES),
+            ..Default::default()
+        }).collect();
+        let before = maps.iter().map(|m| (m.depths.as_ptr(), m.blockers.as_ptr())).collect::<Vec<_>>();
+        let matrix_at = |i: usize| project.scene.entities[i].transform.matrix();
+        assert_eq!(light_maps_into(&project.scene, matrix_at, &[], &mut maps, project.settings.light_limit), 6);
+        assert_eq!(maps[5].center.x, 5.);
+        assert_eq!(light_maps_into(&project.scene, matrix_at, &[], &mut maps, 2), 2);
+        assert_eq!(maps[1].center.x, 1.);
+        assert_eq!(light_maps_into(&project.scene, matrix_at, &[], &mut maps, 0), 0);
+        for (map, ptrs) in maps.iter().zip(before) {
+            assert_eq!((map.depths.as_ptr(), map.blockers.as_ptr()), ptrs);
+        }
+        project.settings.light_limit = MAX_LIGHT_LIMIT + 1;
+        assert!(project.validate().unwrap_err().contains("light limit"));
+    }
     #[test]
     fn light_fades_to_zero_and_a_blocker_casts_a_partial_shadow() {
         let mut map = ShadowMap {

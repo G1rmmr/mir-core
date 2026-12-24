@@ -40,6 +40,8 @@ pub enum Action {
     ApplyForce(Uuid, [f32; 2]),
     /// An impulse submitted by the host through [`Runtime::apply_impulse`].
     ApplyImpulse(Uuid, [f32; 2]),
+    /// A host camera effect change through [`Runtime::set_camera_effects`].
+    SetCameraEffects(Uuid, crate::camera::CameraEffects),
 }
 
 impl Action {
@@ -48,6 +50,7 @@ impl Action {
             Self::ApplyForce(id, v) | Self::ApplyImpulse(id, v) => {
                 !id.is_nil() && super::valid_force(*v)
             }
+            Self::SetCameraEffects(id, effects) => !id.is_nil() && effects.validate().is_ok(),
             _ => false,
         }
     }
@@ -89,10 +92,10 @@ impl Trace {
     /// would exceed 65,536 runs. Record only successful host calls. Script and gameplay
     /// loads replay as part of the tick that issued them.
     pub fn record(&mut self, mut action: Action) -> Result<(), String> {
-        if matches!(action, Action::ApplyForce(..) | Action::ApplyImpulse(..))
+        if matches!(action, Action::ApplyForce(..) | Action::ApplyImpulse(..) | Action::SetCameraEffects(..))
             && !action.valid_load()
         {
-            return Err("Invalid checkpoint force or impulse".into());
+            return Err("Invalid checkpoint force, impulse or camera effects".into());
         }
         if let Action::Tick(input) = &mut action && let Some(frame) = input.frame.take() {
             action = Action::Frame(*frame);
@@ -198,6 +201,7 @@ impl Trace {
                         return Err("Checkpoint force target is unavailable".into());
                     }
                 }
+                Action::SetCameraEffects(id, effects) => runtime.set_camera_effects(*id, *effects)?,
                 Action::ApplyImpulse(id, impulse) => {
                     if !runtime.apply_impulse(*id, *impulse) {
                         return Err("Checkpoint impulse target is unavailable".into());
@@ -327,6 +331,9 @@ fn hash_scene_fields(runtime: &Runtime, scene: &crate::Scene) -> Result<[u8; 32]
         }
     }
     runtime.logic.hash(&mut hash).map_err(|error| error.to_string())?;
+    for (_, pool) in &runtime.particle_pools {
+        pool.hash(&mut hash).map_err(|error| error.to_string())?;
+    }
     // Only worlds that declare timers or used time hash it, so other hashes stay the same.
     if runtime.time.active() {
         runtime

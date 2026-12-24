@@ -303,13 +303,14 @@ pub fn atlas_candidates(project: &crate::Project) -> std::collections::BTreeSet<
             .material_asset
             .and_then(|id| project.settings.materials.get(&id));
         let surface = visual.material.or(shared.map(|asset| asset.surface));
-        if surface.is_some_and(|surface| surface.parameter_map.is_some()) {
+        if surface.is_some_and(|surface| surface.maps().into_iter().any(|map| map.is_some())) {
             crate::texture::collect_entity_textures(std::slice::from_ref(entity), project, &mut excluded);
         }
     }
     for asset in project.settings.materials.values() {
-        if let Some(map) = asset.surface.parameter_map {
-            excluded.insert(map);
+        let maps = asset.surface.maps();
+        if maps.into_iter().any(|map| map.is_some()) {
+            excluded.extend(maps.into_iter().flatten());
             excluded.extend(asset.texture);
         }
     }

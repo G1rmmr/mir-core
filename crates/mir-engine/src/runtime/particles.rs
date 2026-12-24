@@ -523,7 +523,7 @@ pub(super) fn add_particles(
         let (Some(fx), Some(source)) = (&emitter.emitter, &emitter.visual) else {
             continue;
         };
-        if emitter.dash.is_some() {
+        if emitter.dash.is_some() || fx.system.is_some() {
             continue;
         }
         for slot in 0..fx.particles {
@@ -597,6 +597,7 @@ pub(super) fn add_particles(
                     nine_slice: [0; 4],
                     repeat: [1.; 2],
                     texture: source.texture,
+                    viewport_texture: None,
                     size: [source.size[0] * 0.15, source.size[1] * 0.15, 1.],
                 }),
                 body: None,
@@ -687,6 +688,7 @@ pub(super) fn add_particles(
                 color,
                 region: texture.and(v.region),
                 texture,
+                viewport_texture: None,
                 flip_x,
                 flip_y: v.flip_y,
                 // A silhouette sits on the body origin exactly as the sprite it copies.

@@ -79,6 +79,8 @@ export type FromWorker =
       type: "frame";
       /** Scene JSON for `Viewport.render`. */
       scene: string;
+      /** Render-only particles for this same frame; absent for empty and legacy frames. */
+      particleDraws?: string;
       /** View JSON, or undefined when the scene has no play camera. */
       camera: string | undefined;
       tick: number;
@@ -133,7 +135,7 @@ export interface Project {
   flow?: { scenes?: Scene[] };
   textures?: Record<string, unknown>;
   /** Older projects store bindings as pairs of key codes. */
-  settings?: { bindings?: StoredBinding[] | (string | null)[][]; ui_fonts?: string[] };
+  settings?: { bindings?: StoredBinding[] | (string | null)[][]; ui_fonts?: string[]; light_limit?: number };
 }
 export interface Atlas {
   pages: unknown[];

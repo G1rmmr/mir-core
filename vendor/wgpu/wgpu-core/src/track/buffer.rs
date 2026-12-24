@@ -62,8 +62,6 @@ impl BufferBindGroupState {
         self.buffers
             .iter()
             .map(|(b, _)| b.tracker_index())
-            .collect::<Vec<_>>()
-            .into_iter()
     }
 
     /// Adds the given resource with the given state.

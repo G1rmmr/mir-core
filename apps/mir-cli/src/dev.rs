@@ -5,7 +5,7 @@ mod session_folder;
 pub(super) use session_folder::{SESSION_FOLDER_COMMAND, maintain_session_folder};
 use mir_mcp_core::{Permission, debug::Debugger, server, tools};
 use mir_project::{
-    compiler::{Entry, PackageCache, PackagePlan},
+    compiler::{self, PackageCache},
     project::ProjectSession,
 };
 use std::{
@@ -208,8 +208,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 if last_stale.is_none() {
                     eprintln!("mir dev: preparing revision {revision}");
                 }
-                let build = PackagePlan::new(&document, Entry::Play)
-                    .and_then(|p| p.build_with_cache(&root, &mut cache))
+                let build = compiler::build_development_with_cache(&document, &root, &mut cache)
                     .and_then(|(game, _)| game.to_json());
                 match build {
                     Ok(bytes) => {
@@ -263,7 +262,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                                 if generation == 1 {
                                     "initial build"
                                 } else {
-                                    "restart game state in existing window (source changed)"
+                                    "published change; player decides preserve or restart"
                                 }
                             );
                         }

@@ -12,13 +12,23 @@ const LOG_BODY: f32 = 0.99;
 pub(crate) struct Screen<'a> {
     pub aspect: f32,
     view: &'a View,
+    half_height: f32,
     inverse: Option<Mat4>,
 }
 impl<'a> Screen<'a> {
     pub fn new(view: &'a View, aspect: f32) -> Self {
+        let (fitted_aspect, half_height) = if view.mode == "2d" && view.framing.has_projection() {
+            let height = view.framing.virtual_resolution.map_or(4096, |r| r[1]);
+            let width = (height as f32 * aspect).round().max(1.) as u32;
+            let half = view.frame_2d(width, height).half_extent;
+            (half[0] / half[1], half[1])
+        } else {
+            (aspect, view.zoom)
+        };
         Self {
             view,
-            aspect,
+            aspect: fitted_aspect,
+            half_height,
             inverse: (view.mode == "3d").then(|| view.matrix(aspect).inverse()),
         }
     }
@@ -37,8 +47,8 @@ impl<'a> Screen<'a> {
         } else {
             (
                 Vec3::from(self.view.center) + Vec3::Z * layer,
-                Quat::IDENTITY,
-                self.view.zoom / 5.,
+                Quat::from_rotation_z(self.view.framing.rotation),
+                self.half_height / 5.,
             )
         };
         entity.parent = None;

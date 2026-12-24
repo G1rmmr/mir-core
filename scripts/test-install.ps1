@@ -21,7 +21,27 @@ try {
     } | Set-Content -Encoding Ascii (Join-Path $assets 'SHA256SUMS')
     $prefix = Join-Path $work 'prefix'
     $options = @{Version=$version; Prefix=$prefix; AssetsDir=$assets; NoToolchain=(!$Full)}
-    & ./scripts/install.ps1 @options
+    & {
+        # Load the same publish function used by the first real installation.
+        . ./scripts/install.ps1 @options
+        $source = (New-Item -ItemType Directory (Join-Path $work 'locked-stage')).FullName
+        $destination = Join-Path $work 'published'
+        $file = Join-Path $source 'probe'
+        $handle = [IO.File]::Open($file, 'Create', 'Write', 'None')
+        try {
+            # Release the exclusive handle at the first backoff, without racing a timer.
+            function Start-Sleep([int]$Milliseconds) { $handle.Dispose() }
+            Publish-Install $source $destination
+            if (!(Test-Path -LiteralPath (Join-Path $destination 'probe'))) { throw 'Locked stage was not published' }
+        } finally {
+            $handle.Dispose()
+        }
+        New-Item -ItemType Directory -Path $source | Out-Null
+        $rejectedMove = $false
+        try { Publish-Install $source $destination } catch { $rejectedMove = $true }
+        if (!$rejectedMove -or !(Test-Path -LiteralPath $source) -or
+            !(Test-Path -LiteralPath (Join-Path $destination 'probe'))) { throw 'Existing installation was modified' }
+    }
     & ./scripts/install.ps1 @options
     $mir = Join-Path $prefix "$version\bin\mir.exe"
     $game = Join-Path $work 'game'

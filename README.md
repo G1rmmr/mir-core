@@ -49,6 +49,9 @@ The installer does not install system drivers or change
 firewall/security settings. On Windows, use a trusted, locally reviewed script in
 accordance with your normal PowerShell execution policy.
 
+The native Player requires DX12 or Vulkan on Windows, Vulkan on Linux, and
+Metal on macOS.
+
 Use `--version vX.Y.Z` / `-Version vX.Y.Z` to select a release, or
 `--no-toolchain` / `-NoToolchain` if you only need prebuilt tools and already manage
 Rust yourself. Installed versions remain separate; repeat installation checks the
@@ -127,6 +130,19 @@ embedded PNG bytes, the 8 MiB project document, and portable output bytes have
 separate budgets. A plain project JSON output uses the document's 8 MiB limit,
 while an asset package has a 64 MiB output limit. The report also shows the
 selected project entity capacity and this engine build's ceiling.
+
+In `mir dev`, same-size standalone PNGs and replacement font bytes can
+refresh render resources without replacing the running world. For editing an
+imported texture directly, place its editable PNG at
+`assets/dev/<texture UUID>.png`; this overrides the logical texture only in
+the development preview. Remove the alias to return to the saved texture.
+The manifest, immutable texture store and ordinary builds are not changed.
+Numeric game variables named `tuning_*` explicitly opt in to replacing their
+current value when their initial value is edited (scripts may read these
+for speed or cooldown). Other variables, positions and game progress stay
+unchanged. Arbitrary code, atlas, size, physics or structural edits restart
+the game in the same window, with a reason logged; a failed build retains the
+last good world. This is not supported for recordings or checkpoints.
 
 For deterministic `mir replay` and `mir run --headless`, set `--input-end stop`
 to stop when recorded input ends, `--input-end neutral` to continue with neutral

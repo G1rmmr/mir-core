@@ -1,6 +1,7 @@
 //! Play-mode runtime: builds a running world from a project and advances it one fixed tick
 //! at a time from player input, then produces scene snapshots for presentation.
 mod particles;
+mod particle_pool;
 use particles::{DashState, add_particles};
 mod listener;
 mod physics;
@@ -307,6 +308,12 @@ fn restart_button() -> Entity {
 }
 
 impl PresentationFrame {
+    /// Transient particle rows from the last refreshed presentation, or an empty slice.
+    /// These rows are transported separately when the renderer is in another process.
+    pub fn particle_draws(&self) -> &[ParticleDraw] {
+        self.scene.as_ref().map_or(&[], |scene| scene.particle_draws.as_slice())
+    }
+
     /// Refreshes the presentation copy of `runtime`'s scene for `view` and returns it.
     pub fn update<'a>(&'a mut self, runtime: &Runtime, view: &crate::camera::View) -> &'a Scene {
         self.update_mut(runtime, view)
@@ -376,6 +383,7 @@ impl PresentationFrame {
             self.hidden.reserve(runtime.authored.entities.len());
             self.particles.clear();
             self.particles.reserve(runtime.particle_ids.len());
+            self.scene.as_mut().unwrap().particle_draws.reserve(runtime.particle_draw_capacity());
         }
         let scene = self.scene.as_mut().unwrap();
         if self.extras.drew_restart
@@ -410,6 +418,14 @@ impl PresentationFrame {
 pub(crate) struct CachedScene {
     world: Runtime,
     visited: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SecondaryCamera {
+    owner: Uuid,
+    target: EntityId,
+    settings: crate::camera::Camera2D,
+    state: crate::camera::FollowState,
 }
 
 /// Owns component storage for one running game.
@@ -455,6 +471,7 @@ pub struct Runtime {
     goals: SparseSet<GoalState>,
     authored: Scene,
     particle_ids: Vec<Uuid>,
+    particle_pools: Vec<(usize, particle_pool::ParticlePool)>,
     switches: BTreeMap<Uuid, crate::effects::GraphicsEffect>,
     graphics: crate::effects::Graphics2D,
     entity_ids: GenerationalPool<Uuid>,
@@ -537,6 +554,8 @@ pub struct Runtime {
     authored_components: Components,
     /// The default camera for the current live scene rows. Scripts can override the follow.
     authored_camera: Option<(EntityId, f32, Option<f32>)>,
+    authored_camera_id: Option<Uuid>,
+    secondary_cameras: [Option<SecondaryCamera>; crate::camera::MAX_SCREEN_CAMERAS - 1],
     camera_follow_scripted: bool,
     /// Whether the world can return to its freshly built state in place (see
     /// [`Runtime::prepare_deployment`]): it loaded without diagnostics and every script can
@@ -729,6 +748,7 @@ impl Runtime {
     fn rewind_native(&mut self) {
         self.elapsed = 0.;
         self.time.reset();
+        self.overrides.camera_effects.clear();
         // Color tweens of a native world write the tint override.
         loop {
             let Some(handle) = self.overrides.tint.iter().next().map(|(handle, _)| handle) else {
@@ -771,6 +791,9 @@ impl Runtime {
         self.rewind_physics_v2();
         for (handle, dash) in self.dashes.iter_mut() {
             dash.restart(self.authored.entities[handle.slot()].id);
+        }
+        for (_, pool) in &mut self.particle_pools {
+            pool.reset();
         }
         for (_, platform) in self.platformers.iter_mut() {
             platform.grounded = false;
@@ -816,6 +839,8 @@ impl Runtime {
     fn rewind(&mut self) {
         self.rewind_native();
         self.authored_camera = None;
+        self.authored_camera_id = None;
+        self.secondary_cameras.fill(None);
         self.followed = None;
         self.camera_follow_scripted = false;
         self.refresh_authored_camera();
@@ -1121,6 +1146,7 @@ impl Runtime {
                 scene
             },
             particle_ids: Vec::new(),
+            particle_pools: Vec::new(),
             switches: project
                 .scene
                 .entities
@@ -1230,6 +1256,8 @@ impl Runtime {
             script_seed: 0,
             authored_components: Components::default(),
             authored_camera: None,
+            authored_camera_id: None,
+            secondary_cameras: [None; crate::camera::MAX_SCREEN_CAMERAS - 1],
             camera_follow_scripted: false,
             reusable: false,
         };
@@ -1238,6 +1266,7 @@ impl Runtime {
             .entities
             .iter()
             .filter_map(|e| e.emitter.as_ref())
+            .filter(|e| e.system.is_none())
             .map(|e| usize::from(e.particles))
             .sum();
         let emitters = project
@@ -1274,6 +1303,11 @@ impl Runtime {
                     .parents
                     .insert(handle, handles[&parent])
                     .map_err(|e| e.to_string())?;
+            }
+            if let Some(emitter) = &entity.emitter
+                && emitter.system.is_some()
+            {
+                runtime.particle_pools.push((handle.slot(), particle_pool::ParticlePool::new(entity.id, emitter)));
             }
             if let Some(dash) = &entity.dash {
                 runtime
@@ -1478,6 +1512,10 @@ impl Runtime {
             runtime.events.reserve_link_carry(goals * 2);
         }
         runtime.prepare_script_v2(project, loader, &handles);
+        let camera_count = runtime.authored.entities.iter().filter(|entity| entity.camera.is_some()).count();
+        if camera_count > 0 {
+            runtime.overrides.camera_effects = SparseSet::with_dense_capacity(rows, camera_count);
+        }
         runtime.prepare_script_inputs();
         if runtime.time.may_tween() && runtime.overrides.tint.dense_capacity() == 0 {
             // Color tweens write the script tint override, so it needs a slot per row.
@@ -1636,7 +1674,6 @@ impl Runtime {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        self.telemetry.tick += 1;
         let start = self
             .options
             .windows
@@ -1648,6 +1685,7 @@ impl Runtime {
         });
         // All callbacks, including those after a camera move, use this projection.
         self.events.script_input.world = pointer_world;
+        self.telemetry.tick += 1;
         let generation = self.scene_generation;
         self.step_game(dt.min(1. / 30.), input, movement);
         if self.scene_generation != generation {
@@ -1717,26 +1755,102 @@ impl Runtime {
                 return None;
             }
             let target = self.resolve(camera.target.unwrap_or(owner.id))?;
-            Some((camera.primary, target, camera.zoom, camera.target.map(|_| camera.follow_speed)))
+            Some((owner.id, camera, target))
         });
-        let selected = cameras.clone().find(|entry| entry.0).or_else(|| cameras.next())
-            .map(|(_, handle, zoom, speed)| (handle, zoom, speed))
+        let active = cameras.clone().find(|(_, camera, _)| camera.primary).or_else(|| cameras.next());
+        let owner_id = active.map(|(id, _, _)| id);
+        let framing = active.map_or_else(crate::camera::CameraFraming2D::default, |(_, c, _)| c.framing);
+        let selected = active
+            .map(|(_, camera, handle)| (handle, camera.zoom, camera.target.map(|_| camera.follow_speed)))
             .or_else(|| {
                 let legacy = self.authored.player_camera?;
                 let player = self.authored.entities[..self.authored_count]
                     .iter().find(|entity| entity.player_controller.is_some())?;
                 Some((self.resolve(player.id)?, legacy.zoom, Some(1.)))
             });
-        let changed = self.authored_camera != selected;
+        let changed = self.authored_camera != selected || self.authored_camera_id != owner_id;
         self.authored_camera = selected;
+        self.authored_camera_id = owner_id;
+        self.refresh_secondary_cameras();
         if self.camera_follow_scripted && self.followed.is_some() {
+            let (_, state) = self.followed.as_mut().unwrap();
+            state.framing = framing;
             return;
         }
         self.camera_follow_scripted = false;
         if changed || self.followed.is_none() {
             self.followed = selected.map(|(handle, zoom, speed)| {
-                (handle, crate::camera::FollowState::at(self.world_position(handle), zoom, speed))
+                let mut state = crate::camera::FollowState::at(self.world_position(handle), zoom, speed);
+                state.framing = framing;
+                state.center = framing.clamp_center(state.center);
+                (handle, state)
             });
+        }
+    }
+
+    /// Current image effects for the given live camera entity, including runtime overrides.
+    pub fn camera_effects(&self, camera: Uuid) -> Option<crate::camera::CameraEffects> {
+        let handle = self.resolve(camera)?;
+        let authored = self.authored.entities.get(handle.slot())?.camera?;
+        Some(self.overrides.camera_effects.get(handle).copied().unwrap_or(authored.effects))
+    }
+
+    /// Override the world-image effects of a live camera. Pass the neutral default to disable them.
+    /// Hosts changing this outside scripts should record [`checkpoint::Action::SetCameraEffects`].
+    pub fn set_camera_effects(&mut self, camera: Uuid, effects: crate::camera::CameraEffects) -> Result<(), &'static str> {
+        effects.validate()?;
+        let handle = self.resolve(camera).ok_or("Camera entity is not live")?;
+        if self.authored.entities.get(handle.slot()).is_none_or(|entity| entity.camera.is_none()) {
+            return Err("Entity has no camera");
+        }
+        self.overrides.camera_effects.insert(handle, effects).map_err(|_| "Camera effect capacity exceeded")
+    }
+
+    fn play_camera_effects(&self) -> crate::camera::CameraEffects {
+        self.authored_camera_id.and_then(|id| self.camera_effects(id)).unwrap_or_default()
+    }
+
+    fn refresh_secondary_cameras(&mut self) {
+        let old = self.secondary_cameras;
+        let mut next = [None; crate::camera::MAX_SCREEN_CAMERAS - 1];
+        let mut count = 0;
+        for owner in &self.authored.entities {
+            let Some(camera) = owner.camera else { continue; };
+            if owner.id.is_nil() || Some(owner.id) == self.authored_camera_id
+                || camera.framing.viewport.is_none() || count == next.len()
+            {
+                continue;
+            }
+            let Some(target) = self.resolve(camera.target.unwrap_or(owner.id)) else { continue; };
+            let previous = old.iter().flatten().find(|state| {
+                state.owner == owner.id && state.target == target && state.settings == camera
+            });
+            let state = previous.map_or_else(|| {
+                let mut state = crate::camera::FollowState::at(
+                    self.world_position(target), camera.zoom,
+                    camera.target.map(|_| camera.follow_speed),
+                );
+                state.framing = camera.framing;
+                state.center = camera.framing.clamp_center(state.center);
+                state
+            }, |previous| previous.state);
+            next[count] = Some(SecondaryCamera { owner: owner.id, target, settings: camera, state });
+            count += 1;
+        }
+        self.secondary_cameras = next;
+    }
+
+    fn advance_secondary_cameras(&mut self, dt: f32) {
+        for index in 0..self.secondary_cameras.len() {
+            let Some(camera) = self.secondary_cameras[index] else { continue; };
+            if self.resolve(camera.owner).is_some()
+                && self.entity_ids.get(camera.target).is_some_and(|id| !id.is_nil())
+            {
+                let target = self.world_position(camera.target);
+                self.secondary_cameras[index].as_mut().unwrap().state.advance(target, dt);
+            } else {
+                self.secondary_cameras[index] = None;
+            }
         }
     }
 
@@ -1752,28 +1866,33 @@ impl Runtime {
             return Some(camera);
         }
         let sequence_offset = self.door_sequences.offset(&self.authored, preview_tick);
-        if let Some(offset) = sequence_offset {
-            let (center, zoom) = self.followed.as_ref().map_or(
-                (glam::Vec2::ZERO, crate::camera::View::default().zoom),
-                |(_, state)| (state.center, state.zoom),
-            );
-            return Some(crate::camera::View {
-                center: (center + glam::Vec2::from(offset)).extend(0.).to_array(),
-                zoom,
-                grid: false,
-                ..Default::default()
-            });
+        if self.followed.is_none() && sequence_offset.is_none() && self.session.router.is_none() {
+            return None;
         }
-        if self.followed.is_none() && self.session.router.is_some() {
-            return Some(crate::camera::View {
-                grid: false,
-                ..Default::default()
-            });
-        }
-        let (_, state) = self.followed.as_ref()?;
+        let (center, zoom, framing) = self.followed.as_ref().map_or(
+            (glam::Vec2::ZERO, crate::camera::View::default().zoom, Default::default()),
+            |(_, state)| (state.center, state.zoom, state.framing),
+        );
+        let parallax_origin = center;
+        let center = framing.presented_center(center, self.telemetry.tick)
+            + sequence_offset.map_or(glam::Vec2::ZERO, glam::Vec2::from);
         Some(crate::camera::View {
-            zoom: state.zoom,
-            center: state.center.extend(0.).to_array(),
+            center: center.extend(0.).to_array(),
+            zoom,
+            framing,
+            camera_id: self.authored_camera_id,
+            effects: self.play_camera_effects(),
+            overlays: self.secondary_cameras.map(|camera| camera.map(|c| {
+                crate::camera::CameraOverlay {
+                    camera_id: c.owner,
+                    effects: self.camera_effects(c.owner).unwrap_or_default(),
+                    center: c.state.framing.presented_center(c.state.center, self.telemetry.tick)
+                        .extend(0.).to_array(),
+                    zoom: c.state.zoom,
+                    framing: c.state.framing,
+                    parallax_delta: (c.state.center - parallax_origin).to_array(),
+                }
+            })),
             grid: false,
             ..Default::default()
         })
@@ -1927,6 +2046,12 @@ impl Runtime {
         scene
     }
 
+    fn particle_draw_capacity(&self) -> usize {
+        self.particle_pools.iter().map(|(index, _)| {
+            usize::from(self.authored.entities[*index].emitter.as_ref().unwrap().system.as_ref().unwrap().capacity)
+        }).sum()
+    }
+
     fn write_snapshot(
         &self,
         scene: &mut Scene,
@@ -1935,6 +2060,13 @@ impl Runtime {
         component_spares: &mut ComponentSpares,
     ) {
         scene.graphics = self.graphics;
+        scene.material_time = if self.authored.entities.iter().any(|entity| entity.visual.as_ref().is_some_and(|visual|
+            matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. }))))
+        {
+            self.elapsed
+        } else {
+            0.
+        };
         for (tile, original) in scene.tiles.iter_mut().zip(&self.authored.tiles) {
             tile.texture = original.texture;
             tile.region = original.region;
@@ -1956,6 +2088,12 @@ impl Runtime {
             entity.id = original.id;
             entity.parent = original.parent;
             entity.water = original.water;
+            entity.camera = original.camera.map(|mut camera| {
+                if let Some(effects) = self.overrides.camera_effects.get(handle) {
+                    camera.effects = *effects;
+                }
+                camera
+            });
             if let Some(light) = &mut entity.light {
                 light.color[3] = if original.id.is_nil() {
                     0.
@@ -1994,6 +2132,7 @@ impl Runtime {
                 visual.texture = source.texture;
                 visual.region = source.region;
                 visual.size = source.size;
+                visual.shape.clone_from(&source.shape);
                 visual.flip_x = source.flip_x;
                 visual.flip_y = source.flip_y;
                 visual.pivot = source.pivot;
@@ -2096,16 +2235,22 @@ impl Runtime {
         }
         self.components
             .write_snapshot(&mut scene.entities, component_spares);
-        if let Some(particles) = particles
-            && !self.particle_ids.is_empty()
-        {
-            add_particles(
-                scene,
-                self.elapsed,
-                &self.dashes,
-                &self.particle_ids,
-                particles,
-            );
+        scene.particle_draws.clear();
+        if let Some(particles) = particles {
+            if !self.particle_ids.is_empty() {
+                add_particles(
+                    scene,
+                    self.elapsed,
+                    &self.dashes,
+                    &self.particle_ids,
+                    particles,
+                );
+            }
+            for (index, pool) in &self.particle_pools {
+                if scene.entities[*index].visual.is_some() {
+                    pool.present(self.authored.entities[*index].emitter.as_ref().unwrap(), &mut scene.particle_draws);
+                }
+            }
         }
     }
 }
@@ -2297,6 +2442,7 @@ mod tests {
             particles: 4,
             speed: 2.,
             lifetime: 1.,
+            system: None,
         });
         e.disc_material = true;
         e.scanlines = true;
@@ -2314,6 +2460,51 @@ mod tests {
         }
         p.scene.entities[0].emitter.as_mut().unwrap().speed = f32::NAN;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn particle_pools_replay_without_expanding_entities_and_keep_legacy_json() {
+        let mut project = Project::new("Particle pool".into(), "empty").unwrap();
+        let mut source = Entity::sprite("Source", [0.; 3], [1.; 3], [1.; 4]);
+        let legacy = Emitter::default();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), serde_json::json!({
+            "particles": 16, "speed": 2., "lifetime": 1.
+        }));
+        source.emitter = Some(Emitter {
+            system: Some(ParticleSystem2D {
+                capacity: 16,
+                rate: 60,
+                bursts: vec![ParticleBurst { tick: 1, count: 4 }],
+                gravity: [0., -2.],
+                shape: ParticleShape2D::Disk { radius: 0.25 },
+                ..Default::default()
+            }),
+            lifetime: 0.25,
+            ..Default::default()
+        });
+        project.scene.entities.push(source);
+        project.validate().unwrap();
+        let json = serde_json::to_string(&project).unwrap();
+        let restored: Project = serde_json::from_str(&json).unwrap();
+        let mut a = Runtime::new(&project).unwrap();
+        let mut b = Runtime::new(&restored).unwrap();
+        let mut frame = PresentationFrame::default();
+        let view = crate::camera::View::default();
+        let ptr = frame.update(&a, &view).particle_draws.as_ptr();
+        for _ in 0..120 {
+            a.step(1. / 60., Input::default());
+            b.step(1. / 60., Input::default());
+            let scene = frame.update(&a, &view);
+            assert_eq!(scene.particle_draws, b.snapshot().particle_draws);
+            assert_eq!(scene.particle_draws.as_ptr(), ptr);
+            assert_eq!(scene.entities.len(), 1);
+            assert!(scene.particle_draws.len() <= 16);
+        }
+        assert_eq!(frame.update(&a, &view).particle_draws.len(), 15);
+        assert_eq!(checkpoint::state_hash(&a).unwrap(), checkpoint::state_hash(&b).unwrap());
+        assert!(serde_json::to_value(frame.update(&a, &view)).unwrap().get("particle_draws").is_none());
+        project.scene.entities[0].emitter.as_mut().unwrap().system.as_mut().unwrap().gravity[0] = f32::NAN;
+        assert!(project.validate().is_err());
     }
 
     pub(super) fn install_module(project: &mut Project, path: &str, module: &str) {

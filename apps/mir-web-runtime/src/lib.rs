@@ -3,14 +3,11 @@ mod input;
 
 use input::WebInput;
 use mir_engine::{
-    Project,
+    ParticleDraw, Project, Scene,
     runtime::{Input, Runtime},
 };
 #[cfg(target_arch = "wasm32")]
-use mir_engine::{
-    Scene,
-    render::{Renderer, View},
-};
+use mir_engine::render::{Renderer, View};
 use wasm_bindgen::prelude::*;
 fn js_error(e: impl ToString) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -28,10 +25,40 @@ pub fn sprite_styles_profile() -> String {
     mir_engine::package::PLAYER_SPRITE_STYLES.into()
 }
 
+/// Capability advertised to the exporter for line, polyline, polygon and circle visuals.
+#[wasm_bindgen]
+pub fn planar_shapes_profile() -> String {
+    mir_engine::package::PLAYER_PLANAR_SHAPES.into()
+}
+
+/// Capability for transferring the render-only particle sidecar between browser threads.
+#[wasm_bindgen]
+pub fn particle_pools_profile() -> String {
+    mir_engine::package::PLAYER_PARTICLE_POOLS.into()
+}
+
+/// Capability for camera composition, viewport framing and layer masks.
+#[wasm_bindgen]
+pub fn camera_framing_profile() -> String {
+    mir_engine::package::PLAYER_CAMERA_FRAMING.into()
+}
+
+/// Capability advertised to the exporter for live camera viewport textures.
+#[wasm_bindgen]
+pub fn viewport_texture_profile() -> String {
+    mir_engine::package::PLAYER_VIEWPORT_TEXTURE.into()
+}
+
 /// Capability advertised to the exporter for packages with UI fonts.
 #[wasm_bindgen]
 pub fn ui_fonts_profile() -> String {
     mir_engine::package::PLAYER_UI_FONTS.into()
+}
+
+/// Advertises extended sprite maps and the configurable light budget.
+#[wasm_bindgen]
+pub fn extended_materials_profile() -> String {
+    mir_engine::package::PLAYER_EXTENDED_MATERIALS.into()
 }
 
 /// Capability advertised to the exporter for package atlas pages.
@@ -70,6 +97,12 @@ pub fn script_rumble_profile() -> String {
     mir_engine::package::PLAYER_SCRIPT_RUMBLE.into()
 }
 
+/// Capability for camera effects and their script command.
+#[wasm_bindgen]
+pub fn camera_effects_profile() -> String {
+    mir_engine::package::PLAYER_CAMERA_EFFECTS.into()
+}
+
 /// Version of the input imports available to compiled game scripts.
 #[wasm_bindgen]
 pub fn script_input_profile() -> String {
@@ -106,6 +139,25 @@ pub fn structured_component_fields_profile() -> String {
     mir_engine::package::PLAYER_STRUCTURED_COMPONENT_FIELDS.into()
 }
 
+// Scene JSON remains the authored schema. The renderer accepts transient rows only
+// through a separate, bounded presentation channel.
+fn decode_particle_frame(scene: &str, particles: &str) -> Result<Scene, String> {
+    let mut scene: Scene = serde_json::from_str(scene).map_err(|e| e.to_string())?;
+    let rows: Vec<ParticleDraw> = serde_json::from_str(particles).map_err(|e| e.to_string())?;
+    if rows.len() > mir_engine::MAX_PARTICLE_SLOTS
+        || rows.iter().any(|particle| {
+            particle.owner.is_nil()
+                || particle.offset.iter().any(|v| !v.is_finite())
+                || !(0. ..=100.).contains(&particle.size)
+                || particle.color.iter().any(|v| !(0. ..=1.).contains(v))
+        })
+    {
+        return Err("Invalid render-only particle rows".into());
+    }
+    scene.particle_draws = rows;
+    Ok(scene)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct Viewport {
@@ -118,6 +170,10 @@ impl Viewport {
         self.renderer
             .set_texture(id.parse().map_err(js_error)?, bytes)
             .map_err(js_error)
+    }
+    /// Set the project's light budget before rendering its scenes.
+    pub fn set_light_limit(&mut self, limit: usize) -> Result<(), JsValue> {
+        self.renderer.set_light_limit(limit).map_err(js_error)
     }
     /// Loads a package's atlas pages; `textures` is the project's texture metadata.
     /// Call after `retain_textures`, which keeps only the ids it is given.
@@ -159,6 +215,20 @@ impl Viewport {
             .render(&scene, &view, selected.as_deref())
             .map_err(js_error)
     }
+    /// Renders one presented scene with its independently transferred transient particles.
+    /// The input scene uses the same JSON format as render(); no particle rows are persisted.
+    pub fn render_with_particles(
+        &mut self,
+        scene: &str,
+        view: &str,
+        particles: &str,
+        selected: Option<String>,
+    ) -> Result<(), JsValue> {
+        let scene = decode_particle_frame(scene, particles).map_err(js_error)?;
+        let view: View = serde_json::from_str(view).map_err(js_error)?;
+        self.renderer.render(&scene, &view, selected.as_deref()).map_err(js_error)
+    }
+
     pub fn pick(
         &self,
         scene: &str,
@@ -288,6 +358,16 @@ impl PlaySession {
         let camera = self.runtime.play_camera().unwrap_or_default();
         serde_json::to_string(self.frame.update(&self.runtime, &camera)).map_err(js_error)
     }
+    /// Render-only sidecar of the last frame_json() call. None means there are no particles.
+    /// Read immediately after frame_json() so both payloads describe the same tick.
+    pub fn particle_draws_json(&self) -> Result<Option<String>, JsValue> {
+        let particles = self.frame.particle_draws();
+        if particles.is_empty() {
+            Ok(None)
+        } else {
+            serde_json::to_string(particles).map(Some).map_err(js_error)
+        }
+    }
     pub fn play_camera(&self) -> Option<String> {
         self.runtime
             .play_camera()
@@ -342,5 +422,46 @@ impl PlaySession {
     }
     pub fn diagnostics(&self) -> String {
         serde_json::to_string(&self.runtime.diagnostics).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod particle_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn particle_sidecar_transfers_the_same_transient_rows_without_changing_scene_json() {
+        let mut project = Project::new("Web particles".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut emitter = mir_engine::Entity::sprite("Source", [0.;3], [1.;3], [1.;4]);
+        emitter.emitter = Some(mir_engine::Emitter {
+            system: Some(mir_engine::ParticleSystem2D {
+                capacity: 4,
+                rate: 60,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        project.scene.entities.push(emitter);
+        let mut session = PlaySession {
+            runtime: Runtime::new(&project).unwrap(),
+            input: WebInput::new(project.settings.bindings),
+            frame: mir_engine::runtime::PresentationFrame::default(),
+        };
+        assert!(session.particle_draws_json().unwrap().is_none());
+        session.advance_frame(1./60.);
+        let scene_json = session.frame_json().unwrap();
+        let rows_json = session.particle_draws_json().unwrap().unwrap();
+        let plain: Scene = serde_json::from_str(&scene_json).unwrap();
+        assert!(plain.particle_draws.is_empty());
+        assert_eq!(plain.entities.len(), 1);
+        let rendered = decode_particle_frame(&scene_json, &rows_json).unwrap();
+        assert_eq!(rendered.particle_draws.len(), 1);
+        assert_eq!(rendered.particle_draws, session.frame.particle_draws());
+        assert_eq!(rendered.entities, plain.entities);
+        assert_eq!(serde_json::to_string(&rendered).unwrap(), serde_json::to_string(&plain).unwrap());
+        let mut invalid = rendered.particle_draws;
+        invalid[0].size = 101.;
+        assert!(decode_particle_frame(&scene_json, &serde_json::to_string(&invalid).unwrap()).is_err());
     }
 }

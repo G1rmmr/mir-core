@@ -3,7 +3,7 @@ use crate::{
     camera::View,
     effects::{Graphics2D, ShadowMap, Wall},
 };
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 const STEPS: usize = 28;
 const NO_SURFACE: u8 = STEPS as u8 + 1;
 const BOUNCE_REACH: f32 = 3.25;
@@ -78,6 +78,7 @@ impl TransportScratch {
             + self.pixels.capacity()
     }
 
+    #[cfg(test)]
     pub(super) fn gather(
         &mut self,
         view: &View,
@@ -87,12 +88,25 @@ impl TransportScratch {
         walls: &[Wall],
         lights: &[ShadowMap],
     ) -> (u32, u32, &[u8]) {
+        self.gather_projected(view, aspect, rows, flags, walls, lights, None)
+    }
+
+    pub(super) fn gather_projected(
+        &mut self,
+        view: &View,
+        aspect: f32,
+        rows: usize,
+        flags: Graphics2D,
+        walls: &[Wall],
+        lights: &[ShadowMap],
+        projection: Option<Mat4>,
+    ) -> (u32, u32, &[u8]) {
         #[cfg(test)]
         if rows == CANDIDATE_ROWS {
             // The four neighbouring phases still interleave directions across the grid.
-            return self.gather_rays::<CANDIDATE_RAYS>(view, aspect, rows, flags, walls, lights);
+            return self.gather_rays::<CANDIDATE_RAYS>(view, aspect, rows, flags, walls, lights, projection);
         }
-        self.gather_rays::<AUTHORED_RAYS>(view, aspect, rows, flags, walls, lights)
+        self.gather_rays::<AUTHORED_RAYS>(view, aspect, rows, flags, walls, lights, projection)
     }
 
     fn gather_rays<const RAYS: usize>(
@@ -103,13 +117,34 @@ impl TransportScratch {
         flags: Graphics2D,
         walls: &[Wall],
         lights: &[ShadowMap],
+        projection: Option<Mat4>,
     ) -> (u32, u32, &[u8]) {
         let h = rows;
         let w = ((h as f32 * aspect).round() as usize).clamp(1, 256);
-        let step = Vec2::new(
-            2. * view.zoom * aspect / w as f32,
-            2. * view.zoom / h as f32,
-        );
+        let angle = if projection.is_some() { view.framing.rotation } else { 0. };
+        let rotation = Vec2::from_angle(angle);
+        let inverse_rotation = Vec2::new(rotation.x, -rotation.y);
+        let local = |point: Vec2| {
+            if angle == 0. { point } else { inverse_rotation.rotate(point) }
+        };
+        let world = |point: Vec2| {
+            if angle == 0. { point } else { rotation.rotate(point) }
+        };
+        let (top, step) = if let Some(projection) = projection {
+            // The transport texture is sampled in full framebuffer pixels. Derive
+            // its grid from the inverse *fitted* projection, including letterboxes,
+            // viewport origin and rotation, then rasterize in camera-local coordinates.
+            let inverse = projection.inverse();
+            let top = local(inverse.project_point3(Vec3::new(-1., 1., 0.)).truncate());
+            let bottom = local(inverse.project_point3(Vec3::new(1., -1., 0.)).truncate());
+            let span = (bottom - top).abs();
+            (top, span / Vec2::new(w as f32, h as f32))
+        } else {
+            (
+                Vec2::new(view.center[0] - view.zoom * aspect, view.center[1] + view.zoom),
+                Vec2::new(2. * view.zoom * aspect / w as f32, 2. * view.zoom / h as f32),
+            )
+        };
         let radius = ((if flags.gi { BOUNCE_REACH } else { 0.95 }) / step.y)
             .ceil()
             .clamp(1., STEPS as f32) as usize;
@@ -120,18 +155,14 @@ impl TransportScratch {
         let height_with_padding = h + pad * 2;
         let stride = width_with_padding + 2;
         let rows = height_with_padding + 2;
-        let top = Vec2::new(
-            view.center[0] - view.zoom * aspect,
-            view.center[1] + view.zoom,
-        );
         let pixel = |p: Vec2| (p - top) / Vec2::new(step.x, -step.y) + padding;
         let cells = &mut self.cells;
         cells.clear();
         cells.resize(stride * rows, Cell::default());
         for (i, surface) in walls.iter().enumerate() {
             let wall = &surface.outline;
-            let lo = wall.iter().copied().reduce(Vec2::min).unwrap();
-            let hi = wall.iter().copied().reduce(Vec2::max).unwrap();
+            let lo = wall.iter().copied().map(local).reduce(Vec2::min).unwrap();
+            let hi = wall.iter().copied().map(local).reduce(Vec2::max).unwrap();
             let a = pixel(Vec2::new(lo.x, hi.y)).floor().max(Vec2::ZERO);
             let b = pixel(Vec2::new(hi.x, lo.y)).ceil().min(Vec2::new(
                 width_with_padding as f32,
@@ -139,9 +170,9 @@ impl TransportScratch {
             ));
             for y in a.y as usize..b.y as usize {
                 for x in a.x as usize..b.x as usize {
-                    let pos = top
+                    let pos = world(top
                         + (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - padding)
-                            * Vec2::new(step.x, -step.y);
+                            * Vec2::new(step.x, -step.y));
                     let mut pos_side = false;
                     let mut neg_side = false;
                     for i in 0..wall.len() {

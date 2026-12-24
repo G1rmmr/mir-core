@@ -7,6 +7,7 @@ struct Draw {
     pipeline: RenderPipeline,
     texture: BindGroup,
     range: Range<u32>,
+    indirect_offset: Option<u64>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -15,6 +16,7 @@ pub(super) struct Bindings {
     pub lighting: Option<(BindGroup, BindGroup)>,
     /// The quad instances every draw reads.
     pub quads: Buffer,
+    pub indirect: Option<Buffer>,
     pub format: TextureFormat,
     pub emission: bool,
 }
@@ -24,7 +26,7 @@ pub(super) enum Compilation {
     #[default]
     Adaptive,
     Preload,
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Reuses preloaded bundles and records other draw lists directly into the pass.
     Resident,
 }
 
@@ -46,6 +48,12 @@ impl DrawBundle {
             .reserve(count.saturating_sub(self.pending.len()));
     }
 
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub(super) fn invalidate_shaders(&mut self) {
+        self.clear();
+        self.resident.clear();
+    }
+
     pub fn clear(&mut self) {
         self.draws.clear();
         self.pending.clear();
@@ -53,11 +61,35 @@ impl DrawBundle {
         self.bundle = None;
     }
 
+    pub(super) fn retire_textures(&mut self, groups: &[BindGroup]) {
+        let uses_group = |draw: &Draw| groups.contains(&draw.texture);
+        self.resident.retain(|(_, draws, _)| !draws.iter().any(uses_group));
+        if self.draws.iter().chain(&self.pending).any(uses_group) {
+            self.clear();
+        }
+    }
+
+    pub(super) fn texture_changes(&self) -> u32 {
+        u32::from(!self.draws.is_empty())
+            + self.draws.windows(2).filter(|pair| pair[0].texture != pair[1].texture).count() as u32
+    }
+
     pub fn push(&mut self, pipeline: &RenderPipeline, texture: &BindGroup, range: Range<u32>) {
+        self.push_with_args(pipeline, texture, range, None);
+    }
+
+    pub fn push_with_args(
+        &mut self,
+        pipeline: &RenderPipeline,
+        texture: &BindGroup,
+        range: Range<u32>,
+        indirect_offset: Option<u64>,
+    ) {
         self.pending.push(Draw {
             pipeline: pipeline.clone(),
             texture: texture.clone(),
             range,
+            indirect_offset,
         });
     }
 
@@ -118,7 +150,9 @@ impl DrawBundle {
             encoder.set_bind_group(2, Some(lamps), &[]);
             encoder.set_bind_group(3, Some(transport), &[]);
         }
-        encoder.set_vertex_buffer(0, bindings.quads.slice(..));
+        if bindings.indirect.is_none() {
+            encoder.set_vertex_buffer(0, bindings.quads.slice(..));
+        }
         let mut previous = None;
         for draw in draws {
             if previous != Some(&draw.pipeline) {
@@ -127,7 +161,14 @@ impl DrawBundle {
             }
             encoder.set_bind_group(1, Some(&draw.texture), &[]);
             // Six vertices make a quad's two triangles; the range counts quads.
-            encoder.draw(0..6, draw.range.clone());
+            if let (Some(args), Some(offset)) = (&bindings.indirect, draw.indirect_offset) {
+                let first = u64::from(draw.range.start) * super::visibility::STRIDE;
+                let end = u64::from(draw.range.end) * super::visibility::STRIDE;
+                encoder.set_vertex_buffer(0, bindings.quads.slice(first..end));
+                encoder.draw_indirect(args, offset);
+            } else {
+                encoder.draw(0..6, draw.range.clone());
+            }
         }
     }
 }

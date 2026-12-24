@@ -1,0 +1,628 @@
+{
+  "package_version": 4,
+  "project": {
+    "schema_version": 2,
+    "id": "7a140a87-d8e4-5d34-becd-57898273dbed",
+    "name": "Rendering review",
+    "settings": {
+      "game_title": "MIR rendering QA",
+      "two_dimensional": true,
+      "icon": null,
+      "light_limit": 8,
+      "max_entities": 4096,
+      "max_components": 64,
+      "max_systems": 64
+    },
+    "scene": {
+      "id": "b0e65958-08c2-5ad4-8933-a1d7644b493f",
+      "name": "Rendering review",
+      "entities": [
+        {
+          "camera": {
+            "target": null,
+            "follow_speed": 1.0,
+            "zoom": 4.0,
+            "primary": true,
+            "framing": {
+              "rotation": 0.0,
+              "bounds": null,
+              "deadzone": [
+                0.0,
+                0.0
+              ],
+              "shake": null,
+              "virtual_resolution": [
+                800,
+                450
+              ],
+              "resolution_policy": "letterbox",
+              "viewport": null,
+              "clip": null,
+              "layer_mask": null
+            }
+          },
+          "id": "a29e91b4-a326-5d18-ad67-ace573bee6cb",
+          "name": "primary",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": null,
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "camera": {
+            "target": null,
+            "follow_speed": 1.0,
+            "zoom": 2.0,
+            "primary": false,
+            "framing": {
+              "rotation": 0.0,
+              "bounds": null,
+              "deadzone": [
+                0.0,
+                0.0
+              ],
+              "shake": null,
+              "virtual_resolution": null,
+              "resolution_policy": "expand",
+              "viewport": [
+                0.65,
+                0.05,
+                0.3,
+                0.35
+              ],
+              "clip": [
+                0.0,
+                0.0,
+                1.0,
+                1.0
+              ],
+              "layer_mask": null
+            },
+            "effects": {
+              "exposure_ev": -1.0,
+              "gain_rgb": [
+                1.0,
+                1.0,
+                1.0
+              ],
+              "blur_radius": 2
+            }
+          },
+          "id": "1ba5cd92-ea75-5046-9807-e326d088aa47",
+          "name": "secondary",
+          "parent": null,
+          "transform": {
+            "position": [
+              20.0,
+              0.0,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": null,
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "9a618e73-e0d9-5a3d-b172-ff9e122282e3",
+          "name": "red circle",
+          "parent": null,
+          "transform": {
+            "position": [
+              -3.0,
+              1.0,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": {
+              "circle": {
+                "radius": 0.66
+              }
+            },
+            "color": [
+              1.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "size": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "a621f3c7-ea1c-56ad-bfb3-87587a0b238a",
+          "name": "green polygon",
+          "parent": null,
+          "transform": {
+            "position": [
+              -1.2,
+              1.0,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": {
+              "polygon": {
+                "points": [
+                  [
+                    -0.6,
+                    -0.6
+                  ],
+                  [
+                    0.6,
+                    -0.6
+                  ],
+                  [
+                    0.0,
+                    0.65
+                  ]
+                ]
+              }
+            },
+            "color": [
+              0.0,
+              1.0,
+              0.0,
+              1.0
+            ],
+            "size": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "d9d1b5f3-5228-5180-bfd1-5b97e98ce9c0",
+          "name": "blue line",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.6,
+              1.0,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": {
+              "line": {
+                "from": [
+                  -0.6,
+                  -0.5
+                ],
+                "to": [
+                  0.6,
+                  0.5
+                ],
+                "width": 0.22
+              }
+            },
+            "color": [
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ],
+            "size": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "760db638-2e02-531a-b57b-0e3c40b0e629",
+          "name": "yellow polyline",
+          "parent": null,
+          "transform": {
+            "position": [
+              2.4,
+              1.0,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": {
+              "polyline": {
+                "points": [
+                  [
+                    -0.6,
+                    -0.5
+                  ],
+                  [
+                    0.0,
+                    0.6
+                  ],
+                  [
+                    0.6,
+                    -0.5
+                  ]
+                ],
+                "width": 0.2
+              }
+            },
+            "color": [
+              1.0,
+              1.0,
+              0.0,
+              1.0
+            ],
+            "size": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "36ff6107-5709-5eab-8bad-0ff8ab43be2b",
+          "name": "camera monitor",
+          "parent": null,
+          "transform": {
+            "position": [
+              0.0,
+              -1.7,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": "sprite",
+            "color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "size": [
+              2.0,
+              1.2,
+              1.0
+            ],
+            "viewport_texture": "1ba5cd92-ea75-5046-9807-e326d088aa47"
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "fbe2ef59-be32-5840-b0a1-96e4c398af04",
+          "name": "secondary green patch",
+          "parent": null,
+          "transform": {
+            "position": [
+              20.0,
+              0.0,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": "sprite",
+            "color": [
+              0.0,
+              1.0,
+              0.0,
+              1.0
+            ],
+            "size": [
+              10.0,
+              10.0,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "9cd7465d-a7a0-56c4-9dea-688eda754db9",
+          "name": "emitter",
+          "parent": null,
+          "emitter": {
+            "particles": 16,
+            "speed": 1.5,
+            "lifetime": 1.0,
+            "system": {
+              "capacity": 128,
+              "rate": 60,
+              "bursts": [
+                {
+                  "tick": 1,
+                  "count": 32
+                }
+              ],
+              "shape": {
+                "shape": "disk",
+                "radius": 0.25
+              },
+              "gravity": [
+                0.0,
+                -0.5
+              ],
+              "size_curve": [
+                {
+                  "age": 0.0,
+                  "value": 1.0
+                },
+                {
+                  "age": 1.0,
+                  "value": 0.2
+                }
+              ],
+              "color_curve": [
+                {
+                  "age": 0.0,
+                  "value": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0
+                  ]
+                },
+                {
+                  "age": 1.0,
+                  "value": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.0
+                  ]
+                }
+              ]
+            }
+          },
+          "transform": {
+            "position": [
+              -2.5,
+              -1.6,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "unlit": true,
+            "shape": "sprite",
+            "color": [
+              1.0,
+              0.2,
+              0.9,
+              1.0
+            ],
+            "size": [
+              0.2,
+              0.2,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "id": "4dcccc9c-548e-5adb-ab15-21e1c0d5b8a0",
+          "name": "normal mapped surface",
+          "parent": null,
+          "transform": {
+            "position": [
+              2.5,
+              -1.7,
+              0.5
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": {
+            "material": {
+              "shader": "standard",
+              "roughness": 0.55,
+              "metallic": 0.0,
+              "emission": 0.0,
+              "normal_map": "7e30effa-631b-514e-bf95-67ade615db96"
+            },
+            "shape": "sprite",
+            "color": [
+              0.7,
+              0.7,
+              0.7,
+              1.0
+            ],
+            "size": [
+              1.2,
+              1.2,
+              1.0
+            ]
+          },
+          "body": null,
+          "script": null,
+          "components": {}
+        },
+        {
+          "light": {
+            "radius": 4.0,
+            "color": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "id": "2ecc2d6f-caea-5f28-a0a2-819885bbf22c",
+          "name": "light",
+          "parent": null,
+          "transform": {
+            "position": [
+              2.5,
+              -1.0,
+              0.7
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          },
+          "visual": null,
+          "body": null,
+          "script": null,
+          "components": {}
+        }
+      ]
+    },
+    "scripts": {},
+    "components": {},
+    "systems": [],
+    "textures": {
+      "7e30effa-631b-514e-bf95-67ade615db96": {
+        "name": "qa-normal.png",
+        "sha256": "b49575fc000ec5c0489594788e93a12e7a5bd22daff4d8948ea0f41fb0bc6498",
+        "width": 2,
+        "height": 2
+      }
+    }
+  },
+  "textures": {
+    "7e30effa-631b-514e-bf95-67ade615db96": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNoaPj/H4QZYAwAZ9IL+XOQc0UAAAAASUVORK5CYII="
+  }
+}

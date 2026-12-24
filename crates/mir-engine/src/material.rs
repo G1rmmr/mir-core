@@ -1,9 +1,10 @@
-//! Bounded, pure RGB fragment programs for 2D sprites.
+//! Bounded fragment programs for 2D sprites.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) const MAX_PROGRAMS_PER_SCENE: usize = 32;
+pub(crate) const MAX_POST_EFFECTS: usize = 8;
 
 /// Per-pixel color program for a sprite, tagged by its `version` field.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -19,21 +20,33 @@ pub enum MaterialProgram {
         /// WGSL source text containing `user_material`.
         source: String,
     },
+    /// WGSL v2 receives straight RGBA, original image UV, fixed-tick time in
+    /// seconds, four user parameters and the extra color texture's sample.
+    WgslV2 {
+        /// Source defining `fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>,
+        /// time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32>`.
+        source: String,
+    },
 }
 
 impl MaterialProgram {
     /// Returns the authored source text of either version.
     pub fn source(&self) -> &str {
         match self {
-            Self::V1 { source } | Self::Wgsl { source } => source,
+            Self::V1 { source } | Self::Wgsl { source } | Self::WgslV2 { source } => source,
         }
     }
 
     /// RGB is linear and straight. UV is measured on the sampled original PNG,
-    /// with the origin at its upper left. The engine owns texture sampling and alpha.
+    /// with the origin at its upper left. Legacy programs preserve engine-owned alpha.
+    /// The v2 program may return RGBA.
     pub fn wgsl(&self) -> Result<String, String> {
         if let Self::Wgsl { source } = self {
             validate_wgsl_function(source, "user_material", &["vec3", "vec2"], "vec3", "")?;
+            return Ok(source.clone());
+        }
+        if let Self::WgslV2 { source } = self {
+            validate_wgsl_function(source, "user_material_v2", &["vec4", "vec2", "f32", "vec4", "vec4"], "vec4", "")?;
             return Ok(source.clone());
         }
         let source = self.source();
@@ -170,6 +183,7 @@ pub(crate) fn validate_wgsl_function(
         return Err("WGSL effects supply functions only. MIR owns shader bindings and entry points.".into());
     }
     let vector = |handle: naga::Handle<naga::Type>, expected| match module.types[handle].inner {
+        TypeInner::Scalar(scalar) => expected == "f32" && scalar.kind == ScalarKind::Float && scalar.width == 4,
         TypeInner::Vector { size, scalar } if scalar.kind == ScalarKind::Float && scalar.width == 4 => {
             matches!((size, expected), (VectorSize::Bi, "vec2")
                 | (VectorSize::Tri, "vec3") | (VectorSize::Quad, "vec4"))
@@ -399,7 +413,7 @@ impl PostEffect {
 }
 
 pub(crate) fn validate_post_effects(effects: &[PostEffect]) -> Result<(), String> {
-    if effects.len() > 8 {
+    if effects.len() > MAX_POST_EFFECTS {
         return Err("A scene can run at most eight authored post-processing passes".into());
     }
     for effect in effects {

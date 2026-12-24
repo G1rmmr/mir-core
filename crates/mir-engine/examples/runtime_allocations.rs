@@ -3,6 +3,9 @@
 mod node_clone;
 #[path = "runtime_allocations/queries.rs"]
 mod queries;
+#[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+#[path = "runtime_allocations/render_profile.rs"]
+mod render_profile;
 #[path = "runtime_allocations/multi_strip.rs"]
 mod multi_strip;
 #[path = "runtime_allocations/scale.rs"]
@@ -157,6 +160,29 @@ fn rapier_fixture(speed: f32) -> Result<(GamePackage, Vec<Replay>), Box<dyn std:
         input: Input::default(),
     }];
     Ok((GamePackage::new(project), replay))
+}
+
+fn particle_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
+    use mir_engine::{Emitter, ParticleBurst, ParticleShape2D, ParticleSystem2D};
+    let mut project = Project::new("Particle pool allocation fixture".into(), "empty")?;
+    project.settings.two_dimensional = true;
+    let mut source = Entity::sprite("Emitter", [0.; 3], [0.25, 0.25, 1.], [1.; 4]);
+    source.emitter = Some(Emitter {
+        speed: 1.,
+        lifetime: 0.5,
+        system: Some(ParticleSystem2D {
+            capacity: 1024,
+            rate: 2400,
+            bursts: vec![ParticleBurst { tick: 1, count: 1024 }],
+            shape: ParticleShape2D::Disk { radius: 1. },
+            gravity: [0., -1.],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    project.scene.entities.push(source);
+    project.validate()?;
+    Ok((GamePackage::new(project), vec![Replay { ticks: 360, input: Input::default() }]))
 }
 
 fn gameplay_fixture(logic: bool) -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
@@ -3299,7 +3325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let source = args
         .next()
-        .ok_or("Expected game.json path, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-spawn-mixed-fixture, --node-clone-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --tile-contact-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-scale-fixture, --collider-strip-fixture, --collider-two-strips-fixture, --collider-four-strips-fixture, --collider-bridge-strips-fixture, --large-island-fixture, --large-island-contacts-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
+        .ok_or("Expected game.json path, --particle-fixture, --render-growth-fixture, --gameplay-fixture, --logic-fixture, --user-events-fixture, --script-v2-fixture, --script-v2-traps-fixture, --prefab-spawn-fixture, --prefab-spawn-mixed-fixture, --node-clone-fixture, --prefab-cascade-fixture, --prefab-scripts-fixture, --time-fixture, --persist-fixture, --persist-components-fixture, --additive-fixture, --scene-flow-fixture, --room-restart-fixture, --persist-restart-fixture, --rapier-restart-fixture, --physics-v2-fixture, --physics-v2-restart-fixture, --character-fixture, --tile-contact-fixture, --joint-fixture, --queries-fixture, --collider-shapes-fixture, --collider-scale-fixture, --collider-strip-fixture, --collider-two-strips-fixture, --collider-four-strips-fixture, --collider-bridge-strips-fixture, --large-island-fixture, --large-island-contacts-fixture, --compare-gameplay-rules, --rapier-fixture, or --rapier-ccd-fixture")?;
     if source == "--compare-gameplay-rules" {
         return compare_gameplay_rules();
     }
@@ -3310,7 +3336,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let (game, trace) = if source == "--rapier-fixture" {
+    let (game, trace) = if source == "--particle-fixture" {
+        particle_fixture()?
+    } else if source == "--render-growth-fixture" {
+        // Particles grow beyond upload/visibility capacities established by
+        // the first 30 frames while secondary cameras and effects are active.
+        (GamePackage::from_json(include_bytes!("runtime_allocations/render_growth.json"))?,
+            vec![Replay { ticks: 108, input: Input::default() }])
+    } else if source == "--rapier-fixture" {
         rapier_fixture(3.)?
     } else if source == "--rapier-ccd-fixture" {
         rapier_fixture(42.)?
@@ -3396,6 +3429,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let (mut require_zero_simulation, mut require_zero_display, mut require_zero_transitions) =
         (false, false, false);
+    #[cfg(feature = "render")]
+    let mut require_zero_render = false;
     let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
     for option in &options {
         match option.to_str() {
@@ -3403,6 +3438,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--print-hash") => print_hash = true,
             Some("--hash-trace") => hash_trace = true,
             Some("--render") if cfg!(feature = "render") => {}
+            Some("--profile-render") if cfg!(all(feature = "render-profiling", not(target_arch = "wasm32"))) => {}
+            #[cfg(feature = "render")]
+            Some("--require-zero-render") => require_zero_render = true,
             Some("--audio") if cfg!(feature = "native-audio") => {}
             Some("--require-zero-simulation") => require_zero_simulation = true,
             Some("--require-zero-display") => require_zero_display = true,
@@ -3460,8 +3498,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "native-audio")]
     let (mut mixing, mut cue_ticks, mut cues) = (Sample::default(), Sample::default(), 0);
     #[cfg(feature = "render")]
-    let mut renderer = if options.iter().any(|arg| arg == "--render") {
-        let mut renderer = pollster::block_on(mir_engine::render::Renderer::offscreen(1280, 720))?;
+    let render_requested = options.iter().any(|arg| arg == "--render");
+    #[cfg(feature = "render")]
+    let trace_render = std::env::var_os("MIR_TRACE_RENDER_ALLOCATIONS").is_some();
+    #[cfg(feature = "render")]
+    if require_zero_render && !render_requested {
+        return Err("--require-zero-render requires --render".into());
+    }
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    let mut profile_report = if options.iter().any(|arg| arg == "--profile-render") {
+        if !render_requested || require_zero_render {
+            return Err("--profile-render requires --render without --require-zero-render".into());
+        }
+        Some(render_profile::Report::default())
+    } else {
+        None
+    };
+    #[cfg(feature = "render")]
+    let mut renderer = if render_requested {
+        use mir_engine::render::Renderer;
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let mut renderer = if profile_report.is_some() {
+            pollster::block_on(Renderer::offscreen_with_pass_profiling(1280, 720))?
+        } else {
+            pollster::block_on(Renderer::offscreen(1280, 720))?
+        };
+        #[cfg(not(all(feature = "render-profiling", not(target_arch = "wasm32"))))]
+        let mut renderer = pollster::block_on(Renderer::offscreen(1280, 720))?;
         renderer.load_textures(&game)?;
         println!(
             "GPU: {} ({:?}) at 1280×720; 30 warmup frames",
@@ -3782,8 +3845,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(feature = "render")]
             if let Some(renderer) = &mut renderer {
                 let started = std::time::Instant::now();
+                #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                if let Some(report) = &mut profile_report {
+                    renderer.render(scene, &view, None)?;
+                    if scene_frames > 30 {
+                        report.frame(renderer, started.elapsed());
+                    }
+                    report.poll(renderer, false);
+                    continue;
+                }
                 if scene_frames > 30 {
-                    submission.record(|| renderer.render(scene, &view, None))?;
+                    if trace_render {
+                        TRACE_TICK.store(ticks.count + transitions.count, Ordering::Relaxed);
+                    }
+                    let result = submission.record(|| renderer.render(scene, &view, None));
+                    TRACE_TICK.store(0, Ordering::Relaxed);
+                    result?;
                     completion.record(|| renderer.wait_for_gpu());
                     timings.push(started.elapsed());
                 } else {
@@ -3792,6 +3869,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    if let (Some(mut report), Some(renderer)) = (profile_report, renderer.as_mut()) {
+        report.poll(renderer, true);
+        report.print();
     }
     #[cfg(feature = "native-audio")]
     let after_workers = other_threads();
@@ -3845,6 +3927,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     #[cfg(feature = "render")]
+    if source == "--particle-fixture" {
+        if let Some(renderer) = &renderer {
+            println!("Particle pool final frame: {:?}", renderer.last_frame_stats());
+        }
+    }
+    #[cfg(feature = "render")]
     if !timings.is_empty() {
         timings.sort_unstable();
         let percentile =
@@ -3858,12 +3946,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             completion.calls, completion.bytes
         );
         println!(
-            "render incl. GPU fence: {} frames, {} calls, {} requested bytes, p50 {:.2} ms, p95 {:.2} ms",
+            "render incl. GPU fence: {} frames, {} calls, {} requested bytes, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
             submission.count,
             submission.calls + completion.calls,
             submission.bytes + completion.bytes,
             percentile(50),
-            percentile(95)
+            percentile(95),
+            percentile(99)
         );
     }
     if tick_timings && !durations.is_empty() {
@@ -4470,6 +4559,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!(
                 "Expected zero simulation allocations: {} requests across {} measured ticks; first at replay tick {tick} ({calls} requests)",
                 ticks.calls, ticks.count
+            )
+            .into());
+        }
+    }
+    #[cfg(feature = "render")]
+    if require_zero_render {
+        if submission.count == 0 {
+            return Err("The replay did not measure any render frames after warmup".into());
+        }
+        if submission.calls != 0 || completion.calls != 0 {
+            return Err(format!(
+                "Expected zero render allocations across {} frames: {} recording and submission requests ({} B), {} fence wait requests ({} B)",
+                submission.count, submission.calls, submission.bytes, completion.calls, completion.bytes,
             )
             .into());
         }

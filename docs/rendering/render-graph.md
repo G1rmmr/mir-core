@@ -1,0 +1,117 @@
+# Render graph
+
+The game renderer declares a graph for each camera view and one for final
+composition. A pass lists the versions it reads and the versions it writes.
+Compilation works backward from the presented color. It checks for missing
+writers, duplicate ownership and dependency cycles, then emits the reachable
+passes in dependency order.
+
+The view plan covers reflection and its mips, world color and emission, bloom,
+FXAA, camera effects, authored post effects, scanlines and grain, HUD, and the
+presentation copy. Color versions written by overlay and HUD refer to the same
+output attachment, ordered by their load dependencies. Independent camera views
+still submit in order before final composition. The previous view images remain
+external inputs until the current frame has completed.
+
+View plans are cached by pass configuration, including reflection mip count,
+effect switches and presence of an output copy. Neither compilation nor cache
+lookup allocates on a valid graph after renderer creation. Resizing keeps
+dimension-independent schedules and rebuilds the backing targets at the new
+dimensions.
+
+Transient color lives from its writer through its last reader. A slot can be
+reused by a target of the same size class only after that interval ends. Full
+resolution and quarter-resolution bloom each have separate pools within the
+current renderer format. In a bloom plus post-processing view, the emission
+texture can be reused for post-processing as soon as the extraction pass
+finishes. Output attachments, camera images, depth and the reflection mip chain
+stay out of the transient pool. GPU resource transitions are handled by wgpu.
+
+The renderer retains allocated transient slots for later views with the same
+size and format. The existing Tracy and GPU profiling report includes the
+reserved texture bytes and uses the same pass labels. Use the same built game
+and replay for before and after measurements.
+
+The native frame diagnostics API lets the editor enable and release its
+inspector without changing the renderer or restarting Play. Captured steps
+include CPU encoding time, graph producer indices and transient slot lifetimes.
+Camera views and final composition use separate indices within one frame.
+GPU pass timestamps and visibility counts return asynchronously for the same
+frame and view. Unavailable intervals have no numeric value. World counts
+describe submitted quad instances and the readback covers up to 1,024 batches.
+Regular playback and standalone Tracy profiling keep their existing paths.
+
+## GPU visibility preview
+
+Set `MIR_GPU_VISIBILITY=1` before starting a native player to try the indirect
+path. The default uses the existing instanced draw bundles. The preview also
+uses that path on devices without compute, indirect execution or the required
+storage and dispatch limits. The browser and the mapped Metal surface upload
+path use the ordinary bundles.
+
+The CPU still sorts and batches the quads using the existing atlas, depth, paint
+layer, Y and scene-order rules. With visibility enabled, the renderer keeps
+the source quad buffer on the GPU and trims unchanged edges from each upload
+chunk. Classification, chunk offsets and scatter produce a stable visible
+prefix and one indirect command per batch. The world and reflection source
+consume those buffers on the GPU. The HUD uses the original instance buffer.
+Each camera uses its own projection. An unchanged projection, batch layout and
+source quad list can reuse the previous compute result.
+
+The frustum test keeps quads that touch a clip boundary or cross the eye plane.
+For a plain 2D color pass, an axis-aligned plain opaque quad can cover earlier
+geometry that is wholly inside it and farther away in depth. A nearer
+intervening quad ends the eligible range. Reflection and bloom views use only
+frustum culling. Scene occluder lists and light shadow data are prepared from
+the original scene, including casters outside the camera.
+
+Run the native adapter tests with `MIR_GPU_VISIBILITY=1` and a chosen
+`WGPU_BACKEND`. They read indirect arguments and pixels for verification.
+Production only submits the buffers to compute and drawing. The atlas timing
+test reports CPU render-call and GPU compute-plus-world p95/p99, instance bytes
+and visibility descriptor bytes for each size and visible fraction.
+
+In the Windows DX12 and Vulkan particle replays, direct drawing met the
+zero-allocation check. The experimental path allocated during recording and
+submission on dynamic frames. The visibility switch remains opt-in while that
+cost and the timing results are evaluated.
+
+## Bindless sprite texture preview
+
+`MIR_BINDLESS_TEXTURES=1` enables native texture binding arrays independently
+of `MIR_GPU_VISIBILITY`. The renderer checks texture arrays, non-uniform indexing
+and the sampled-texture limit before it requests the device. It reserves room
+for the regular fragment bindings and uses at most 64 table slots. A browser,
+an unsupported adapter or a resident texture set over the slot budget uses
+the ordinary texture groups.
+
+The table refers to existing atlas page and standalone views. Adjacent stock
+sprite batches with the same blend mode can share one draw. Each quad carries
+its texture slot in the existing instance parameters, so the visibility pass
+can copy the same instance layout. Sprite order and atlas coordinates stay the
+same. Custom material programs, material maps and special textures use their
+regular groups. The renderer publishes a new immutable table when a view
+changes and releases cached draws that reference the previous table. Submitted
+commands keep their references until the GPU finishes.
+
+The binding test toggles filtering and bloom and compares pixels with the
+regular groups. It also replaces a texture after submission and checks the
+fallback when the table fills. The timing test compares binding changes, CPU
+render and submission time, and logical sprite texture bytes. Set
+`MIR_BINDLESS_PROFILE_FIXTURE` to a temporary package path to export the timing
+fixture for a separate allocation replay.
+
+Use the preview for scenes with frequent page or texture switches inside an
+alpha or other matching blend run. Windows DX12 and Vulkan measurements showed
+fewer bindings in both sampled workloads, with the clearest CPU render-call
+improvement in the 512-sprite run. Small batches still use the ordinary path
+when they are already a single draw. The preview remains opt-in because the
+small-run and submission measurements varied across backends.
+
+```sh
+cargo test --locked -p mir-engine --features render --lib render::graph::
+cargo test --locked -p mir-engine --features render-profiling --lib visibility -- --include-ignored --nocapture
+cargo test --locked -p mir-engine --features render-profiling --lib bindless -- --include-ignored --nocapture
+cargo run --locked -p mir-engine --example runtime_allocations --features render-profiling -- \
+  game.json replay.json --render --profile-render --print-hash
+```

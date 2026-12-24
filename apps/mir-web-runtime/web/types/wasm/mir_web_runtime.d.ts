@@ -23,6 +23,11 @@ export class PlaySession {
     move_debug_window(id: string, dx: number, dy: number): void;
     constructor(project: string);
     pad(slot: number, buttons: number, lx: number, ly: number, rx: number, ry: number): void;
+    /**
+     * Render-only sidecar of the last frame_json() call. None means there are no particles.
+     * Read immediately after frame_json() so both payloads describe the same tick.
+     */
+    particle_draws_json(): string | undefined;
     play_camera(): string | undefined;
     pointer(x: number, y: number, width: number, height: number): void;
     presentation_options(): string;
@@ -50,6 +55,11 @@ export class Viewport {
     is_debug_header(id: string): boolean;
     pick(scene: string, view: string, x: number, y: number, width: number, height: number): string | undefined;
     render(scene: string, view: string, selected?: string | null): void;
+    /**
+     * Renders one presented scene with its independently transferred transient particles.
+     * The input scene uses the same JSON format as render(); no particle rows are persisted.
+     */
+    render_with_particles(scene: string, view: string, particles: string, selected?: string | null): void;
     resize(width: number, height: number): void;
     retain_textures(ids: string): void;
     /**
@@ -57,6 +67,10 @@ export class Viewport {
      * Call after `retain_textures`, which keeps only the ids it is given.
      */
     set_atlas(atlas: string, textures: string): void;
+    /**
+     * Set the project's light budget before rendering its scenes.
+     */
+    set_light_limit(limit: number): void;
     set_texture(id: string, bytes: Uint8Array): void;
     /**
      * Reload the font database from the ordered project paths and encoded package assets.
@@ -69,7 +83,22 @@ export class Viewport {
  */
 export function authored_events_profile(): string;
 
+/**
+ * Capability for camera effects and their script command.
+ */
+export function camera_effects_profile(): string;
+
+/**
+ * Capability for camera composition, viewport framing and layer masks.
+ */
+export function camera_framing_profile(): string;
+
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
+
+/**
+ * Advertises extended sprite maps and the configurable light budget.
+ */
+export function extended_materials_profile(): string;
 
 /**
  * Capability for extended key bindings and additional input sources.
@@ -82,9 +111,19 @@ export function input_sources_profile(): string;
 export function pad_mouse_input_profile(): string;
 
 /**
+ * Capability for transferring the render-only particle sidecar between browser threads.
+ */
+export function particle_pools_profile(): string;
+
+/**
  * Capability for pathless kinematic placement in compiled game scripts.
  */
 export function physics_teleport_profile(): string;
+
+/**
+ * Capability advertised to the exporter for line, polyline, polygon and circle visuals.
+ */
+export function planar_shapes_profile(): string;
 
 /**
  * Capability for layered scene content and cross-scene authored targets.
@@ -140,6 +179,11 @@ export function user_event_aliases_profile(): string;
  * Capability for list payloads in user events.
  */
 export function user_event_lists_profile(): string;
+
+/**
+ * Capability advertised to the exporter for live camera viewport textures.
+ */
+export function viewport_texture_profile(): string;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 

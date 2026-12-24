@@ -5,6 +5,7 @@ use mir_engine::{
     package::{GamePackage, MAX_PACKAGE_BYTES},
     runtime::{PresentationFrame, Runtime},
 };
+use uuid::Uuid;
 use std::{
     fs,
     io::Read,
@@ -62,6 +63,66 @@ impl Session {
     }
 }
 
+/// Only explicitly opted-in numeric variables and individual same-size PNG/font
+/// content changes are safe to apply to an existing simulation. Everything
+/// else uses the existing transactional restart path.
+#[derive(Debug, PartialEq)]
+enum ReloadPlan {
+    Preserve { assets: bool, tuning: Vec<(Uuid, f64)> },
+    Restart(&'static str),
+}
+
+fn plan(old: &GamePackage, new: &GamePackage) -> Result<ReloadPlan, String> {
+    use mir_engine::runtime::checkpoint::game_id;
+    if old.atlas != new.atlas {
+        return Ok(ReloadPlan::Restart("atlas changed"));
+    }
+    if old.sounds != new.sounds {
+        return Ok(ReloadPlan::Restart("audio changed"));
+    }
+    if !old.textures.keys().eq(new.textures.keys())
+        || !old.ui_fonts.keys().eq(new.ui_fonts.keys())
+        || !old.project.textures.keys().eq(new.project.textures.keys())
+    {
+        return Ok(ReloadPlan::Restart("asset catalog changed"));
+    }
+    let mut normalized = new.project.clone();
+    for (id, texture) in &mut normalized.textures {
+        let previous = &old.project.textures[id];
+        if texture.width != previous.width || texture.height != previous.height {
+            return Ok(ReloadPlan::Restart("texture dimensions changed"));
+        }
+        if texture.sha256 != previous.sha256 {
+            // Only individually stored PNG bytes may change, not atlased/streamed data.
+            if !old.textures.contains_key(id) || !new.textures.contains_key(id) {
+                return Ok(ReloadPlan::Restart("non-inline texture changed"));
+            }
+            if old.project.settings.game_icons.values().any(|icon| icon == id) {
+                return Ok(ReloadPlan::Restart("game icon changed"));
+            }
+            texture.sha256.clone_from(&previous.sha256);
+        }
+    }
+    let mut tuning = Vec::new();
+    for (id, value) in &mut normalized.settings.game_variables {
+        if let Some(previous) = old.project.settings.game_variables.get(id)
+            && value.name == previous.name
+            && value.name.starts_with("tuning_")
+            && value.initial != previous.initial
+        {
+            tuning.push((*id, value.initial));
+            value.initial = previous.initial;
+        }
+    }
+    if game_id(&normalized)? != game_id(&old.project)? {
+        return Ok(ReloadPlan::Restart("structure, script, physics or non-tuning settings changed"));
+    }
+    Ok(ReloadPlan::Preserve {
+        assets: old.textures != new.textures || old.ui_fonts != new.ui_fonts,
+        tuning,
+    })
+}
+
 impl Player {
     pub(super) fn report_dev_presentation(&mut self) {
         use winit::raw_window_handle::HasWindowHandle;
@@ -76,7 +137,7 @@ impl Player {
     }
 
     pub(super) fn apply_dev_reload(&mut self, generation: u64, path: PathBuf) {
-        let result = (|| {
+        let result: Result<&str, String> = (|| {
             let mut bytes = Vec::new();
             fs::File::open(path)
                 .map_err(|e| e.to_string())?
@@ -87,13 +148,38 @@ impl Player {
             if game.project.id != self.project.id {
                 return Err("Package belongs to another project".into());
             }
-            self.replace_dev_game(game)
+            match plan(&self.game, &game)? {
+                ReloadPlan::Preserve { assets, tuning } => {
+                    if !self.runtime.can_apply_development_tuning(&tuning) {
+                        return Err("Development tuning targets are unavailable".into());
+                    }
+                    if assets {
+                        self.renderer.as_mut().ok_or("Development renderer unavailable")?
+                            .replace_development_package(&game, &self.runtime, &self.view, self.graphics_baseline)?;
+                    }
+                    // The runtime has not stepped since validation; resource staging only
+                    // borrows it. No fallible work remains after changing these values.
+                    let applied = self.runtime.apply_development_tuning(&tuning);
+                    debug_assert!(applied);
+                    self.project = game.project.clone();
+                    self.game = game;
+                    self.prepare_scene_frame();
+                    self.redraw_dirty = true;
+                    if let Some(window) = &self.window { window.request_redraw(); }
+                    Ok("preserved game state")
+                }
+                ReloadPlan::Restart(reason) => {
+                    self.replace_dev_game(game)?;
+                    eprintln!("mir-player dev: restart reason: {reason}");
+                    Ok("restarted game state, kept window")
+                }
+            }
         })();
         self.dev.as_ref().unwrap().acknowledge(generation);
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
                 self.dev.as_mut().unwrap().active = generation;
-                eprintln!("mir-player dev: applied generation {generation}; restarted game state, kept window");
+                eprintln!("mir-player dev: applied generation {generation}; {outcome}");
             }
             Err(error) => eprintln!(
                 "mir-player dev: rejected generation {generation}: {error}; retained prior game"
@@ -185,6 +271,44 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_plan_retains_only_compatible_asset_and_tuning_changes() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use mir_engine::{Project, gameplay::Variable, texture::{TextureAsset, DecodedTexture, encode_png}};
+        let texture = Uuid::from_u128(1);
+        let speed = Uuid::from_u128(2);
+        let score = Uuid::from_u128(3);
+        let mut project = Project::new("Reload".into(), "starter-2d").unwrap();
+        project.settings.game_variables.insert(speed, Variable { name: "tuning_speed".into(), initial: 4. });
+        project.settings.game_variables.insert(score, Variable { name: "score".into(), initial: 0. });
+        project.scene.entities[0].visual.as_mut().unwrap().texture = Some(texture);
+        let mut before = GamePackage::new(project);
+        let replace = |game: &mut GamePackage, width, color| {
+            let bytes = encode_png(&DecodedTexture { width, height: 1, rgba: vec![color; width as usize * 4] }).unwrap();
+            game.project.textures.insert(texture, TextureAsset::from_png("sprite.png".into(), &bytes).unwrap());
+            game.textures.insert(texture, STANDARD.encode(bytes));
+            game.validate().unwrap();
+        };
+        replace(&mut before, 1, 255);
+        let mut after = before.clone();
+        replace(&mut after, 1, 32);
+        after.project.settings.game_variables.get_mut(&speed).unwrap().initial = 8.;
+        assert_eq!(plan(&before, &after).unwrap(), ReloadPlan::Preserve { assets: true, tuning: vec![(speed, 8.)] });
+        after.project.settings.game_variables.get_mut(&score).unwrap().initial = 5.;
+        assert!(matches!(plan(&before, &after).unwrap(), ReloadPlan::Restart(_)));
+        after.project.settings.game_variables.get_mut(&score).unwrap().initial = 0.;
+        replace(&mut after, 2, 32);
+        assert_eq!(plan(&before, &after).unwrap(), ReloadPlan::Restart("texture dimensions changed"));
+        let mut changed = before.clone();
+        changed.project.name.push_str(" structure");
+        assert!(matches!(plan(&before, &changed).unwrap(), ReloadPlan::Restart(_)));
+        let mut fonts = before.clone();
+        fonts.ui_fonts.insert("assets/test.ttf".into(), "old".into());
+        let mut next = fonts.clone();
+        next.ui_fonts.insert("assets/test.ttf".into(), "new".into());
+        assert_eq!(plan(&fonts, &next).unwrap(), ReloadPlan::Preserve { assets: true, tuning: vec![] });
+    }
 
     #[test]
     fn only_session_directory_removal_ends_development_play() {

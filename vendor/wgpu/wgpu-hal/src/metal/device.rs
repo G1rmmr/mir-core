@@ -852,6 +852,12 @@ impl crate::Device for super::Device {
                 for (entry, layout) in layout_and_entry_iter {
                     // Bindless path
                     if layout.count.is_some() {
+                        // Match the per-stage counters in create_pipeline_layout.
+                        // An argument buffer for an invisible stage otherwise occupies
+                        // a slot assigned to another group's uniform/storage buffer.
+                        if !layout.visibility.contains(stage_bit) {
+                            continue;
+                        }
                         let count = entry.count;
 
                         let stages = conv::map_render_stages(layout.visibility);

@@ -1337,17 +1337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gl_generator"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d"
-dependencies = [
- "khronos_api",
- "log",
- "xml-rs",
-]
-
-[[package]]
 name = "glam"
 version = "0.30.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1396,27 +1385,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "glow"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08"
-dependencies = [
- "js-sys",
- "slotmap",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "glutin_wgl_sys"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e"
-dependencies = [
- "gl_generator",
-]
 
 [[package]]
 name = "gpu-alloc"
@@ -1847,15 +1815,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
 dependencies = [
  "libc",
- "libloading",
  "pkg-config",
 ]
-
-[[package]]
-name = "khronos_api"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lazy_static"
@@ -2076,7 +2037,7 @@ checksum = "e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff"
 
 [[package]]
 name = "mir-cli"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "mir-editor-core",
  "mir-engine",
@@ -2090,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "mir-compiler"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64",
  "mir-engine",
@@ -2104,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "mir-editor-core"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "mir-engine",
  "proc-macro2",
@@ -2117,8 +2078,9 @@ dependencies = [
 
 [[package]]
 name = "mir-engine"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
+ "arrayvec",
  "base64",
  "bytemuck",
  "cosmic-text",
@@ -2127,6 +2089,7 @@ dependencies = [
  "hecs",
  "hex",
  "libm",
+ "mir-native-io",
  "naga",
  "oddio",
  "png",
@@ -2138,6 +2101,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "tracy-client",
  "uuid",
  "wasmi",
  "wasmtime",
@@ -2149,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "mir-mcp-core"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "mir-editor-core",
  "mir-engine",
@@ -2162,8 +2126,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mir-native-io"
+version = "0.8.8"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mir-player"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64",
  "directories",
@@ -2182,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "mir-project"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64",
  "directories",
@@ -2207,11 +2179,11 @@ dependencies = [
 
 [[package]]
 name = "mir-script"
-version = "0.8.7"
+version = "0.8.8"
 
 [[package]]
 name = "mir-server"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "mir-engine",
  "renet2",
@@ -2224,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "mir-web-runtime"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "console_error_panic_hook",
  "mir-engine",
@@ -4128,6 +4100,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracy-client"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35acccc9485dbf035f1c6d5b73125e5c31141e8e4a7b7af0cfa5004fcd186db2"
+dependencies = [
+ "once_cell",
+ "tracy-client-sys",
+]
+
+[[package]]
+name = "tracy-client-sys"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "971f90be8b682a04fb4df866413f0d39bf9ea64876df726e076e8e1450821872"
+dependencies = [
+ "cc",
+ "windows-targets 0.52.6",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4354,9 +4346,9 @@ dependencies = [
 
 [[package]]
 name = "wasmi"
-version = "0.46.0"
+version = "0.47.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c602dd253549139314b217cb18557ac290135ed25a3d806c81d73db6b0effd49"
+checksum = "ee6af0b25ed89e2a797c714590a216ce05ce936a087083b35b462ce2b570eca7"
 dependencies = [
  "arrayvec",
  "multi-stash",
@@ -4370,28 +4362,27 @@ dependencies = [
 
 [[package]]
 name = "wasmi_collections"
-version = "0.46.0"
+version = "0.47.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "001f3a73d68df33e164c935fd64a4bf63bcd6cd6a6e88ae0e4328fd5aff1b7a7"
+checksum = "f040e44c15d6f7920a431d989efcd4fe18041710222ca0971d8f1768c8ec2d46"
 dependencies = [
  "string-interner",
 ]
 
 [[package]]
 name = "wasmi_core"
-version = "0.46.0"
+version = "0.47.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "909e4dcf38f60274b2d098802371e232d92c2c612b0b47a0016ec5234a3f425d"
+checksum = "784d6fa8a3aadeb08ab7a03d4f25fb6edbc523c516e57ae463652a271c58fa5a"
 dependencies = [
- "downcast-rs 2.0.2",
  "libm",
 ]
 
 [[package]]
 name = "wasmi_ir"
-version = "0.46.0"
+version = "0.47.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab7c61bb8aa9de5b09fb63f95649af9d206f3a912b54508756a827f29eae678"
+checksum = "90e927724e6402ed91d45d440c7ae062f5ddef48c5a9dbcd946cb81ec42b6845"
 dependencies = [
  "wasmi_core",
 ]
@@ -4819,11 +4810,8 @@ dependencies = [
  "bit-set",
  "bitflags 2.13.2",
  "block",
- "bytemuck",
  "cfg_aliases",
  "core-graphics-types",
- "glow",
- "glutin_wgl_sys",
  "gpu-alloc",
  "gpu-allocator",
  "gpu-descriptor",
@@ -4834,7 +4822,6 @@ dependencies = [
  "log",
  "metal",
  "naga",
- "ndk-sys 0.5.0+25.2.9519653",
  "objc",
  "once_cell",
  "ordered-float 4.6.0",
@@ -5390,12 +5377,6 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
-
-[[package]]
-name = "xml-rs"
-version = "0.8.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "yazi"
