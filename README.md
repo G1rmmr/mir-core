@@ -139,6 +139,21 @@ stdout and stderr.
 With an explicit policy an empty recording stops at tick zero under `stop`,
 or supplies neutral input under `neutral` and `loop`.
 
+Compare two revisions by playing the same recording from each start scene:
+
+```sh
+mir replay diff before.json after.json replay.json --entity Bullet --variable Score --json
+```
+
+This is fresh playback, not checkpoint restoration. It samples tick zero and
+every completed tick, reports the first differing hash, scene, bound input,
+event batch, selected entity state/count and variable value independently,
+and exits nonzero on a difference. Repeat `--entity` or `--variable` to select
+more names or UUIDs. Results include package fingerprints, mappings and the
+effective input-end policy; an equal final hash does not erase an earlier
+difference. Sampling is outside the runtime fixed step.
+
+
 `--target` takes `windows`, `linux`, `macos` or `web`. Windows exports are one EXE. Linux
 and macOS exports are a TAR with `Game/mir-game` or `Game.app` inside. Every export ships
 `THIRD-PARTY-NOTICES.txt`. Web exports need the runtime from `scripts/build-web.sh`
