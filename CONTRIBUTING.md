@@ -341,9 +341,10 @@ result. If main CI is still running, wait and rerun the release workflow's faile
 jobs after CI passes. The gate requires GitHub to verify the tag signature.
 Manual runs build and test without publishing by default. To recover a failed
 tag push whose workflow needs a fix, run the corrected Release workflow from
-`main` with `publish_tag` set to the existing signed tag. The gate checks the
-tagged commit's main CI and pins all builds to that commit. Never move the tag
-or replace existing release assets.
+`main` with `recover_release` enabled. This selects the signed tag matching
+the workspace version. Only the release workflow and this guide may differ
+from the tag. The gate checks the tagged commit's main CI and pins all builds
+to that commit. Never move the tag or replace existing release assets.
 
 ## Origin of files
 

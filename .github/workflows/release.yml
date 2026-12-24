@@ -5,10 +5,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      publish_tag:
-        description: "Main only. Existing signed version tag to recover. Leave blank for a build-only run."
-        type: string
-        required: false
+      recover_release:
+        description: "Publish the existing signed tag for the current main version after a workflow-only fix"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -30,60 +30,51 @@ jobs:
           # checkout to overwrite the local annotated tag with a commit.
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Resolve the release source
-        id: source
-        shell: bash
-        env:
-          RECOVERY_TAG: ${{ inputs.publish_tag }}
-        run: |
-          set -euo pipefail
-          tag=""
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            tag="$GITHUB_REF_NAME"
-          elif [[ -n "$RECOVERY_TAG" ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Recover releases from main only" >&2; exit 1; }
-            tag="$RECOVERY_TAG"
-          fi
-          if [[ -n "$tag" ]]; then
-            [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || exit 1
-            ref="refs/tags/$tag"
-            [[ "$(git cat-file -t "$ref")" == tag ]] || { echo "Expected an annotated tag: $tag" >&2; exit 1; }
-            commit=$(git rev-parse "$ref^{commit}")
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-              test "$commit" = "$(git rev-parse HEAD)"
-            fi
-            git merge-base --is-ancestor "$commit" refs/remotes/origin/main
-            git checkout --detach "$commit"
-            echo "object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
-      - name: Tag matches the workspace version
-        env:
-          TAG: ${{ steps.source.outputs.tag }}
+      - name: Resolve the release source
+        id: source
         shell: bash
+        env:
+          RECOVER: ${{ inputs.recover_release }}
         run: |
           set -euo pipefail
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="mir-cli"))')
           echo "Workspace version $version"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then TAG="$GITHUB_REF_NAME"; fi
-          if [[ -n "$TAG" && "$TAG" != "v$version" ]]; then
-            echo "Tag $TAG does not match workspace version $version" >&2
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$RECOVER" == true ]] || exit 0
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Recover releases from main only" >&2; exit 1; }
+          fi
+          ref="refs/tags/v$version"
+          [[ "$(git cat-file -t "$ref")" == tag ]] || { echo "Expected an annotated tag: $ref" >&2; exit 1; }
+          commit=$(git rev-parse "$ref^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$commit" = "$(git rev-parse HEAD)"
+          else
+            # Recovery accepts no external ref and cannot select different build inputs.
+            git merge-base --is-ancestor "$commit" HEAD
+            git diff --exit-code "$commit" HEAD -- . ':(exclude).github/workflows/release.yml' ':(exclude)CONTRIBUTING.md'
+          fi
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          echo "object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Require an annotated tag on a CI-verified main commit
         if: steps.source.outputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_OBJECT: ${{ steps.source.outputs.object }}
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
-          commit=$(git rev-parse HEAD)
+          commit=$RELEASE_COMMIT
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
             --jq '.verification.verified' | grep -qx true
           run_id=$(gh api --method GET \
@@ -129,7 +120,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: ${{ needs.gate.outputs.commit }}
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.recover_release && '0' || '1' }}
+      - name: Restore the signed source after a workflow-only fix
+        if: inputs.recover_release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_COMMIT" HEAD
+          git checkout --detach "$RELEASE_COMMIT"
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -208,7 +209,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: ${{ needs.gate.outputs.commit }}
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.recover_release && '0' || '1' }}
+      - name: Restore the signed source after a workflow-only fix
+        if: inputs.recover_release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_COMMIT" HEAD
+          git checkout --detach "$RELEASE_COMMIT"
       - name: Build matching browser player
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -239,8 +250,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          ref: ${{ needs.gate.outputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+      - name: Restore the signed source after a workflow-only fix
+        if: inputs.recover_release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_COMMIT" HEAD
+          git checkout --detach "$RELEASE_COMMIT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: mir-*
