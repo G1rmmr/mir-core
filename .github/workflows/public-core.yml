@@ -86,7 +86,17 @@ jobs:
         shell: powershell
         run: .\scripts\test-install.ps1 -Full
       - name: Core tests
-        run: cargo test --locked -p mir-script -p mir-engine -p mir-editor-core -p mir-compiler -p mir-project -p mir-mcp-core -p mir-cli -p mir-player -p mir-server --features mir-project/test-support
+        run: cargo test --locked -p mir-native-io -p mir-script -p mir-engine -p mir-editor-core -p mir-compiler -p mir-project -p mir-mcp-core -p mir-cli -p mir-player -p mir-server --features mir-project/test-support,mir-engine/shader-hot-reload
+      - name: Real UDP authority and two native clients
+        run: cargo test --locked -p mir-server --test network_room udp_authority_and_two_cli_clients_finish_the_same_room -- --ignored --nocapture
+      - name: Rust gameplay script save, export and playback
+        run: cargo test --locked -p mir-project rust_script_save_export_and_playback -- --ignored
+      - name: Offscreen render regressions (Linux software Vulkan)
+        if: runner.os == 'Linux'
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo test --locked -p mir-engine --features render,native-audio --lib render::tests:: -- --ignored --nocapture --test-threads=1
       - name: Check, build, replay, export and smoke-run an example
         env:
           TARGET: ${{ matrix.target }}
@@ -183,6 +193,7 @@ jobs:
             cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display
           done
           cargo run --locked -p mir-engine --example runtime_allocations -- --tile-contact-fixture --require-zero-simulation --require-zero-display
+          cargo run --locked -p mir-engine --example runtime_allocations -- --particle-fixture --require-zero-simulation --require-zero-display
       - name: Zero allocations on scene transitions
         # Restarts, scene changes and world rewinds must not allocate either.
         run: |
@@ -233,6 +244,7 @@ jobs:
           cargo build --locked -p mir-cli
       - name: CLI dependency tree excludes private editor and GUI crates
         run: |
+          set -euo pipefail
           cargo tree --locked -p mir-cli -e normal,build --prefix none > "$RUNNER_TEMP/mir-cli-tree.txt"
           if grep -E '^(mir-(local|gpui|desktop)|gpui([_-][^ ]+)?) ' "$RUNNER_TEMP/mir-cli-tree.txt"; then
             echo "mir-cli pulled in a private editor or GUI crate" >&2
@@ -279,6 +291,8 @@ jobs:
           wasm-bindgen --target web --out-dir "$RUNNER_TEMP/bindings" \
             ../../../target/wasm32-unknown-unknown/debug/mir_web_runtime.wasm
           python3 ../../../scripts/web-bindings.py "$RUNNER_TEMP/bindings/mir_web_runtime.d.ts" --check
+      - name: Run real Wasmi guest scripts in the browser-target runtime
+        run: node ../../../scripts/test-web-script.mjs "$RUNNER_TEMP/bindings"
       - run: npm ci
       - name: Type check
         run: npm run check

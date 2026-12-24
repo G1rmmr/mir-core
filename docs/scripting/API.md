@@ -261,6 +261,7 @@ MCP `describe_schema`의 `events` 주제가 선언, 필드 타입, 한도를 보
 | `set_animation_state`, `animation_state_is` | 애니메이터 상태를 이름으로 바꾸거나 확인한다. 없는 상태는 `false`, 현재 상태로의 전환은 아무것도 하지 않는다. |
 | `set_tint`, `tint` | 스프라이트 색을 바꾸거나 읽는다. 스프라이트가 없으면 `set_tint`는 콜백을 거부하고 `tint`는 `None`이다. |
 | `set_ui_text`, `clear_ui_text` | UI 문구를 최대 256바이트로 바꾸거나 저작한(번역된) 문구로 되돌린다. UI가 없거나 이번 호출에서 4 KiB를 넘기면 `set_ui_text`가 `false`다. |
+| `camera_set_effects(camera, exposure_ev, gain_rgb, blur_radius)` | 카메라별 월드 후처리. 노출 −16–16 EV, RGB 게인 0–16, 블러 반경 0–32 렌더 픽셀. 기본값 (0, [1; 3], 0)은 효과를 끈다. 선형 색 공간에서 RGB를 증폭하며 HUD는 제외한다. LDR에서는 1을 넘는 값이 잘린다. 잘못된 인자는 콜백을 거부한다. |
 | `camera_follow`, `camera_zoom` | 플레이 카메라가 엔티티를 따라가게 하고, 따라가는 카메라의 줌을 0.2–500으로 정한다. 따라가는 카메라가 없으면 줌은 효과가 없다. |
 | `play_sound(entity, gain)` | 엔티티의 사운드 클립을 0–4 배율로 한 번 재생한다. 클립이 없거나 이번 틱 스크립트 재생이 64개에 닿으면 `false`다. |
 
@@ -625,5 +626,7 @@ out r green b
 `set_shared_material`은 머테리얼 ID와 에셋 값을 받고, 선택적으로 현재 씬의 `entity_id`도 받는다. 에셋은 표면 파라미터, 선택적 색상 텍스처, RGB 그래프 또는 프로그램을 갖는다. `program.version = "wgsl"`인 경우 `fn user_material(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32>`를 제공한다. 스프라이트의 명시적 표면·텍스처·프로그램 설정은 공유 값을 덮어쓴다.
 
 `set_scene_production`에 `post_process`와 `audio_mix` 중 바꿀 항목을 보낸다. 사용자 후처리는 `fn post_effect(rgba: vec4<f32>, uv: vec2<f32>) -> vec4<f32>`를 제공하고 `sample_previous(uv)`로 이전 패스의 주변 픽셀을 읽을 수 있다. `set_sound_bus`는 `entity_id`를 `music`, `effects`, `dialogue` 중 하나에 연결한다.
+
+2D 씬에서는 월드 스프라이트나 HUD 패널의 `visual.viewport_texture`에 카메라 엔티티 UUID를 지정해 해당 카메라의 렌더 결과를 표시할 수 있다. 이전에 완료된 프레임을 읽으므로 같은 카메라의 출력이 다시 화면에 나타나는 경우에도 GPU 읽기와 쓰기가 충돌하지 않으며 첫 프레임은 검정으로 시작한다. 카메라가 비활성화되거나 현재 뷰에서 캡처되지 않으면 검정으로 표시한다. PNG 텍스처, 사용자 재질, 애니메이션, 나인 슬라이스 및 반복과 동시에 사용할 수 없으며 프리팹의 씬 카메라 참조도 지원하지 않는다. 카메라의 뷰포트와 클립 설정은 창 크기가 바뀌어도 같은 UUID를 참조한다.
 
 `repeat_tile_patch`는 현재 씬의 `layer` 한 개에서 `source` 좌상단과 `size`로 타일 패턴을 고른 뒤 `destination`에 반복한다. `apply: false`는 미리보기, `apply: true`는 한 번의 페인트 트랜잭션이다. 대상에 다른 타일이 있으면 해당 좌표를 반환한다. 원본의 텍스처 ID와 비어 있는 셀을 보존한다.

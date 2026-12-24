@@ -2358,6 +2358,7 @@ mod tests {
             game_title: "별도의 게임 타이틀".into(),
             icon: Some(legacy_icon_fixture()),
             two_dimensional: true,
+            light_limit: 4,
             max_entities: 9,
             max_components: 4,
             max_systems: 2,

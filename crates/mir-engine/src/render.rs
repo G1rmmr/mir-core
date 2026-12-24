@@ -1,6 +1,8 @@
 //! The same renderer is used by the browser viewport and winit player.
 mod draw_bundle;
 mod draw_list;
+mod visibility;
+mod bindless;
 mod control_texture;
 mod solid_frame;
 #[cfg(feature = "render-allocation-audit")]
@@ -14,7 +16,37 @@ macro_rules! wgpu_call {
         { $call }
     }};
 }
+
+#[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+macro_rules! profile_region {
+    ($renderer:expr, $name:literal) => {
+        $renderer.profiler.as_ref().map(|profiler| {
+            profiler.region(tracy_client::span_location!($name))
+        })
+    };
+}
+
+#[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+macro_rules! finish_region {
+    ($renderer:expr, $region:ident, $field:ident) => {
+        if let Some(region) = $region {
+            $renderer.profiler.as_mut().unwrap().cpu.$field += region.elapsed();
+        }
+    };
+}
+
+// The pass label also identifies the timestamp in the profiling report.
+macro_rules! pass_timestamps {
+    ($batch:expr, $label:expr, $fallback:expr) => {{
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let writes = $batch.and_then(|batch| batch.writes($label));
+        #[cfg(not(all(feature = "render-profiling", not(target_arch = "wasm32"))))]
+        let writes: Option<wgpu::RenderPassTimestampWrites<'_>> = None;
+        writes.or_else(|| $fallback)
+    }};
+}
 mod filters;
+mod graph;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fluid;
 pub mod quality;
@@ -23,13 +55,18 @@ mod reflection;
 mod tile_stream;
 #[cfg(not(target_arch = "wasm32"))]
 mod timing;
+#[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+pub mod profiling;
+#[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+pub mod shader_reload;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tile_stream::TileStreamMetrics;
 mod transport;
+mod camera_targets;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod advanced_probe;
 pub use crate::camera::View;
-use crate::{Scene, effects::SHADOW_SAMPLES};
+use crate::{Scene, effects::{SHADOW_SAMPLES, MAX_LIGHT_LIMIT, DEFAULT_LIGHT_LIMIT}};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -41,6 +78,24 @@ pub use draw_list::FrameStats;
 enum RenderMode<'a> {
     Game { quad_slot: Option<usize>, retain_matching_pixels: bool },
     Editor { hidden: &'a [Uuid] },
+}
+
+#[derive(Clone, Copy)]
+enum TimingMode {
+    Disabled,
+    #[cfg(not(target_arch = "wasm32"))]
+    Viewport,
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    Passes,
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    Inspectable,
+}
+
+struct DeviceRenderOptions {
+    timing: TimingMode,
+    enable_visibility: bool,
+    bindless_requested: bool,
+    bindless_slots: Option<usize>,
 }
 
 /// Largest single write of quads, the size the vendored wgpu still serves from its
@@ -81,6 +136,7 @@ struct Quad {
     // Coordinates on the sprite canvas before its region was applied, for effects that
     // cover the logical sprite. Laid out like uv; negative when no region or page changed uv.
     local: [f32; 4],
+    user_parameters: [f32; 4],
 }
 
 impl Quad {
@@ -92,13 +148,12 @@ impl Quad {
     }
 }
 
-const SHADER: &str = concat!(
-    include_str!("water.wgsl"),
-    r#"
+const WATER_SHADER: &str = include_str!("water.wgsl");
+const PRIMITIVE_SHADER: &str = r#"
 struct Camera { view_proj: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
 struct Lamp { position_radius:vec4<f32>, cone:vec4<f32>, color:vec4<f32> };
-struct LightData { lamps:array<Lamp,4>, mode:vec4<f32> };
+struct LightData { lamps:array<Lamp,16>, mode:vec4<f32>, count:vec4<f32> };
 @group(3) @binding(0) var transport_map:texture_2d<f32>;
 @group(3) @binding(1) var transport_sampler:sampler;
 @group(2) @binding(0) var depth_map:texture_2d<f32>;
@@ -106,12 +161,14 @@ struct LightData { lamps:array<Lamp,4>, mode:vec4<f32> };
 @group(1) @binding(0) var sprite_texture: texture_2d<f32>;
 @group(1) @binding(1) var sprite_sampler: sampler;
 @group(1) @binding(2) var material_parameters: texture_2d<f32>;
-struct Output { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) uv: vec2<f32>, @location(2) disc: f32, @location(3) emission: f32, @location(4) world:vec2<f32>, @location(5) @interpolate(flat) receives_light:f32, @location(6) bounce_albedo:vec3<f32>, @location(7) surface:vec4<f32>, @location(8) @interpolate(flat) protected_uv:vec4<f32>, @location(9) @interpolate(flat) sheet:vec4<f32>, @location(10) image_uv:vec2<f32>, @location(11) local:vec2<f32> };
+@group(1) @binding(3) var material_normal_map: texture_2d<f32>;
+@group(1) @binding(4) var material_extra: texture_2d<f32>;
+struct Output { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) uv: vec2<f32>, @location(2) disc: f32, @location(3) emission: f32, @location(4) world:vec2<f32>, @location(5) @interpolate(flat) receiver_surface_flags:u32, @location(6) bounce_albedo:vec3<f32>, @location(7) surface:vec3<f32>, @location(8) @interpolate(flat) protected_uv:vec4<f32>, @location(9) @interpolate(flat) packed_sheet:vec2<u32>, @location(10) image_uv:vec2<f32>, @location(11) local:vec2<f32>, @location(12) @interpolate(flat) user_parameters:vec4<f32> };
 // A quad's corner coordinates: `rect` holds [u, v] at 0 and [u, v] at 1.
 fn corner_uv(rect: vec4<f32>, high: vec2<bool>) -> vec2<f32> {
     return vec2<f32>(select(rect.x, rect.z, high.x), select(rect.y, rect.w, high.y));
 }
-@vertex fn vs_main(@builtin(vertex_index) index: u32, @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, @location(2) c2: vec4<f32>, @location(3) color: vec4<f32>, @location(4) uv_rect: vec4<f32>, @location(5) disc: f32, @location(6) emission:f32, @location(7) receives_light:f32, @location(8) bounce_albedo:vec3<f32>,@location(9) surface:vec4<f32>, @location(10) protected_uv:vec4<f32>, @location(11) sheet:vec4<u32>, @location(12) image_rect:vec4<f32>, @location(13) local_rect:vec4<f32>) -> Output {
+@vertex fn vs_main(@builtin(vertex_index) index: u32, @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, @location(2) c2: vec4<f32>, @location(3) color: vec4<f32>, @location(4) uv_rect: vec4<f32>, @location(5) disc: f32, @location(6) emission:f32, @location(7) receives_light:f32, @location(8) bounce_albedo:vec3<f32>,@location(9) surface:vec4<f32>, @location(10) protected_uv:vec4<f32>, @location(11) sheet:vec4<u32>, @location(12) image_rect:vec4<f32>, @location(13) local_rect:vec4<f32>, @location(14) user_parameters:vec4<f32>) -> Output {
     var order = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
     let corner = order[index];
     var corners = array<vec3<f32>, 4>(c0.xyz, vec3<f32>(c0.w, c1.xy), vec3<f32>(c1.zw, c2.x), c2.yzw);
@@ -125,16 +182,26 @@ fn corner_uv(rect: vec4<f32>, high: vec2<bool>) -> vec2<f32> {
     out.disc = disc;
     out.emission = emission;
     out.world = position.xy;
-    out.receives_light = receives_light;
-    out.surface=surface;
+    // The receiver is an integer owner row (or -1 for debug overlays), and
+    // the material kind and map flags use seven bits. Keep both values exact
+    // in one flat varying to satisfy the portable 31-component stage limit.
+    out.receiver_surface_flags = (u32(i32(receives_light) + 1) << 7u) | u32(surface.x);
+    out.surface=surface.yzw;
     out.bounce_albedo = bounce_albedo;
     out.protected_uv = protected_uv;
-    // Negative width marks repeat, negative height marks slot-relative linear filtering.
-    let extent = vec2<f32>(sheet.zw & vec2<u32>(0x7fffu));
-    out.sheet = vec4<f32>(vec2<f32>(sheet.xy), select(extent, -extent, sheet.zw >= vec2<u32>(0x8000u)));
+    // Preserve all four 16-bit sheet values, including both flag bits, even
+    // for viewport textures with coordinates larger than authored PNGs.
+    out.packed_sheet = vec2<u32>(sheet.x | (sheet.y << 16u), sheet.z | (sheet.w << 16u));
     out.image_uv = corner_uv(image_rect, high);
     out.local = corner_uv(local_rect, high);
+    out.user_parameters = user_parameters;
     return out;
+}
+fn unpack_sheet(packed: vec2<u32>) -> vec4<f32> {
+    let sheet = vec4<u32>(packed.x & 0xffffu, packed.x >> 16u, packed.y & 0xffffu, packed.y >> 16u);
+    // Negative width marks repeat, negative height marks slot-relative linear filtering.
+    let extent = vec2<f32>(sheet.zw & vec2<u32>(0x7fffu));
+    return vec4<f32>(vec2<f32>(sheet.xy), select(extent, -extent, sheet.zw >= vec2<u32>(0x8000u)));
 }
 fn shadow_depth(index:i32,row:i32,receiver:f32)->f32 {
     let n=i32(textureDimensions(depth_map).x);
@@ -188,7 +255,7 @@ fn spotlight(world:vec2<f32>, row:i32, bias:f32, receiver:f32)->f32 {
 }
 fn incident_light(world:vec2<f32>,bias:f32,receiver:f32)->vec3<f32> {
     var irradiance=vec3<f32>(0.);
-    for(var i=0;i<4;i++){
+    for(var i=0;i<i32(lights.count.x);i++){
         let lamp=lights.lamps[i];
         if lamp.position_radius.w>0. {
             irradiance+=lamp.color.rgb*lamp.color.a*spotlight(world,i,bias,receiver);
@@ -215,6 +282,9 @@ fn material(rgb:vec3<f32>, emitting:bool)->vec3<f32> {
     return select(rgb,vec3<f32>(dot(rgb,vec3<f32>(0.2126,0.7152,0.0722))),lights.mode.x>0.5 && !emitting);
 }
 fn shade(in: Output) -> vec4<f32> {
+    let sheet = unpack_sheet(in.packed_sheet);
+    let surface_flags = in.receiver_surface_flags & 127u;
+    let receiver = f32(i32(in.receiver_surface_flags >> 7u) - 1);
     let du=dpdx(in.uv); let dv=dpdy(in.uv);
     let ddx_world=dpdx(in.world); let ddy_world=dpdy(in.world);
     // Geometry effects and standalone parameter maps cover the logical sprite.
@@ -222,11 +292,11 @@ fn shade(in: Output) -> vec4<f32> {
     // itself would stretch the two outer texels and distort nearest sampling.
     var local_uv = in.uv;
     var sample_uv = in.uv;
-    let repeat = in.sheet.z < 0.;
-    if in.sheet.z != 0. {
+    let repeat = sheet.z < 0.;
+    if sheet.z != 0. {
         let size = vec2<f32>(textureDimensions(sprite_texture));
-        let rect = vec4<f32>(in.sheet.xy, abs(in.sheet.zw));
-        if in.sheet.w < 0. {
+        let rect = vec4<f32>(sheet.xy, abs(sheet.zw));
+        if sheet.w < 0. {
             // Snap the filter weights before translating to the page. Interpolating
             // normalized page UVs can put the same pixel on opposite rounding ties.
             let p = select(in.uv, fract(in.local) * rect.zw, repeat);
@@ -247,8 +317,9 @@ fn shade(in: Output) -> vec4<f32> {
     let image_uv = select(select(in.uv, in.image_uv, in.image_uv.x > -0.5), copy_uv, repeat);
     let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
     let sampled=texel*in.color;
-    if in.receives_light < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
-    let color=vec4<f32>(material(user_material(sampled.rgb, image_uv),in.emission>0.),sampled.a);
+    if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
+    let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
+    let color=vec4<f32>(material(authored.rgb,in.emission>0.),authored.a);
     if in.disc < -0.5 {
         let ray=(in.uv*2.-1.)*vec2<f32>(1.,-1.);
         let r=length(ray);
@@ -303,7 +374,7 @@ fn shade(in: Output) -> vec4<f32> {
         let shore=in.world-world_v*in.uv.y;
         let depth=length(world_v)*in.uv.y;
         var glints=vec3<f32>(0.);
-        for(var i=0;i<4;i++){
+        for(var i=0;i<i32(lights.count.x);i++){
             let lamp=lights.lamps[i];
             if lamp.position_radius.w<=0. {continue;}
             let lit=spotlight(in.world,i,0.015,0.);
@@ -330,36 +401,57 @@ fn shade(in: Output) -> vec4<f32> {
     }
     if (in.disc > 0.5 && distance(local_uv, vec2<f32>(0.5)) > 0.5) || color.a <= 0.001 { discard; }
     // Orthographic 2D microfacet response. Point emitters sit one world unit in front of the flat surface.
-    if in.surface.x>0. && in.receives_light>0. {
-        let kind = in.surface.x - 4.0 * floor(in.surface.x * 0.25);
+    if surface_flags>0u && receiver>0. {
+        let kind = f32(surface_flags & 3u);
         var parameters = vec3<f32>(1.0);
-        if in.surface.x >= 4.0 {
-            parameters = sample_parameters(copy_uv, in.surface.x >= 8.0);
+        let flags = surface_flags;
+        if (flags & 12u) != 0u {
+            parameters = sample_map(material_parameters, copy_uv, (flags & 8u) != 0u);
         }
-        let base=color.rgb; let metal=in.surface.z * parameters.g;
-        let rough=max(0.12,in.surface.y * parameters.r);
-        let emission = in.surface.w * parameters.b;
+        // Convert a tangent-space normal to world axes using the sprite's UV mapping.
+        // Texture V grows down the image, while the encoded +Y points upward.
+        var normal = vec3<f32>(0., 0., 1.);
+        if (flags & 16u) != 0u {
+            let raw = sample_map(material_normal_map, copy_uv, (flags & 32u) != 0u) * 2. - 1.;
+            let determinant = du.x * dv.y - du.y * dv.x;
+            if abs(determinant) > 1e-12 && dot(raw, raw) > 1e-8 {
+                let right = (dv.y * ddx_world - du.y * ddy_world) / determinant;
+                let up = (dv.x * ddx_world - du.x * ddy_world) / determinant;
+                if dot(right, right) > 1e-12 && dot(up, up) > 1e-12 {
+                    normal = normalize(vec3<f32>(normalize(right)*raw.x + normalize(up)*raw.y, max(0.001, raw.z)));
+                }
+            }
+        }
+        let base=color.rgb; let metal=in.surface.y * parameters.g;
+        let rough=max(0.12,in.surface.x * parameters.r);
+        let emission = in.surface.z * parameters.b;
         if kind>2.5 {return vec4<f32>(base*(1.+emission),color.a);}
         let field=transport_at(in.position.xy);
         var sum=base*(1.-field.a+emission)+material(texel.rgb*in.bounce_albedo,false)*field.rgb;
-        for(var i=0;i<4;i++){
+        for(var i=0;i<i32(lights.count.x);i++){
             let lamp=lights.lamps[i]; if lamp.position_radius.w==0. {continue;}
             let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,1.));
             let h=normalize(l+vec3<f32>(0.,0.,1.));
-            let a2=rough*rough*rough*rough;let denom=h.z*h.z*(a2-1.)+1.;
+            var nl = l.z;
+            var nh = h.z;
+            if (flags & 16u) != 0u {
+                nl = clamp(dot(normal, l), 0., 1.);
+                nh = clamp(dot(normal, h), 0., 1.);
+            }
+            let a2=rough*rough*rough*rough;let denom=nh*nh*(a2-1.)+1.;
             let d=a2/(3.14159*denom*denom);
-            let k=(rough+1.)*(rough+1.)/8.;let g=l.z/(l.z*(1.-k)+k);
+            let k=(rough+1.)*(rough+1.)/8.;let g=nl/(nl*(1.-k)+k);
             let f0=mix(vec3<f32>(0.04),base,metal);let f=f0+(1.-f0)*pow(1.-h.z,5.);
-            var power=spotlight(in.world,i,0.14,in.receives_light);
+            var power=spotlight(in.world,i,0.14,receiver);
             if kind>1.5 {power=floor(clamp(power,0.,1.)*4.)/4.;}
-            sum+=lamp.color.rgb*lamp.color.a*power*LAMP_EXPOSURE*((1.-f)*(1.-metal)*base*l.z/3.14159+d*g*f*0.25);
+            sum+=lamp.color.rgb*lamp.color.a*power*LAMP_EXPOSURE*((1.-f)*(1.-metal)*base*nl/3.14159+d*g*f*0.25);
         }
         return vec4<f32>(sum,color.a);
     }
-    if in.receives_light>0. {
+    if receiver>0. {
         let field=transport_at(in.position.xy);
         var lighting=vec3<f32>(1.-field.a);
-        if lights.mode.y>0. {lighting+=LAMP_EXPOSURE*incident_light(in.world,0.14,in.receives_light);}
+        if lights.mode.y>0. {lighting+=LAMP_EXPOSURE*incident_light(in.world,0.14,receiver);}
         let bounce=material(texel.rgb*in.bounce_albedo,false)*field.rgb;
         return vec4<f32>(color.rgb*lighting+bounce,color.a);
     }
@@ -376,14 +468,20 @@ struct WaterMask { @location(0) unused: vec4<f32>, @builtin(frag_depth) depth: f
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 @fragment fn fs_game_hud(in: Output) -> @location(0) vec4<f32> {
-    let color = textureSample(sprite_texture, sprite_sampler, in.uv) * in.color;
+    let sheet = unpack_sheet(in.packed_sheet);
+    var uv = in.uv;
+    if sheet.z > 0. && sheet.w > 0. {
+        let size = vec2<f32>(textureDimensions(sprite_texture));
+        uv = clamp(uv, (sheet.xy + vec2<f32>(0.5)) / size,
+            (sheet.xy + sheet.zw - vec2<f32>(0.5)) / size);
+    }
+    let color = textureSample(sprite_texture, sprite_sampler, uv) * in.color;
     if color.a <= 0.001 || (in.disc > 0.5 && distance(in.uv, vec2<f32>(0.5)) > 0.5) {
         discard;
     }
     return color;
 }
-"#
-);
+"#;
 
 #[cfg(feature = "post-fx")]
 const BLOOM_OUTPUT_SHADER: &str = r#"
@@ -438,32 +536,32 @@ impl SpriteViews {
     fn parameter_shader(self) -> &'static str {
         match self {
             Self::SrgbAndLinear => r#"
-fn sample_parameters(uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
-    return textureSampleLevel(material_parameters, sprite_sampler, uv, 0.0).rgb;
+fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
+    return textureSampleLevel(map, sprite_sampler, uv, 0.0).rgb;
 }
 "#,
             Self::SrgbOnly => r#"
 // Recover the original UNORM bytes before filtering. Encoding the filtered
 // colour instead would change the roughness, metalness and emission at edges.
-fn parameter_texel(p: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
+fn parameter_texel(map: texture_2d<f32>, p: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
     let pos = clamp(p, vec2<i32>(0), size - vec2<i32>(1));
-    let rgb = textureLoad(material_parameters, pos, 0).rgb;
+    let rgb = textureLoad(map, pos, 0).rgb;
     let encoded = select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
                          12.92 * rgb, rgb <= vec3<f32>(0.0031308));
     return round(encoded * 255.0) / 255.0;
 }
-fn sample_parameters(uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
-    let size = vec2<i32>(textureDimensions(material_parameters));
+fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(map));
     let p = uv * vec2<f32>(size);
     if !linear_filter {
-        return parameter_texel(vec2<i32>(floor(p)), size);
+        return parameter_texel(map, vec2<i32>(floor(p)), size);
     }
     let corner = vec2<i32>(floor(p - 0.5));
     let w = fract(p - 0.5);
-    let top = mix(parameter_texel(corner, size),
-                  parameter_texel(corner + vec2<i32>(1, 0), size), w.x);
-    let bottom = mix(parameter_texel(corner + vec2<i32>(0, 1), size),
-                     parameter_texel(corner + vec2<i32>(1, 1), size), w.x);
+    let top = mix(parameter_texel(map, corner, size),
+                  parameter_texel(map, corner + vec2<i32>(1, 0), size), w.x);
+    let bottom = mix(parameter_texel(map, corner + vec2<i32>(0, 1), size),
+                     parameter_texel(map, corner + vec2<i32>(1, 1), size), w.x);
     return mix(top, bottom, w.y);
 }
 "#,
@@ -565,11 +663,30 @@ const DEFAULT_MATERIAL: &str =
     "fn user_material(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return rgb; }\n";
 
 fn primitive_source(material: &str, views: SpriteViews) -> String {
+    primitive_source_with_inputs(material, views, false)
+}
+
+fn primitive_source_with_inputs(material: &str, views: SpriteViews, extended: bool) -> String {
+    primitive_source_with_water(material, views, extended, WATER_SHADER)
+}
+
+fn primitive_source_with_water(material: &str, views: SpriteViews, extended: bool, water: &str) -> String {
+    let wrapper = if extended {
+        r#"fn apply_user_material(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, has_extra: bool) -> vec4<f32> {
+            var extra = vec4<f32>(1.0);
+            if has_extra { extra = textureSampleLevel(material_extra, sprite_sampler, uv, 0.0); }
+            return clamp(user_material_v2(rgba, uv, time, parameters, extra), vec4<f32>(0.), vec4<f32>(1.));
+        }"#
+    } else {
+        r#"fn apply_user_material(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, has_extra: bool) -> vec4<f32> {
+            return vec4<f32>(user_material(rgba.rgb, uv), rgba.a);
+        }"#
+    };
     #[cfg(feature = "post-fx")]
     let bloom = BLOOM_OUTPUT_SHADER;
     #[cfg(not(feature = "post-fx"))]
     let bloom = "";
-    format!("{material}{SHADER}{}{bloom}", views.parameter_shader())
+    format!("{material}\n{water}\n{PRIMITIVE_SHADER}{wrapper}{}{bloom}", views.parameter_shader())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -578,6 +695,173 @@ fn material_shader(source: &str) -> Result<String, String> {
         source: source.to_owned(),
     };
     Ok(primitive_source(&material.wgsl()?, SpriteViews::SrgbAndLinear))
+}
+
+const FULLSCREEN_SHADER: &str = include_str!("render/fullscreen.wgsl");
+const SCANLINES_SHADER: &str = include_str!("scanlines.wgsl");
+
+struct PrimitivePipelines {
+    sprites: MaterialPipelines,
+    game_hud_pipeline: wgpu::RenderPipeline,
+    direct_light: wgpu::RenderPipeline,
+    #[cfg(feature = "post-fx")]
+    emissive_light: wgpu::RenderPipeline,
+    water_capture_mask: wgpu::RenderPipeline,
+}
+
+impl PrimitivePipelines {
+    fn new(
+        device: &wgpu::Device,
+        pipeline_layout: &wgpu::PipelineLayout,
+        game_hud_layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+        modes: u8,
+        source: String,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MIR primitive shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let primitives = |fragment, direct, with_emission| {
+            primitive_pipeline(
+                device,
+                pipeline_layout,
+                &shader,
+                format,
+                fragment,
+                direct,
+                crate::BlendMode::Alpha,
+                with_emission,
+            )
+        };
+        let sprites = MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes);
+        let game_hud_pipeline = primitive_pipeline(
+            device,
+            game_hud_layout,
+            &shader,
+            format,
+            "fs_game_hud",
+            false,
+            crate::BlendMode::Alpha,
+            false,
+        );
+        let direct_light = primitives("fs_main", true, false);
+        #[cfg(feature = "post-fx")]
+        let emissive_light = primitives("fs_lit", true, true);
+        let water_capture_mask = primitives("fs_water_mask", false, false);
+        Self {
+            sprites,
+            game_hud_pipeline,
+            direct_light,
+            #[cfg(feature = "post-fx")]
+            emissive_light,
+            water_capture_mask,
+        }
+    }
+}
+
+struct OverlayPipelines {
+    post: wgpu::RenderPipeline,
+    grain: wgpu::RenderPipeline,
+    hud_depth_reset: Option<wgpu::RenderPipeline>,
+}
+
+impl OverlayPipelines {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        adapter_backend: wgpu::Backend,
+        source: &str,
+        layout: Option<&wgpu::PipelineLayout>,
+    ) -> Self {
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Scanlines"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal).then(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Reset depth for game controls"),
+                layout,
+                vertex: wgpu::VertexState {
+                    module: &post_shader,
+                    entry_point: Some("depth_reset_vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_shader,
+                    entry_point: Some("depth_reset_fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        });
+        let create_post = |label, fragment, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout,
+                vertex: wgpu::VertexState {
+                    module: &post_shader,
+                    entry_point: Some("vertex_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let post = create_post(
+            "Scanlines",
+            "fragment_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        // 2 * source * destination gives balanced, luminance-relative film grain.
+        let grain = create_post(
+            "Film grain",
+            "grain_fragment",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+        );
+        Self { post, grain, hud_depth_reset }
+    }
 }
 
 struct FrameImage {
@@ -592,11 +876,26 @@ impl FrameImage {
 
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
 pub struct Renderer {
+    #[cfg(not(target_arch = "wasm32"))]
+    timing_mode: TimingMode,
+    graph_cache: graph::Cache,
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    shader_overrides: Option<shader_reload::Overrides>,
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    game_hud_layout: wgpu::PipelineLayout,
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    profiler: Option<profiling::Profiler>,
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    diagnostic_frame: Option<profiling::RenderFrame>,
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    bindless_requested: bool,
     /// Allocation counts inside wgpu calls made by this renderer.
     #[cfg(feature = "render-allocation-audit")]
     pub allocation_probe: allocation_probe::Probe,
     frame_image: Option<FrameImage>,
+    camera_targets: camera_targets::CameraTargets,
     surface_image_valid: bool,
+    last_camera_effects: crate::camera::CameraEffects,
     solid_rasterizer_verified: bool,
     presented_solid_frame: Option<solid_frame::SolidFrame>,
     retained_solid_frames: u64,
@@ -609,6 +908,8 @@ pub struct Renderer {
     readback: std::sync::Mutex<Option<wgpu::Buffer>>,
     #[cfg(not(target_arch = "wasm32"))]
     viewport_timer: Option<timing::ViewportTimer>,
+    #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
+    camera_effect_timer: Option<timing::ViewportTimer>,
     #[cfg(feature = "post-fx")]
     filters: Option<filters::Filters>,
     transport: Option<filters::Target>,
@@ -616,13 +917,17 @@ pub struct Renderer {
     device: wgpu::Device,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     queue: wgpu::Queue,
+    // Render targets and pipelines use config.format. The WebGPU canvas
+    // itself is configured with its required base UNORM format and an sRGB view.
     config: wgpu::SurfaceConfiguration,
+    canvas_config: Option<wgpu::SurfaceConfiguration>,
     sprites: MaterialPipelines,
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
     game_hud_pipeline: wgpu::RenderPipeline,
     hud_depth_reset: Option<wgpu::RenderPipeline>,
     primitive_layout: wgpu::PipelineLayout,
+    bindless: Option<bindless::Bindless>,
     material_pipelines: Vec<MaterialSlot>,
     material_programs_enabled: bool,
     direct_light: wgpu::RenderPipeline,
@@ -633,7 +938,7 @@ pub struct Renderer {
     grain: wgpu::RenderPipeline,
     reflection: Option<reflection::Reflection>,
     lamp_data: wgpu::Buffer,
-    last_lamps: Option<[[f32; 4]; 13]>,
+    last_lamps: Option<[[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]>,
     last_camera: Option<[f32; 16]>,
     last_shadow: Vec<[f32; 4]>,
     last_transport: Vec<u8>,
@@ -642,7 +947,7 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sprite_views: SpriteViews,
-    material_maps: BTreeMap<(Option<Uuid>, Uuid, bool), wgpu::BindGroup>,
+    material_maps: BTreeMap<(Option<Uuid>, [Option<Uuid>; 3], bool), wgpu::BindGroup>,
     sampler: wgpu::Sampler,
     white: GpuTexture,
     light_depth: wgpu::Texture,
@@ -661,12 +966,14 @@ pub struct Renderer {
     bundle_compilation: draw_bundle::Compilation,
     hud_draws: draw_bundle::DrawBundle,
     uploaded_quads: Vec<Quad>,
+    visibility: Option<visibility::Visibility>,
     quads: wgpu::Buffer,
     alternate_quads: Option<wgpu::Buffer>,
     depth: wgpu::TextureView,
     transforms: crate::scene::WorldTransforms,
     occluders: crate::effects::OccluderScratch,
     light_maps: Vec<crate::effects::ShadowMap>,
+    light_limit: usize,
     transport_scratch: transport::TransportScratch,
     #[cfg(test)]
     transport_rows: usize,
@@ -727,7 +1034,7 @@ fn primitive_pipeline(
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Quad>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32,6=>Float32,7=>Float32,8=>Float32x3,9=>Float32x4,10=>Float32x4,11=>Uint16x4,12=>Float32x4,13=>Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32,6=>Float32,7=>Float32,8=>Float32x3,9=>Float32x4,10=>Float32x4,11=>Uint16x4,12=>Float32x4,13=>Float32x4,14=>Float32x4],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -784,6 +1091,29 @@ fn surface_configuration(
     })
 }
 
+
+// WebGPU's canvas only accepts base UNORM formats. Render through a compatible
+// sRGB view, so both direct drawing and composition encode linear color just
+// like native sRGB swapchains. Intermediate textures use the same sRGB format
+// and decode on sampling; no extra fullscreen conversion or pass is necessary.
+fn render_surface_configuration(
+    mut config: wgpu::SurfaceConfiguration,
+    web_canvas: bool,
+) -> (wgpu::SurfaceConfiguration, Option<wgpu::SurfaceConfiguration>) {
+    if !web_canvas {
+        return (config, None);
+    }
+    let format = match config.format {
+        wgpu::TextureFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8UnormSrgb,
+        _ => return (config, None),
+    };
+    let mut canvas = config.clone();
+    canvas.view_formats.push(format);
+    config.format = format;
+    (config, Some(canvas))
+}
+
 impl Renderer {
     /// Creates a renderer that presents to `surface`, sized `width` by `height` pixels.
     pub async fn new(
@@ -792,7 +1122,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        Self::initialize(instance, Some(surface), width, height, false, None).await
+        Self::initialize(instance, Some(surface), width, height, TimingMode::Disabled, None).await
     }
     /// Create a window renderer on a previously selected presentation-capable adapter.
     pub async fn new_on_adapter(
@@ -801,7 +1131,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        Self::initialize_adapter(adapter, Some(surface), width, height, false).await
+        Self::initialize_adapter(adapter, Some(surface), width, height, TimingMode::Disabled).await
     }
     /// Creates a renderer that draws into an offscreen texture of `width` by `height` pixels.
     /// Respects `WGPU_BACKEND` just like the profiled offscreen renderer.
@@ -810,7 +1140,111 @@ impl Renderer {
             backends: wgpu::Backends::all().with_env(),
             ..Default::default()
         };
-        Self::initialize(&wgpu::Instance::new(&descriptor), None, width, height, false, None).await
+        Self::initialize(&wgpu::Instance::new(&descriptor), None, width, height, TimingMode::Disabled, None).await
+    }
+
+    /// Creates a native offscreen renderer with Tracy CPU spans and asynchronous pass timestamps.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub async fn offscreen_with_pass_profiling(width: u32, height: u32) -> Result<Self, String> {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all().with_env(),
+            ..Default::default()
+        };
+        Self::initialize(&wgpu::Instance::new(&descriptor), None, width, height, TimingMode::Passes, None).await
+    }
+
+    /// Creates an offscreen renderer that can start frame diagnostics without reopening the device.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub async fn offscreen_inspectable(width: u32, height: u32) -> Result<Self, String> {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all().with_env(),
+            ..Default::default()
+        };
+        Self::initialize(&wgpu::Instance::new(&descriptor), None, width, height, TimingMode::Inspectable, None).await
+    }
+
+    /// Starts or releases frame diagnostics on an inspectable offscreen renderer.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn set_frame_diagnostics(&mut self, enabled: bool) {
+        if enabled && self.profiler.is_none() {
+            self.profiler = Some(profiling::Profiler::inspect(&self.device, self.adapter_backend));
+        } else if !enabled && self.profiler.as_ref().is_some_and(|profiler| profiler.inspecting) {
+            self.profiler = None;
+            self.diagnostic_frame = None;
+        }
+    }
+
+    /// Transfers the last captured graph and CPU timings to the caller.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn take_frame_diagnostics(&mut self) -> Option<profiling::RenderFrame> {
+        self.diagnostic_frame.take().filter(|frame| !frame.views.is_empty())
+    }
+
+    /// Polls GPU view timings and visibility counters without waiting for a submission.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn poll_frame_diagnostics(&mut self, read: impl FnMut(profiling::ViewReadback)) {
+        if let Some(profile) = &mut self.profiler && profile.inspecting {
+            profile.poll_views(&self.device, &self.queue, |_| {}, read);
+        }
+    }
+
+    /// Creates a profiled renderer for an existing presentation surface.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub async fn new_with_pass_profiling(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        Self::initialize(instance, Some(surface), width, height, TimingMode::Passes, None).await
+    }
+
+    /// Creates a profiled window renderer on a previously selected adapter.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub async fn new_on_adapter_with_pass_profiling(
+        adapter: wgpu::Adapter,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        Self::initialize_adapter(adapter, Some(surface), width, height, TimingMode::Passes).await
+    }
+
+    /// Returns CPU timings for the last render call when profiling is enabled.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn cpu_render_profile(&self) -> Option<profiling::CpuRenderProfile> {
+        self.profiler.as_ref().map(|profiler| profiler.cpu)
+    }
+
+    /// Delivers completed GPU timestamp samples without waiting for the GPU.
+    /// Poll regularly to return the bounded readback buffers to the renderer.
+    /// Metal may need an additional poll after a separate counter resolve submission.
+    /// Use [Self::flush_render_profile] to explicitly wait for all recorded samples.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn poll_render_profile(
+        &mut self,
+        read: impl FnMut(profiling::GpuPassTiming),
+    ) -> Option<profiling::GpuProfileStatus> {
+        let profiler = self.profiler.as_mut()?;
+        profiler.poll(&self.device, &self.queue, read);
+        Some(profiler.status)
+    }
+    /// Waits for recorded GPU passes and any deferred timestamp resolve, then delivers
+    /// their samples. Intended for benchmarks or the end of a capture, not per-frame rendering.
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    pub fn flush_render_profile(
+        &mut self,
+        mut read: impl FnMut(profiling::GpuPassTiming),
+    ) -> Option<profiling::GpuProfileStatus> {
+        self.profiler.as_ref()?;
+        self.wait_for_gpu();
+        self.poll_render_profile(&mut read)?;
+        // A Metal poll may have just submitted the resolve of completed samples.
+        if self.adapter_backend == wgpu::Backend::Metal {
+            self.wait_for_gpu();
+            self.poll_render_profile(&mut read)?;
+        }
+        self.profiler.as_ref().map(|profiler| profiler.status)
     }
     /// Requests optional GPU timestamps for the main scene pass only.
     #[cfg(not(target_arch = "wasm32"))]
@@ -831,7 +1265,7 @@ impl Renderer {
             None,
             width,
             height,
-            true,
+            TimingMode::Viewport,
             adapter.as_deref(),
         )
         .await
@@ -854,7 +1288,7 @@ impl Renderer {
         surface: Option<wgpu::Surface<'static>>,
         width: u32,
         height: u32,
-        profile_viewport: bool,
+        timing: TimingMode,
         adapter_name: Option<&str>,
     ) -> Result<Self, String> {
         let adapter = if let Some(name) = adapter_name {
@@ -878,7 +1312,7 @@ impl Renderer {
                 .await
                 .ok_or("No compatible GPU adapter for rendering")?
         };
-        Self::initialize_adapter(adapter, surface, width, height, profile_viewport).await
+        Self::initialize_adapter(adapter, surface, width, height, timing).await
     }
 
     async fn initialize_adapter(
@@ -886,14 +1320,14 @@ impl Renderer {
         surface: Option<wgpu::Surface<'static>>,
         width: u32,
         height: u32,
-        profile_viewport: bool,
+        timing: TimingMode,
     ) -> Result<Self, String> {
         Self::initialize_adapter_with_limits(
             adapter,
             surface,
             width,
             height,
-            profile_viewport,
+            timing,
             wgpu::Limits::downlevel_webgl2_defaults(),
         )
         .await
@@ -904,8 +1338,8 @@ impl Renderer {
         surface: Option<wgpu::Surface<'static>>,
         width: u32,
         height: u32,
-        profile_viewport: bool,
-        limits: wgpu::Limits,
+        timing: TimingMode,
+        mut limits: wgpu::Limits,
     ) -> Result<Self, String> {
         let info = adapter.get_info();
         let adapter_name = info.name;
@@ -913,7 +1347,7 @@ impl Renderer {
         let sprite_views = SpriteViews::for_adapter(adapter.get_downlevel_capabilities().flags);
         #[cfg(test)]
         eprintln!("Renderer: {adapter_name} ({adapter_backend:?}), sprite views: {sprite_views:?}");
-        let mut required_features = if profile_viewport {
+        let mut required_features = if !matches!(timing, TimingMode::Disabled) {
             adapter.features() & wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()
@@ -924,6 +1358,17 @@ impl Renderer {
         {
             required_features |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
+        let enable_visibility = !cfg!(target_arch = "wasm32")
+            && !required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+            && std::env::var_os("MIR_GPU_VISIBILITY").is_some_and(|value| value == "1")
+            && visibility::request_limits(&adapter, &mut limits);
+        let bindless_requested = !cfg!(target_arch = "wasm32")
+            && std::env::var_os("MIR_BINDLESS_TEXTURES").is_some_and(|v| v == "1");
+        let bindless_slots = if bindless_requested {
+            bindless::request(&adapter, &mut limits, &mut required_features)
+        } else {
+            None
+        };
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -960,6 +1405,10 @@ impl Renderer {
             height,
             device.limits().max_texture_dimension_2d,
         )?;
+        let (config, canvas_config) = render_surface_configuration(
+            config,
+            cfg!(target_arch = "wasm32") && surface.is_some(),
+        );
         if let Some(s) = &surface {
             // Surface::configure reports through the device error handler.
             // Return an initialization error so the player can try its next backend.
@@ -971,7 +1420,7 @@ impl Renderer {
             for filter in filters {
                 device.push_error_scope(filter);
             }
-            s.configure(&device, &config);
+            s.configure(&device, canvas_config.as_ref().unwrap_or(&config));
             let mut error = None;
             for _ in filters {
                 error = error.or(device.pop_error_scope().await);
@@ -980,20 +1429,25 @@ impl Renderer {
                 return Err(format!("Cannot configure the rendering surface: {error}"));
             }
         }
-        Ok(Self::from_device(
-            surface, config, device, queue, device_lost,
+        Self::from_device(
+            surface, config, canvas_config, device, queue, device_lost,
             (adapter_name, adapter_backend, sprite_views),
-        ))
+            DeviceRenderOptions { timing, enable_visibility, bindless_requested, bindless_slots },
+        ).await
     }
 
-    fn from_device(
+    async fn from_device(
         surface: Option<wgpu::Surface<'static>>,
         config: wgpu::SurfaceConfiguration,
+        canvas_config: Option<wgpu::SurfaceConfiguration>,
         device: wgpu::Device,
         queue: wgpu::Queue,
         device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
         (adapter_name, adapter_backend, sprite_views): (String, wgpu::Backend, SpriteViews),
-    ) -> Self {
+        options: DeviceRenderOptions,
+    ) -> Result<Self, String> {
+        let DeviceRenderOptions { timing, enable_visibility, bindless_requested, bindless_slots } = options;
+        let _ = (timing, bindless_requested);
         let format = config.format;
         let required_features = device.features();
         let offscreen = surface
@@ -1054,6 +1508,26 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1073,7 +1547,7 @@ impl Renderer {
             label: Some("Polar blocker depths and owners"),
             size: wgpu::Extent3d {
                 width: SHADOW_SAMPLES as u32,
-                height: 4,
+                height: MAX_LIGHT_LIMIT as u32,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1085,7 +1559,7 @@ impl Renderer {
         });
         let lamp_data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("2D lamp data"),
-            contents: bytemuck::cast_slice(&[[0f32; 4]; 13]),
+            contents: bytemuck::cast_slice(&[[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let lamp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1133,139 +1607,70 @@ impl Renderer {
             bind_group_layouts: &[&layout, &texture_layout, &lamp_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("MIR primitive shader"),
-            source: wgpu::ShaderSource::Wgsl(primitive_source(DEFAULT_MATERIAL, sprite_views).into()),
-        });
-        let primitives = |fragment, direct, with_emission| {
-            primitive_pipeline(
-                &device,
-                &pipeline_layout,
-                &shader,
-                format,
-                fragment,
-                direct,
-                crate::BlendMode::Alpha,
-                with_emission,
-            )
-        };
-        let sprites = MaterialPipelines::new(&device, &pipeline_layout, shader.clone(), format, 0);
         let game_hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Game HUD pipeline layout"),
             bind_group_layouts: &[&layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let game_hud_pipeline = primitive_pipeline(
-            &device,
-            &game_hud_layout,
-            &shader,
-            format,
-            "fs_game_hud",
-            false,
-            crate::BlendMode::Alpha,
-            false,
-        );
-        let direct_light = primitives("fs_main", true, false);
-        #[cfg(feature = "post-fx")]
-        let emissive_light = primitives("fs_lit", true, true);
-        let water_capture_mask = primitives("fs_water_mask", false, false);
-        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Scanlines"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scanlines.wgsl").into()),
-        });
-        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal).then(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Reset depth for game controls"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &post_shader,
-                    entry_point: Some("depth_reset_vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Always,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &post_shader,
-                    entry_point: Some("depth_reset_fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::empty(),
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            })
-        });
-        let create_post = |label, fragment, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &post_shader,
-                    entry_point: Some("vertex_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &post_shader,
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            })
+        let bindless = if let Some(slots) = bindless_slots {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let table = bindless::Bindless::new(&device, slots, format, sprite_views, &layout, &lamp_layout, &texture_layout);
+            let error = device.pop_error_scope().await;
+            #[cfg(test)]
+            if let Some(error) = &error {
+                eprintln!("Bindless unavailable: {error}");
+            }
+            error.is_none().then_some(table)
+        } else {
+            None
         };
-        let post = create_post(
-            "Scanlines",
-            "fragment_main",
-            wgpu::BlendState::ALPHA_BLENDING,
+        let PrimitivePipelines {
+            sprites, game_hud_pipeline, direct_light,
+            #[cfg(feature = "post-fx")]
+            emissive_light,
+            water_capture_mask,
+        } = PrimitivePipelines::new(
+            &device, &pipeline_layout, &game_hud_layout, format, 0,
+            primitive_source(DEFAULT_MATERIAL, sprite_views),
         );
-        // 2 * source * destination gives balanced, luminance-relative film grain.
-        let grain = create_post(
-            "Film grain",
-            "grain_fragment",
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Dst,
-                    dst_factor: wgpu::BlendFactor::Src,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            },
-        );
+        let OverlayPipelines { post, grain, hud_depth_reset } =
+            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None);
         let capacity = 1;
         let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let visibility = if enable_visibility {
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let visibility = visibility::Visibility::new(&device);
+            let error = device.pop_error_scope().await;
+            #[cfg(test)]
+            if let Some(error) = &error {
+                eprintln!("GPU visibility disabled: {error}");
+            }
+            error.is_none().then_some(visibility)
+        } else {
+            None
+        };
         let quad_bytes = (capacity * std::mem::size_of::<Quad>()) as u64;
-        let quads = Self::create_quad_buffer(&device, quad_bytes, shared_quads);
-        let alternate_quads = shared_quads.then(|| Self::create_quad_buffer(&device, quad_bytes, true));
+        let quads = Self::create_quad_buffer(&device, quad_bytes, shared_quads, visibility.is_some());
+        let alternate_quads = shared_quads.then(|| Self::create_quad_buffer(&device, quad_bytes, true, false));
         let depth = Self::make_depth(&device, &config);
         #[cfg(not(target_arch = "wasm32"))]
-        let viewport_timer = required_features
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-            .then(|| timing::ViewportTimer::new(&device));
-        Self {
+        let viewport_timer = (matches!(timing, TimingMode::Viewport)
+            && required_features.contains(wgpu::Features::TIMESTAMP_QUERY))
+            .then(|| timing::ViewportTimer::new(&device, adapter_backend));
+        Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            timing_mode: timing,
+            graph_cache: graph::Cache::default(),
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            shader_overrides: None,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            game_hud_layout,
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            profiler: matches!(timing, TimingMode::Passes).then(|| profiling::Profiler::new(&device, adapter_backend)),
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            diagnostic_frame: None,
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            bindless_requested,
             surface,
             offscreen_view: offscreen
                 .as_ref()
@@ -1274,6 +1679,10 @@ impl Renderer {
             readback: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             viewport_timer,
+            #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
+            camera_effect_timer: (matches!(timing, TimingMode::Viewport)
+                && required_features.contains(wgpu::Features::TIMESTAMP_QUERY))
+                .then(|| timing::ViewportTimer::new(&device, adapter_backend)),
             #[cfg(feature = "post-fx")]
             filters: None,
             transport: None,
@@ -1282,15 +1691,19 @@ impl Renderer {
             device,
             queue,
             config,
+            canvas_config,
             sprites,
             blend_modes: 0,
             game_hud_pipeline,
             hud_depth_reset,
             primitive_layout: pipeline_layout,
+            bindless,
             #[cfg(feature = "render-allocation-audit")]
             allocation_probe: Default::default(),
             frame_image: None,
+            camera_targets: Default::default(),
             surface_image_valid: false,
+            last_camera_effects: Default::default(),
             solid_rasterizer_verified: false,
             presented_solid_frame: None,
             retained_solid_frames: 0,
@@ -1337,12 +1750,14 @@ impl Renderer {
             bundle_compilation: draw_bundle::Compilation::Adaptive,
             hud_draws: Default::default(),
             uploaded_quads: Vec::new(),
+            visibility,
             quads,
             alternate_quads,
             depth,
             transforms: Default::default(),
             occluders: Default::default(),
             light_maps: Vec::new(),
+            light_limit: DEFAULT_LIGHT_LIMIT,
             transport_scratch: Default::default(),
             #[cfg(test)]
             transport_rows: transport::AUTHORED_ROWS,
@@ -1350,7 +1765,7 @@ impl Renderer {
             adapter_name,
             adapter_backend,
             presented_frames: 0,
-        }
+        })
     }
     fn upload_texture(
         device: &wgpu::Device,
@@ -1417,6 +1832,14 @@ impl Renderer {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(&parameter_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&parameter_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
                 ],
             })
         };
@@ -1429,6 +1852,28 @@ impl Renderer {
             pixels: u64::from(width) * u64::from(height),
         }
     }
+    /// GPU time spent in the last camera effect passes, excluding world drawing and other
+    /// filters. Zero when profiling is supported and the rendered view had neutral effects.
+    #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
+    pub fn camera_effect_gpu_ms(&mut self) -> Result<Option<f64>, String> {
+        if self.presented_frames == 0 {
+            return Ok(None);
+        }
+        match &mut self.camera_effect_timer {
+            Some(_) if self.last_camera_effects.is_neutral() => Ok(Some(0.)),
+            Some(timer) => timer.milliseconds(&self.device, &self.queue),
+            None => Ok(None),
+        }
+    }
+
+    /// Logical size in bytes of full-resolution transient color targets currently reserved
+    /// by post-processing, excluding quarter-resolution bloom targets and driver overhead.
+    #[cfg(feature = "post-fx")]
+    pub fn full_resolution_filter_bytes(&self) -> u64 {
+        self.filters.as_ref().map_or(0, filters::Filters::full_pixels)
+            * u64::from(self.config.format.block_copy_size(None).unwrap_or(0))
+    }
+
     /// Decodes and uploads a PNG texture under `id`; does nothing if `id` is already loaded.
     ///
     /// Fails when the PNG is invalid or the texture count or pixel budget would be exceeded.
@@ -1551,41 +1996,47 @@ impl Renderer {
         self.textures.retain(|id, _| ids.contains(id));
         self.silhouettes.retain(|id, _| ids.contains(id));
         self.occluders.regions.retain(ids);
-        self.material_maps.retain(|(base, map, _), _| {
-            ids.contains(map) && base.is_none_or(|id| ids.contains(&id))
+        self.material_maps.retain(|(base, maps, _), _| {
+            maps.iter().flatten().all(|id| ids.contains(id)) && base.is_none_or(|id| ids.contains(&id))
         });
     }
 
     fn prepare_material_maps(&mut self, scene: &Scene) {
-        for (base, map) in scene.entities.iter().filter_map(|entity| {
+        for (base, maps) in scene.entities.iter().filter_map(|entity| {
             let visual = entity.visual.as_ref()?;
-            Some((visual.texture, visual.material?.parameter_map?))
+            Some((visual.texture, visual.material?.maps()))
         }) {
-            self.prepare_material_map(base, map, scene.smooth_sprites);
+            self.prepare_material_map(base, maps, scene.smooth_sprites);
         }
     }
 
     fn preload_material_maps(&mut self, project: &crate::Project) {
         for scene in project.scenes() {
-            for entity in &scene.entities {
+            for entity in scene.entities.iter().chain(project.prefabs.values().flat_map(|prefab| &prefab.entities)) {
                 let Some(visual) = &entity.visual else { continue };
                 let shared = visual.material_asset.and_then(|id| project.settings.materials.get(&id));
                 let surface = visual.material.or(shared.map(|asset| asset.surface));
-                let Some(map) = surface.and_then(|surface| surface.parameter_map) else { continue };
+                let Some(maps) = surface.map(|surface| surface.maps()) else { continue };
+                if maps.iter().all(Option::is_none) { continue; }
                 let base = visual.texture.or_else(|| shared.and_then(|asset| asset.texture));
-                self.prepare_material_map(base, map, scene.smooth_sprites);
+                self.prepare_material_map(base, maps, scene.smooth_sprites);
                 for texture in visual.animation.iter().flat_map(|clip| clip.textures())
                     .chain(entity.animation(project).into_iter().flat_map(|set| set.textures()))
                     .chain(entity.motion_clips().into_iter().flat_map(|clips| clips.textures().copied()))
                 {
-                    self.prepare_material_map(Some(texture), map, scene.smooth_sprites);
+                    self.prepare_material_map(Some(texture), maps, scene.smooth_sprites);
                 }
             }
         }
     }
 
-    fn prepare_material_map(&mut self, base: Option<Uuid>, map: Uuid, smooth: bool) {
-        let Some(parameters) = self.textures.get(&map) else { return };
+    fn prepare_material_map(&mut self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) {
+        if maps.iter().all(Option::is_none) { return; }
+        let get = |id: Option<Uuid>| match id {
+            Some(id) => self.textures.get(&id),
+            None => Some(&self.white),
+        };
+        let [Some(parameters), Some(normal), Some(extra)] = maps.map(get) else { return };
         let diffuse = match base {
             Some(id) => {
                 let Some(texture) = self.textures.get(&id) else { return };
@@ -1593,7 +2044,7 @@ impl Renderer {
             }
             None => &self.white,
         };
-        self.material_maps.entry((base, map, smooth)).or_insert_with(|| {
+        self.material_maps.entry((base, maps, smooth)).or_insert_with(|| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Sprite material maps"),
                 layout: &self.texture_layout,
@@ -1609,16 +2060,23 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 2, resource: wgpu::BindingResource::TextureView(&parameters.parameter_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3, resource: wgpu::BindingResource::TextureView(&normal.parameter_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4, resource: wgpu::BindingResource::TextureView(&extra.view),
+                    },
                 ],
             })
         });
     }
-    fn create_quad_buffer(device: &wgpu::Device, size: u64, shared: bool) -> wgpu::Buffer {
+    fn create_quad_buffer(device: &wgpu::Device, size: u64, shared: bool, storage: bool) -> wgpu::Buffer {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("MIR scene quads"),
             size,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
+                | if storage { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::empty() }
                 | if shared { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::empty() },
             mapped_at_creation: shared,
         });
@@ -1659,8 +2117,8 @@ impl Renderer {
                 .try_reserve_exact(count)
                 .map_err(|e| e.to_string())?;
             let shared = self.alternate_quads.is_some();
-            self.quads = Self::create_quad_buffer(&self.device, bytes, shared);
-            self.alternate_quads = shared.then(|| Self::create_quad_buffer(&self.device, bytes, true));
+            self.quads = Self::create_quad_buffer(&self.device, bytes, shared, self.visibility.is_some());
+            self.alternate_quads = shared.then(|| Self::create_quad_buffer(&self.device, bytes, true, false));
         }
         Ok(())
     }
@@ -1681,6 +2139,13 @@ impl Renderer {
         }
         self.occluders.regions.prepare(&game.project);
         self.preload_material_maps(&game.project);
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        if self.surface.is_none() {
+            // Offscreen players also need a capacity-based upload pool: a warmup
+            // with a small particle count cannot establish the maximum write size.
+            self.wait_for_gpu();
+            self.reserve_render_resources()?;
+        }
         Ok(())
     }
 
@@ -1706,13 +2171,25 @@ impl Renderer {
         if self.surface.is_none() || self.is_device_lost() {
             return Err("Development presentation surface is unavailable".into());
         }
-        let mut staged = Self::from_device(
-            None, self.config.clone(), self.device.clone(), self.queue.clone(),
-            self.device_lost.clone(),
+        #[cfg(feature = "render-profiling")]
+        let bindless_requested = self.bindless_requested;
+        #[cfg(not(feature = "render-profiling"))]
+        let bindless_requested = self.bindless.is_some();
+        let mut staged = pollster::block_on(Self::from_device(
+            None, self.config.clone(), self.canvas_config.clone(),
+            self.device.clone(), self.queue.clone(), self.device_lost.clone(),
             (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
-        );
+            DeviceRenderOptions {
+                timing: self.timing_mode,
+                enable_visibility: self.visibility.is_some(),
+                bindless_requested,
+                bindless_slots: self.bindless.as_ref().map(bindless::Bindless::slots),
+            },
+        ))?;
         staged.set_material_programs_enabled(!baseline);
         staged.load_streamed_textures(game)?;
+        #[cfg(feature = "shader-hot-reload")]
+        self.restore_development_overrides(&mut staged, &game.project)?;
         // Reuse the one configured surface; DXGI and CAMetalLayer must not have
         // competing swapchains/layers for the same native window. Preparation
         // renders to scratch targets, not the visible surface.
@@ -1778,17 +2255,69 @@ impl Renderer {
         + 512;
     const EXTRA_DRAW_SLOTS: usize = Self::EXTRA_RENDER_ROWS + 4;
 
+    /// Sets the active 2D light budget for an authored preview or a game.
+    /// Reserves CPU shadow storage for the maximum configured active light count.
+    pub fn set_light_limit(&mut self, limit: usize) -> Result<(), String> {
+        if limit > MAX_LIGHT_LIMIT {
+            return Err(format!("2D light limit must be 0 to {MAX_LIGHT_LIMIT}"));
+        }
+        self.light_limit = limit;
+        while self.light_maps.len() < limit {
+            self.light_maps.push(crate::effects::ShadowMap {
+                depths: Vec::with_capacity(SHADOW_SAMPLES),
+                blockers: Vec::with_capacity(SHADOW_SAMPLES),
+                ..Default::default()
+            });
+        }
+        self.last_shadow.reserve((SHADOW_SAMPLES * limit).saturating_sub(self.last_shadow.len()));
+        self.last_lamps = None;
+        self.last_shadow.clear();
+        self.surface_image_valid = false;
+        self.presented_solid_frame = None;
+        Ok(())
+    }
+
     fn prepare_game_rendering(
         &mut self,
         game: &crate::package::GamePackage,
         all_tiles: bool,
     ) -> Result<(), String> {
+        self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
+        #[cfg(feature = "post-fx")]
+        if crate::package::uses_camera_effects(&game.project) {
+            self.prepare_camera_effects();
+        }
+        self.camera_targets.clear();
+        // Explicit secondary views may become active through additive scenes. Reserve
+        // the bounded composition targets before deployment instead of growing on a tick.
+        let camera_count = game.project.scenes().map(|scene| {
+            scene.entities.iter().filter(|entity| entity.camera.is_some()).count()
+        }).sum::<usize>();
+        let uses_captures = game.project.scenes().any(|scene| {
+            scene.entities.iter().any(|entity| entity.visual.as_ref()
+                .is_some_and(|visual| visual.viewport_texture.is_some()))
+        });
+        let uses_overlays = camera_count > 1 && game.project.scenes().any(|scene| {
+            scene.entities.iter().any(|entity| entity.camera
+                .is_some_and(|camera| camera.framing.viewport.is_some()))
+        });
+        if uses_captures || uses_overlays {
+            self.ensure_camera_targets(camera_count.clamp(1, crate::camera::MAX_SCREEN_CAMERAS))?;
+        }
         let extras = Self::EXTRA_RENDER_ROWS;
         let mut quads = 0;
         let mut draws = 0;
         let mut max_entities = 0;
+        let mut particle_slots = 0;
         let mut reflections = false;
+        let max_body_shape_pieces = game.project.scenes().flat_map(|scene| &scene.entities)
+            .chain(game.project.prefabs.values().filter(|p| p.spawnable()).flat_map(|p| &p.entities))
+            .filter(|entity| entity.body.is_some())
+            .filter_map(|entity| entity.visual.as_ref())
+            .map(|v| v.shape.planar_wall_count())
+            .max().unwrap_or(0);
+        let mut planar_wall_capacity = 0;
         for slot in &mut self.material_pipelines {
             slot.resident = false;
         }
@@ -1805,6 +2334,16 @@ impl Renderer {
         } else {
             6
         };
+        // The largest geometry may appear in a persistent or spawned row. Keep the
+        // legacy sprite reserve for ordinary authored rows instead of multiplying the
+        // whole scene's row count by a single complex polygon's quad count.
+        let mut max_planar_extra = 0;
+        crate::package::any_visual(&game.project, |visual| {
+            max_planar_extra = max_planar_extra.max(
+                visual.shape.planar_quad_count().saturating_sub(per_entity),
+            );
+            false
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let mut has_controls = false;
         for authored in game.project.scenes() {
@@ -1823,10 +2362,9 @@ impl Renderer {
                 }
             }
             #[cfg(feature = "post-fx")]
-            if !scene.post_process.is_empty() {
-                self.filters.get_or_insert_with(|| {
-                    filters::Filters::new(&self.device, &self.config, &self.texture_layout)
-                }).prepare_authored(&self.device, &scene.post_process);
+            if !scene.post_process.is_empty() || scene.entities.iter().any(|e| e.camera.is_some_and(|c| !c.effects.is_neutral())) {
+                self.prepare_camera_effects();
+                self.filters.as_mut().unwrap().prepare_authored(&self.device, &scene.post_process);
             }
             let pooled_entities =
                 crate::gameplay::validate_scene(scene, game.project.settings.max_entities)?;
@@ -1834,11 +2372,30 @@ impl Renderer {
             // open additively and the persistent entities.
             let scene_entities =
                 crate::scene_graph::world_capacity(&game.project, scene).rows() + pooled_entities;
+            if max_body_shape_pieces > 0 {
+                let authored_extra = scene.entities.iter().filter(|e| e.body.is_some())
+                    .filter_map(|e| e.visual.as_ref())
+                    .map(|v| v.shape.planar_wall_count().saturating_sub(1)).sum::<usize>();
+                let reserved_extra = (scene_entities - scene.entities.len())
+                    .saturating_mul(max_body_shape_pieces.saturating_sub(1));
+                planar_wall_capacity = planar_wall_capacity.max(
+                    scene_entities.saturating_add(authored_extra)
+                        .saturating_add(reserved_extra).saturating_add(scene.tiles.len()),
+                );
+            }
             max_entities = max_entities.max(scene_entities);
+            particle_slots = particle_slots.max(scene.entities.iter()
+                .filter_map(|entity| entity.emitter.as_ref()?.system.as_ref())
+                .map(|system| usize::from(system.capacity))
+                .sum::<usize>());
             reflections |= scene.entities.iter().any(|entity| entity.water.is_some());
             let tiles = if all_tiles { scene.tiles.len() } else { 0 };
-            // A non-sprite entity draws the six faces of a cube, a nine-sliced sprite nine.
-            quads = quads.max(scene_entities * per_entity + tiles);
+            let authored_shape_extra = scene.entities.iter().filter_map(|e| e.visual.as_ref())
+                .map(|v| v.shape.planar_quad_count().saturating_sub(per_entity))
+                .sum::<usize>();
+            let reserved_shape_extra = (scene_entities - scene.entities.len())
+                .saturating_mul(max_planar_extra);
+            quads = quads.max(scene_entities * per_entity + tiles + authored_shape_extra + reserved_shape_extra);
             draws = draws.max(scene_entities + tiles);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1849,15 +2406,27 @@ impl Renderer {
                         .any(|entity| entity.ui.is_some() || entity.goal_rule().is_some());
             }
         }
+        if planar_wall_capacity > 0 {
+            self.occluders.reserve_planar_walls(planar_wall_capacity)?;
+        }
         // The slack is the former 4096 + 3072 vertices of headroom, in quads.
-        self.prepare_quads(quads + extras + 683 + 512, false)?;
-        let draw_capacity = draws + Self::EXTRA_DRAW_SLOTS;
+        self.prepare_quads(quads + extras + 683 + 512 + particle_slots + self.light_limit.saturating_sub(DEFAULT_LIGHT_LIMIT), false)?;
+        let draw_capacity = draws + Self::EXTRA_DRAW_SLOTS + particle_slots;
+        if let Some(visibility) = &mut self.visibility {
+            visibility.reserve(&self.device, &self.camera, &self.quads, draw_capacity);
+        }
         self.transforms.reserve_entities(max_entities + extras);
         self.world_draws[0].prepare_package(draw_capacity);
         self.world_draws[1].prepare_package(if reflections { draw_capacity } else { 0 });
         self.hud_draws.prepare_package(max_entities + extras);
         self.controls.clear();
-        self.bundle_compilation = draw_bundle::Compilation::Adaptive;
+        // Particle births and expiry change draw ranges after loading. A briefly
+        // stable range must not trigger a new bundle allocation during play.
+        self.bundle_compilation = if particle_slots == 0 {
+            draw_bundle::Compilation::Adaptive
+        } else {
+            draw_bundle::Compilation::Resident
+        };
         self.draw.order
             .try_reserve_exact(draw_capacity.saturating_sub(self.draw.order.len()))
             .map_err(|e| e.to_string())?;
@@ -1901,7 +2470,7 @@ impl Renderer {
         {
             view.zoom = camera.zoom;
         }
-        let projection = view.matrix(self.config.width as f32 / self.config.height as f32);
+        let projection = view.matrix_for_size(self.config.width, self.config.height);
         let matrices = scene.world_matrices();
         // Bound the cost of captions that may never be shown in this play session.
         let mut remaining = 4 * 1024 * 1024;
@@ -1994,9 +2563,10 @@ impl Renderer {
         if lights.is_empty() {
             return;
         }
-        let mut packed = [[1., 1., 0., 0.]; SHADOW_SAMPLES * 4];
+        let mut packed = [[1., 1., 0., 0.]; SHADOW_SAMPLES * MAX_LIGHT_LIMIT];
+        let packed = &mut packed[..SHADOW_SAMPLES * lights.len()];
         let start = list.quads.len() as u32;
-        for (slot, light) in lights.iter().enumerate().take(4) {
+        for (slot, light) in lights.iter().enumerate() {
             for (i, d) in light.depths.iter().enumerate() {
                 let (owner, behind) = light.blockers[i];
                 packed[slot * SHADOW_SAMPLES + i] =
@@ -2018,19 +2588,19 @@ impl Renderer {
             );
             list.quads.last_mut().unwrap().disc = -1. - slot as f32;
         }
-        if self.last_shadow.as_slice() != packed.as_slice() {
+        if self.last_shadow.as_slice() != packed {
             self.last_shadow.clear();
-            self.last_shadow.extend_from_slice(&packed);
+            self.last_shadow.extend_from_slice(packed);
             let texture = &self.light_depth;
             self.queue.write_texture(
                 texture.as_image_copy(),
-                bytemuck::cast_slice(&packed),
+                bytemuck::cast_slice(packed),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(SHADOW_SAMPLES as u32 * 16),
-                    rows_per_image: Some(4),
+                    rows_per_image: Some(lights.len() as u32),
                 },
-                texture.size(),
+                wgpu::Extent3d { width: SHADOW_SAMPLES as u32, height: lights.len() as u32, depth_or_array_layers: 1 },
             );
         }
         list.batch(
@@ -2101,7 +2671,7 @@ impl Renderer {
             } else {
                 fallback.clone()
             };
-            let projection = view.matrix(aspect);
+            let projection = view.matrix_for_size(self.config.width, self.config.height);
             let mut preload = |entity: &crate::Entity, matrix: Mat4| {
                 let (Some(ui), Some(visual)) = (&entity.ui, &entity.visual) else {
                     return;
@@ -2206,35 +2776,33 @@ impl Renderer {
         }
         self.bundle_compilation = draw_bundle::Compilation::Resident;
         self.occluders.reserve_animated_outlines(&self.silhouettes);
+        #[cfg(feature = "zero-alloc")]
+        self.reserve_render_resources()?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+    fn reserve_render_resources(&self) -> Result<(), String> {
         let transport_upload = self.transport.as_ref().map_or(0, |target| {
             let (w, h) = target.dimensions();
             u64::from((w * 4).div_ceil(256) * 256) * u64::from(h)
         });
-        // The vendored wgpu sizes its per-frame recording and tracking storage once here.
-        // Upstream wgpu has no such call and grows that storage during the first frames.
-        // Quads upload in chunks of at most UPLOAD_CHUNK bytes. The pool keeps 16 buffers
-        // and reserves each entry once per frame in flight, so after the other four
-        // entries there is room for MAX_QUAD_CHUNKS chunks; a frame that writes more
-        // quads than that allocates staging memory for the rest.
-        #[cfg(feature = "zero-alloc")]
-        {
-            let mut uploads = [0; 4 + MAX_QUAD_CHUNKS];
-            uploads[..4].copy_from_slice(&[
-                transport_upload,
-                (SHADOW_SAMPLES * 4 * 16) as u64,
-                self.lamp_data.size(),
-                self.camera.size(),
-            ]);
-            let mut remaining = self.quads.size();
-            for slot in &mut uploads[4..] {
-                *slot = remaining.min(UPLOAD_CHUNK as u64);
-                remaining -= *slot;
-            }
-            self.device.reserve_frame_resources(2, self.draw.order.capacity(), &uploads)?;
+        // Reserve the largest possible steady-state uploads, including the
+        // visibility job list. Omit unused slots; the native pool is bounded.
+        let mut uploads = [0; 5 + MAX_QUAD_CHUNKS];
+        uploads[..5].copy_from_slice(&[
+            transport_upload,
+            (SHADOW_SAMPLES * self.light_limit * 16) as u64,
+            self.lamp_data.size(),
+            self.camera.size(),
+            self.visibility.as_ref().map_or(0, visibility::Visibility::job_capacity_bytes),
+        ]);
+        let mut remaining = self.quads.size();
+        for slot in &mut uploads[5..] {
+            *slot = remaining.min(UPLOAD_CHUNK as u64);
+            remaining -= *slot;
         }
-        #[cfg(not(feature = "zero-alloc"))]
-        let _ = transport_upload;
-        Ok(())
+        self.device.reserve_frame_resources(2, self.draw.order.capacity(), &uploads)
     }
 
     fn create_frame_image(&mut self) {
@@ -2257,11 +2825,25 @@ impl Renderer {
             Err(_error @ (wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated)) => {
                 #[cfg(feature = "render-allocation-audit")]
                 self.allocation_probe.surface_recovery(&_error, self.presented_frames);
-                surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, self.canvas_config.as_ref().unwrap_or(&self.config));
                 Ok(None)
             }
             Err(wgpu::SurfaceError::Timeout) => Ok(None),
             Err(error) => Err(error.to_string()),
+        }
+    }
+
+    // Every consumer of an acquired surface image must use the render
+    // attachment format, not the canvas's base format. Keep native default
+    // views unchanged, including the callers' Metal fast paths.
+    fn surface_texture_view(&self, frame: &wgpu::SurfaceTexture) -> wgpu::TextureView {
+        if self.canvas_config.is_some() {
+            frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.config.format),
+                ..Default::default()
+            })
+        } else {
+            frame.texture.create_view(&Default::default())
         }
     }
 
@@ -2329,10 +2911,13 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let streaming = false;
         !streaming
+            && !self.camera_targets.active()
             && self.capture_path.is_none()
             && self.surface.is_some()
             && self.surface_image_valid
-            && !scene.entities.iter().any(|entity| entity.film_grain)
+            && !scene.entities.iter().any(|entity| entity.film_grain
+                || entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some() || matches!(visual.material_program,
+                    Some(crate::material::MaterialProgram::WgslV2 { .. }))))
     }
 
     /// The caller invalidates unchanged state on simulation, window and UI input.
@@ -2364,7 +2949,7 @@ impl Renderer {
             let _ = self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
         }
         pending[0] = pending[1].take();
-        if unchanged && self.can_reuse_frame(scene)
+        if unchanged && !view.has_overlays() && self.last_camera_effects == view.effects && self.can_reuse_frame(scene)
             && let Some(surface) = &self.surface
             && let Some(image) = &self.frame_image
         {
@@ -2445,11 +3030,16 @@ impl Renderer {
             return;
         }
         self.reflection = None;
+        self.camera_targets.resize();
         self.surface_image_valid = false;
         self.config.width = w;
         self.config.height = h;
+        if let Some(canvas) = &mut self.canvas_config {
+            canvas.width = w;
+            canvas.height = h;
+        }
         if let Some(s) = &self.surface {
-            s.configure(&self.device, &self.config);
+            s.configure(&self.device, self.canvas_config.as_ref().unwrap_or(&self.config));
         } else {
             let texture = Self::color_target(&self.device, &self.config);
             self.offscreen_view = Some(texture.create_view(&Default::default()));
@@ -2462,6 +3052,26 @@ impl Renderer {
         self.depth = Self::make_depth(&self.device, &self.config);
         if self.frame_image.is_some() { self.create_frame_image(); }
     }
+    /// Prepare bounded camera effects before changing a view's effects during play.
+    /// No effect resources are needed for a game that never activates camera processing.
+    #[cfg(feature = "post-fx")]
+    pub fn prepare_camera_effects(&mut self) {
+        self.ensure_filters();
+        self.filters.as_mut().unwrap().prepare_targets(&self.device, 2, 0);
+    }
+
+    #[cfg(feature = "post-fx")]
+    fn ensure_filters(&mut self) {
+        if self.filters.is_none() {
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            if let Some(overrides) = &self.shader_overrides {
+                self.filters = Some(overrides.build_filters(self));
+                return;
+            }
+            self.filters = Some(filters::Filters::new(&self.device, &self.config, &self.texture_layout));
+        }
+    }
+
     /// Renders a game frame of `scene`; `selected` is an optional entity UUID string, and one that does not parse selects nothing.
     pub fn render(
         &mut self,
@@ -2547,25 +3157,39 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn compile_material(&self, program: &crate::material::MaterialProgram) -> Result<MaterialPipelines, String> {
-        let wgsl = primitive_source(&program.wgsl()?, self.sprite_views);
+        #[cfg(feature = "shader-hot-reload")]
+        let active_program = self.shader_overrides.as_ref().and_then(|overrides| overrides.material(program));
+        #[cfg(feature = "shader-hot-reload")]
+        let program = active_program.as_ref().unwrap_or(program);
+        #[cfg(feature = "shader-hot-reload")]
+        let water = self.shader_overrides.as_ref().map_or(WATER_SHADER, |overrides| overrides.water());
+        #[cfg(not(feature = "shader-hot-reload"))]
+        let water = WATER_SHADER;
+        let wgsl = primitive_source_with_water(&program.wgsl()?, self.sprite_views,
+            matches!(program, crate::material::MaterialProgram::WgslV2 { .. }), water);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = self.create_material_pipelines(wgsl, self.blend_modes);
+        match pollster::block_on(self.device.pop_error_scope()) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(pipelines),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create_material_pipelines(&self, wgsl: String, modes: u8) -> MaterialPipelines {
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("User 2D material"),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-        let pipelines = MaterialPipelines::new(
+        MaterialPipelines::new(
             &self.device,
             &self.primitive_layout,
             shader,
             self.config.format,
-            self.blend_modes,
-        );
-        match pollster::block_on(self.device.pop_error_scope()) {
-            Some(error) => Err(error.to_string()),
-            None => Ok(pipelines),
-        }
+            modes,
+        )
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2621,6 +3245,96 @@ impl Renderer {
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
     ) -> Result<(), String> {
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        if let Some(profiler) = &mut self.profiler {
+            profiler.cpu = profiling::CpuRenderProfile {
+                frame: self.presented_frames + 1,
+                ..profiling::CpuRenderProfile::default()
+            };
+            self.diagnostic_frame = profiler.inspecting.then(|| profiling::RenderFrame {
+                frame: profiler.cpu.frame, timestamps_supported: profiler.status.timestamps_supported,
+                views: Vec::new(),
+            });
+        }
+        let composite = view.has_overlays() || (view.mode == "2d" && scene.entities.iter().any(|entity| {
+            entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some())
+        }));
+        let result = if composite {
+            self.render_composite(scene, view, selected, mode)
+        } else {
+            if self.camera_targets.active() {
+                self.camera_targets.clear();
+            }
+            self.render_single(scene, view, selected, mode, None)
+        };
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        if self.profiler.is_some() {
+            let bytes = self.profile_reserved_bytes();
+            let profiler = self.profiler.as_mut().unwrap();
+            profiler.cpu.reserved_bytes = bytes;
+            profiler.end_frame();
+        }
+        result
+    }
+
+    #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+    fn profile_reserved_bytes(&self) -> u64 {
+        let width = self.config.width;
+        let height = self.config.height;
+        let pixels = u64::from(width) * u64::from(height);
+        let color_bytes = u64::from(self.config.format.block_copy_size(None).unwrap_or(0));
+        let mut color_pixels = self.camera_output_pixels()
+            + pixels * (u64::from(self.offscreen.is_some()) + u64::from(self.frame_image.is_some()));
+        if let Some(reflection) = &self.reflection {
+            for mip in 0..reflection.levels.len() {
+                color_pixels += u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1));
+            }
+        }
+        #[cfg(feature = "post-fx")]
+        if let Some(filters) = &self.filters {
+            color_pixels += filters.reserved_pixels();
+        }
+        let transport_bytes = self.transport.as_ref().map_or(0, |target| {
+            let (width, height) = target.dimensions();
+            u64::from(width) * u64::from(height) * 4
+        });
+        self.quads.size() + self.alternate_quads.as_ref().map_or(0, wgpu::Buffer::size)
+            + self.visibility.as_ref().map_or(0, visibility::Visibility::reserved_bytes)
+            + color_pixels * color_bytes + pixels * 4 + transport_bytes
+    }
+
+    fn render_single(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        selected: Option<Uuid>,
+        mode: RenderMode<'_>,
+        camera_output: Option<(&wgpu::Texture, &wgpu::TextureView)>,
+    ) -> Result<(), String> {
+        // Camera textures alternate bind groups with each completed composition.
+        // Reuse preloaded bundles or record directly for these views.
+        let bundle_compilation = if self.bundle_compilation == draw_bundle::Compilation::Adaptive
+            && camera_output.is_some()
+            && scene.entities.iter().any(|entity| {
+                entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some())
+            })
+        {
+            draw_bundle::Compilation::Resident
+        } else {
+            self.bundle_compilation
+        };
+        let framing_active = view.mode == "2d" && view.framing.has_projection();
+        let clip = if framing_active {
+            view.frame_2d(self.config.width, self.config.height).clip
+        } else {
+            [0, 0, self.config.width, self.config.height]
+        };
+        let clipped = clip != [0, 0, self.config.width, self.config.height];
+        view.effects.validate().map_err(str::to_owned)?;
+        #[cfg(not(feature = "post-fx"))]
+        if !view.effects.is_neutral() {
+            return Err("Camera effects require a renderer with post-fx enabled".into());
+        }
         let (game, quad_slot, retain_matching_pixels) = match mode {
             RenderMode::Game { quad_slot, retain_matching_pixels } => (true, quad_slot, retain_matching_pixels),
             RenderMode::Editor { .. } => (false, None, false),
@@ -2630,12 +3344,16 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let visible_tiles: Option<Vec<bool>> = None;
         self.prepare_materials(scene, view);
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let tile_geometry = profile_region!(self, "MIR tile and grid geometry");
         self.draw.clear();
         if game && view.grid {
             self.grid(view);
             self.draw.batch(0, DrawStyle::default());
         }
-        for (layer_index, layer) in scene.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        for (layer_index, layer) in scene.layers.iter().enumerate().filter(|(_, l)| {
+            l.visible && (view.mode != "2d" || view.framing.shows_layer(Some(l.id)))
+        }) {
             for (_, tile) in scene.tiles.iter().enumerate().filter(|(index, tile)| {
                 tile.layer == layer.id
                     && visible_tiles.as_ref().is_none_or(|visible| visible[*index])
@@ -2672,13 +3390,28 @@ impl Renderer {
         if let (Some(stream), Some(visible)) = (&mut self.tile_stream, visible_tiles) {
             stream.recycle_visibility(visible);
         }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        finish_region!(self, tile_geometry, geometry);
         self.transforms.update(scene);
         if view.mode == "2d" {
+            self.transforms.apply_camera_parallax(scene, glam::Vec2::from(view.parallax_delta));
             self.transforms.apply_draw_layers(scene);
         }
         self.controls.retain(|id, entry| entry.is_resident() || self.transforms.contains(id));
-        let projection = view.matrix(self.config.width as f32 / self.config.height as f32);
+        let projection = view.matrix_for_size(self.config.width, self.config.height);
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let sorting = profile_region!(self, "MIR sort draw order");
         self.draw.sort(scene, &self.transforms, mode, selected);
+        if view.mode == "2d" && view.framing.layer_mask.is_some() {
+            self.draw.order.retain(|&i| {
+                if let Some(entity) = scene.entities.get(i) { return view.shows_entity(entity); }
+                scene.particle_draws.get(i - scene.entities.len())
+                    .and_then(|particle| self.transforms.entity_index(particle.owner))
+                    .is_some_and(|owner| view.shows_entity(&scene.entities[owner]))
+            });
+        }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        finish_region!(self, sorting, sort);
         let mut flags = if game {
             scene.graphics
         } else {
@@ -2700,16 +3433,16 @@ impl Renderer {
             &[]
         };
         #[cfg(feature = "post-fx")]
-        let filter = flags.bloom || flags.aa || !custom_passes.is_empty();
+        if custom_passes.len() > crate::material::MAX_POST_EFFECTS {
+            return Err("A scene can run at most eight authored post-processing passes".into());
+        }
+        #[cfg(feature = "post-fx")]
+        let filter = flags.bloom || flags.aa || !custom_passes.is_empty() || !view.effects.is_neutral();
         #[cfg(not(feature = "post-fx"))]
         let filter = false;
         #[cfg(feature = "post-fx")]
         if filter && self.filters.is_none() {
-            self.filters = Some(filters::Filters::new(
-                &self.device,
-                &self.config,
-                &self.texture_layout,
-            ));
+            self.ensure_filters();
         }
         #[cfg(feature = "post-fx")]
         if !custom_passes.is_empty() {
@@ -2728,20 +3461,22 @@ impl Renderer {
             |i| self.transforms.at(i),
             walls,
             &mut self.light_maps,
+            self.light_limit,
         );
         let lights = &self.light_maps[..light_count];
-        if transport {
+        if transport && clip[2] > 0 && clip[3] > 0 {
             #[cfg(test)]
             let rows = self.transport_rows;
             #[cfg(not(test))]
             let rows = transport::AUTHORED_ROWS;
-            let (w, h, map) = self.transport_scratch.gather(
+            let (w, h, map) = self.transport_scratch.gather_projected(
                 view,
                 self.config.width as f32 / self.config.height as f32,
                 rows,
                 flags,
                 walls,
                 lights,
+                framing_active.then_some(projection),
             );
             if self
                 .transport
@@ -2751,6 +3486,7 @@ impl Renderer {
                 self.last_transport.clear();
                 self.transport = Some(filters::Target::new(
                     &self.device,
+                    "MIR indirect light transport",
                     &self.texture_layout,
                     &self.transport_sampler,
                     w,
@@ -2769,20 +3505,28 @@ impl Renderer {
                 e.ui.as_ref()
                     .is_some_and(|u| u.toggle_effect.is_some() || u.kind == crate::UiKind::Panel)
             });
-        let mut params = [[0f32; 4]; 13];
-        params[12][0] = u8::from(scene.monochrome_materials) as f32;
-        if flags.gi || flags.ao {
-            params[12][2] = 1. / self.config.width as f32;
-            params[12][3] = 1. / self.config.height as f32;
+        let mut params = [[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2];
+        let mode = MAX_LIGHT_LIMIT * 3;
+        params[mode + 1][0] = light_count as f32;
+        // No time-dependent uniform writes for legacy materials.
+        if scene.entities.iter().any(|entity| entity.visual.as_ref().is_some_and(|visual|
+            matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. }))))
+        {
+            params[mode + 1][1] = if scene.material_time.is_finite() { scene.material_time } else { 0. };
         }
-        for (i, light) in lights.iter().take(4).enumerate() {
+        params[mode][0] = u8::from(scene.monochrome_materials) as f32;
+        if (flags.gi || flags.ao) && clip[2] > 0 && clip[3] > 0 {
+            params[mode][2] = 1. / self.config.width as f32;
+            params[mode][3] = 1. / self.config.height as f32;
+        }
+        for (i, light) in lights.iter().enumerate() {
             params[i * 3] = [light.center.x, light.center.y, light.radius, -1.];
             params[i * 3 + 2] = light.color;
             if let Some((axis, spread)) = light.cone {
                 params[i * 3] = [light.center.x, light.center.y, light.radius, 1.];
                 params[i * 3 + 1] = [axis.x, axis.y, spread, 0.];
                 params[i * 3 + 2] = light.color;
-                params[12][1] = 1.;
+                params[mode][1] = 1.;
             }
         }
         if self.last_lamps != Some(params) {
@@ -2798,23 +3542,30 @@ impl Renderer {
             light_count,
         };
         // The list and transforms leave `self` while the entity pass borrows the renderer's resources.
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let entity_geometry = profile_region!(self, "MIR entity geometry");
         let mut list = std::mem::take(&mut self.draw);
         let transforms = std::mem::take(&mut self.transforms);
         let built = list.entities(scene, &transforms, self, &pass);
         self.transforms = transforms;
         self.draw = list;
         let has_hud_draws = built?;
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        finish_region!(self, entity_geometry, geometry);
         let scan = game && scene.entities.iter().any(|entity| entity.scanlines);
         let grain = game && scene.entities.iter().any(|entity| entity.film_grain);
-        let solid_eligible = self.solid_rasterizer_verified
+        let solid_eligible = camera_output.is_none()
+            && self.solid_rasterizer_verified
             && self.surface.is_some()
             && game
             && view.mode == "2d"
+            && !clipped
             && !view.grid
             && !has_hud_draws
             && light_count == 0
             && flags.disabled()
             && scene.post_process.is_empty()
+            && view.effects.is_neutral()
             && !scene.monochrome_materials
             && !scan
             && !grain;
@@ -2835,6 +3586,19 @@ impl Renderer {
         } else {
             None
         };
+        if let Some(bindless) = &mut self.bindless {
+            if let Some(old) = bindless.prepare(
+                &self.device, &self.pages, &self.textures, &self.white,
+                [&self.sampler, &self.transport_sampler],
+            ) {
+                for draws in &mut self.world_draws {
+                    draws.retire_textures(&old);
+                }
+            }
+            if game {
+                bindless.merge(&mut self.draw);
+            }
+        }
         // A blend mode the loaded game did not declare (an editor scene) is built here.
         for (_, style) in &self.draw.batches {
             let pipelines = match style.material {
@@ -2852,14 +3616,16 @@ impl Renderer {
             );
         }
         let quads = self.draw.quads.len() as u32;
-        let camera = view
-            .matrix(self.config.width as f32 / self.config.height as f32)
-            .to_cols_array();
-        if self.last_camera != Some(camera) {
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let upload = profile_region!(self, "MIR instance and camera upload");
+        let camera = projection.to_cols_array();
+        let camera_changed = self.last_camera != Some(camera);
+        if camera_changed {
             self.queue
                 .write_buffer(&self.camera, 0, bytemuck::cast_slice(&camera));
             self.last_camera = Some(camera);
         }
+        let mut quads_changed = false;
         if !self.draw.quads.is_empty() {
             self.prepare_quads(self.draw.quads.len(), true)?;
         }
@@ -2872,6 +3638,11 @@ impl Renderer {
             let current: &[u8] = bytemuck::cast_slice(&self.draw.quads);
             let uploaded: &[u8] = bytemuck::cast_slice(&self.uploaded_quads);
             if quad_slot.is_some() {
+                quads_changed = true;
+                #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                if let Some(profiler) = &mut self.profiler {
+                    profiler.cpu.instance_upload_bytes += current.len();
+                }
                 #[cfg(feature = "zero-alloc")]
                 if !self.queue.try_write_idle_buffer(quad_buffer, current) {
                     for (index, chunk) in current.chunks(UPLOAD_CHUNK).enumerate() {
@@ -2880,18 +3651,55 @@ impl Renderer {
                 }
                 self.uploaded_quads.clear();
             } else if uploaded.get(..current.len()) != Some(current) {
-                // Writes of at most 1 MiB come from the reserved upload pool; a larger one
-                // would allocate a staging buffer every frame.
-                for (index, chunk) in current.chunks(UPLOAD_CHUNK).enumerate() {
-                    self.queue.write_buffer(&self.quads, (index * UPLOAD_CHUNK) as u64, chunk);
+                quads_changed = true;
+                let bytes = if self.visibility.is_some() {
+                    visibility::upload_changed(&self.queue, &self.quads, &self.uploaded_quads, &self.draw.quads)
+                } else {
+                    // Bounded chunks use the reserved upload pool.
+                    for (index, chunk) in current.chunks(UPLOAD_CHUNK).enumerate() {
+                        self.queue.write_buffer(&self.quads, (index * UPLOAD_CHUNK) as u64, chunk);
+                    }
+                    current.len()
+                };
+                #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                if let Some(profiler) = &mut self.profiler {
+                    profiler.cpu.instance_upload_bytes += bytes;
                 }
+                let _ = bytes;
                 std::mem::swap(&mut self.uploaded_quads, &mut self.draw.quads);
             }
         }
         let batches = &self.draw.batches;
-        let reflect = batches
-            .iter()
+        let visible = clip[2] > 0 && clip[3] > 0;
+        let reflect = visible && batches.iter()
             .any(|(_, style)| style.texture == Some(TextureSource::Reflection));
+        let visibility_dispatch = if let Some(visibility) = &mut self.visibility {
+            if game && visible {
+                let occluder = if view.mode == "2d" && !reflect && !flags.bloom && quads != 0 {
+                    visibility::opaque_candidate(batches, &self.uploaded_quads[..quads as usize])
+                } else {
+                    None
+                };
+                visibility.prepare(
+                    &self.device, &self.queue, &self.camera, quad_buffer, batches, quads,
+                    occluder, camera_changed || quads_changed,
+                )
+            } else {
+                visibility.invalidate();
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dispatch) = visibility_dispatch {
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            if let Some(profiler) = &mut self.profiler {
+                profiler.cpu.visibility_upload_bytes += dispatch.uploaded_bytes;
+            }
+            let _ = dispatch.uploaded_bytes;
+        }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        finish_region!(self, upload, upload);
         let stats = FrameStats {
             world_draws: draw_list::world_batches(batches, false, hud).count() as u32,
             reflection_draws: if reflect {
@@ -2905,8 +3713,9 @@ impl Renderer {
                 0
             },
             quads,
+            ..Default::default()
         };
-        let frame = if let Some(surface) = &self.surface {
+        let frame = if camera_output.is_none() && let Some(surface) = &self.surface {
             self.surface_image_valid = false;
             let Some(frame) = self.acquire(surface)? else { return Ok(()) };
             Some(frame)
@@ -2915,9 +3724,7 @@ impl Renderer {
         };
         // A frame the surface could not provide records nothing, so it keeps the previous counts.
         self.frame_stats = stats;
-        let output = frame
-            .as_ref()
-            .map(|f| &f.texture)
+        let output = camera_output.map(|(texture, _)| texture).or(frame.as_ref().map(|f| &f.texture))
             .or(self.offscreen.as_ref())
             .unwrap();
         if !reflect {
@@ -2927,11 +3734,16 @@ impl Renderer {
             self.hud_draws.clear();
         }
         if reflect && self.reflection.is_none() {
-            self.reflection = Some(reflection::Reflection::new(
-                &self.device,
-                &self.config,
-                &self.texture_layout,
-            ));
+            let reflection = reflection::Reflection::new(&self.device, &self.config, &self.texture_layout);
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            let reflection = {
+                let mut reflection = reflection;
+                if let Some(pipeline) = self.shader_overrides.as_ref().and_then(|sources| sources.reflection.clone()) {
+                    reflection.replace_downsample(pipeline);
+                }
+                reflection
+            };
+            self.reflection = Some(reflection);
         }
         let surface_view = frame.as_ref().filter(|_| self.frame_image.is_none())
             .map(|frame| {
@@ -2939,12 +3751,15 @@ impl Renderer {
                 if cfg!(target_os = "macos") && self.adapter_backend == wgpu::Backend::Metal {
                     return frame.color_attachment();
                 }
-                frame.texture.create_view(&Default::default())
+                self.surface_texture_view(frame)
             });
-        let target = self.frame_image.as_ref().map(|image| &image.view)
+        let target = camera_output.map(|(_, view)| view)
+            .or(self.frame_image.as_ref().map(|image| &image.view))
             .or(surface_view.as_ref())
             .or(self.offscreen_view.as_ref())
             .unwrap();
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let encode = profile_region!(self, "MIR encode render passes");
         let mut encoder = self.frame_encoder("MIR frame");
         let clear = wgpu::Color {
             r: if scene.monochrome_materials { 0.032 } else { 0.026 },
@@ -2967,41 +3782,64 @@ impl Renderer {
                 false
             };
             if recorded {
+                #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                finish_region!(self, encode, encode);
                 let submission = self.submit_frame(encoder);
                 if let Some(path) = self.capture_path.take() {
                     self.save_png(output, &path)?;
                 }
                 self.finish_frame(frame, submission)?;
                 self.presented_solid_frame = solid_frame;
+                self.last_camera_effects = view.effects;
                 return Ok(());
             }
         }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let mut pass_batch = self.profiler.as_mut()
+            .and_then(|profiler| profiler.begin(self.presented_frames + 1, view.camera_id));
         let transport_group = self
             .transport
             .as_ref()
             .map_or(&self.white.bind_group, |field| &field.group);
-        #[cfg(feature = "post-fx")]
-        let emission = if flags.bloom {
-            Some(self.filters.as_mut().unwrap().emission_target(&self.device))
-        } else {
-            None
-        };
-        #[cfg(not(feature = "post-fx"))]
-        let emission: Option<wgpu::TextureView> = None;
-        #[cfg(feature = "post-fx")]
-        let scene_target = if filter {
-            &self.filters.as_ref().unwrap().scene.view
-        } else {
-            target
-        };
-        #[cfg(not(feature = "post-fx"))]
-        let scene_target = target;
         let has_controls = hud && has_hud_draws;
         let hud_depth_reset = self.hud_depth_reset.as_ref().filter(|_| {
             game && has_controls && !scan && !grain && !filter
         });
         #[cfg(not(target_arch = "wasm32"))]
         let hud_depth_reset = hud_depth_reset.filter(|_| self.viewport_timer.is_none());
+        let plan = self.graph_cache.view(graph::ViewKey {
+            visibility: match visibility_dispatch {
+                Some(dispatch) if dispatch.compute => graph::Visibility::Cull,
+                Some(_) => graph::Visibility::Resident,
+                None => graph::Visibility::Direct,
+            },
+            reflection_levels: if reflect { self.reflection.as_ref().unwrap().levels.len() as u8 } else { 0 },
+            bloom: flags.bloom,
+            fxaa: flags.aa,
+            camera: if view.effects.is_neutral() { graph::CameraFilter::Neutral }
+                else if view.effects.blur_radius == 0 { graph::CameraFilter::Color }
+                else { graph::CameraFilter::Blur },
+            #[cfg(feature = "post-fx")]
+            authored: custom_passes.len() as u8,
+            #[cfg(not(feature = "post-fx"))]
+            authored: 0,
+            overlay: visible && (scan || grain),
+            hud: visible && has_controls && hud_depth_reset.is_none(),
+            copy_to_output: camera_output.is_none() && self.frame_image.is_some(),
+        })?;
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let mut diagnostics = self.diagnostic_frame.as_ref().map(|frame| {
+            if let Some(batch) = &mut pass_batch {
+                batch.view = Some(frame.views.len());
+            }
+            profiling::RenderView::plan(&plan, view.camera_id, false)
+        });
+        #[cfg(feature = "post-fx")]
+        if filter {
+            let filters = self.filters.as_mut().unwrap();
+            filters.prepare_targets(&self.device, plan.full_slots, plan.quarter_slots);
+            filters.prepare_camera(&self.queue, view.effects, clip);
+        }
         if has_controls {
             let pipeline = if game {
                 &self.game_hud_pipeline
@@ -3012,6 +3850,8 @@ impl Renderer {
                 let group = match &style.texture {
                     Some(TextureSource::DebugWire) => &self.white.bind_group,
                     Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
+                    Some(TextureSource::ViewportControl(id)) => self.camera_targets.binding(*id, scene.smooth_sprites)
+                        .unwrap_or(&self.white.bind_group),
                     _ => continue,
                 };
                 self.hud_draws.push(pipeline, group, range.clone());
@@ -3020,210 +3860,341 @@ impl Renderer {
                 camera: self.bind_group.clone(),
                 lighting: (!game).then(|| (self.lamp_group.clone(), transport_group.clone())),
                 quads: quad_buffer.clone(),
+                indirect: None,
                 format: self.config.format,
                 emission: false,
-            }, self.bundle_compilation);
+            }, bundle_compilation);
         }
-        for reflect_pass in [true, false] {
-            if reflect_pass && !reflect {
-                continue;
+        for (index, step) in plan.steps.iter().enumerate() {
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            let started = diagnostics.as_ref().map(|_| std::time::Instant::now());
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            if let Some(batch) = &pass_batch && batch.view.is_some() {
+                batch.step.set(Some(index));
             }
-            let color = if reflect_pass {
-                &self.reflection.as_ref().unwrap().levels[0].0
-            } else {
-                scene_target
-            };
-            let mask = emission.as_ref().filter(|_| !reflect_pass);
-            let attachments = [
-                Some(wgpu::RenderPassColorAttachment {
-                    view: color,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                mask.map(|view| wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-            ];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if reflect_pass {
-                    "Water reflection source"
-                } else {
-                    "MIR viewport"
-                }),
-                color_attachments: &attachments[..if mask.is_some() { 2 } else { 1 }],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.),
-                        store: if !reflect_pass && hud_depth_reset.is_some() {
-                            wgpu::StoreOp::Discard
-                        } else {
-                            wgpu::StoreOp::Store
-                        },
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        self.viewport_timer
-                            .as_ref()
-                            .filter(|_| !reflect_pass)
-                            .map(timing::ViewportTimer::writes)
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    None
-                },
-                occlusion_query_set: None,
-            });
-            let draws = &mut self.world_draws[usize::from(reflect_pass)];
-            for (range, style) in draw_list::world_batches(&self.draw.batches, reflect_pass, hud) {
-                let group = match &style.texture {
-                    Some(TextureSource::DebugWire) => unreachable!("debug wires draw in the controls pass"),
-                    Some(TextureSource::LightDepth) => &self.white.bind_group,
-                    Some(TextureSource::Reflection) if reflect_pass => {
-                        draws.push(&self.water_capture_mask, &self.white.bind_group, range.clone());
-                        continue;
-                    }
-                    Some(TextureSource::Reflection) => &self.reflection.as_ref().unwrap().sampled,
-                    Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
-                    Some(TextureSource::Page(page)) => {
-                        let texture = &self.pages[*page as usize];
-                        if scene.smooth_sprites {
-                            texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group)
-                        } else {
-                            &texture.bind_group
+            let _ = index;
+            match step.kind {
+                graph::PassKind::Visibility => {
+                    let label = "MIR visibility";
+                    let timestamps = pass_timestamps!(pass_batch.as_ref(), label, None).map(|writes| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set: writes.query_set,
+                            beginning_of_pass_write_index: writes.beginning_of_pass_write_index,
+                            end_of_pass_write_index: writes.end_of_pass_write_index,
                         }
-                    }
-                    Some(TextureSource::Asset(id)) => {
-                        let texture = self.textures.get(id).unwrap_or(&self.white);
-                        if scene.smooth_sprites {
-                            texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group)
-                        } else {
-                            &texture.bind_group
-                        }
-                    }
-                    Some(TextureSource::Mapped(base, map)) =>
-                        &self.material_maps[&(*base, *map, scene.smooth_sprites)],
-                    None => &self.white.bind_group,
-                };
-                let direct = style.texture == Some(TextureSource::LightDepth);
-                let custom = style
-                    .material
-                    .and_then(|slot| self.material_pipelines[slot].pipeline.as_ref().ok());
-                let mode = style.blend as usize;
-                let built = "blend pipelines are built after the entity pass";
-                let pipeline = if direct {
-                        &self.direct_light
+                    });
+                    self.visibility.as_mut().unwrap().encode(
+                        &mut encoder, visibility_dispatch.unwrap(), label, timestamps,
+                    );
+                }
+                graph::PassKind::Reflection | graph::PassKind::World => {
+                    let reflect_pass = step.kind == graph::PassKind::Reflection;
+                    let color = if reflect_pass {
+                        &self.reflection.as_ref().unwrap().levels[0].0
                     } else {
-                        custom.unwrap_or(&self.sprites).color[mode].as_ref().expect(built)
+                        #[cfg(feature = "post-fx")]
+                        {
+                            match step.writes[0] {
+                                graph::Attachment::Fixed(graph::Storage::ViewColor) => target,
+                                attachment => self.filters.as_ref().unwrap().color_view(attachment, target),
+                            }
+                        }
+                        #[cfg(not(feature = "post-fx"))]
+                        { target }
                     };
+                    #[cfg(feature = "post-fx")]
+                    let mask = (step.writes.len() == 3).then(|| {
+                        self.filters.as_ref().unwrap().color_view(step.writes[1], target)
+                    });
+                    #[cfg(not(feature = "post-fx"))]
+                    let mask: Option<&wgpu::TextureView> = None;
+                    let attachments = [
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: color,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        mask.map(|view| wgpu::RenderPassColorAttachment {
+                            view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ];
+                    let label = if reflect_pass { "Water reflection source" } else { "MIR viewport" };
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(label),
+                        color_attachments: &attachments[..if mask.is_some() { 2 } else { 1 }],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.),
+                                store: if !reflect_pass && hud_depth_reset.is_some() {
+                                    wgpu::StoreOp::Discard
+                                } else {
+                                    wgpu::StoreOp::Store
+                                },
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: pass_timestamps!(pass_batch.as_ref(), label, {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.viewport_timer
+                                    .as_ref()
+                                    .filter(|_| !reflect_pass)
+                                    .map(timing::ViewportTimer::writes)
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            None
+                        }),
+                        occlusion_query_set: None,
+                    });
+                    if clip[2] == 0 || clip[3] == 0 { continue; }
+                    if clipped {
+                        pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
+                    }
+                    let draws = &mut self.world_draws[usize::from(reflect_pass)];
+                    for (batch, (range, style)) in draw_list::indexed_world_batches(&self.draw.batches, reflect_pass, hud) {
+                        let args = visibility_dispatch.map(|_| batch as u64 * 16);
+                        let table = (style.texture == Some(TextureSource::Bindless))
+                            .then(|| self.bindless.as_ref().expect("bindless batch"));
+                        let group = match &style.texture {
+                            Some(TextureSource::Bindless) => table.unwrap().group(scene.smooth_sprites),
+                            Some(TextureSource::DebugWire) => unreachable!("debug wires draw in the controls pass"),
+                            Some(TextureSource::LightDepth) => &self.white.bind_group,
+                            Some(TextureSource::Reflection) if reflect_pass => {
+                                draws.push_with_args(&self.water_capture_mask, &self.white.bind_group, range.clone(), args);
+                                continue;
+                            }
+                            Some(TextureSource::Reflection) => &self.reflection.as_ref().unwrap().sampled,
+                            Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
+                            Some(TextureSource::Viewport(id) | TextureSource::ViewportControl(id)) =>
+                                self.camera_targets.binding(*id, scene.smooth_sprites).unwrap_or(&self.white.bind_group),
+                            Some(TextureSource::Page(page)) => {
+                                let texture = &self.pages[*page as usize];
+                                if scene.smooth_sprites {
+                                    texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group)
+                                } else {
+                                    &texture.bind_group
+                                }
+                            }
+                            Some(TextureSource::Asset(id)) => {
+                                let texture = self.textures.get(id).unwrap_or(&self.white);
+                                if scene.smooth_sprites {
+                                    texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group)
+                                } else {
+                                    &texture.bind_group
+                                }
+                            }
+                            Some(TextureSource::Mapped(base, maps)) =>
+                                &self.material_maps[&(*base, *maps, scene.smooth_sprites)],
+                            None => &self.white.bind_group,
+                        };
+                        let direct = style.texture == Some(TextureSource::LightDepth);
+                        let sprites = if let Some(table) = table {
+                            self.frame_stats.bindless_draws += 1;
+                            &table.pipelines
+                        } else {
+                            style.material.and_then(|slot| self.material_pipelines[slot].pipeline.as_ref().ok())
+                                .unwrap_or(&self.sprites)
+                        };
+                        let mode = style.blend as usize;
+                        let built = "blend pipelines are built after the entity pass";
+                        let pipeline = if direct {
+                                &self.direct_light
+                            } else {
+                                sprites.color[mode].as_ref().expect(built)
+                            };
+                        #[cfg(feature = "post-fx")]
+                        let pipeline = if mask.is_none() {
+                                pipeline
+                            } else if direct {
+                                &self.emissive_light
+                            } else {
+                                sprites.bloom[mode].as_ref().expect(built)
+                            };
+                        draws.push_with_args(pipeline, group, range.clone(), args);
+                    }
+                    let (vertices, indirect) = visibility_dispatch.map_or((quad_buffer, None), |_| {
+                        let (visible, args) = self.visibility.as_ref().unwrap().buffers();
+                        (visible, Some(args.clone()))
+                    });
+                    draws.prepare(&self.device, draw_bundle::Bindings {
+                        camera: self.bind_group.clone(),
+                        lighting: Some((self.lamp_group.clone(), transport_group.clone())),
+                        quads: vertices.clone(),
+                        indirect,
+                        format: self.config.format,
+                        emission: mask.is_some(),
+                    }, bundle_compilation);
+                    self.frame_stats.world_texture_bindings += draws.texture_changes();
+                    draws.draw(&mut pass);
+                    if !reflect_pass && let Some(reset) = hud_depth_reset {
+                        // Preserve the independent HUD depth test without another Metal pass.
+                        pass.set_pipeline(reset);
+                        pass.draw(0..3, 0..1);
+                        self.hud_draws.draw(&mut pass);
+                    }
+                }
+                graph::PassKind::ReflectionMip(index) => {
+                    self.reflection.as_ref().unwrap().encode_mip(
+                        index,
+                        &mut encoder,
+                        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                        pass_batch.as_ref(),
+                    );
+                }
                 #[cfg(feature = "post-fx")]
-                let pipeline = if mask.is_none() {
-                        pipeline
-                    } else if direct {
-                        &self.emissive_light
-                    } else {
-                        custom.unwrap_or(&self.sprites).bloom[mode].as_ref().expect(built)
-                    };
-                draws.push(pipeline, group, range.clone());
+                graph::PassKind::Filter(effect) => {
+                    self.filters.as_ref().unwrap().encode(
+                        step, effect, &mut encoder, target, custom_passes, clip,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.camera_effect_timer.as_ref(),
+                        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                        pass_batch.as_ref(),
+                    );
+                }
+                graph::PassKind::Overlay => {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Post-process scanlines"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: pass_timestamps!(pass_batch.as_ref(), "Post-process scanlines", None),
+                        occlusion_query_set: None,
+                    });
+                    if clipped {
+                        pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
+                    }
+                    if scan {
+                        pass.set_pipeline(&self.post);
+                        pass.draw(0..3, 0..1);
+                    }
+                    if grain {
+                        pass.set_pipeline(&self.grain);
+                        let seed = (self.presented_frames.saturating_add(self.retained_solid_frames) % 65521) as u32;
+                        pass.draw(0..3, seed..seed + 1);
+                    }
+                }
+                graph::PassKind::Hud => {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Game controls"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: pass_timestamps!(pass_batch.as_ref(), "Game controls", None),
+                        occlusion_query_set: None,
+                    });
+                    if clipped {
+                        pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
+                    }
+                    self.hud_draws.draw(&mut pass);
+                }
+                graph::PassKind::PresentCopy => {
+                    self.frame_image.as_ref().unwrap().copy_to(&mut encoder, output);
+                }
+                _ => unreachable!("view render plan contains a non-view pass"),
             }
-            draws.prepare(&self.device, draw_bundle::Bindings {
-                camera: self.bind_group.clone(),
-                lighting: Some((self.lamp_group.clone(), transport_group.clone())),
-                quads: quad_buffer.clone(),
-                format: self.config.format,
-                emission: mask.is_some(),
-            }, self.bundle_compilation);
-            draws.draw(&mut pass);
-            if !reflect_pass && let Some(reset) = hud_depth_reset {
-                // Preserve the independent HUD depth test without another Metal pass.
-                pass.set_pipeline(reset);
-                pass.draw(0..3, 0..1);
-                self.hud_draws.draw(&mut pass);
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            if let Some(started) = started {
+                diagnostics.as_mut().unwrap().passes[index].cpu_ms = Some(started.elapsed().as_secs_f64() * 1000.);
             }
-            drop(pass);
-            if reflect_pass {
-                self.reflection.as_ref().unwrap().filter(&mut encoder);
-            }
-        }
-        #[cfg(feature = "post-fx")]
-        if filter {
-            self.filters
-                .as_mut()
-                .unwrap()
-                .apply(&self.device, &mut encoder, target, flags, custom_passes);
-        }
-        if scan || grain {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Post-process scanlines"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if scan {
-                pass.set_pipeline(&self.post);
-                pass.draw(0..3, 0..1);
-            }
-            if grain {
-                pass.set_pipeline(&self.grain);
-                let seed = (self.presented_frames.saturating_add(self.retained_solid_frames) % 65521) as u32;
-                pass.draw(0..3, seed..seed + 1);
-            }
-        }
-        if has_controls && hud_depth_reset.is_none() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Game controls"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            self.hud_draws.draw(&mut pass);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(timer) = &self.viewport_timer {
-            timer.resolve(&mut encoder);
+            timer.resolve_inline(&mut encoder);
         }
-        if let Some(image) = &self.frame_image {
-            image.copy_to(&mut encoder, output);
+        #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
+        if !view.effects.is_neutral() && let Some(timer) = &self.camera_effect_timer {
+            timer.resolve_inline(&mut encoder);
         }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        if let Some(batch) = &mut pass_batch {
+            if diagnostics.is_some() && visibility_dispatch.is_some() {
+                let (_, args) = self.visibility.as_ref().unwrap().buffers();
+                batch.capture_cull(&mut encoder, args,
+                    self.draw.batches.iter().map(|(_, style)| draw_list::is_world(style, false, hud)));
+            }
+            batch.resolve_inline(&mut encoder);
+        }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        if let Some(mut view) = diagnostics {
+            let before = if visible {
+                draw_list::world_batches(&self.draw.batches, false, hud)
+                    .map(|(range, _)| range.end - range.start).sum()
+            } else {
+                0
+            };
+            view.instances_before = Some(before);
+            view.indirect = visibility_dispatch.is_some();
+            view.instances_after = (!view.indirect).then_some(before);
+            view.draws = self.frame_stats;
+            view.gpu_pending = pass_batch.as_ref().is_some_and(|batch| batch.readback_bytes() != 0);
+            use profiling::TexturePath;
+            view.textures = if view.draws.bindless_draws != 0 {
+                TexturePath::Bindless
+            } else if let Some(bindless) = &self.bindless {
+                if bindless.over_capacity(self.gpu_textures()) { TexturePath::SlotLimit }
+                else { TexturePath::NoCompatibleRuns }
+            } else if self.bindless_requested {
+                TexturePath::Unsupported
+            } else {
+                TexturePath::Disabled
+            };
+            self.diagnostic_frame.as_mut().unwrap().views.push(view);
+        }
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        finish_region!(self, encode, encode);
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        let submit = profile_region!(self, "MIR submit render commands");
         let submission = self.submit_frame(encoder);
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        {
+            finish_region!(self, submit, submit);
+            if let Some(batch) = pass_batch {
+                self.profiler.as_mut().unwrap().submitted(batch, &self.queue);
+            }
+        }
+        if camera_output.is_some() {
+            // Each subview reuses prepared draw and upload resources. Finish that work
+            // before lending the same storage to the next view.
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+            #[cfg(target_arch = "wasm32")]
+            let _ = submission;
+            return Ok(());
+        }
         if let Some(path) = self.capture_path.take() {
             self.save_png(output, &path)?;
         }
         self.finish_frame(frame, submission)?;
         self.presented_solid_frame = solid_frame;
+        self.last_camera_effects = view.effects;
         Ok(())
     }
     fn read_pixels(&self, texture: &wgpu::Texture, output_bgra: bool) -> Result<Vec<u8>, String> {
@@ -3351,8 +4322,11 @@ impl draw_list::Resources for Renderer {
     fn texture(&self, id: Uuid) -> Option<draw_list::TextureInfo> {
         self.texture_info(id)
     }
-    fn mapped(&self, base: Option<Uuid>, map: Uuid, smooth: bool) -> bool {
-        self.material_maps.contains_key(&(base, map, smooth))
+    fn viewport(&self, id: Uuid) -> Option<(draw_list::TextureInfo, [f32; 4])> {
+        Some((self.viewport_texture_info(id)?, self.viewport_uv(id)?))
+    }
+    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) -> bool {
+        self.material_maps.contains_key(&(base, maps, smooth))
     }
     fn material_slot(&self, program: &crate::material::MaterialProgram) -> Option<usize> {
         if !self.material_programs_enabled {
@@ -3383,6 +4357,7 @@ fn quad(out: &mut Vec<Quad>, corners: [[f32; 3]; 4], matrix: Mat4, color: [f32; 
         sheet: [0; 4],
         image_uv: [-1.; 4],
         local: [-1.; 4],
+        user_parameters: [0.; 4],
         bounce_albedo: [color[0], color[1], color[2]],
         uv: [0., 0., 1., 1.],
     });
@@ -3440,6 +4415,53 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GPU adapter"]
+    fn viewport_texture_samples_previous_completed_camera_and_resizes() {
+        let mut project = crate::Project::new("Viewport capture".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.scene.graphics = Default::default();
+        let mut main = crate::Entity::empty("Main", [0.;3]);
+        main.camera = Some(crate::camera::Camera2D { primary: true, zoom: 1., ..Default::default() });
+        let mut source = crate::Entity::empty("Source", [10.,0.,0.]);
+        source.camera = Some(crate::camera::Camera2D {
+            zoom: 1.,
+            framing: crate::camera::CameraFraming2D { viewport: Some([0.,0.,0.25,0.25]), ..Default::default() },
+            ..Default::default()
+        });
+        let mut monitor = crate::Entity::sprite("Monitor", [0.;3], [0.6,0.6,1.], [1.;4]);
+        monitor.visual.as_mut().unwrap().viewport_texture = Some(source.id);
+        let mut patch = crate::Entity::sprite("Patch", [10.,0.,0.], [4.,4.,1.], [1.,0.,0.,1.]);
+        patch.visual.as_mut().unwrap().unlit = true;
+        project.scene.entities.extend([main,source,monitor,patch]);
+        project.validate().unwrap();
+        let runtime = crate::runtime::Runtime::from_current_scene(&project).unwrap();
+        let view = runtime.play_camera().unwrap();
+        assert!(view.has_overlays());
+        let mut scene = runtime.presentation_snapshot_for(&view);
+        let mut gpu = pollster::block_on(Renderer::offscreen(64,64)).unwrap();
+        let assert_center = |gpu:&Renderer, width:usize, height:usize, expected:[u8;3]| {
+            let frame=gpu.pixels().unwrap();
+            let start=(height/2*width+width/2)*4;
+            let pixel=&frame[start..start+3];
+            assert!(pixel.iter().zip(expected).all(|(&a,b)| a.abs_diff(b)<=2), "center={pixel:?}, expected={expected:?}");
+        };
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,64,64,[0,0,0]);
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,64,64,[255,0,0]);
+        scene.entities.iter_mut().find(|e| e.name=="Patch").unwrap().visual.as_mut().unwrap().color = [0.,1.,0.,1.];
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,64,64,[255,0,0]);
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,64,64,[0,255,0]);
+        gpu.resize(80,48);
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,80,48,[0,0,0]);
+        gpu.render(&scene,&view,None).unwrap();
+        assert_center(&gpu,80,48,[0,255,0]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
     fn material_parameters_use_raw_bytes_before_filtering_the_same_sprite_png() {
         use crate::authoring::{Material2D, Shader2D};
         let mut gpu = pollster::block_on(Renderer::offscreen(129, 129)).unwrap();
@@ -3477,6 +4499,172 @@ mod tests {
         }
         assert_eq!(gpu.gpu_textures(), 1);
         assert_eq!(gpu.gpu_pixels(), 4);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn planar_shapes_match_editor_play_and_packaged_pixels() {
+        use crate::{package::GamePackage, runtime::Runtime};
+        let project = crate::shape_geometry::fixture();
+        let play = Runtime::from_current_scene(&project).unwrap();
+        let game = GamePackage::new(project.clone());
+        let game = GamePackage::from_json(&game.to_json().unwrap()).unwrap();
+        let standalone = Runtime::new(&game.project).unwrap();
+        let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        let view = View { grid: false, ..Default::default() };
+        gpu.render_editor(&project.scene, &view, None, &[]).unwrap();
+        let editor = gpu.pixels().unwrap();
+        gpu.render(&play.presentation_snapshot_for(&view), &view, None).unwrap();
+        assert_eq!(editor, gpu.pixels().unwrap());
+        gpu.render(&standalone.presentation_snapshot_for(&view), &view, None).unwrap();
+        assert_eq!(editor, gpu.pixels().unwrap());
+
+        // Confirm visible interior colors and background in the concave corner/disc bounds.
+        for (index, local, rgb) in [
+            (0, glam::Vec2::ZERO, [255, 0, 0]),
+            (1, glam::Vec2::new(0.25, -0.25), [0, 255, 0]),
+            (2, glam::Vec2::new(-0.4, -0.4), [0, 0, 255]),
+            (3, glam::Vec2::ZERO, [255, 255, 0]),
+        ] {
+            let point = project.scene.entities[index].transform.matrix().transform_point3(local.extend(0.));
+            let p = view.matrix(1.).project_point3(point);
+            let x = ((p.x + 1.) * 64.) as usize;
+            let y = ((1. - p.y) * 64.) as usize;
+            let start = (y * 128 + x) * 4;
+            assert_eq!(&editor[start..start + 3], &rgb, "shape {index}");
+        }
+    }
+
+    #[test]
+    fn primitive_interstage_components_fit_webgl2_limit() {
+        use wgpu::naga::{Binding, TypeInner, VectorSize};
+        let extended = "fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32> { return rgba * parameters + extra; }";
+        for views in [SpriteViews::SrgbAndLinear, SpriteViews::SrgbOnly] {
+            for (material, v2) in [(DEFAULT_MATERIAL, false), (extended, true)] {
+                let source = primitive_source_with_inputs(material, views, v2);
+                let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap();
+                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::default())
+                    .validate(&module).unwrap();
+                let (_, output) = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("Output")).unwrap();
+                let TypeInner::Struct { members, .. } = &output.inner else { panic!("Expected vertex output struct") };
+                let components = members.iter()
+                    .filter(|member| matches!(member.binding, Some(Binding::Location { .. })))
+                    .map(|member| match module.types[member.ty].inner {
+                        TypeInner::Scalar(_) => 1,
+                        TypeInner::Vector { size, .. } => match size {
+                            VectorSize::Bi => 2,
+                            VectorSize::Tri => 3,
+                            VectorSize::Quad => 4,
+                        },
+                        _ => panic!("Unexpected interstage type"),
+                    }).sum::<u32>();
+                assert!(components <= wgpu::Limits::downlevel_webgl2_defaults().max_inter_stage_shader_components,
+                    "primitive shader needs {components} varying components");
+            }
+        }
+    }
+
+    #[test]
+    fn extended_material_shader_profiles_validate() {
+        use crate::material::MaterialProgram;
+        let program = MaterialProgram::WgslV2 {
+            source: "fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32> {
+                return vec4<f32>(extra.r * parameters.x, time, rgba.b, parameters.w);
+            }".into(),
+        };
+        let wgsl = program.wgsl().unwrap();
+        assert_eq!(serde_json::from_str::<MaterialProgram>(&serde_json::to_string(&program).unwrap()).unwrap(), program);
+        for views in [SpriteViews::SrgbAndLinear, SpriteViews::SrgbOnly] {
+            let source = primitive_source_with_inputs(&wgsl, views, true);
+            let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap();
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::default())
+                .validate(&module).unwrap();
+        }
+        let malformed = MaterialProgram::WgslV2 { source: wgsl.replace("time: f32", "time: vec4<f32>") };
+        assert!(malformed.wgsl().is_err());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn extended_material_inputs_change_pixels_and_alpha() {
+        use crate::{Entity, Project, authoring::{Material2D, Shader2D}, material::MaterialProgram};
+        let mut gpu = pollster::block_on(Renderer::offscreen(64, 64)).unwrap();
+        let extra = Uuid::new_v4();
+        let png = crate::texture::encode_png(&crate::texture::DecodedTexture {
+            width: 1, height: 1, rgba: vec![255, 0, 0, 255],
+        }).unwrap();
+        gpu.set_texture(extra, &png).unwrap();
+        let mut scene = Project::new("Extended material".into(), "empty").unwrap().scene;
+        let mut sprite = Entity::sprite("Material", [0.; 3], [1.; 3], [1.; 4]);
+        let v = sprite.visual.as_mut().unwrap();
+        v.material = Some(Material2D {
+            shader: Shader2D::Unlit, extra_texture: Some(extra), user_parameters: [0.5, 0., 0., 0.5],
+            ..Default::default()
+        });
+        v.material_program = Some(MaterialProgram::WgslV2 {
+            source: "fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32> {
+                return vec4<f32>(extra.r * parameters.x, time, extra.b, parameters.w);
+            }".into(),
+        });
+        scene.entities.push(sprite);
+        scene.entities.push(Entity::sprite("Black backdrop", [0., 0., -0.1], [4., 4., 1.], [0., 0., 0., 1.]));
+        let view = View { grid: false, zoom: 1., ..Default::default() };
+        let sample = |gpu: &Renderer| -> [u8; 4] {
+            let pixels = gpu.pixels().unwrap();
+            pixels[(32 * 64 + 32)*4..(32 * 64 + 33)*4].try_into().unwrap()
+        };
+        scene.material_time = 0.25;
+        gpu.render(&scene, &view, None).unwrap();
+        assert!(gpu.material_fallbacks().next().is_none());
+        let start = sample(&gpu);
+        // 0.5 red × 0.5 alpha and 0.25 green × 0.5 alpha over black.
+        assert!(start[0].abs_diff(137) <= 2 && start[1].abs_diff(99) <= 2 && start[2] <= 2, "{start:?}");
+        scene.material_time = 0.5;
+        gpu.render(&scene, &view, None).unwrap();
+        let next = sample(&gpu);
+        assert_eq!(start[0], next[0]);
+        assert!(next[1].abs_diff(137) <= 2, "{next:?}");
+        scene.entities[0].visual.as_mut().unwrap().material.as_mut().unwrap().user_parameters[3] = 1.;
+        gpu.render(&scene, &view, None).unwrap();
+        let opaque = sample(&gpu);
+        assert!(opaque[0].abs_diff(188) <= 2 && opaque[1].abs_diff(188) <= 2, "{opaque:?}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn normal_map_responds_to_opposite_light_directions() {
+        use crate::{Entity, Project, authoring::Material2D, effects::Light2D};
+        let mut gpu = pollster::block_on(Renderer::offscreen(64, 64)).unwrap();
+        let normal = Uuid::new_v4();
+        let png = crate::texture::encode_png(&crate::texture::DecodedTexture {
+            width: 1, height: 1, rgba: vec![243, 128, 182, 255],
+        }).unwrap();
+        gpu.set_texture(normal, &png).unwrap();
+        let mut scene = Project::new("Normal map".into(), "empty").unwrap().scene;
+        let mut sprite = Entity::sprite("Surface", [0.; 3], [0.7, 0.7, 1.], [0.12, 0.12, 0.12, 1.]);
+        sprite.visual.as_mut().unwrap().material = Some(Material2D { normal_map: Some(normal), ..Default::default() });
+        let mut light = Entity::empty("Lamp", [0.9, 0., 0.]);
+        light.light = Some(Light2D { radius: 3., color: [1., 1., 1., 0.3], ..Default::default() });
+        scene.entities.extend([sprite, light]);
+        let view = View { grid: false, zoom: 1.5, ..Default::default() };
+        let sample = |gpu: &Renderer| -> u8 { gpu.pixels().unwrap()[(32 * 64 + 32) * 4] };
+        gpu.render(&scene, &view, None).unwrap();
+        let right = sample(&gpu);
+        scene.entities[1].transform.position[0] = -0.9;
+        gpu.render(&scene, &view, None).unwrap();
+        let left = sample(&gpu);
+        assert!(right > left + 10, "{right}, {left}");
+        scene.entities[0].visual.as_mut().unwrap().material.as_mut().unwrap().normal_map = None;
+        gpu.render(&scene, &view, None).unwrap();
+        let flat_left = sample(&gpu);
+        scene.entities[1].transform.position[0] = 0.9;
+        gpu.render(&scene, &view, None).unwrap();
+        let flat_right = sample(&gpu);
+        assert!(flat_left.abs_diff(flat_right) <= 3, "{flat_left}, {flat_right}");
     }
 
     #[test]
@@ -3645,7 +4833,12 @@ mod tests {
         };
         for views in [SpriteViews::SrgbAndLinear, SpriteViews::SrgbOnly] {
             check(
-                &format!("{DEFAULT_MATERIAL}{SHADER}{}", views.parameter_shader()),
+                &{
+                    let src = primitive_source(DEFAULT_MATERIAL, views);
+                    #[cfg(feature = "post-fx")]
+                    let src = src.strip_suffix(BLOOM_OUTPUT_SHADER).unwrap().to_owned();
+                    src
+                },
                 &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied", "fs_game_hud"],
             );
         }
@@ -3684,9 +4877,106 @@ mod tests {
                     "vertical",
                     "composite",
                     "fxaa",
+                    "camera_grade",
+                    "camera_blur_x",
+                    "camera_blur_y",
                 ],
             );
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "post-fx", not(target_arch = "wasm32")))]
+    #[ignore = "requires a native GPU adapter"]
+    fn camera_effects_profile_pass_cost() {
+        use crate::{Entity, Project, camera::CameraEffects};
+        let mut scene = Project::new("Camera profile".into(), "empty").unwrap().scene;
+        for (x, color) in [(-1., [0.25, 0.5, 0.25, 1.]), (1., [0.8, 0.4, 0.2, 1.])] {
+            let mut sprite = Entity::sprite("Patch", [x, 0., 0.], [2., 4., 1.], color);
+            sprite.visual.as_mut().unwrap().unlit = true;
+            scene.entities.push(sprite);
+        }
+        let (width, height) = (1280, 720);
+        let mut gpu = pollster::block_on(Renderer::offscreen_profiled(width, height)).unwrap();
+        let mut view = View { zoom: 1., grid: false, ..Default::default() };
+        for (name, effects, passes) in [
+            ("neutral", CameraEffects::default(), 0),
+            ("color", CameraEffects { exposure_ev: 1., ..Default::default() }, 1),
+            ("blur8", CameraEffects { blur_radius: 8, ..Default::default() }, 2),
+        ] {
+            view.effects = effects;
+            let mut gpu_ms = Vec::new();
+            let mut waited_ms = Vec::new();
+            for index in 0..50 {
+                let start = std::time::Instant::now();
+                gpu.render(&scene, &view, None).unwrap();
+                gpu.wait_for_gpu();
+                if index >= 10 {
+                    waited_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                    gpu_ms.extend(gpu.camera_effect_gpu_ms().unwrap());
+                }
+            }
+            waited_ms.sort_by(f64::total_cmp);
+            gpu_ms.sort_by(f64::total_cmp);
+            let p99 = |values: &[f64]| values.last().copied();
+            let bytes = gpu.full_resolution_filter_bytes();
+            assert_eq!(effects.pass_count(), passes);
+            assert_eq!(bytes, width as u64 * height as u64 * 4 * passes as u64);
+            println!("camera_effect={name} passes={passes} filter_target_bytes={bytes} gpu_p99_ms={:?} waited_p99_ms={:?}", p99(&gpu_ms), p99(&waited_ms));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "post-fx")]
+    #[ignore = "requires a native GPU adapter"]
+    fn camera_effects_grade_linear_world_and_blur_edges() {
+        use crate::{Entity, Project, camera::CameraEffects};
+        let mut scene = Project::new("Camera effects".into(), "empty").unwrap().scene;
+        scene.graphics = Default::default();
+        let mut sprite = Entity::sprite("Gray patch", [0.; 3], [4., 4., 1.], [0.25, 0.25, 0.25, 1.]);
+        sprite.visual.as_mut().unwrap().unlit = true;
+        scene.entities.push(sprite);
+        let mut gpu = pollster::block_on(Renderer::offscreen(64, 64)).unwrap();
+        let mut view = View { zoom: 1., grid: false, ..Default::default() };
+        let center = (32 * 64 + 32) * 4;
+        gpu.render(&scene, &view, None).unwrap();
+        let neutral = gpu.pixels().unwrap();
+        assert!(gpu.filters.is_none());
+        let srgb = |linear: f32| ((1.055 * linear.powf(1. / 2.4) - 0.055) * 255.).round() as i32;
+        gpu.prepare_camera_effects();
+        for (ev, want) in [(1., 0.5), (-1., 0.125)] {
+            view.effects.exposure_ev = ev;
+            gpu.render(&scene, &view, None).unwrap();
+            let p = gpu.pixels().unwrap();
+            for channel in 0..3 {
+                assert!((i32::from(p[center+channel]) - srgb(want)).abs() <= 2);
+            }
+            assert_eq!(p[center+3], neutral[center+3]);
+        }
+        view.effects = CameraEffects { gain_rgb: [2., 1., 1.], ..Default::default() };
+        gpu.render(&scene, &view, None).unwrap();
+        let gained = gpu.pixels().unwrap();
+        assert!((i32::from(gained[center]) - srgb(0.5)).abs() <= 2);
+        assert_eq!(&gained[center+1..center+4], &neutral[center+1..center+4]);
+        // A vertical black/white edge runs through x=32. A blur mixes across the edge.
+        scene.entities.clear();
+        for (center, color) in [(-0.5, [0., 0., 0., 1.]), (0.5, [1.; 4])] {
+            let mut sprite = Entity::sprite("Edge half", [center, 0., 0.], [1., 2., 1.], color);
+            sprite.visual.as_mut().unwrap().unlit = true;
+            scene.entities.push(sprite);
+        }
+        view.effects = CameraEffects::default();
+        gpu.render(&scene, &view, None).unwrap();
+        let sharp = gpu.pixels().unwrap();
+        let a = (32 * 64 + 31) * 4;
+        let b = a + 4;
+        view.effects.blur_radius = 8;
+        gpu.render(&scene, &view, None).unwrap();
+        let blurred = gpu.pixels().unwrap();
+        assert!(blurred[a] > sharp[a] && blurred[b] < sharp[b]);
+        view.effects = CameraEffects::default();
+        gpu.render(&scene, &view, None).unwrap();
+        assert_eq!(gpu.pixels().unwrap(), sharp);
     }
 
     #[test]
@@ -3746,6 +5036,14 @@ mod tests {
             assert_eq!(caption_area(rendered), clean_caption);
             assert_ne!(rendered, frame, "the effect should still change the world");
         };
+        #[cfg(feature = "post-fx")]
+        {
+            let mut effected = view.clone();
+            effected.effects.exposure_ev = -1.;
+            effected.effects.blur_radius = 8;
+            gpu.render(&scene, &effected, None).unwrap();
+            assert_hud(&gpu.pixels().unwrap());
+        }
         for (grain, scanlines, monochrome) in [
             (true, false, false),
             (false, true, false),
@@ -4501,6 +5799,28 @@ mod tests {
         assert_eq!(recovery.tile_stream_metrics().unwrap().prepared_frames, 1);
         recovery.render(scene, &camera(-31.5), None).unwrap();
         assert_eq!(recovery.pixels().unwrap(), preserved);
+    }
+
+    #[test]
+    fn web_canvas_uses_compatible_srgb_attachment_without_changing_native_surface() {
+        for (base, srgb) in [
+            (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb),
+            (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb),
+        ] {
+            let mut caps = wgpu::SurfaceCapabilities::default();
+            caps.formats = vec![base];
+            let initial = surface_configuration(&caps, 640, 480, 4096).unwrap();
+            let (native, canvas) = render_surface_configuration(initial.clone(), false);
+            assert_eq!(native.format, base);
+            assert!(canvas.is_none());
+            let (render, canvas) = render_surface_configuration(initial, true);
+            let canvas = canvas.unwrap();
+            assert_eq!(render.format, srgb);
+            assert_eq!(canvas.format, base);
+            assert_eq!(canvas.view_formats, vec![srgb]);
+            assert_eq!((render.width, render.height), (canvas.width, canvas.height));
+            assert!(render.view_formats.is_empty());
+        }
     }
 
     #[test]

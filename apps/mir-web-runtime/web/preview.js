@@ -1,6 +1,6 @@
 import init, { create_viewport } from "./wasm/mir_web_runtime.js";
 const canvas = document.getElementById("game"), status = document.getElementById("status");
-let viewport, worker, scene = null, ready = false, pending = null, parentOrigin = null, nonce = null, lastHeartbeat = performance.now(), lastDiagnostics = "";
+let viewport, worker, scene = null, particleDraws, ready = false, pending = null, parentOrigin = null, nonce = null, lastHeartbeat = performance.now(), lastDiagnostics = "";
 const debug = document.querySelector("#debug");
 const pauseButton = document.querySelector("#pause");
 const stepButton = document.querySelector("#step");
@@ -60,8 +60,8 @@ const defaultView = {
     pitch: 0.5,
     grid: false,
 };
-let fallbackView = defaultView;
-const view = { ...fallbackView };
+let fallbackViewJson = JSON.stringify(defaultView);
+let viewJson = fallbackViewJson;
 const expectedParent = new URLSearchParams(location.search).get("parent");
 function notify(message) {
     if (parentOrigin)
@@ -326,7 +326,7 @@ function pickButton(event) {
     if (!scene || !viewport)
         return null;
     const r = canvas.getBoundingClientRect();
-    const id = viewport.pick(scene, JSON.stringify(view), event.clientX - r.left, event.clientY - r.top, r.width, r.height);
+    const id = viewport.pick(scene, viewJson, event.clientX - r.left, event.clientY - r.top, r.width, r.height);
     return id && JSON.parse(scene).entities.some(e => e.id === id && e.ui?.kind === "button") ? id : null;
 }
 let pointerId = null, drag = null;
@@ -538,6 +538,11 @@ function resumeAudio() { if (!paused && soundContext?.state === "suspended")
 addEventListener("pointerdown", resumeAudio);
 addEventListener("keydown", resumeAudio);
 function start(project, textures = {}, sounds = {}, atlas = null, fonts = {}) {
+    const lightLimit = project.settings?.light_limit ?? 4;
+    if (typeof viewport.set_light_limit === "function")
+        viewport.set_light_limit(lightLimit);
+    else if (lightLimit !== 4)
+        throw new Error("This player cannot configure the 2D light limit.");
     const fontPaths = project.settings?.ui_fonts ?? [];
     if (typeof viewport.set_ui_fonts === "function") {
         viewport.set_ui_fonts(JSON.stringify(fontPaths), JSON.stringify(fonts));
@@ -574,6 +579,8 @@ function start(project, textures = {}, sounds = {}, atlas = null, fonts = {}) {
     usesPad = [...bindings, ...customBindings].some(row => row?.sources.some(source => source.startsWith("Pad")));
     pending = project;
     scene = JSON.stringify(project.scene);
+    particleDraws = undefined;
+    viewJson = fallbackViewJson;
     if (ready) {
         worker.postMessage({ type: "start", project, aspect: canvas.width / canvas.height });
         lastHeartbeat = performance.now();
@@ -646,6 +653,7 @@ try {
                 watch.replaceChildren(...pending.scene.entities.map(e => new Option(e.name, e.id)));
             }
             scene = data.scene;
+            particleDraws = data.particleDraws;
             const opts = data.options;
             if (gameDebug !== opts.debug) {
                 gameDebug = opts.debug;
@@ -679,7 +687,9 @@ try {
                 renderSize = opts.resolution;
                 resize();
             }
-            Object.assign(view, fallbackView, data.camera ? JSON.parse(data.camera) : {});
+            // A runtime view is a complete view value; missing optional fields reset on
+            // a cut. Keep the Rust JSON opaque to preserve 64-bit integer camera masks.
+            viewJson = data.camera ?? fallbackViewJson;
             if (echoGain && data.echo !== echoMix) {
                 echoMix = data.echo;
                 echoGain.gain.setTargetAtTime(echoMix * 0.72, soundContext.currentTime, 0.012);
@@ -707,7 +717,14 @@ try {
         if (scene) {
             try {
                 const start = debug.open ? performance.now() : 0;
-                viewport.render(scene, JSON.stringify(view), undefined);
+                if (particleDraws !== undefined) {
+                    if (typeof viewport.render_with_particles !== "function")
+                        throw new Error("This browser renderer cannot receive particle rows.");
+                    viewport.render_with_particles(scene, viewJson, particleDraws, undefined);
+                }
+                else {
+                    viewport.render(scene, viewJson, undefined);
+                }
                 if (gameDebug && !document.hidden) {
                     const now = performance.now();
                     if (presentedSince === null) {
@@ -782,8 +799,8 @@ window.addEventListener("message", ({ source, origin, data }) => {
     nonce = data.nonce;
     playShortcut =
         typeof data.play_shortcut === "string" ? data.play_shortcut : "";
-    fallbackView = { ...defaultView, ...data.view, grid: false };
-    Object.assign(view, fallbackView);
+    fallbackViewJson = JSON.stringify({ ...defaultView, ...data.view, grid: false });
+    viewJson = fallbackViewJson;
     try {
         start(data.project, data.textures, data.sounds, data.atlas, data.ui_fonts);
     }

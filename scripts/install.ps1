@@ -1,7 +1,7 @@
 # Install a verified, versioned MIR SDK without Git or a native compiler.
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.8.7',
+    [string]$Version = 'v0.8.8',
     [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'MIR'),
     [string]$AssetsDir = '',
     [switch]$NoToolchain
@@ -41,6 +41,26 @@ function Verify([string]$Name, [string]$Path) {
 }
 function HasChecksum([string]$Name) {
     try { $null = Expected $Name; return $true } catch { return $false }
+}
+function Publish-Install([string]$Source, [string]$Destination) {
+    # Windows can briefly keep a verified executable open. Retry only the
+    # same-volume rename, never copy into or replace an existing installation.
+    $delay = 100
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.Directory]::Move($Source, $Destination)
+            return
+        } catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            if ($code -notin 5, 32, 33 -or $attempt -ge 7 -or
+                !(Test-Path -LiteralPath $Source -PathType Container) -or
+                (Test-Path -LiteralPath $Destination)) { throw }
+            Write-Verbose "SDK directory rename blocked (Windows error $code). Retrying in $delay ms."
+            Start-Sleep -Milliseconds $delay
+            $delay = [Math]::Min(2000, $delay * 2)
+        }
+    }
 }
 function Check-Install([string]$Dir) {
     foreach ($name in $files.Keys) { Verify $name (Join-Path $Dir $files[$name]) }
@@ -110,7 +130,7 @@ try {
             Remove-Item -LiteralPath $installer,$checksum
         }
         Check-Install $stage
-        Move-Item -LiteralPath $stage -Destination $target
+        Publish-Install $stage $target
         $stage = $null
         Write-Output "Installed: $target"
     }

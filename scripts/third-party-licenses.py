@@ -28,6 +28,7 @@ import sys
 PUBLIC = {
     "mir-script",
     "mir-engine",
+    "mir-native-io",
     "mir-editor-core",
     "mir-compiler",
     "mir-project",
@@ -92,7 +93,7 @@ summary = collections.Counter(row[2] for row in rows)
 lines = [
     "# Third-party licenses",
     "",
-    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`,",
+    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-native-io`,",
     "`mir-editor-core`, `mir-compiler`, `mir-project`, `mir-mcp-core`, `mir-cli`, `mir-player`,",
     "`mir-server`, `mir-web-runtime`) as normal or build dependencies on any target platform.",
     "Generated from `Cargo.lock` by `scripts/third-party-licenses.py`; do not edit by hand.",
@@ -236,6 +237,10 @@ for name, version, license, _source, vendored in sorted(
     package = candidates[0]
     directory = pathlib.Path(package["manifest_path"]).parent
     files = list(license_files(directory, package.get("license_file")))
+    if name == "tracy-client-sys":
+        # The bundled Tracy C++ source carries its own license below the crate root.
+        bundled_license = directory / "tracy" / "LICENSE"
+        files.append(("tracy/LICENSE", normalize(bundled_license.read_bytes())))
     if not files:
         files = fallback_texts(name, license, package)
         if not files:

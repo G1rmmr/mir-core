@@ -1,5 +1,8 @@
 use wgpu::*;
 
+const DOWNSAMPLE_FRAGMENT: &str = "@fragment fn downsample(v:Vertex)->@location(0) vec4<f32>{return vec4<f32>(sample_at(v.uv),1.);}";
+
+#[cfg(test)]
 pub(super) const DOWNSAMPLE_SHADER: &str = concat!(
     include_str!("fullscreen.wgsl"),
     "@fragment fn downsample(v:Vertex)->@location(0) vec4<f32>{return vec4<f32>(sample_at(v.uv),1.);}",
@@ -51,6 +54,14 @@ impl Reflection {
                         binding: 2,
                         resource: BindingResource::TextureView(view),
                     },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::TextureView(view),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::TextureView(view),
+                    },
                 ],
             })
         };
@@ -66,16 +77,24 @@ impl Reflection {
                 (view, group)
             })
             .collect();
+        let downsample = Self::compile_downsample(device, layout, config.format, super::FULLSCREEN_SHADER);
+        Self {
+            levels,
+            sampled,
+            downsample,
+        }
+    }
+    pub(super) fn compile_downsample(device: &Device, layout: &BindGroupLayout, format: TextureFormat, fullscreen: &str) -> RenderPipeline {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Water downsample"),
-            source: ShaderSource::Wgsl(DOWNSAMPLE_SHADER.into()),
+            source: ShaderSource::Wgsl(format!("{fullscreen}\n{DOWNSAMPLE_FRAGMENT}").into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[layout],
             push_constant_ranges: &[],
         });
-        let downsample = device.create_render_pipeline(&RenderPipelineDescriptor {
+        device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Filter water radiance"),
             layout: Some(&pipeline_layout),
             vertex: VertexState {
@@ -87,7 +106,7 @@ impl Reflection {
             fragment: Some(FragmentState {
                 module: &shader,
                 entry_point: Some("downsample"),
-                targets: &[Some(config.format.into())],
+                targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -95,32 +114,39 @@ impl Reflection {
             multisample: Default::default(),
             multiview: None,
             cache: None,
-        });
-        Self {
-            levels,
-            sampled,
-            downsample,
-        }
+        })
     }
-    pub fn filter(&self, encoder: &mut CommandEncoder) {
-        for pair in self.levels.windows(2) {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Water roughness mip"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &pair[1].0,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.downsample);
-            pass.set_bind_group(0, &pair[0].1, &[]);
-            pass.draw(0..3, 0..1);
-        }
+
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub(super) fn replace_downsample(&mut self, pipeline: RenderPipeline) {
+        self.downsample = pipeline;
+    }
+
+    pub fn encode_mip(
+        &self,
+        index: u8,
+        encoder: &mut CommandEncoder,
+        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+        pass_batch: Option<&super::profiling::PassBatch>,
+    ) {
+        let index = usize::from(index);
+        let pair = &self.levels[index - 1..=index];
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("Water roughness mip"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &pair[1].0,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::BLACK),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: pass_timestamps!(pass_batch, "Water roughness mip", None),
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.downsample);
+        pass.set_bind_group(0, &pair[0].1, &[]);
+        pass.draw(0..3, 0..1);
     }
 }

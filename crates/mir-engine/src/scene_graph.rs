@@ -227,6 +227,32 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
     }
     validate_additive(project, &persistent_ids)?;
     for scene in project.scenes() {
+        // The base's additive and persistent camera rows can all be active together.
+        // Deduplicate persistent IDs, and reserve one slot for a possible legacy primary.
+        let additive = additive_scenes(project, scene.id);
+        let mut explicit = BTreeSet::new();
+        let mut nonexplicit = false;
+        for source in project.scenes() {
+            for entity in &source.entities {
+                if source.id != scene.id && !additive.contains(&source.id)
+                    && !persistent_ids.contains(&entity.id)
+                {
+                    continue;
+                }
+                if let Some(camera) = entity.camera {
+                    if camera.framing.viewport.is_some() { explicit.insert(entity.id); }
+                    else { nonexplicit = true; }
+                }
+            }
+        }
+        let explicit_primary = scene.game_camera().is_some_and(|(_, camera)| {
+            camera.primary && camera.framing.viewport.is_some()
+        });
+        if explicit.len() + usize::from(nonexplicit && !explicit_primary)
+            > crate::camera::MAX_SCREEN_CAMERAS
+        {
+            return Err(format!("{}: additive and persistent cameras exceed four simultaneous viewports", scene.name));
+        }
         let capacity = world_capacity(project, scene);
         if capacity.additive_rows() + capacity.persist_rows == 0 {
             // `prefab::validate` checks worlds that reserve only spawn rows.

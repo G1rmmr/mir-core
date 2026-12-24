@@ -89,6 +89,75 @@ settings, checkpoint restore and a won room. Run `cargo run --locked -p
 mir-engine --example input_allocations` to measure capture, paused controls
 and resumed stepping without tracing or hashing in the measured intervals.
 
+### Real-browser script regression
+
+The `web-shell` CI job runs the WASM guest cases in Node. That proves the
+browser-target runtime, not Safari itself. To execute the same assertions in a
+real Safari window, use temporary build and binding directories:
+
+```sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+CARGO_TARGET_DIR="$work/target" CARGO_INCREMENTAL=0 \
+  cargo build --locked -p mir-web-runtime --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir "$work/web" \
+  "$work/target/wasm32-unknown-unknown/debug/mir_web_runtime.wasm"
+node scripts/test-web-script.mjs "$work/web" --browser
+python3 -m http.server 8765 --bind 127.0.0.1 --directory "$work/web"
+```
+
+Use the workspace-matching wasm-bindgen CLI version (currently 0.2.129).
+Open `http://127.0.0.1:8765/browser-regression.html` in Safari and confirm
+`PASS: valid, trap, spin` before closing the test tab and stopping the server.
+The browser and Node share the same guest fixtures and assertions. This checks
+script execution, trap rollback and fuel exhaustion, not WebGPU rendering or
+physical input. A failed WebDriver startup is an automation infrastructure
+failure, not a test failure: if its `/status` endpoint is unavailable, check
+Safari's developer settings and run the page in the actual browser without
+weakening browser or OS security. Record the browser version and observed
+result separately from CI; do not treat `RUNNING` as a pass.
+
+### Native macOS Metal verification
+
+A missing Metal adapter in a restricted/headless process does not establish
+that the hardware lacks Metal support. Run the native API preflight in a
+logged-in macOS session using the Xcode Command Line Tools:
+
+```sh
+./scripts/probe-metal.sh
+```
+
+Exit 0 means that the native API returned a default device and enumerated at
+least one device. Exit 2 means the preflight is blocked (wrong OS, SDK, user
+context, or unavailable device). It does not check MIR rendering. Compare
+results from the actual verification process and the login session before
+treating an adapter failure as a product defect.
+
+From a separate clean checkout of the exact reviewed revision, use a
+task-specific Cargo home, target directory, and temporary directory; pin the
+toolchain and disable incremental compilation. Then run:
+
+```sh
+cargo build --locked -p mir-player
+"$CARGO_TARGET_DIR/debug/mir-player" --probe-graphics --graphics-api metal
+```
+
+Require a successful exit, the actual Metal backend, and a nonempty pixel
+readback. Run the affected GPU regressions separately, including allocation
+checks where relevant. Report the revision, OS/architecture, adapter, command,
+exit status, and observed output. A GPU API probe, successful compilation,
+or software-renderer result is not a native rendering pass. Offscreen Metal
+does not verify real windows, IME, input or browser behavior.
+
+For repeated local QA, a user-installed login-session launcher may accept
+only fixed reviewed test suites and exact explicitly approved commits. Keep
+its machine configuration, installed worker, job queue, and logs private;
+never allow arbitrary command strings or launch unreviewed code on a
+personal machine through public CI. Use one worker, unique run IDs,
+heartbeat, and terminal evidence; do not replay uncertain or interrupted
+runs. Release task-owned temporary outputs after retaining required evidence.
+No security setting changes or administrator privileges are needed.
+
 ### Physical input verification (#7)
 
 Automated tests exercise requests and mock devices, but cannot establish motor
@@ -143,11 +212,12 @@ before startup could pass when the timestamps fell in the same second. With the
 listening address read before token issuance, the three-client test passed with
 the room, seat and movement assertions enabled on [macOS Public core](https://github.com/G1rmmr/mir-core/actions/runs/50229766572/job/154916763545).
 
-For sprite or material changes, run the offscreen GPU tests on each available backend.
+For sprite or material changes, run the offscreen GPU tests on each available MIR
+backend: DX12 and Vulkan on Windows, Vulkan on Linux, and Metal on macOS.
 The following commands use PowerShell on Windows.
 
 ```powershell
-$env:WGPU_BACKEND = "gl"  # repeat with "vulkan" and "dx12"
+$env:WGPU_BACKEND = "dx12"  # repeat with "vulkan"
 cargo test --locked -p mir-engine --features render --lib render::tests:: -- --ignored --nocapture --test-threads=1
 ```
 
@@ -155,6 +225,14 @@ Check the adapter and sprite views printed by the tests. Adapters without `VIEW_
 use `SrgbOnly` and recover the parameter bytes before filtering. Other adapters use
 `SrgbAndLinear`. The tests compare both filter modes against reference values and check
 atlas pixels against standalone textures.
+
+The web-shell CI also runs the browser-target Wasm binary in Node with
+`node scripts/test-web-script.mjs <wasm-bindgen-output-directory>`. This
+compiles and runs Rust guest scripts through Wasmi, checks fixed-tick movement,
+trap diagnostics, fuel exhaustion and rollback of queued commands. This tests
+the actual WebAssembly runtime without a GPU; it is not an interactive browser
+or physical-device test. Both workspace lockfiles must select a patched Wasmi
+release: 0.47.2 or later compatible 0.47.x (GHSA-g4v2-cjqp-rfmq).
 
 The browser shell of the web player is TypeScript in `apps/mir-web-runtime/web/src`. The
 emitted `preview.js` and `runtime-worker.js` are committed, so Rust builds need no Node.

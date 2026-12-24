@@ -8,7 +8,7 @@ use crate::{
         end_pipeline_statistics_query,
         memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState},
         validate_and_begin_pipeline_statistics_query, ArcPassTimestampWrites, BasePass,
-        BindGroupStateChange, CommandBuffer, CommandEncoderError, MapPassErr, PassErrorScope,
+        allocator::CommandTracker, BindGroupStateChange, CommandBuffer, CommandEncoderError, MapPassErr, PassErrorScope,
         PassTimestampWrites, QueryUseError, StateChange,
     },
     device::{Device, DeviceError, MissingDownlevelFlags, MissingFeatures},
@@ -60,7 +60,10 @@ impl ComputePass {
         } = desc;
 
         Self {
-            base: Some(BasePass::new(label)),
+            base: Some(match &parent {
+                Some(commands) => commands.device.command_allocator.acquire_compute_pass(label),
+                None => BasePass::new(label),
+            }),
             parent,
             timestamp_writes,
 
@@ -218,7 +221,7 @@ struct State<'scope, 'snatch_guard, 'cmd_buf, 'raw_encoder> {
 
     push_constants: Vec<u32>,
 
-    intermediate_trackers: Tracker,
+    intermediate_trackers: CommandTracker,
 
     /// Immediate texture inits required because of prior discards. Need to
     /// be inserted before texture reads.
@@ -397,7 +400,7 @@ impl Global {
             .ok_or(ComputePassErrorInner::InvalidParentEncoder)
             .map_pass_err(pass_scope)?;
 
-        let base = pass
+        let mut base = pass
             .base
             .take()
             .ok_or(ComputePassErrorInner::PassEnded)
@@ -442,7 +445,7 @@ impl Global {
 
             push_constants: Vec::new(),
 
-            intermediate_trackers: Tracker::new(),
+            intermediate_trackers: device.command_allocator.acquire_tracker(),
 
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
         };
@@ -496,7 +499,7 @@ impl Global {
             state.raw_encoder.begin_compute_pass(&hal_desc);
         }
 
-        for command in base.commands {
+        for command in base.commands.drain(..) {
             match command {
                 ArcComputeCommand::SetBindGroup {
                     index,
@@ -620,6 +623,7 @@ impl Global {
         // Close the command buffer, and swap it with the previous.
         encoder.close_and_swap().map_pass_err(pass_scope)?;
         cmd_buf_data_guard.mark_successful();
+        device.command_allocator.release_compute_pass(base);
 
         Ok(())
     }

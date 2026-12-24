@@ -159,11 +159,6 @@ version = "24.0.0"
 features = ["renderdoc"]
 package = "wgpu-hal"
 
-[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies.wgc]
-version = "24.0.0"
-features = ["gles"]
-package = "wgpu-core"
-
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))'.dependencies.hal]
 version = "24.0.0"
 package = "wgpu-hal"
@@ -230,8 +225,3 @@ package = "wgpu-core"
 version = "24.0.0"
 features = ["renderdoc"]
 package = "wgpu-hal"
-
-[target."cfg(windows)".dependencies.wgc]
-version = "24.0.0"
-features = ["gles"]
-package = "wgpu-core"

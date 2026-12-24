@@ -54,3 +54,44 @@ fn gaussian(uv: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
     let b=a*0.5+0.25*(sample_at(p-dir*0.5)+sample_at(p+dir*0.5));
     let lb=sqrt(luminance(b));return vec4<f32>(select(b,a,lb<lo||lb>hi),1.);
 }
+
+// Camera effects use the world image, separate from the emission-only bloom input.
+struct CameraEffectUniform {
+    color_and_radius: vec4<f32>,
+    // Bounds in normalized texture coordinates, including half a texel of padding.
+    bounds: vec4<f32>,
+};
+@group(2) @binding(0) var<uniform> camera_effect: CameraEffectUniform;
+
+fn sample_world(uv: vec2<f32>) -> vec4<f32> {
+    let coords = clamp(uv, camera_effect.bounds.xy, camera_effect.bounds.zw);
+    return textureSampleLevel(source, linear_sampler, coords, 0.);
+}
+
+fn camera_color(color: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(color.rgb * camera_effect.color_and_radius.rgb, color.a);
+}
+
+fn camera_gaussian(uv: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
+    let radius = i32(camera_effect.color_and_radius.w);
+    let sigma = max(f32(radius) / 3., 0.5);
+    var sum = sample_world(uv);
+    var weights = 1.;
+    for (var i = 1; i <= radius; i++) {
+        let offset = f32(i);
+        let weight = exp(-0.5 * offset * offset / (sigma * sigma));
+        sum += weight * (sample_world(uv + axis * offset) + sample_world(uv - axis * offset));
+        weights += 2. * weight;
+    }
+    return sum / weights;
+}
+
+@fragment fn camera_grade(v: Vertex) -> @location(0) vec4<f32> {
+    return camera_color(sample_world(v.uv));
+}
+@fragment fn camera_blur_x(v: Vertex) -> @location(0) vec4<f32> {
+    return camera_gaussian(v.uv, vec2<f32>(texel().x, 0.));
+}
+@fragment fn camera_blur_y(v: Vertex) -> @location(0) vec4<f32> {
+    return camera_color(camera_gaussian(v.uv, vec2<f32>(0., texel().y)));
+}

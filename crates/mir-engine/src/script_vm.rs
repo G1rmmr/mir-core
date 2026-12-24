@@ -95,6 +95,18 @@ pub(crate) fn requires_input_host(bytes: &[u8]) -> bool {
     imports_host(bytes, input::is_import)
 }
 
+/// Camera effect imports need the same player capability as authored camera settings.
+pub(crate) fn requires_camera_effects_host(bytes: &[u8]) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    { imports_host(bytes, |name| name == "camera_set_effects") }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The native exporter checked the import table. Reserve conservatively on loading
+        // the browser package without another parser dependency.
+        bytes.windows(b"camera_set_effects".len()).any(|part| part == b"camera_set_effects")
+    }
+}
+
 /// Whether a guest requires the controller output ABI.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn requires_rumble_host(bytes: &[u8]) -> bool {
@@ -410,6 +422,7 @@ pub(crate) enum ScriptCommand {
         entity: EntityId,
     },
     CameraZoom(f32),
+    CameraSetEffects { entity: EntityId, effects: crate::camera::CameraEffects },
     PlaySound {
         entity: EntityId,
         gain: f32,
@@ -474,6 +487,7 @@ pub(crate) struct SceneSlot {
     /// Has a body or player controller, so physics owns its transform.
     pub body: bool,
     pub light: bool,
+    pub camera: bool,
     pub ui: bool,
     pub sound: bool,
     pub color: Option<[f32; 4]>,
@@ -485,6 +499,7 @@ pub(crate) struct SceneSlot {
 pub(crate) struct ScriptOverrides {
     pub hidden: SparseSet<bool>,
     pub tint: SparseSet<[f32; 4]>,
+    pub camera_effects: SparseSet<crate::camera::CameraEffects>,
     /// UI caption buffers reserved per UI entity; the flag marks an active override.
     pub captions: SparseSet<(bool, String)>,
 }
@@ -678,7 +693,8 @@ impl FrameInputs {
                     | "tint"
                     | "clear_ui_text"
                     | "camera_follow"
-                    | "camera_zoom" => inputs.presentation = true,
+                    | "camera_zoom"
+                    | "camera_set_effects" => inputs.presentation = true,
                     "set_ui_text" => {
                         inputs.presentation = true;
                         inputs.text_commands = true;
@@ -3838,6 +3854,20 @@ fn register_v2_presentation_imports(linker: &mut Linker<Host>) -> Result<(), Err
             c.data_mut().push(ScriptCommand::CameraZoom(zoom))
         },
     )?;
+    linker.func_wrap(
+        module,
+        "camera_set_effects",
+        |mut c: Caller<Host>, low: u64, high: u64, exposure_ev: f32, red: f32, green: f32, blue: f32, blur_radius: u32| -> Result<(), Error> {
+            let host = c.data_mut();
+            let entity = target(&host.frame, low, high)?;
+            let effects = crate::camera::CameraEffects { exposure_ev, gain_rgb: [red, green, blue], blur_radius };
+            effects.validate().map_err(host_error)?;
+            if !script_scene(&host.frame)?.slots[entity.slot()].camera {
+                return Err(host_error("Entity has no camera."));
+            }
+            host.push(ScriptCommand::CameraSetEffects { entity, effects })
+        },
+    )?;
     Ok(())
 }
 
@@ -4352,6 +4382,7 @@ mod tests {
             ("clear_ui_text", "(param i64 i64)", |i| i.presentation),
             ("camera_follow", "(param i64 i64)", |i| i.presentation),
             ("camera_zoom", "(param f32)", |i| i.presentation),
+            ("camera_set_effects", "(param i64 i64 f32 f32 f32 f32 i32)", |i| i.presentation),
             ("rumble", "(param i32 f32 f32 i32) (result i32)", |i| !i.input && !i.sound),
             ("play_sound", "(param i64 i64 f32) (result i32)", |i| {
                 i.sound
@@ -4498,6 +4529,7 @@ mod tests {
             index,
             slots: vec![SceneSlot {
                 id,
+                camera: false,
                 ui: true,
                 sound: false,
                 color: None,

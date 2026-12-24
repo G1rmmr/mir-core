@@ -297,13 +297,13 @@ impl TileIndex {
         let planar = view.mode == "2d"
             && view.center.iter().all(|value| value.is_finite())
             && view.zoom.is_finite();
-        let zoom = view.zoom.clamp(0.2, 500.);
-        let half = [zoom * aspect, zoom];
+        let half = view.enclosing_half_extent(aspect);
         for (id, indices) in &self.chunks {
             let Some(layer) = scene
                 .layers
                 .iter()
-                .rfind(|layer| layer.visible && layer.id == id.layer)
+                .rfind(|layer| layer.visible && layer.id == id.layer
+                    && (view.mode != "2d" || view.framing.shows_layer(Some(layer.id))))
             else {
                 continue;
             };

@@ -179,6 +179,7 @@ fn entity(scene: &Scene, target: Option<&Entity>) -> Value {
             "Fields left out of an entity keep their defaults; a serialized entity omits them too.",
             "transform.position is [x, y, z], rotation is a quaternion [x, y, z, w], scale is [x, y, z].",
             "visual.texture and animation frames refer to texture IDs from list_assets or import_texture.",
+            "visual.viewport_texture refers to an active camera entity UUID in the same 2D scene; use it on a world sprite or HUD panel in place of a PNG or material. It samples the previous completed camera frame.",
             "components holds the entity's components by name. Standard components are engine behavior under mir. names; standard_components gives the JSON Schema of each value and, where one exists, the value to attach it with. Set one with a patch such as {\"components\": {\"mir.glow\": {}}} and remove it with null in its place.",
             "For mir.collider, pass entity_id to describe_schema with topic entity. Its attach value fits the current visual size and world scale, including parent groups. Without an entity_id it is null.",
             "For mir.joint, choose a kind and a target body. Call query_entities with joint_owner set to the owner's UUID to list eligible targets. See the physics topic for body properties.",

@@ -66,6 +66,8 @@ struct Player {
     project: Project,
     runtime: Runtime,
     renderer: Option<Renderer>,
+    #[cfg(feature = "shader-hot-reload")]
+    shader_watch: Option<mir_engine::render::shader_reload::ShaderWatch>,
     graphics_api: Option<graphics::GraphicsApi>,
     renderer_recovery_attempted: bool,
     graphics_preferences: graphics::GraphicsPreferences,
@@ -548,12 +550,22 @@ fn player_renderer(
             }
         }
         let size = window.inner_size();
+        #[cfg(feature = "render-profiling")]
+        let profile = std::env::var_os("MIR_RENDER_PROFILE").is_some_and(|value| value == "1");
         if let Some(excluded) = exclude_adapter {
             let adapter = instance.enumerate_adapters(backends).into_iter()
                 .filter(|adapter| adapter.get_info().name != excluded && adapter.is_surface_supported(&surface))
                 .min_by_key(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu)
                 .ok_or_else(|| format!("No other presentation adapter available after losing {excluded}"))?;
+            #[cfg(feature = "render-profiling")]
+            if profile {
+                return pollster::block_on(Renderer::new_on_adapter_with_pass_profiling(adapter, surface, size.width, size.height));
+            }
             return pollster::block_on(Renderer::new_on_adapter(adapter, surface, size.width, size.height));
+        }
+        #[cfg(feature = "render-profiling")]
+        if profile {
+            return pollster::block_on(Renderer::new_with_pass_profiling(&instance, surface, size.width, size.height));
         }
         pollster::block_on(Renderer::new(&instance, surface, size.width, size.height))
     })
@@ -575,6 +587,14 @@ impl Player {
             renderer.adapter_name, renderer.adapter_backend, self.graphics_baseline);
         self.prepare_scene_frame();
         renderer.prepare_deployment(&self.runtime, &self.view, self.graphics_baseline)?;
+        #[cfg(feature = "shader-hot-reload")]
+        if let Some(watch) = &self.shader_watch {
+            watch.restore(&mut renderer).map_err(|error| error.to_string())?;
+        }
+        #[cfg(feature = "render-profiling")]
+        if let Some(status) = renderer.poll_render_profile(|_| {}) {
+            eprintln!("MIR render profiling enabled; GPU timestamps supported: {}", status.timestamps_supported);
+        }
         #[cfg(feature = "allocation-audit")]
         if self.verify_no_allocations {
             renderer.allocation_probe.enable(allocation_audit::thread_sample);
@@ -1139,6 +1159,10 @@ impl ApplicationHandler for Player {
                     std::mem::swap(&mut self.composition_caption, &mut ui.caption);
                 }
                 drop(presentation);
+                #[cfg(feature = "shader-hot-reload")]
+                if let (Some(watch), Some(renderer)) = (&mut self.shader_watch, &mut self.renderer) {
+                    self.redraw_dirty |= watch.poll(renderer, log_shader_reload);
+                }
                 let rendering = AllocationScope::enter(AllocationStage::Render);
                 let unchanged =
                     !self.redraw_dirty && self.debugger.is_none() && !self.runtime.options.any_debug();
@@ -1152,7 +1176,10 @@ impl ApplicationHandler for Player {
                             // Core Animation keeps the last presented image visible.
                             return Ok(());
                         }
-                        renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels)
+                        let result = renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels);
+                        #[cfg(feature = "render-profiling")]
+                        renderer.poll_render_profile(|_| {});
+                        result
                     });
                 self.redraw_dirty = false;
                 drop(rendering);
@@ -1413,6 +1440,8 @@ struct Options {
     benchmark_budget_ms: Option<f64>,
     benchmark_adaptive_first: bool,
     project: Option<PathBuf>,
+    #[cfg(feature = "shader-hot-reload")]
+    watch_wgsl: Option<PathBuf>,
     frame_limit: Option<u64>,
     smoke: bool,
     perspective: bool,
@@ -1456,6 +1485,16 @@ impl Options {
                 Some("--dev-session") => {
                     if options.dev_session.is_some() { return Err("Duplicate --dev-session".into()); }
                     options.dev_session = Some(args.next().ok_or("--dev-session requires a directory")?.into());
+                }
+                Some("--watch-wgsl") => {
+                    #[cfg(feature = "shader-hot-reload")]
+                    {
+                        options.watch_wgsl = Some(PathBuf::from(
+                            args.next().ok_or("--watch-wgsl requires a shader directory")?,
+                        ));
+                    }
+                    #[cfg(not(feature = "shader-hot-reload"))]
+                    return Err("--watch-wgsl requires a development player built with shader-hot-reload".into());
                 }
                 Some("--graphics-api") => {
                     let value = args
@@ -1769,6 +1808,17 @@ fn write_exposure_trace(
     output.flush()?;
     Ok(())
 }
+#[cfg(feature = "shader-hot-reload")]
+fn log_shader_reload(event: mir_engine::render::shader_reload::ReloadEvent) {
+    use mir_engine::render::shader_reload::ReloadEvent;
+    match event {
+        ReloadEvent::Compiling(paths) => eprintln!("MIR WGSL compiling {} file(s)", paths.len()),
+        ReloadEvent::Applied(paths) => eprintln!("MIR WGSL applied {} file(s)", paths.len()),
+        ReloadEvent::Rejected(error) => eprintln!("MIR WGSL rejected {error}"),
+        ReloadEvent::Current => eprintln!("MIR WGSL source matches the current pipelines"),
+    }
+}
+
 fn load_project(options: &Options) -> Result<mir_engine::package::GamePackage, String> {
     use mir_engine::package::{GamePackage, read_native_game};
     use std::io::{Seek, SeekFrom};
@@ -1795,6 +1845,17 @@ fn load_project(options: &Options) -> Result<mir_engine::package::GamePackage, S
         }
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))
     };
+    #[cfg(feature = "shader-hot-reload")]
+    if options.watch_wgsl.is_some() {
+        if options.project.is_none() || options.graphics_baseline || options.verify_no_allocations {
+            return Err("--watch-wgsl requires an explicit game package and regular development rendering".into());
+        }
+        if exe.file_stem().is_some_and(|name| name == "mir-game")
+            || read_native_game(&mut open(&exe)?)?.is_some()
+        {
+            return Err("--watch-wgsl is unavailable in exported games".into());
+        }
+    }
     let project = if let Some(path) = &options.project {
         read_path(path, open(path)?)?
     } else if exe.file_name().and_then(|n| n.to_str()) == Some("mir-game") {
@@ -1877,6 +1938,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options
     };
     if options.help {
+        #[cfg(feature = "shader-hot-reload")]
+        println!("Development option: --watch-wgsl <directory> watches a local WGSL workspace.");
         println!("{}", concat!(
             "Usage: mir-player [options] [game.json]\n\n",
             "  --graphics-api <auto|dx12|vulkan|metal>  Select the API at startup\n",
@@ -1910,6 +1973,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_RUST_SCRIPTS,
                 mir_engine::package::PLAYER_SCRIPT_INPUT,
                 mir_engine::package::PLAYER_SCRIPT_RUMBLE,
+                mir_engine::package::PLAYER_CAMERA_EFFECTS,
                 mir_engine::package::PLAYER_NAMED_INPUT,
                 mir_engine::package::PLAYER_INPUT_SOURCES,
                 mir_engine::package::PLAYER_PAD_MOUSE_INPUT,
@@ -1921,11 +1985,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_BOUNCE_MATERIAL,
                 mir_engine::package::PLAYER_FOLLOW_CAMERA,
                 mir_engine::package::PLAYER_ENTITY_CAMERA,
+                mir_engine::package::PLAYER_CAMERA_FRAMING,
+                mir_engine::package::PLAYER_VIEWPORT_TEXTURE,
                 mir_engine::package::PLAYER_SETTINGS_PANEL,
                 mir_engine::package::PLAYER_SPOTLIGHT,
                 mir_engine::package::PLAYER_WATER_JUMP,
                 mir_engine::package::PLAYER_WATER_OPTICS_BLOOM,
                 mir_engine::package::PLAYER_MOTION,
+                mir_engine::package::PLAYER_PARTICLE_POOLS,
                 mir_engine::package::PLAYER_LIGHT_FIELDS,
                 mir_engine::package::PLAYER_MAP_FX_CAPABILITY,
                 mir_engine::package::PLAYER_SPRITE_GRID,
@@ -1938,6 +2005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TEXTURE_CAPABILITY,
                 mir_engine::package::PLAYER_TEXTURE_REGIONS,
                 mir_engine::package::PLAYER_SPRITE_STYLES,
+                mir_engine::package::PLAYER_PLANAR_SHAPES,
                 mir_engine::package::PLAYER_TILE_ARCHIVE,
                 mir_engine::package::PLAYER_EXPOSURE_TIMING,
                 mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,
@@ -1955,6 +2023,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TEXT_FIELDS,
                 mir_engine::package::PLAYER_LOGIC_GRAPHS,
                 mir_engine::package::PLAYER_PRODUCTION_2D,
+                mir_engine::package::PLAYER_EXTENDED_MATERIALS,
                 mir_engine::package::PLAYER_COMPONENT_INSTANCE_LIMITS,
                 mir_engine::package::PLAYER_RAPIER_PROPS,
                 mir_engine::package::PLAYER_PHYSICS_V2,
@@ -2076,6 +2145,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scoped_text_input = project.scenes().flat_map(|scene| &scene.entities).any(|entity| {
         entity.ui.as_ref().is_some_and(|ui| ui.kind == mir_engine::UiKind::TextField)
     });
+    #[cfg(feature = "shader-hot-reload")]
+    let shader_watch = match options.watch_wgsl.as_deref() {
+        Some(directory) => {
+            let watch = mir_engine::render::shader_reload::ShaderWatch::open(directory, &game.project)?;
+            for path in watch.files() {
+                eprintln!("MIR WGSL watching {}", path.display());
+            }
+            Some(watch)
+        }
+        None => None,
+    };
     let mut player = Player {
         dev: options.dev_session.map(dev_reload::Session::new),
         debugger: debugger::Debugger::connect(),
@@ -2101,6 +2181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scoped_text_input,
         project,
         renderer: None,
+        #[cfg(feature = "shader-hot-reload")]
+        shader_watch,
         graphics_api: options.graphics_api,
         renderer_recovery_attempted: false,
         graphics_baseline: options.graphics_baseline,

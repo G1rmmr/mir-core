@@ -49,6 +49,23 @@ fn dev_keeps_successful_generation_on_failure_recovers_and_unlocks() {
             .unwrap()
             .success()
     );
+    // Put a real logical PNG in the saved project before starting the watcher.
+    let texture_id = {
+        use mir_engine::texture::{DecodedTexture, encode_png};
+        let mut session = mir_project::project::ProjectSession::open(&project).unwrap();
+        let bytes = encode_png(&DecodedTexture { width: 1, height: 1, rgba: vec![255, 0, 0, 255] }).unwrap();
+        let (id, asset) = mir_project::assets::stage_texture(&session, "sprite.png", &bytes).unwrap();
+        let mut next = session.editor.clone();
+        let mut document = next.project.clone();
+        let mut sprite = mir_engine::Entity::sprite("Sprite", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().texture = Some(id);
+        document.textures.insert(id, asset);
+        document.scene.entities.push(sprite);
+        next.record_file_edit(uuid::Uuid::new_v4(), document).unwrap();
+        session.commit_editor(next).unwrap();
+        session.save().unwrap();
+        id
+    };
     // A native, portable fixture exercises the same process/argument/publication
     // protocol on Windows, macOS and Linux without depending on a shell or GPU.
     fs::write(
@@ -122,6 +139,23 @@ fn main() {
     fs::write(&manifest, changed).unwrap();
     wait_for(|| read(&session.join("generation")) == "2");
     assert!(read(&session.join("game-2.json")).contains("Changed"));
+    // Direct PNG edits use the same published generation protocol as document saves.
+    let alias = project.join(format!("assets/dev/{texture_id}.png"));
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    let bytes = mir_engine::texture::encode_png(&mir_engine::texture::DecodedTexture {
+        width: 1, height: 1, rgba: vec![0, 255, 0, 255],
+    }).unwrap();
+    fs::write(&alias, bytes).unwrap();
+    wait_for(|| read(&session.join("generation")) == "3");
+    let package = mir_engine::package::GamePackage::from_json(&fs::read(session.join("game-3.json")).unwrap()).unwrap();
+    assert_eq!(package.texture_rgba(texture_id).unwrap().rgba, vec![0, 255, 0, 255]);
+    fs::write(&alias, b"bad PNG").unwrap();
+    wait_for(|| read(&log).contains("build failed; retaining last successful game"));
+    assert_eq!(read(&session.join("generation")), "3");
+    fs::remove_file(&alias).unwrap();
+    wait_for(|| read(&session.join("generation")) == "4");
+    let restored = mir_engine::package::GamePackage::from_json(&fs::read(session.join("game-4.json")).unwrap()).unwrap();
+    assert_eq!(restored.texture_rgba(texture_id).unwrap().rgba, vec![255, 0, 0, 255]);
     fs::write(&signal, "").unwrap();
     wait_for(|| dev.0.try_wait().unwrap().is_some());
     assert!(dev.0.wait().unwrap().success());

@@ -26,6 +26,8 @@ pub const NATIVE_BUNDLE_CAPABILITY: &str =
     concat!("MIR_NATIVE_BUNDLE_1_", env!("CARGO_PKG_VERSION"));
 /// Marker in a player built without post-processing; such a player rejects authored post effects, Bloom and FXAA.
 pub const PLAYER_WITHOUT_POST_FILTERS: &str = "MIR_PLAYER_WITHOUT_POST_FILTERS_1";
+/// Marker for per-camera exposure, gain, blur and the script command that changes them.
+pub const PLAYER_CAMERA_EFFECTS: &str = "MIR_PLAYER_CAMERA_EFFECTS_1";
 /// Marker in a player built without audio; such a player rejects scenes with sound sources.
 pub const PLAYER_WITHOUT_NATIVE_AUDIO: &str = "MIR_PLAYER_WITHOUT_NATIVE_AUDIO_1";
 
@@ -97,6 +99,17 @@ pub fn visit_scene_sound_paths<'a>(project: &Project, scene: &'a crate::Scene, m
     });
 }
 
+/// Whether the project needs camera effect pipelines before its first frame.
+pub(crate) fn uses_camera_effects(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.entities.iter().any(|entity| {
+        entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
+    })) || project.prefabs.values().any(|prefab| prefab.entities.iter().any(|entity| {
+        entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
+    })) || project.rust_modules.values().any(|encoded| {
+        STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
+    })
+}
+
 /// Both native export and the player check the same feature requirements.
 #[derive(Clone, Copy)]
 pub struct PlayerProfile {
@@ -111,6 +124,25 @@ impl PlayerProfile {
     pub fn check(self, project: &Project) -> Result<(), String> {
         if !self.post_filters {
             use crate::effects::GraphicsEffect::{Aa, Bloom};
+            if let Some(scene) = project.scenes().find(|scene| {
+                scene.entities.iter().any(|entity| entity.camera
+                    .is_some_and(|camera| !camera.effects.is_neutral()))
+            }) {
+                return Err(format!(
+                    "Scene '{}' requires camera effects. Use a player with post-fx enabled.",
+                    scene.name
+                ));
+            }
+            if let Some(prefab) = project.prefabs.values().find(|prefab| {
+                prefab.entities.iter().any(|entity| entity.camera.is_some_and(|camera| !camera.effects.is_neutral()))
+            }) {
+                return Err(format!("Prefab '{}' requires camera effects. Use a player with post-fx enabled.", prefab.name));
+            }
+            if let Some((path, _)) = project.rust_modules.iter().find(|(_, encoded)| {
+                STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
+            }) {
+                return Err(format!("{path} requires camera effects. Use a player with post-fx enabled."));
+            }
             if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
                 return Err(format!(
                     "Scene '{}' requires authored post-processing. Use a player with post-fx enabled.",
@@ -162,12 +194,18 @@ pub const PLAYER_SETTINGS_PANEL: &str = "MIR_LIVE_SETTINGS_PANEL_3";
 pub const PLAYER_ANIMATION_VOLUMES: &str = "MIR_ANIMATION_SETS_AUDIO_VOLUMES_1";
 /// Player marker for scene flow graphs and authored 2D components such as tile clips, animated or material visuals, and positional sound.
 pub const PLAYER_AUTHORING: &str = "MIR_SCENE_AUTHORING_1";
+/// Player marker for fixed-tick, dedicated two-dimensional particle pools.
+pub const PLAYER_PARTICLE_POOLS: &str = "MIR_PLAYER_PARTICLE_POOLS_1";
 /// Player marker for platformer motion clips, dash effects and horizontally mirrored sprites.
 pub const PLAYER_MOTION: &str = "MIR_PLATFORMER_MOTION_4";
 /// Player marker for indirect-light (bounce albedo) materials.
 pub const PLAYER_BOUNCE_MATERIAL: &str = "MIR_BOUNCE_ALBEDO_1";
 /// Player marker for Camera2D entities.
 pub const PLAYER_ENTITY_CAMERA: &str = "MIR_PLAYER_ENTITY_CAMERA_1";
+/// Player marker for advanced orthographic camera framing.
+pub const PLAYER_CAMERA_FRAMING: &str = "MIR_PLAYER_CAMERA_FRAMING_1";
+/// Player marker for live camera viewport textures used by sprites and HUD panels.
+pub const PLAYER_VIEWPORT_TEXTURE: &str = "MIR_PLAYER_VIEWPORT_TEXTURE_1";
 /// Player marker for the scene follow camera and parallax layers.
 pub const PLAYER_FOLLOW_CAMERA: &str = "MIR_PLAYER_CAMERA_PARALLAX_1";
 /// Player marker for directional (beam) lights, unlit visuals and monochrome materials.
@@ -250,6 +288,8 @@ pub const PLAYER_TEXT_FIELDS: &str = "MIR_PLAYER_TEXT_FIELDS_1";
 pub const PLAYER_LOGIC_GRAPHS: &str = "MIR_PLAYER_LOGIC_GRAPHS_1";
 /// Player marker for authored post effects, audio mix strips, WGSL materials, parameter maps and NPC guards.
 pub const PLAYER_PRODUCTION_2D: &str = "MIR_PLAYER_PRODUCTION_2D_1";
+/// Native player marker for configurable light budgets and extended sprite materials.
+pub const PLAYER_EXTENDED_MATERIALS: &str = "MIR_PLAYER_EXTENDED_MATERIALS_1";
 /// Player marker for per-component instance limits.
 pub const PLAYER_COMPONENT_INSTANCE_LIMITS: &str = "MIR_PLAYER_COMPONENT_INSTANCE_LIMITS_1";
 /// Player marker for scenes that simulate props with Rapier.
@@ -279,6 +319,8 @@ pub const PLAYER_TEXTURE_REGIONS: &str = "MIR_TEXTURE_REGIONS_1";
 /// in layer, Y-sorted layers, blend modes, nine slices and repeats.
 /// The version moves with each field added, so a player built before it is refused.
 pub const PLAYER_SPRITE_STYLES: &str = "MIR_SPRITE_STYLES_2";
+/// Player marker for line, polyline, polygon and circle visuals.
+pub const PLAYER_PLANAR_SHAPES: &str = "MIR_PLANAR_SHAPES_1";
 /// Browser player marker for package atlas pages. Native players read them with
 /// [`PLAYER_PACKAGE_V4`].
 pub const PLAYER_TEXTURE_ATLAS: &str = "MIR_TEXTURE_ATLAS_1";
@@ -896,6 +938,16 @@ fn input_source_requirements(
     ]
 }
 
+fn uses_particle_pools(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.entities.iter().any(|entity|
+        entity.emitter.as_ref().is_some_and(|emitter| emitter.system.is_some())))
+}
+
+fn uses_camera_framing(project: &Project) -> bool {
+    project.scenes().any(|scene| scene.entities.iter().any(|entity|
+        entity.camera.as_ref().is_some_and(|camera| !camera.framing.is_neutral())))
+}
+
 /// Checks the WebAssembly player and generated bindings for all features the
 /// exported game requires, including games that have no Rust scripts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -904,6 +956,37 @@ pub fn check_web_player_features(
     wasm: &[u8],
     javascript: &[u8],
 ) -> Result<(), String> {
+    if uses_particle_pools(project)
+        && (!web_profile(wasm, javascript, PLAYER_PARTICLE_POOLS, "particle_pools_profile")
+            || !javascript.windows(b"particle_draws_json(".len()).any(|s| s == b"particle_draws_json(")
+            || !javascript.windows(b"render_with_particles(".len()).any(|s| s == b"render_with_particles("))
+    {
+        return Err(format!("Particle pools require {PLAYER_PARTICLE_POOLS}. Rebuild the browser player with matching JavaScript and Wasm files."));
+    }
+    if uses_camera_framing(project)
+        && !web_profile(wasm, javascript, PLAYER_CAMERA_FRAMING, "camera_framing_profile")
+    {
+        return Err(format!("Camera framing requires {PLAYER_CAMERA_FRAMING}. Rebuild the browser player with matching JavaScript and Wasm files."));
+    }
+    if uses_camera_effects(project) && !web_profile(wasm, javascript, PLAYER_CAMERA_EFFECTS, "camera_effects_profile") {
+        return Err(format!("Camera effects require {PLAYER_CAMERA_EFFECTS}. Rebuild the browser player with matching JavaScript and Wasm files."));
+    }
+    if any_visual(project, |visual| matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. })))
+        || project.settings.materials.values().any(|asset| matches!(asset.program, Some(crate::material::MaterialProgram::WgslV2 { .. }))) {
+        return Err("WGSL v2 custom material pipelines currently require the native player".into());
+    }
+    let extended = project.settings.light_limit != crate::effects::DEFAULT_LIGHT_LIMIT
+        || project.scenes().any(|scene| scene.entities.iter().filter(|e| e.light.is_some()).count() > crate::effects::DEFAULT_LIGHT_LIMIT)
+        || any_visual(project, |visual| visual.material.is_some_and(|surface| surface.uses_extended_inputs()))
+        || project.settings.materials.values().any(|asset| asset.surface.uses_extended_inputs());
+    if extended && !web_profile(wasm, javascript, PLAYER_EXTENDED_MATERIALS, "extended_materials_profile") {
+        return Err(format!("Rebuild the browser player for configurable 2D lights and extended maps ({PLAYER_EXTENDED_MATERIALS})"));
+    }
+    if any_visual(project, |visual| visual.viewport_texture.is_some())
+        && !web_profile(wasm, javascript, PLAYER_VIEWPORT_TEXTURE, "viewport_texture_profile")
+    {
+        return Err(format!("Live viewport textures require {PLAYER_VIEWPORT_TEXTURE}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."));
+    }
     if uses_texture_regions(project)
         && !web_profile(
             wasm,
@@ -914,6 +997,13 @@ pub fn check_web_player_features(
     {
         return Err(format!(
             "Sprite sheets and texture regions require {PLAYER_TEXTURE_REGIONS}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
+        ));
+    }
+    if any_visual(project, |v| v.shape.is_planar_primitive())
+        && !web_profile(wasm, javascript, PLAYER_PLANAR_SHAPES, "planar_shapes_profile")
+    {
+        return Err(format!(
+            "Planar shape visuals require {PLAYER_PLANAR_SHAPES}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
         ));
     }
     if uses_sprite_styles(project)
@@ -1110,15 +1200,37 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "Rebuild the player template to read package version {PACKAGE_VERSION}"
         ));
     }
+    if uses_camera_effects(project) && !includes(PLAYER_CAMERA_EFFECTS) {
+        return Err(format!("Camera effects require {PLAYER_CAMERA_EFFECTS}. Rebuild the player template."));
+    }
+    if any_visual(project, |visual| visual.viewport_texture.is_some()) && !includes(PLAYER_VIEWPORT_TEXTURE) {
+        return Err(format!("Rebuild the player template for live viewport textures ({PLAYER_VIEWPORT_TEXTURE})"));
+    }
     if uses_texture_regions(project) && !includes(PLAYER_TEXTURE_REGIONS) {
         return Err(format!(
             "Rebuild the player template for sprite sheets and texture regions ({PLAYER_TEXTURE_REGIONS})"
         ));
     }
+    if any_visual(project, |v| v.shape.is_planar_primitive()) && !includes(PLAYER_PLANAR_SHAPES) {
+        return Err(format!("Rebuild the player template for planar shape visuals ({PLAYER_PLANAR_SHAPES})"));
+    }
     if uses_sprite_styles(project) && !includes(PLAYER_SPRITE_STYLES) {
         return Err(format!(
             "Rebuild the player template for sprite mirroring, pivots and drawing styles ({PLAYER_SPRITE_STYLES})"
         ));
+    }
+    if (project.settings.light_limit != crate::effects::DEFAULT_LIGHT_LIMIT
+        || project.scenes().any(|scene| scene.entities.iter().filter(|e| e.light.is_some()).count() > crate::effects::DEFAULT_LIGHT_LIMIT)
+        || any_visual(project, |visual| {
+            matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. }))
+                || visual.material.is_some_and(|surface| surface.uses_extended_inputs())
+        })
+        || project.settings.materials.values().any(|asset| {
+            matches!(asset.program, Some(crate::material::MaterialProgram::WgslV2 { .. }))
+                || asset.surface.uses_extended_inputs()
+        }))
+        && !includes(PLAYER_EXTENDED_MATERIALS) {
+        return Err(format!("Rebuild the player template for configurable 2D lights and extended materials ({PLAYER_EXTENDED_MATERIALS})"));
     }
     PlayerProfile {
         post_filters: !includes(PLAYER_WITHOUT_POST_FILTERS),
@@ -1404,6 +1516,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     {
         return Err("Rebuild the player template for Camera2D entities".into());
     }
+    if uses_camera_framing(project) && !template.windows(PLAYER_CAMERA_FRAMING.len())
+        .any(|window| window == PLAYER_CAMERA_FRAMING.as_bytes())
+    {
+        return Err(format!("Rebuild the player template for advanced Camera2D framing ({PLAYER_CAMERA_FRAMING})"));
+    }
     let authored = !project.flow.is_empty()
         || !project.scene.tile_clips.is_empty()
         || project.scene.entities.iter().any(|e| {
@@ -1422,6 +1539,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             .any(|w| w == PLAYER_AUTHORING.as_bytes())
     {
         return Err("Rebuild the player for scene graphs and authored 2D components".into());
+    }
+    if uses_particle_pools(project)
+        && !template.windows(PLAYER_PARTICLE_POOLS.len()).any(|w| w == PLAYER_PARTICLE_POOLS.as_bytes())
+    {
+        return Err(format!("Rebuild the player template for particle pools ({PLAYER_PARTICLE_POOLS})"));
     }
     if project.scene.entities.iter().any(|e| {
         e.motion_clips().is_some()
@@ -1986,6 +2108,27 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn live_viewport_textures_need_matching_player_capabilities() {
+        let mut project = Project::new("Live viewport".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut camera = crate::Entity::empty("Camera", [0.; 3]);
+        camera.camera = Some(crate::camera::Camera2D::default());
+        let mut sprite = crate::Entity::sprite("Monitor", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.visual.as_mut().unwrap().viewport_texture = Some(camera.id);
+        project.scene.entities.extend([camera, sprite]);
+        project.validate().unwrap();
+        assert!(check_player_features(&v4(PLAYER_ENTITY_CAMERA.as_bytes()), &project)
+            .unwrap_err().contains(PLAYER_VIEWPORT_TEXTURE));
+        let native = format!("{PLAYER_ENTITY_CAMERA} {PLAYER_VIEWPORT_TEXTURE}");
+        check_player_features(&v4(native.as_bytes()), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_VIEWPORT_TEXTURE, r#"(func (export "viewport_texture_profile"))"#,
+            b"export function viewport_texture_profile() {}", b"legacy",
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn layered_scene_content_requires_the_scene_world_player_capability() {
         let mut project = Project::new("Scene world".into(), "empty").unwrap();
         project.settings.two_dimensional = true;
@@ -2238,6 +2381,27 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn planar_shapes_require_compatible_export_readers() {
+        let mut project = Project::new("Circle".into(), "empty").unwrap();
+        let mut entity = crate::Entity::sprite("Circle", [0.;3], [1.;3], [1.;4]);
+        entity.visual.as_mut().unwrap().shape = crate::Shape::Circle { radius: 1. };
+        project.scene.entities.push(entity);
+        let old = template();
+        let error = check_player_features(&old, &project).unwrap_err();
+        assert!(error.contains(PLAYER_PLANAR_SHAPES), "{error}");
+        let current = [&old, PLAYER_PLANAR_SHAPES.as_bytes()].concat();
+        check_player_features(&current, &project).unwrap();
+        check_browser_profile(
+            &project,
+            PLAYER_PLANAR_SHAPES,
+            r#"(func (export "planar_shapes_profile"))"#,
+            b"export function planar_shapes_profile(){}",
+            b"export function old_planar_shapes_profile(){}",
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn kinematic_teleport_requires_updated_players() {
         let mut project = Project::new("Teleport".into(), "empty").unwrap();
         project.settings.physics.version = crate::PhysicsVersion::V2;
@@ -2253,6 +2417,71 @@ mod tests {
             b"export function physics_teleport_profile(){}",
             b"export function old_physics_teleport_profile(){}",
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn particle_pools_require_the_matching_native_and_web_sidecar_protocol() {
+        let mut project = Project::new("Particles".into(), "empty").unwrap();
+        let mut emitter = crate::Entity::sprite("Source", [0.;3], [1.;3], [1.;4]);
+        emitter.emitter = Some(crate::Emitter::default());
+        project.scene.entities.push(emitter);
+        let legacy = v4(PLAYER_MAP_FX_CAPABILITY.as_bytes());
+        check_player_features(&legacy, &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+        project.scene.entities[0].emitter.as_mut().unwrap().system = Some(Default::default());
+        assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_PARTICLE_POOLS));
+        let native = v4(format!("{PLAYER_PARTICLE_POOLS} {PLAYER_MAP_FX_CAPABILITY}").as_bytes());
+        check_player_features(&native, &project).unwrap();
+        let export = r#"(func (export "particle_pools_profile"))"#;
+        let glue = b"function particle_pools_profile() {} particle_draws_json() {} render_with_particles() {}";
+        check_browser_profile(&project, PLAYER_PARTICLE_POOLS, export, glue,
+            b"function particle_pools_profile() {} particle_draws_json() {}");
+        check_browser_profile(&project, PLAYER_PARTICLE_POOLS, export, glue,
+            b"function particle_pools_profile() {} render_with_particles() {}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn camera_framing_requires_a_matching_web_player() {
+        let mut project = Project::new("Camera framing".into(), "empty").unwrap();
+        let mut camera = crate::Entity::empty("Camera", [0.;3]);
+        camera.camera = Some(Default::default());
+        project.scene.entities.push(camera);
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+        project.scene.entities[0].camera.as_mut().unwrap().framing.rotation = 1.;
+        check_browser_profile(&project, PLAYER_CAMERA_FRAMING,
+            r#"(func (export "camera_framing_profile"))"#,
+            b"function camera_framing_profile() {}", b"legacy");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn camera_effects_require_matching_native_and_browser_players() {
+        let mut project = Project::new("Camera filter".into(), "empty").unwrap();
+        let legacy = v4(PLAYER_RUST_SCRIPTS.as_bytes());
+        check_player_features(&legacy, &project).unwrap();
+        let current = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_CAMERA_EFFECTS} {PLAYER_ENTITY_CAMERA}").as_bytes());
+        let module = wat::parse_str(r#"(module
+            (import "mir_v2" "camera_set_effects" (func (param i64 i64 f32 f32 f32 f32 i32))))"#).unwrap();
+        project.rust_modules.insert("scripts/camera.rs".into(), STANDARD.encode(module));
+        assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_CAMERA_EFFECTS));
+        check_player_features(&current, &project).unwrap();
+        assert!(PlayerProfile { post_filters: false, native_audio: false }.check(&project)
+            .unwrap_err().contains("scripts/camera.rs"));
+        check_browser_profile(
+            &project, PLAYER_CAMERA_EFFECTS, r#"(func (export "camera_effects_profile"))"#,
+            b"export function camera_effects_profile(){}",
+            b"",
+        );
+        project.rust_modules.clear();
+        let mut camera = crate::Entity::empty("Camera", [0.; 3]);
+        camera.camera = Some(crate::camera::Camera2D { effects: crate::camera::CameraEffects {
+            exposure_ev: 1., ..Default::default()
+        }, ..Default::default() });
+        project.scene.entities.push(camera);
+        assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_CAMERA_EFFECTS));
+        check_player_features(&current, &project).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

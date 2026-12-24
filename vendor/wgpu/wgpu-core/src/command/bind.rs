@@ -289,7 +289,8 @@ struct LateBufferBinding {
 pub(super) struct EntryPayload {
     pub(super) group: Option<Arc<BindGroup>>,
     pub(super) dynamic_offsets: smallvec::SmallVec<[wgt::DynamicOffset; 4]>,
-    late_buffer_bindings: smallvec::SmallVec<[LateBufferBinding; 4]>,
+    // Visibility compute alone binds five buffers in one group.
+    late_buffer_bindings: smallvec::SmallVec<[LateBufferBinding; 8]>,
     /// Since `LateBufferBinding` may contain information about the bindings
     /// not used by the pipeline, we need to know when to stop validating.
     pub(super) late_bindings_effective_count: usize,

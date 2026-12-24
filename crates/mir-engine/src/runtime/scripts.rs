@@ -468,6 +468,9 @@ fn apply_commands(sinks: &mut Sinks, handle: Option<EntityId>, frame: &mut Frame
                     ));
                 }
             }
+            Command::CameraSetEffects { entity, effects } => {
+                let _ = sinks.overrides.camera_effects.insert(entity, effects);
+            }
             Command::CameraZoom(zoom) => {
                 if let Some((_, state)) = sinks.followed {
                     state.zoom = zoom;
@@ -1000,6 +1003,7 @@ impl Runtime {
                     id: entity.id,
                     body: entity.body.is_some() || entity.player_controller.is_some(),
                     light: entity.light.is_some(),
+                    camera: entity.camera.is_some(),
                     ui: entity.ui.is_some(),
                     sound: entity
                         .sound
@@ -1047,6 +1051,7 @@ impl Runtime {
             self.overrides = ScriptOverrides {
                 hidden: SparseSet::new(count),
                 tint: SparseSet::new(count),
+                camera_effects: SparseSet::default(),
                 captions: SparseSet::with_dense_capacity(
                     count,
                     project
@@ -3410,6 +3415,37 @@ pub(super) mod tests {
             .position;
         assert_eq!(position[0], 3.);
         assert!((position[1] - 3. / 60.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn script_camera_effects_replay_against_the_camera_owner() {
+        let (mut project, log) = log_project("Script camera");
+        let mut camera = Entity::empty("Camera", [0.; 3]);
+        camera.camera = Some(crate::camera::Camera2D::default());
+        let id = camera.id;
+        project.scene.entities.push(camera);
+        let (lo, hi) = halves(id);
+        let module = v2_module(
+            log,
+            r#"(import "mir_v2" "camera_set_effects" (func $effect (param i64 i64 f32 f32 f32 f32 i32)))"#,
+            "",
+            &[("mir_fixed_update", &format!("(call $effect (i64.const {lo}) (i64.const {hi}) (f32.const 1) (f32.const 0.5) (f32.const 1) (f32.const 2) (i32.const 4))"))],
+        );
+        scripted(&mut project, "Director", "scripts/effects.rs", &module);
+        let mut runtime = Runtime::new(&project).unwrap();
+        let input = Input::default();
+        runtime.step(1. / 60., input.clone());
+        assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
+        let effects = runtime.play_camera().unwrap().effects;
+        assert_eq!(effects.exposure_ev, 1.);
+        assert_eq!(effects.gain_rgb, [0.5, 1., 2.]);
+        assert_eq!(effects.blur_radius, 4);
+        let mut trace = checkpoint::Trace::default();
+        trace.record(checkpoint::Action::Tick(input)).unwrap();
+        let game = checkpoint::game_id(&project).unwrap();
+        let bytes = checkpoint::encode(&game, 1, &trace, &runtime).unwrap();
+        let (_, _, restored) = checkpoint::restore(&project, &game, &bytes).unwrap();
+        assert_eq!(restored.play_camera().unwrap().effects, effects);
     }
 
     #[test]

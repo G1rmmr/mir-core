@@ -174,6 +174,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_player_build_does_not_enable_gl() {
+        assert!(!wgpu::Instance::enabled_backend_features().contains(Backends::GL));
+    }
+
+    #[test]
     fn windows_uses_dx12_then_vulkan_on_initialization_failure() {
         let enabled = Backends::DX12 | Backends::VULKAN | Backends::GL;
         let mut attempts = Vec::new();

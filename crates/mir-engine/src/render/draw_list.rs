@@ -14,8 +14,14 @@ pub(super) enum TextureSource {
     Asset(Uuid),
     /// An atlas page; every packed texture on it shares this source and so one draw.
     Page(u16),
-    Mapped(Option<Uuid>, Uuid),
+    /// Consecutive ordinary sprites using the immutable texture table.
+    Bindless,
+    Mapped(Option<Uuid>, [Option<Uuid>; 3]),
     Control(Uuid),
+    /// Latest available capture for a scene camera, sampled by a world sprite.
+    Viewport(Uuid),
+    /// A screen-space panel sampling a camera capture.
+    ViewportControl(Uuid),
     Reflection,
 }
 
@@ -58,8 +64,10 @@ pub(super) fn asset_source(id: Uuid, info: Option<TextureInfo>) -> TextureSource
 pub(super) trait Resources {
     /// A loaded texture, or None when it is missing.
     fn texture(&self, id: Uuid) -> Option<TextureInfo>;
+    /// Pixel extent and normalized crop of the previous completed camera capture.
+    fn viewport(&self, _id: Uuid) -> Option<(TextureInfo, [f32; 4])> { None }
     /// Whether a bind group combines `base` with the material parameter map `map`.
-    fn mapped(&self, base: Option<Uuid>, map: Uuid, smooth: bool) -> bool;
+    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) -> bool;
     /// The material pipeline slot of a custom 2D material program, if enabled.
     fn material_slot(&self, program: &crate::material::MaterialProgram) -> Option<usize>;
     /// Prepares the texture of a game control drawn with the clip transform `clip`.
@@ -99,6 +107,10 @@ pub struct FrameStats {
     pub hud_draws: u32,
     /// Quads (two triangles each) in the frame's instance buffer.
     pub quads: u32,
+    /// Logical sprite texture binding changes across the world and reflection passes.
+    pub world_texture_bindings: u32,
+    /// World and reflection draws that used the texture table.
+    pub bindless_draws: u32,
 }
 
 /// The batches a world pass draws. The reflection source pass also skips game controls;
@@ -108,11 +120,23 @@ pub(super) fn world_batches(
     reflect_pass: bool,
     hud: bool,
 ) -> impl Iterator<Item = &(Range<u32>, DrawStyle)> {
-    batches.iter().filter(move |(_, style)| match style.texture {
+    indexed_world_batches(batches, reflect_pass, hud).map(|(_, batch)| batch)
+}
+
+pub(super) fn indexed_world_batches(
+    batches: &[(Range<u32>, DrawStyle)],
+    reflect_pass: bool,
+    hud: bool,
+) -> impl Iterator<Item = (usize, &(Range<u32>, DrawStyle))> {
+    batches.iter().enumerate().filter(move |(_, (_, style))| is_world(style, reflect_pass, hud))
+}
+
+pub(super) fn is_world(style: &DrawStyle, reflect_pass: bool, hud: bool) -> bool {
+    match style.texture {
         Some(TextureSource::DebugWire) => false,
-        Some(TextureSource::Control(_)) => !(reflect_pass || hud),
+        Some(TextureSource::Control(_) | TextureSource::ViewportControl(_)) => !(reflect_pass || hud),
         _ => true,
-    })
+    }
 }
 
 /// The batches the game controls pass draws.
@@ -120,7 +144,7 @@ pub(super) fn hud_batches(
     batches: &[(Range<u32>, DrawStyle)],
 ) -> impl Iterator<Item = &(Range<u32>, DrawStyle)> {
     batches.iter().filter(|(_, style)| {
-        matches!(style.texture, Some(TextureSource::DebugWire | TextureSource::Control(_)))
+        matches!(style.texture, Some(TextureSource::DebugWire | TextureSource::Control(_) | TextureSource::ViewportControl(_)))
     })
 }
 
@@ -173,11 +197,31 @@ impl DrawList {
         // (tiles, lights, water) keeps working. The document index preserves scene order
         // without a stable-sort scratch allocation.
         self.keys.clear();
-        self.keys.resize(scene.entities.len(), (0., 0, 0.));
+        self.keys.resize(scene.entities.len() + scene.particle_draws.len(), (0., 0, 0.));
         for &i in &self.order {
             let root_y = transforms.at(transforms.root(scene, i)).w_axis.y;
             let (order, y) = scene.paint_order(&scene.entities[i], root_y);
             self.keys[i] = (transforms.at(i).w_axis.z, order, y);
+        }
+        // Particle rows follow their owner's visibility and paint order. The keys share
+        // the same sort workspace but particles never enter the entity or transform arrays.
+        let entity_count = scene.entities.len();
+        for (i, particle) in scene.particle_draws.iter().enumerate() {
+            let Some(owner_index) = transforms.entity_index(particle.owner) else {
+                continue;
+            };
+            let owner = &scene.entities[owner_index];
+            if owner.visual.is_none()
+                || match mode {
+                    RenderMode::Game { .. } => false,
+                    RenderMode::Editor { hidden } => selected != Some(owner.id) && hidden.contains(&owner.id),
+                }
+            {
+                continue;
+            }
+            let key = self.keys[owner_index];
+            self.keys[entity_count + i] = (particle_matrix(particle, owner, transforms.at(owner_index)).w_axis.z, key.1, key.2);
+            self.order.push(entity_count + i);
         }
         let keys = &self.keys;
         self.order.sort_unstable_by(|&a, &b| {
@@ -203,6 +247,17 @@ impl DrawList {
         let mut has_hud_draws = false;
         for slot in 0..self.order.len() {
             let entity_index = self.order[slot];
+            if entity_index >= scene.entities.len() {
+                if self.keys[entity_index].0 >= crate::effects::LIGHT_PLANE
+                    && let Some(lights) = lights.take()
+                {
+                    resources.lights(self, lights);
+                }
+                let particle = &scene.particle_draws[entity_index - scene.entities.len()];
+                let owner_index = transforms.entity_index(particle.owner).unwrap();
+                self.particle(particle, &scene.entities[owner_index], transforms.at(owner_index), resources, scene.smooth_sprites)?;
+                continue;
+            }
             let entity = &scene.entities[entity_index];
             // Draw light into the background before translucent foreground sprites write depth.
             if transforms.at(entity_index).w_axis.z >= crate::effects::LIGHT_PLANE
@@ -242,7 +297,15 @@ impl DrawList {
                 matrix *= Mat4::from_translation(pivot);
             }
             let matrix = matrix * Mat4::from_scale(Vec3::from(visual.size));
-            let texture = if let Some(ui) = &entity.ui {
+            let viewport = visual.viewport_texture.and_then(|id| resources.viewport(id));
+            let texture = if let Some(id) = visual.viewport_texture {
+                if viewport.is_none() {
+                    // No completed active producer (editor view, scene switch or zero-sized viewport).
+                    // A white dummy binding multiplied by black gives a defined fallback.
+                    color[..3].fill(0.);
+                }
+                Some(if entity.ui.is_some() { TextureSource::ViewportControl(id) } else { TextureSource::Viewport(id) })
+            } else if let Some(ui) = &entity.ui {
                 resources.prepare_control(entity.id, ui, color, pass.projection * matrix);
                 color = [1., 1., 1., color[3]];
                 Some(TextureSource::Control(entity.id))
@@ -251,9 +314,9 @@ impl DrawList {
             } else {
                 visual
                     .material
-                    .and_then(|surface| surface.parameter_map)
-                    .filter(|map| resources.mapped(visual.texture, *map, scene.smooth_sprites))
-                    .map(|map| TextureSource::Mapped(visual.texture, map))
+                    .map(|surface| surface.maps())
+                    .filter(|maps| maps.iter().any(Option::is_some) && resources.mapped(visual.texture, *maps, scene.smooth_sprites))
+                    .map(|maps| TextureSource::Mapped(visual.texture, maps))
                     .or_else(|| visual.texture.map(|id| asset_source(id, info)))
             };
             if pass.selected == Some(entity.id) {
@@ -303,6 +366,12 @@ impl DrawList {
                     matrix,
                     color,
                 );
+            } else if visual.shape.is_planar_primitive() {
+                if !visual.shape.planar_quads(|corners| {
+                    quad(&mut self.quads, corners.map(|p| p.extend(0.).to_array()), matrix, color);
+                }) {
+                    return Err(format!("{}: invalid planar geometry", entity.name));
+                }
             } else {
                 for (corners, light) in CUBE_FACES {
                     quad(
@@ -324,12 +393,16 @@ impl DrawList {
                 // The shader reads the kind modulo 4. Parameter maps on sRGB-only
                 // devices also need the filter mode to interpolate the raw bytes.
                 let kind = match texture {
-                    Some(TextureSource::Mapped(..)) if scene.smooth_sprites => kind + 8.,
-                    Some(TextureSource::Mapped(..)) => kind + 4.,
+                    Some(TextureSource::Mapped(_, [parameters, normal, extra])) => {
+                        let parameter_flag = if parameters.is_some() { if scene.smooth_sprites { 8. } else { 4. } } else { 0. };
+                        let normal_flag = if normal.is_some() { if scene.smooth_sprites { 48. } else { 16. } } else { 0. };
+                        kind + parameter_flag + normal_flag + if extra.is_some() { 64. } else { 0. }
+                    }
                     _ => kind,
                 };
                 for v in quads.iter_mut() {
                     v.surface = [kind, m.roughness, m.metallic, m.emission];
+                    v.user_parameters = m.user_parameters;
                 }
             }
             if let Some(albedo) = visual.bounce_albedo {
@@ -337,8 +410,8 @@ impl DrawList {
                     vertex.bounce_albedo = albedo;
                 }
             }
-            if visual.unlit || entity.ui.is_some() || entity.light.is_some() {
-                let receives = if crate::runtime::debug::is_overlay(entity.id) {
+            if visual.unlit || entity.ui.is_some() || entity.light.is_some() || visual.viewport_texture.is_some() {
+                let receives = if visual.viewport_texture.is_some() || crate::runtime::debug::is_overlay(entity.id) {
                     -1.
                 } else {
                     0.
@@ -351,12 +424,12 @@ impl DrawList {
                     vertex.receives_light = (entity_index + 2) as f32;
                 }
             }
-            if visual.flip_x && visual.texture.is_some() {
+            if visual.flip_x && (visual.texture.is_some() || visual.viewport_texture.is_some()) {
                 for quad in quads.iter_mut() {
                     quad.map_uv(|u, v| [1. - u, v]);
                 }
             }
-            if visual.flip_y && visual.texture.is_some() {
+            if visual.flip_y && (visual.texture.is_some() || visual.viewport_texture.is_some()) {
                 for quad in quads.iter_mut() {
                     quad.map_uv(|u, v| [u, 1. - v]);
                 }
@@ -377,7 +450,9 @@ impl DrawList {
                 }
             }
             let game_control = pass.game && entity.ui.is_some();
-            let disc = if game_control {
+            let disc = if matches!(visual.shape, Shape::Circle { .. }) {
+                Some(1.)
+            } else if game_control {
                 entity.disc_material.then_some(1.)
             } else if let Some(phase) = entity.water {
                 Some(4. + phase.rem_euclid(std::f32::consts::TAU))
@@ -466,9 +541,14 @@ impl DrawList {
                     quad.sheet[2] |= REPEAT;
                 }
             }
+            if let Some((info, crop)) = viewport {
+                // Keep the full-size capture UVs, and clamp texture sampling to the
+                // fitted camera rectangle at the fragment stage (including HUD).
+                map_viewport(quads, info.size, crop);
+            }
             has_hud_draws |= matches!(
                 texture,
-                Some(TextureSource::Control(_) | TextureSource::DebugWire)
+                Some(TextureSource::Control(_) | TextureSource::ViewportControl(_) | TextureSource::DebugWire)
             );
             let material = visual
                 .material_program
@@ -482,6 +562,55 @@ impl DrawList {
         }
         Ok(has_hud_draws)
     }
+
+    fn particle(
+        &mut self,
+        particle: &crate::ParticleDraw,
+        owner: &crate::Entity,
+        transform: Mat4,
+        resources: &mut impl Resources,
+        smooth: bool,
+    ) -> Result<(), String> {
+        let visual = owner.visual.as_ref().unwrap();
+        let color = std::array::from_fn(|i| visual.color[i] * particle.color[i]);
+        if color[3] == 0. || particle.size == 0. {
+            return Ok(());
+        }
+        let info = visual.texture.map(|id| {
+            resources.texture(id).ok_or_else(|| format!("Texture is not loaded: {id}"))
+        }).transpose()?;
+        let texture = visual.texture.map(|id| asset_source(id, info));
+        let start = self.quads.len() as u32;
+        let matrix = particle_matrix(particle, owner, transform)
+            * Mat4::from_scale(Vec3::new(visual.size[0] * particle.size, visual.size[1] * particle.size, 1.));
+        quad(&mut self.quads, [
+            [-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0.5, 0.5, 0.], [-0.5, 0.5, 0.],
+        ], matrix, color);
+        let q = self.quads.last_mut().unwrap();
+        q.receives_light = 0.;
+        q.disc = if owner.glow { 2. } else if owner.disc_material { 1. } else { 0. };
+        if visual.texture.is_some() {
+            if visual.flip_x {
+                q.map_uv(|u,v| [1.-u,v]);
+            }
+            if visual.flip_y {
+                q.map_uv(|u,v| [u,1.-v]);
+            }
+            map_texture(&mut self.quads[start as usize..], visual.region, info, smooth)?;
+        }
+        self.batch(start, DrawStyle { texture, material: None, blend: visual.blend });
+        Ok(())
+    }
+}
+
+fn particle_matrix(particle: &crate::ParticleDraw, owner: &crate::Entity, transform: Mat4) -> Mat4 {
+    let mut matrix = transform * Mat4::from_translation(Vec3::new(
+        particle.offset[0], particle.offset[1], 0.001,
+    ));
+    if owner.draw_layer.is_some() {
+        matrix.w_axis.z = transform.w_axis.z;
+    }
+    matrix
 }
 
 /// Flag on a quad's sheet width: the canvas spans several copies of the sheet rectangle.
@@ -522,6 +651,25 @@ fn nine_slice(visual: &crate::Visual, [width, height]: [u32; 2]) -> ([[f32; 4]; 
 
 /// Maps a sprite or tile canvas, after trim and mirroring, to the texels it samples: the
 /// region of its image when it has one, then the image's slot when it is packed.
+fn map_viewport(quads: &mut [Quad], [w, h]: [u32; 2], [u0,v0,u1,v1]: [f32;4]) {
+    let span = [u1-u0, v1-v0];
+    if w == 0 || h == 0 || span[0] <= 0. || span[1] <= 0. {
+        return;
+    }
+    let width = (w as f32 / span[0]).round();
+    let height = (h as f32 / span[1]).round();
+    let x = (u0 * width).round() as u16;
+    let y = (v0 * height).round() as u16;
+    // The renderer clamps camera render surfaces to the adapter's 2D dimension
+    // limit. The sheet field uses positive dimensions for clamped coordinates.
+    let region = [x,y,w.min(0x7fff) as u16,h.min(0x7fff) as u16];
+    for quad in quads {
+        quad.local = quad.uv;
+        quad.sheet = region;
+        quad.map_uv(|u,v| [u0 + u * span[0], v0 + v * span[1]]);
+    }
+}
+
 pub(super) fn map_texture(
     quads: &mut [Quad],
     region: Option<crate::texture::TextureRegion>,
@@ -637,7 +785,10 @@ mod tests {
             });
             Some(TextureInfo { size, placed })
         }
-        fn mapped(&self, _: Option<Uuid>, _: Uuid, _: bool) -> bool {
+        fn viewport(&self, _: Uuid) -> Option<(TextureInfo, [f32; 4])> {
+            Some((TextureInfo { size: [32, 16], placed: None }, [0.25, 0.5, 0.75, 1.]))
+        }
+            fn mapped(&self, _: Option<Uuid>, _: [Option<Uuid>; 3], _: bool) -> bool {
             false
         }
         fn material_slot(&self, _: &crate::material::MaterialProgram) -> Option<usize> {
@@ -686,6 +837,71 @@ mod tests {
             sprite
         }));
         scene
+    }
+
+    #[test]
+    fn particles_batch_as_quads_without_entity_rows() {
+        let mut scene = sprites(1);
+        let owner = scene.entities[0].id;
+        scene.particle_draws = (0..128).map(|i| crate::ParticleDraw {
+            owner,
+            offset: [i as f32, 0.],
+            color: [0.5, 0.25, 1., 0.5],
+            size: 0.5,
+        }).collect();
+        let (list, hud) = build(&scene);
+        assert!(!hud);
+        assert_eq!(scene.entities.len(), 1);
+        assert_eq!(list.quads.len(), 129);
+        let mut batches = world_batches(&list.batches, false, false);
+        assert_eq!(batches.next().unwrap().0, 0..129);
+        assert!(batches.next().is_none());
+        assert_eq!(list.quads[1].corners[0], [-0.25, -0.25, 0.001]);
+        assert_eq!(list.quads[1].color, [0.5, 0.25, 1., 0.5]);
+        scene.entities[0].visual = None;
+        let (list, _) = build(&scene);
+        assert!(list.order.is_empty());
+        assert!(list.quads.is_empty());
+    }
+
+    #[test]
+    fn planar_shapes_share_batches_and_use_the_world_transform_and_layer() {
+        let project = crate::shape_geometry::fixture();
+        let (list, has_hud) = build(&project.scene);
+        assert!(!has_hud);
+        assert_eq!(list.order, [0, 1, 2, 3]);
+        // One line quad, two polyline quads, four polygon triangles, one disc quad.
+        assert_eq!(list.quads.len(), 8);
+        assert_eq!(list.batches.len(), 1);
+        let line = &project.scene.entities[0];
+        let transformed = project.scene.draw_matrix_2d(line, line.transform.matrix())
+            .transform_point3(Vec3::new(-0.8, -0.2, 0.));
+        assert_eq!(list.quads[0].corners[0], transformed.to_array());
+        assert_eq!(list.quads.last().unwrap().disc, 1.);
+        assert!(list.quads[..7].iter().all(|q| q.disc == 0.));
+    }
+
+    #[test]
+    fn viewport_crops_image_and_separates_world_and_hud_batches() {
+        let mut project = Project::new("Viewport draws".into(), "empty").unwrap();
+        let id = Uuid::from_u128(1);
+        let mut sprite = Entity::sprite("Monitor", [0.;3], [1.;3], [1.;4]);
+        sprite.visual.as_mut().unwrap().viewport_texture = Some(id);
+        let mut panel = Entity::ui_control(UiKind::Panel, [0.;3]);
+        panel.visual.as_mut().unwrap().viewport_texture = Some(id);
+        project.scene.entities.extend([sprite,panel]);
+        let (list,hud) = build(&project.scene);
+        assert!(hud);
+        assert_eq!(list.batches.len(),2);
+        assert!(list.batches.iter().any(|(_,s)| s.texture == Some(TextureSource::Viewport(id))));
+        assert!(list.batches.iter().any(|(_,s)| s.texture == Some(TextureSource::ViewportControl(id))));
+        assert_eq!(world_batches(&list.batches,false,true).count(),1);
+        assert_eq!(hud_batches(&list.batches).count(),1);
+        for quad in &list.quads {
+            assert_eq!(quad.uv,[0.25,0.5,0.75,1.]);
+            assert_eq!(quad.sheet,[16,16,32,16]);
+            assert_eq!(quad.receives_light,-1.);
+        }
     }
 
     #[test]
