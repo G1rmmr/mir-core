@@ -338,8 +338,13 @@ For releases, merge first, wait for Public core on the exact main commit to
 complete successfully, then push a cryptographically signed annotated version tag pointing to that
 commit. The release gate checks ancestry, version, tag type and the main CI
 result. If main CI is still running, wait and rerun the release workflow's failed
-jobs after CI passes. Manual release workflow runs build and test without
-publishing. Existing releases are unaffected by this workflow change.
+jobs after CI passes. The gate requires GitHub to verify the tag signature.
+Manual runs build and test without publishing by default. To recover a failed
+tag push whose workflow needs a fix, run the corrected Release workflow from
+`main` with `recover_release` enabled. This selects the signed tag matching
+the workspace version. Only the release workflow and this guide may differ
+from the tag. The gate checks the tagged commit's main CI and pins all builds
+to that commit. Never move the tag or replace existing release assets.
 
 ## Origin of files
 
