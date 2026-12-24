@@ -1,0 +1,4 @@
+# The sole maintainer currently owns all paths, including workflow, vendor,
+# compiler, runtime, dependency and licensing changes.
+# Add narrower ownership rules as trusted maintainers join.
+* @G1rmmr

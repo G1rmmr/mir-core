@@ -4,6 +4,10 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+# Supersede stale runs for the same event/ref without cancelling PR checks.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -13,6 +17,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -27,14 +33,6 @@ jobs:
         run: python3 -B scripts/test-runtime-boundary.py
       - name: Runtime dependency trees exclude authoring and editor crates
         run: python3 -B scripts/check-runtime-boundary.py
-      - name: Build the CLI without editor crates
-        run: |
-          cargo build --locked -p mir-cli
-          if cargo tree --locked -p mir-cli -e normal --prefix none | grep -E '^mir-(local|gpui|desktop) '; then
-            echo "mir-cli pulled in an editor crate" >&2
-            exit 1
-          fi
-      # The core tests run in the `platforms` job on Ubuntu, Windows and macOS.
   platforms:
     # A clean checkout on each supported OS builds the tools, runs the core tests,
     # exports an example with the player it just built and runs the exported game.
@@ -65,6 +63,8 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -157,11 +157,16 @@ jobs:
         os: [ubuntu-24.04, macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -212,6 +217,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -224,6 +231,13 @@ jobs:
           cargo build --locked --manifest-path examples/headless-runner/Cargo.toml
           cargo check --locked --manifest-path examples/headless-runner/Cargo.toml --features render
           cargo build --locked -p mir-cli
+      - name: CLI dependency tree excludes private editor and GUI crates
+        run: |
+          cargo tree --locked -p mir-cli -e normal,build --prefix none > "$RUNNER_TEMP/mir-cli-tree.txt"
+          if grep -E '^(mir-(local|gpui|desktop)|gpui([_-][^ ]+)?) ' "$RUNNER_TEMP/mir-cli-tree.txt"; then
+            echo "mir-cli pulled in a private editor or GUI crate" >&2
+            exit 1
+          fi
       - name: Same state hash with upstream and vendored crates
         run: |
           set -euo pipefail
@@ -245,6 +259,8 @@ jobs:
         working-directory: apps/mir-web-runtime/web
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "26"
@@ -277,6 +293,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -298,6 +316,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -320,6 +340,7 @@ jobs:
           chmod 700 "$deny_dir/cargo-deny"
           PATH="$deny_dir:$PATH" cargo deny --version
           PATH="$deny_dir:$PATH" cargo deny --locked check
+          PATH="$deny_dir:$PATH" cargo deny --locked --manifest-path examples/headless-runner/Cargo.toml --config deny.toml check
       - name: Third-party license list is current
         run: python3 scripts/third-party-licenses.py --check
       - name: Public files have a recorded origin and no credentials
@@ -333,6 +354,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Every commit is signed off by its author
@@ -369,6 +391,7 @@ jobs:
     needs: [boundary, platforms, allocations, engine-only, web-shell, docs, legal, dco]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {}
     steps:
       - name: Require all checks for this event
         env:
@@ -380,6 +403,9 @@ jobs:
 
           jobs = json.loads(os.environ["JOB_RESULTS"])
           event = os.environ["GITHUB_EVENT_NAME"]
+          expected_jobs = {"boundary", "platforms", "allocations", "engine-only", "web-shell", "docs", "legal", "dco"}
+          if set(jobs) != expected_jobs or event not in {"push", "workflow_dispatch", "pull_request"}:
+              raise SystemExit("Unexpected workflow event or missing CI job results")
           failed = []
           for name, job in jobs.items():
               expected = "skipped" if name == "dco" and event != "pull_request" else "success"

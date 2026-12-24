@@ -230,6 +230,39 @@ git commit -s -m "Describe the change"
 The `dco` job in CI fails when a commit in a pull request has no sign-off for its author.
 To sign off commits you already made, run `git rebase --signoff <base>` and push again.
 
+## Pull request and release checks
+
+The `merge-gate` job in Public core is the stable required status check. It
+requires all applicable jobs, including the three-OS platform and allocation
+matrices, runtime boundaries, independent engine/replay, web bindings, docs,
+license/provenance and the PR's DCO check, to succeed. On push or manual runs,
+the summary is named `public-core-summary` and only DCO is intentionally skipped. Cancelled, missing or unexpected skipped jobs
+do not pass the gate. These checks do not replace required native/device QA.
+
+After the workflow is deployed and has produced a successful PR check, configure
+the default-branch ruleset to require pull requests and the `merge-gate` check
+from GitHub Actions. Changes to the workflow, its gate, dependency policy and
+vendored sources require maintainer review. A branch push still runs CI before
+opening a PR; superseded runs for the same event and ref are cancelled.
+
+Dependabot update PRs are proposals, not automatic approvals. Review vendored
+patches, refresh affected lockfiles and generated notices, and preserve DCO. If a
+bot's commit cannot satisfy DCO, a maintainer may submit a reviewed update in
+their own signed-off commit if they can certify it; do not forge sign-offs or
+bypass the DCO check.
+
+The legal job checks both the workspace and the independent headless runner lock
+graphs using the repository's deny policy. The cargo-deny executable is a
+versioned upstream release asset with a pinned SHA-256 digest; update the version
+and independently verified digest together when upgrading the tool.
+
+For releases, merge first, wait for Public core on the exact main commit to
+complete successfully, then push a cryptographically signed annotated version tag pointing to that
+commit. The release gate checks ancestry, version, tag type and the main CI
+result. If main CI is still running, wait and rerun the release workflow's failed
+jobs after CI passes. Manual release workflow runs build and test without
+publishing. Existing releases are unaffected by this workflow change.
+
 ## Origin of files
 
 `provenance.toml` records the origin and license of every file in this repository.

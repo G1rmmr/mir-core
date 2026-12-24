@@ -39,3 +39,10 @@ These rules apply to the core engine and player. Editor-only changes belong to t
 - Record exact commit, OS/architecture, build/test command, backend, device details without personal identifiers, result, and reproducible evidence. A failed, unavailable, or deferred test is not a pass.
 - When device-dependent acceptance criteria are unverified, keep the issue open/in review and do not merge on the basis of CI alone unless the user explicitly approves the deferral. Record the scope, reason, and remaining checks in the designated GitHub issue/project, not by duplicating task status in this file.
 - Preserve deterministic replay/checkpoint hashes and the runtime zero-allocation policy where affected. Run the tests appropriate to the changed path, and remove only temporary outputs created by the current verification.
+
+## Commit and release signing
+
+- Use both Developer Certificate of Origin sign-off and cryptographic signing for every new contribution commit (`git commit -s -S`). These are distinct requirements.
+- Use the configured SSH signing identity on the development Mac, including in temporary checkouts. Verify the signing configuration before committing, and confirm GitHub reports the pushed commit as Verified before treating it as ready for protected-branch integration.
+- Sign annotated release tags (`git tag -s`). Never copy private signing keys to QA hosts or the repository, disable signing to bypass protection, or ask for signing-key passphrases in chat.
+- For pre-existing unsigned commits, preserve the original work and prepare a reviewed signed integration branch. Do not rewrite or force-push existing history without explicit authorization.
