@@ -4,10 +4,19 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: "Main only. Existing signed version tag to recover. Leave blank for a build-only run."
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
   gate:
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+      object: ${{ steps.source.outputs.object }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -17,32 +26,66 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # Checkout by commit. A tag ref plus the event's peeled SHA can cause
+          # checkout to overwrite the local annotated tag with a commit.
+          ref: ${{ github.sha }}
           fetch-depth: 0
+      - name: Resolve the release source
+        id: source
+        shell: bash
+        env:
+          RECOVERY_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n "$RECOVERY_TAG" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Recover releases from main only" >&2; exit 1; }
+            tag="$RECOVERY_TAG"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || exit 1
+            ref="refs/tags/$tag"
+            [[ "$(git cat-file -t "$ref")" == tag ]] || { echo "Expected an annotated tag: $tag" >&2; exit 1; }
+            commit=$(git rev-parse "$ref^{commit}")
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              test "$commit" = "$(git rev-parse HEAD)"
+            fi
+            git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+            git checkout --detach "$commit"
+            echo "object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
       - name: Tag matches the workspace version
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="mir-cli"))')
           echo "Workspace version $version"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then TAG="$GITHUB_REF_NAME"; fi
+          if [[ -n "$TAG" && "$TAG" != "v$version" ]]; then
+            echo "Tag $TAG does not match workspace version $version" >&2
             exit 1
           fi
       - name: Require an annotated tag on a CI-verified main commit
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: steps.source.outputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ steps.source.outputs.object }}
         run: |
           set -euo pipefail
-          test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
           commit=$(git rev-parse HEAD)
-          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$commit"
-          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
+            --jq '.verification.verified' | grep -qx true
           run_id=$(gh api --method GET \
             "repos/$GITHUB_REPOSITORY/actions/workflows/public-core.yml/runs" \
             -f branch=main -f event=push -f head_sha="$commit" -F per_page=10 \
@@ -86,6 +129,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          ref: ${{ needs.gate.outputs.commit }}
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -147,10 +191,9 @@ jobs:
           echo "$smoke"
           grep -q "MIR smoke passed: project=Pressure Plate Room" <<< "$smoke"
           rm -rf "$work"
-      # Only tag-push builds need files for the downstream GitHub Release job.
-      # A manual run still builds and smoke-tests all targets without uploading.
+      # Build-only dispatches do not persist artifacts.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: needs.gate.outputs.tag != ''
         with:
           name: mir-${{ matrix.target }}
           path: dist/*
@@ -165,6 +208,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          ref: ${{ needs.gate.outputs.commit }}
       - name: Build matching browser player
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -175,7 +219,7 @@ jobs:
           test -s dist/mir_web_runtime.js
           test -s dist/mir_web_runtime_bg.wasm
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: needs.gate.outputs.tag != ''
         with:
           name: mir-web
           path: |
@@ -186,7 +230,7 @@ jobs:
 
   release:
     needs: [gate, build, web]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: needs.gate.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -195,6 +239,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          ref: ${{ needs.gate.outputs.commit }}
           fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -205,11 +250,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          TAG_OBJECT: ${{ needs.gate.outputs.object }}
         run: |
           set -euo pipefail
-          # Use the annotated tag from this checkout; never replace it with a
-          # potentially changed remote tag after the release gate has run.
-          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          # Refuse a replacement tag even if it points at the same commit.
+          test "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           cp crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt LICENSE-MIT LICENSE-APACHE dist/
           cp scripts/install.sh scripts/install.ps1 dist/
           cd dist
@@ -233,14 +280,15 @@ jobs:
           done
           sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
-          if [[ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" != tag ]]; then
-            echo "$GITHUB_REF_NAME is a lightweight tag; push an annotated tag with the release notes" >&2
+          if [[ "$(git cat-file -t "refs/tags/$TAG")" != tag ]]; then
+            echo "$TAG is a lightweight tag; push an annotated tag with the release notes" >&2
             exit 1
           fi
           # Subject and body only: %(contents) would also carry a tag's PGP signature.
           notes=$(mktemp)
-          git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' "refs/tags/$GITHUB_REF_NAME" > "$notes"
+          git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' "refs/tags/$TAG" > "$notes"
           test -s "$notes"
-          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS \
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
+          gh release create "$TAG" "${assets[@]}" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file "$notes" \
-            --title "MIR Engine $GITHUB_REF_NAME"
+            --title "MIR Engine $TAG"
