@@ -23,7 +23,9 @@ if __name__ == "__main__":
     cache = Path("target/ci-dependencies")
     size = stage(Path("target/debug"), cache)
     print(f"Native dependency cache: {size / GIB:.2f} GiB")
-    if size <= 3 * GIB and shutil.disk_usage(cache).free >= 3 * GIB:
+    free = shutil.disk_usage(cache).free
+    print(f"Free before archiving: {free / GIB:.2f} GiB")
+    if size <= 5 * GIB and free >= 3 * GIB:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("ready=true", file=output)
     else:
