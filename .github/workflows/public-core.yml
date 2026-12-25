@@ -199,6 +199,8 @@ jobs:
           key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: Report and remove temporary cache staging
         if: always()
+        # Only housekeeping is optional; all compile/test steps remain required.
+        continue-on-error: true
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
           if [[ -f scripts/stage-ci-dependencies.py ]]; then

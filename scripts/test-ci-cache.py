@@ -1,6 +1,8 @@
 """Regression checks for the bounded native cache; no real build/cache required."""
 
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -49,6 +51,18 @@ class CacheTest(unittest.TestCase):
         cache.restore(self.root / "fresh", self.slot, True)
         self.assertFalse(self.slot.exists())
         self.assertFalse((self.root / "fresh").exists())
+
+    def test_unremovable_partial_cache_never_blocks_source_build(self):
+        self.slot.mkdir()
+        (self.slot / "partial").write_bytes(b"partial")
+        restored = self.root / "fresh"
+        report = io.StringIO()
+        with patch.object(cache, "discard", side_effect=PermissionError("locked staging")), redirect_stdout(report):
+            cache.restore(restored, self.slot, True)
+            cache.discard_optional(self.slot)
+        self.assertFalse(restored.exists())
+        self.assertTrue((self.slot / "partial").exists())
+        self.assertIn("::warning::Cannot remove unused", report.getvalue())
 
 
 if __name__ == "__main__":

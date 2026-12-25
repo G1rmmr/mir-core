@@ -25,6 +25,15 @@ def discard(cache):
         shutil.rmtree(cache)
 
 
+def discard_optional(cache):
+    # Hosted runners are disposable. A rejected cache is never moved into the
+    # build profile, even if its staging directory cannot be removed.
+    try:
+        discard(cache)
+    except OSError as error:
+        print(f"::warning::Cannot remove unused native dependency cache staging: {error}")
+
+
 def restore(profile, cache, hit):
     try:
         if (hit and not cache.is_symlink() and (cache / "build").is_dir()
@@ -37,7 +46,7 @@ def restore(profile, cache, hit):
         print("Native dependency cache miss or unusable; building from source")
     except OSError as error:
         print(f"::warning::Cache restore unavailable: {error}")
-    discard(cache)
+    discard_optional(cache)
 
 
 def stage(profile, cache):
@@ -77,6 +86,6 @@ if __name__ == "__main__":
     elif mode == "restore":
         restore(PROFILE, CACHE, os.environ.get("CACHE_HIT") == "true")
     elif mode == "cleanup":
-        discard(CACHE)
+        discard_optional(CACHE)
     else:
         raise SystemExit(f"Unknown mode: {mode}")
