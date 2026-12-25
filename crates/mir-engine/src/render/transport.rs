@@ -9,6 +9,19 @@ const NO_SURFACE: u8 = STEPS as u8 + 1;
 const BOUNCE_REACH: f32 = 3.25;
 const AUTHORED_RAYS: usize = 16;
 pub(super) const AUTHORED_ROWS: usize = 88;
+
+fn dimensions(aspect: f32, rows: usize) -> (usize, usize) {
+    (((rows as f32 * aspect).round() as usize).clamp(1, 256), rows)
+}
+
+/// Match the transport target's actual dimensions, including staging-row alignment,
+/// before the first lit frame has lazily created that target.
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+pub(super) fn upload_capacity_bytes(aspect: f32, rows: usize) -> u64 {
+    let (w, h) = dimensions(aspect, rows);
+    let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    ((w * 4).div_ceil(alignment) * alignment * h) as u64
+}
 #[cfg(test)]
 pub(super) const CANDIDATE_ROWS: usize = 24;
 #[cfg(test)]
@@ -65,8 +78,7 @@ pub(super) fn rasterize(
     projection: Option<Mat4>,
     full_padding: bool,
 ) -> SurfaceGrid {
-    let h = rows;
-    let w = ((h as f32 * aspect).round() as usize).clamp(1, 256);
+    let (w, h) = dimensions(aspect, rows);
     let angle = if projection.is_some() {
         view.framing.rotation
     } else {
@@ -360,6 +372,23 @@ impl TransportScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+    #[test]
+    fn transport_upload_reserves_padded_rows_before_target_creation() {
+        for (aspect, expected_w) in [(0.001, 1), (1., 88), (16. / 9., 156), (16., 256)] {
+            let mut scratch = TransportScratch::default();
+            let flags = Graphics2D { gi: true, ..Default::default() };
+            let (w, h, pixels) = scratch.gather(&View::default(), aspect, AUTHORED_ROWS, flags, &[], &[]);
+            assert_eq!((w, h), (expected_w, AUTHORED_ROWS as u32));
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            assert_eq!(
+                upload_capacity_bytes(aspect, AUTHORED_ROWS),
+                u64::from((w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * u64::from(h),
+            );
+        }
+    }
 
     #[test]
     fn surface_distance_never_skips_a_nearer_solid_cell() {

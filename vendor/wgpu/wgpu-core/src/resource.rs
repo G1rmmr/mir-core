@@ -867,15 +867,25 @@ impl StagingBuffer {
         uploads: &[u64],
     ) -> Result<(), hal::DeviceError> {
         let mut pool = device.upload_buffers.lock();
+        let uploads = &uploads[..uploads.len().min(crate::device::MAX_FRAME_UPLOADS)];
+        let requested = uploads.iter().filter(|&&bytes| bytes != 0).count()
+            .saturating_mul(frames)
+            .min(crate::device::MAX_UPLOAD_POOL);
+        // Keep the original bounded retention policy until a caller actually
+        // asks for more simultaneous writes. Reservation is not just a hint
+        // that can silently drop the later upload sizes after 16 buffers.
+        let limit = device.upload_pool_limit.load(std::sync::atomic::Ordering::Relaxed)
+            .max(requested);
+        device.upload_pool_limit.store(limit, std::sync::atomic::Ordering::Relaxed);
         let mut reserved = 0;
-        for &bytes in uploads.iter().take(16) {
+        for &bytes in uploads {
             if bytes == 0 {
                 continue;
             }
             let capacity =
                 wgt::BufferSize::new(bytes.clamp(64, 1024 * 1024).next_power_of_two()).unwrap();
             for _ in 0..frames {
-                if reserved == pool.capacity() {
+                if reserved == limit {
                     return Ok(());
                 }
                 let candidate = pool[reserved..]
@@ -893,7 +903,7 @@ impl StagingBuffer {
                             .create_buffer(&Self::descriptor(device, capacity))?
                     };
                     let slot = UploadBuffer { raw, capacity };
-                    if pool.is_full() {
+                    if pool.len() == limit {
                         let old = mem::replace(&mut pool[reserved], slot);
                         unsafe { device.raw().destroy_buffer(old.raw) };
                     } else {
@@ -1083,7 +1093,7 @@ impl Drop for FlushedStagingBuffer {
         let mut raw = unsafe { ManuallyDrop::take(&mut self.raw) };
         if let Some(capacity) = self.pool_capacity {
             let mut pool = self.device.upload_buffers.lock();
-            if !pool.is_full() {
+            if pool.len() < self.device.upload_pool_limit.load(std::sync::atomic::Ordering::Relaxed) {
                 pool.push(UploadBuffer { raw, capacity });
                 return;
             }

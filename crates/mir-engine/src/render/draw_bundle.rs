@@ -40,6 +40,11 @@ pub(super) struct DrawBundle {
 }
 
 impl DrawBundle {
+    #[cfg(all(test, feature = "zero-alloc", not(target_arch = "wasm32")))]
+    pub(super) fn has_compiled_bundle(&self) -> bool {
+        self.bundle.is_some()
+    }
+
     pub(crate) fn prepare_package(&mut self, count: usize) {
         self.clear();
         self.resident.clear();

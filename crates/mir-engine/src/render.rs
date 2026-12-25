@@ -247,7 +247,9 @@ fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f
             visible+=select(mix(v.x,v.y,fract(a)),continuous,abs(d.x-d.y)<0.025);
         }
     let polar=visible/11.;
-    if lights.count.z < 0.5 { return polar; }
+    // JFA can only reduce polar visibility. Skip the ray march when the
+    // conservative bound is already zero or the receiver needs owner-aware fallback.
+    if lights.count.z < 0.5 || polar <= 0. || receiver > 1. { return polar; }
     let lamp=lights.lamps[row];
     let jfa=jfa_shadow(lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z,
         lamp.position_radius.xy,source_radius*lamp.position_radius.z,receiver);
@@ -2273,7 +2275,7 @@ impl Renderer {
             // Offscreen players also need a capacity-based upload pool: a warmup
             // with a small particle count cannot establish the maximum write size.
             self.wait_for_gpu();
-            self.reserve_render_resources()?;
+            self.reserve_render_resources(game.project.scenes().any(|scene| scene.graphics.gi || scene.graphics.ao))?;
         }
         Ok(())
     }
@@ -2553,12 +2555,17 @@ impl Renderer {
         self.world_draws[1].prepare_package(if reflections { draw_capacity } else { 0 });
         self.hud_draws.prepare_package(max_entities + extras);
         self.controls.clear();
-        // Particle births and expiry change draw ranges after loading. A briefly
-        // stable range must not trigger a new bundle allocation during play.
-        self.bundle_compilation = if particle_slots == 0 {
-            draw_bundle::Compilation::Adaptive
-        } else {
+        // Packaged native zero-allocation games can change draw ranges long
+        // after loading (goal captions, spawned entities, scene transitions).
+        // A briefly stable list must not trigger late bundle compilation.
+        // Native deployment still explicitly preloads resident bundles before
+        // presentation; unpreloaded lists are recorded directly during play.
+        self.bundle_compilation = if cfg!(all(feature = "zero-alloc", not(target_arch = "wasm32")))
+            || particle_slots != 0
+        {
             draw_bundle::Compilation::Resident
+        } else {
+            draw_bundle::Compilation::Adaptive
         };
         self.draw.order
             .try_reserve_exact(draw_capacity.saturating_sub(self.draw.order.len()))
@@ -2575,14 +2582,19 @@ impl Renderer {
                 crate::ui_raster::prepare_fonts();
             }
             if game.project.settings.two_dimensional {
-                self.preload_goal_captions(&game.project.scene);
+                // Goal labels can enter the presentation long after their scene's first frame.
+                // Share one bounded caption budget across every authored scene.
+                let mut remaining = 4 * 1024 * 1024;
+                for scene in game.project.scenes() {
+                    self.preload_goal_captions(scene, &mut remaining);
+                }
             }
         }
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn preload_goal_captions(&mut self, scene: &Scene) {
+    fn preload_goal_captions(&mut self, scene: &Scene, remaining: &mut usize) {
         let labels: std::collections::BTreeSet<_> = scene
             .entities
             .iter()
@@ -2595,6 +2607,7 @@ impl Renderer {
         let mut view = View::default();
         if let Some((_, camera)) = scene.game_camera() {
             view.zoom = camera.zoom;
+            view.framing = camera.framing;
         } else if let Some(camera) = scene.player_camera
             && scene
                 .entities
@@ -2606,7 +2619,6 @@ impl Renderer {
         let projection = view.matrix_for_size(self.config.width, self.config.height);
         let matrices = scene.world_matrices();
         // Bound the cost of captions that may never be shown in this play session.
-        let mut remaining = 4 * 1024 * 1024;
         for entity in scene
             .entities
             .iter()
@@ -2620,9 +2632,11 @@ impl Renderer {
                 * Mat4::from_scale(Vec3::from(visual.size));
             let size = self.control_size(ui, projection * matrix);
             let bytes = (size[0] * size[1] * 4) as usize;
-            if bytes <= remaining {
-                self.prepare_control_texture(entity.id, ui, visual.color, size);
-                remaining -= bytes;
+            if bytes <= *remaining {
+                // A goal label is absent from the runtime transforms until the goal is
+                // reached. Transient textures would be pruned on the first hidden frame.
+                self.cache_control_texture(entity.id, ui, visual.color, size, true);
+                *remaining -= bytes;
             }
         }
     }
@@ -2910,16 +2924,24 @@ impl Renderer {
         self.bundle_compilation = draw_bundle::Compilation::Resident;
         self.occluders.reserve_animated_outlines(&self.silhouettes);
         #[cfg(feature = "zero-alloc")]
-        self.reserve_render_resources()?;
+        self.reserve_render_resources(runtime.prepared_worlds().any(|world| {
+            let graphics = world.active_scene().graphics;
+            graphics.gi || graphics.ao
+        }))?;
         Ok(())
     }
 
     #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
-    fn reserve_render_resources(&self) -> Result<(), String> {
-        let transport_upload = self.transport.as_ref().map_or(0, |target| {
-            let (w, h) = target.dimensions();
-            u64::from((w * 4).div_ceil(256) * 256) * u64::from(h)
-        });
+    fn reserve_render_resources(&self, transport_expected: bool) -> Result<(), String> {
+        let transport_upload = if transport_expected || self.transport.is_some() {
+            #[cfg(test)]
+            let rows = self.transport_rows;
+            #[cfg(not(test))]
+            let rows = transport::AUTHORED_ROWS;
+            transport::upload_capacity_bytes(self.config.width as f32 / self.config.height as f32, rows)
+        } else {
+            0
+        };
         // Reserve the largest possible steady-state uploads, including the
         // visibility job list. Omit unused slots; the native pool is bounded.
         let mut uploads = [0; 5 + MAX_QUAD_CHUNKS];
@@ -5272,6 +5294,47 @@ mod tests {
         view.effects = CameraEffects::default();
         gpu.render(&scene, &view, None).unwrap();
         assert_eq!(gpu.pixels().unwrap(), sharp);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn hidden_goal_caption_keeps_preloaded_texture_until_revealed() {
+        use crate::{Entity, Project, UiKind, package::GamePackage};
+        let mut project = Project::new("Goal caption".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut label = Entity::ui_control(UiKind::Label, [0.; 3]);
+        label.ui.as_mut().unwrap().caption = "Goal reached".into();
+        let id = label.id;
+        let target = Entity::sprite("Goal", [1., 0., 0.], [0.5, 0.5, 1.], [1.; 4]);
+        let mut actor = Entity::sprite("Actor", [-1., 0., 0.], [0.5, 0.5, 1.], [1.; 4]);
+        actor.set_goal_rule(Some(crate::GoalRule { target: target.id, victory_label: Some(id) }));
+        project.scene.entities.extend([target, actor, label]);
+        let game = GamePackage::new(project);
+        let mut gpu = pollster::block_on(Renderer::offscreen(192, 108)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        assert!(gpu.controls[&id].is_resident());
+        let group = gpu.controls[&id].active().bind_group.clone();
+        let mut scene = game.project.scene.clone();
+        let label = scene.entities.pop().unwrap();
+        let view = View { grid: false, ..Default::default() };
+        gpu.render(&scene, &view, None).unwrap();
+        gpu.render(&scene, &view, None).unwrap();
+        assert!(gpu.controls[&id].is_resident(), "Hidden goal labels must remain resident");
+        scene.entities.push(label);
+        gpu.render(&scene, &view, None).unwrap();
+        // Adaptive mode would compile the visible HUD/draw list on its second
+        // unchanged frame. A loaded zero-allocation package must record it
+        // directly instead; no render bundle was preloaded in this offscreen test.
+        gpu.render(&scene, &view, None).unwrap();
+        assert_eq!(gpu.controls[&id].active().bind_group, group, "Showing the label should reuse its prepared texture");
+        #[cfg(feature = "zero-alloc")]
+        {
+            assert!(gpu.bundle_compilation == draw_bundle::Compilation::Resident);
+            assert!(gpu.last_frame_stats().hud_draws > 0);
+            assert!(!gpu.hud_draws.has_compiled_bundle());
+            assert!(!gpu.world_draws[0].has_compiled_bundle());
+        }
     }
 
     #[test]

@@ -1959,9 +1959,9 @@ impl Global {
     ) -> Result<(), DeviceError> {
         let device = self.hub.devices.get(device_id);
         device.check_is_valid()?;
-        let frames = frames.clamp(1, 4) as usize;
+        let frames = (frames as usize).clamp(1, super::MAX_RESERVED_FRAMES);
         let draws = draws.min(16_384);
-        let writes = uploads.len().min(16);
+        let writes = uploads.len().min(super::MAX_FRAME_UPLOADS);
         let queue = device.get_queue().ok_or(DeviceError::Lost)?;
         let native_lists = device.command_allocator.frame_recordings();
         queue.pending_writes.lock().reserve(writes, native_lists)?;

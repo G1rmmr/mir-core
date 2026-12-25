@@ -13,7 +13,9 @@ use wgpu::{self as gpu, util::DeviceExt};
 const EDGE: u32 = 1024;
 const LANES: u32 = 8;
 const VERTICES: usize = 131_070; // bounded upload, strictly below 1 MiB.
-const SEED_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba32Sint;
+// Seed coordinates are bounded by EDGE, and -1 is the sentinel. 16-bit
+// channels preserve the exact integer result and halve seed-map bandwidth.
+const SEED_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Sint;
 const FIELD_FORMAT: gpu::TextureFormat = gpu::TextureFormat::R32Float;
 const MASK_FORMAT: gpu::TextureFormat = gpu::TextureFormat::R8Unorm;
 
@@ -144,6 +146,7 @@ pub(super) struct DistanceField {
     final_group: gpu::BindGroup,
     buffer: gpu::Buffer,
     vertices: Vec<[f32; 2]>,
+    uploaded_vertices: Vec<[f32; 2]>,
     vertex_count: u32,
 }
 
@@ -289,6 +292,7 @@ impl DistanceField {
             final_group,
             buffer,
             vertices: Vec::with_capacity(VERTICES),
+            uploaded_vertices: Vec::with_capacity(VERTICES),
             vertex_count: 0,
         }
     }
@@ -300,10 +304,14 @@ impl DistanceField {
         if !gather(&mut self.vertices, walls, projection) {
             return false;
         }
-        if !self.vertices.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
-        }
         self.vertex_count = self.vertices.len() as u32;
+        // Empty masks draw no vertices; the buffer retains its last upload.
+        // Use exact projected geometry, never scene identity or a lossy hash,
+        // so camera motion and thin walls cannot leave old positions resident.
+        if !self.vertices.is_empty() && self.vertices != self.uploaded_vertices {
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
+            std::mem::swap(&mut self.vertices, &mut self.uploaded_vertices);
+        }
         true
     }
 
@@ -344,36 +352,36 @@ impl DistanceField {
                 pass.draw(0..self.vertex_count, 0..1);
             }
         }
-        let mut dispatch =
-            |label, pipeline: &gpu::ComputePipeline, group: &gpu::BindGroup, timestamp_writes| {
-                let mut pass = encoder.begin_compute_pass(&gpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(
-                    self.size[0].div_ceil(LANES),
-                    self.size[1].div_ceil(LANES),
-                    1,
-                );
-            };
-        dispatch("MIR JFA seed", &self.seed, &self.seed_group, None);
-        for group in &self.jump_groups {
-            dispatch("MIR JFA flood", &self.flood, group, None);
-        }
-        dispatch(
-            "MIR JFA final distance",
-            &self.finalize,
-            &self.final_group,
-            timestamps
+        // Compute usage scopes are per *dispatch*, not per pass. wgpu orders
+        // the storage-write -> sampled-read transitions between dispatches;
+        // ping-pong still guarantees distinct source and destination textures
+        // for each jump. Keep the sequence in one native pass to avoid repeated
+        // encoder/usage-scope creation, and bind the flood pipeline only once.
+        let mut pass = encoder.begin_compute_pass(&gpu::ComputePassDescriptor {
+            label: Some("MIR JFA seed, flood and finalize"),
+            timestamp_writes: timestamps
                 .as_ref()
                 .map(|w| gpu::ComputePassTimestampWrites {
                     query_set: w.query_set,
                     beginning_of_pass_write_index: None,
                     end_of_pass_write_index: w.end_of_pass_write_index,
                 }),
-        );
+        });
+        let [x, y] = self.size.map(|n| n.div_ceil(LANES));
+        let dispatch = |pass: &mut gpu::ComputePass<'_>, group: &gpu::BindGroup| {
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(x, y, 1);
+        };
+        pass.set_pipeline(&self.seed);
+        dispatch(&mut pass, &self.seed_group);
+        if !self.jump_groups.is_empty() {
+            pass.set_pipeline(&self.flood);
+            for group in &self.jump_groups {
+                dispatch(&mut pass, group);
+            }
+        }
+        pass.set_pipeline(&self.finalize);
+        dispatch(&mut pass, &self.final_group);
     }
 
     /// Prepare a full-screen debug pipeline once, outside the frame loop.
@@ -463,8 +471,8 @@ impl DistanceField {
 
     pub(super) fn reserved_bytes(&self) -> u64 {
         let pixels = u64::from(self.distance.width()) * u64::from(self.distance.height());
-        // R8 mask + two RGBA32Sint seed maps + R32Float output.
-        pixels * 37 + self.buffer.size() + self.jump_groups.len() as u64 * 16
+        // R8 mask + two RGBA16Sint seed maps + R32Float output.
+        pixels * 21 + self.buffer.size() + self.jump_groups.len() as u64 * 16
     }
 }
 
@@ -493,6 +501,21 @@ mod tests {
         assert_eq!(&jump_schedule([17, 13])[..], &[16, 8, 4, 2, 1, 1]);
         assert!(jump_schedule([1, 1]).is_empty());
         assert_eq!(jump_schedule([1024, 1024]).len(), 11);
+        // Every seed (including the sentinel -1) fits the storage format.
+        assert!(EDGE <= i16::MAX as u32);
+        // Browser adapters report guaranteed WebGPU format capabilities.
+        // The seed image must not require optional native-only features.
+        let guaranteed = SEED_FORMAT.guaranteed_format_features(gpu::Features::empty());
+        assert!(
+            guaranteed.allowed_usages.contains(
+                gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::STORAGE_BINDING
+            )
+        );
+        assert!(
+            guaranteed
+                .flags
+                .contains(gpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+        );
     }
 
     #[test]
@@ -559,7 +582,9 @@ mod tests {
             usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        for column in [Some(31u32), Some(48), Some(63), None] {
+        // Repeat unchanged geometry and then remove/reintroduce it to test that
+        // skipping an identical upload does not leave obsolete raster data.
+        for column in [Some(31u32), Some(31), Some(48), Some(63), None, Some(63)] {
             let wall = column.map(|x| {
                 // One field texel wide, touching both screen boundaries.
                 let a = x as f32 / 32.0 - 1.0;

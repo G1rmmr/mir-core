@@ -12,7 +12,7 @@ fn mask_fragment() -> @location(0) f32 {
 
 @group(0) @binding(0) var occupancy: texture_2d<f32>;
 @group(0) @binding(1) var seed_source: texture_2d<i32>;
-@group(0) @binding(2) var seed_target: texture_storage_2d<rgba32sint, write>;
+@group(0) @binding(2) var seed_target: texture_storage_2d<rgba16sint, write>;
 @group(0) @binding(3) var<uniform> jump: vec4<i32>;
 @group(0) @binding(4) var distance_target: texture_storage_2d<r32float, write>;
 

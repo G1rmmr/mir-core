@@ -220,6 +220,15 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         File::open(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../../examples/nightwatch-harbour/profile-inputs.json")).unwrap(),
     ).unwrap();
+    // Keep the default comparison small, but allow the same replay at another native resolution.
+    let size = std::env::var("MIR_LIGHTING_SIZE").map_or(SIZE, |value| {
+        let (width, height) = value.split_once('x').expect("MIR_LIGHTING_SIZE must be WIDTHxHEIGHT");
+        let size = [width.parse::<u32>().unwrap(), height.parse::<u32>().unwrap()];
+        assert!(size.iter().all(|&dimension| (1..=4096).contains(&dimension)));
+        size
+    });
+    let require_candidates = std::env::var_os("MIR_REQUIRE_GPU_LIGHTING").is_some();
+    println!("Nightwatch candidate comparison: {}x{}, {FRAMES} ticks", size[0], size[1]);
     let mut reference_states = Vec::new();
     let mut reference_images = Vec::new();
     for (name, shadow, quality) in [
@@ -229,9 +238,10 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         ("rc-high", DistanceShadowMode::Polar, Some(RadianceCascadeQuality::High)),
         ("combined", DistanceShadowMode::DistanceField, Some(RadianceCascadeQuality::High)),
     ] {
-        let mut gpu = pollster::block_on(Renderer::offscreen_with_pass_profiling(SIZE[0], SIZE[1])).unwrap();
+        let mut gpu = pollster::block_on(Renderer::offscreen_with_pass_profiling(size[0], size[1])).unwrap();
         if !gpu.set_distance_shadow_mode(shadow) || !gpu.set_radiance_cascade_quality(quality) {
             println!("{} {:?} {name}: unsupported, not verified", gpu.adapter_name, gpu.adapter_backend);
+            assert!(!require_candidates, "{name} was requested but the adapter does not support it");
             continue;
         }
         gpu.load_textures(&game).unwrap();
@@ -240,10 +250,17 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         let mut waited = Vec::new();
         let mut gpu_times = BTreeMap::<u64, f64>::new();
         let mut invalid = 0;
+        let (mut distance_passes, mut radiance_passes) = (0usize, 0usize);
         let mut samples = 0;
         let mut rgb = (0_f64, 0, 0);
         let mut peak_bytes = 0;
         let mut collect = |pass: super::profiling::GpuPassTiming| {
+            if pass.name == "MIR distance field" {
+                distance_passes += 1;
+            }
+            if pass.name.starts_with("MIR radiance cascade") {
+                radiance_passes += 1;
+            }
             if pass.frame > 30 {
                 if let Some(ms) = pass.milliseconds {
                     *gpu_times.entry(pass.frame).or_default() += ms;
@@ -287,6 +304,17 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
             gpu.adapter_name, gpu.adapter_backend,
             percentile(waited.clone(), 50), percentile(waited, 95),
             if complete_gpu_times { percentile(gpu_times.into_values().collect(), 95) } else { None });
-        if name != "cpu" { assert!(gpu.gpu_lighting_reserved_bytes() > 0, "candidate never allocated"); }
+        if name != "cpu" {
+            assert!(gpu.gpu_lighting_reserved_bytes() > 0, "candidate never allocated");
+        }
+        // An allocated texture is not proof that the candidate executed rather than fell back.
+        // Count the actual pass labels, including warm-up; a cached field need not dispatch every frame.
+        println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}");
+        if status.timestamps_supported && status.submissions_dropped == 0 && status.readbacks_failed == 0 {
+            assert_eq!(distance_passes > 0, shadow != DistanceShadowMode::Polar, "distance path execution");
+            assert_eq!(radiance_passes > 0, quality.is_some(), "radiance path execution");
+        } else if require_candidates {
+            panic!("candidate pass execution could not be verified through GPU profiling");
+        }
     }
 }

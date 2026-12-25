@@ -44,7 +44,7 @@ use std::{
     mem::{self, ManuallyDrop},
     num::NonZeroU32,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
 };
@@ -66,7 +66,8 @@ pub struct Device {
 
     pub(crate) command_allocator: command::CommandAllocator,
     pub(crate) free_write_storage: Mutex<Vec<super::queue::WriteStorage>>,
-    pub(crate) upload_buffers: Mutex<ArrayVec<resource::UploadBuffer, 16>>,
+    pub(crate) upload_buffers: Mutex<ArrayVec<resource::UploadBuffer, { super::MAX_UPLOAD_POOL }>>,
+    pub(crate) upload_pool_limit: AtomicUsize,
 
     /// The index of the last command submission that was attempted.
     ///
@@ -251,6 +252,7 @@ impl Device {
             command_allocator,
             free_write_storage: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
             upload_buffers: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Default::default()),
+            upload_pool_limit: AtomicUsize::new(super::MAX_FRAME_UPLOADS),
             active_submission_index: AtomicU64::new(0),
             last_successful_submission_index: AtomicU64::new(0),
             fence: RwLock::new(rank::DEVICE_FENCE, ManuallyDrop::new(fence)),
