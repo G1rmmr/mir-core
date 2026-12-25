@@ -45,6 +45,9 @@ pub(super) struct LightInput {
     pub projected_radius: f32,
     pub important: bool,
     pub geometry_safe: bool,
+    /// An eligible local projection exists, but a polar row must remain available.
+    pub refined_safe: bool,
+    pub polar_cached: bool,
     pub receiver_safe: bool,
     pub covered: bool,
     /// True only when the caller can reproduce the legacy no-blocker result.
@@ -127,7 +130,7 @@ impl Work {
 fn light_work(light: LightInput, path: ShadowPath) -> Work {
     let pixels = f64::from(light.affected_pixels);
     // Approximate one CPU segment intersection as several GPU sample units.
-    let build = f64::from(light.candidate_edges) * 512.0 * 8.0;
+    let build = if light.polar_cached { 0.0 } else { f64::from(light.candidate_edges) * crate::effects::SHADOW_SAMPLES as f64 * 8.0 };
     let cpu = if light.needs_polar || matches!(path, ShadowPath::Polar | ShadowPath::Refined) {
         build
     } else {
@@ -143,7 +146,7 @@ fn light_work(light: LightInput, path: ShadowPath) -> Work {
         ShadowPath::Refined => {
             // Owner-sensitive recipients have to branch directly to polar.
             // For the remaining pixels allow for occasional local failures.
-            let failure_fraction = if light.receiver_safe { 0.25 } else { 0.75 };
+            let failure_fraction = if light.receiver_safe && light.covered { 0.25 } else { 0.65 };
             steps + 2.0 + 29.0 * failure_fraction
         }
         ShadowPath::Unshadowed => 0.0,
@@ -164,25 +167,24 @@ fn field_work(input: FrameInput) -> Work {
     }
 }
 
-fn candidate(input: FrameInput, light: LightInput) -> ShadowPath {
+pub(super) fn candidate(input: FrameInput, light: LightInput) -> ShadowPath {
     if light.no_blockers {
         return ShadowPath::Unshadowed;
     }
     if !input.supported
         || input.field_pixels == 0
-        || light.important
-        || !light.covered
-        || !light.geometry_safe
         || light.affected_pixels == 0
         || !light.projected_radius.is_finite()
         || light.projected_radius <= 0.0
     {
         return ShadowPath::Polar;
     }
-    if light.receiver_safe && light.fallback_safe {
+    if !light.important && light.covered && light.geometry_safe && light.receiver_safe && light.fallback_safe {
         ShadowPath::DistanceField
-    } else {
+    } else if light.refined_safe || (light.covered && light.geometry_safe && !light.important) {
         ShadowPath::Refined
+    } else {
+        ShadowPath::Polar
     }
 }
 
@@ -452,6 +454,22 @@ mod tests {
             &lights,
         );
         assert!(!plan.needs_field);
+    }
+
+    #[test]
+    fn clipped_beam_is_hybrid_only_and_preserves_polar_row() {
+        let mut classifier = ShadowClassifier::default();
+        let light = LightInput { covered: false, refined_safe: true, ..simple(1) };
+        let plan = classifier.classify_forced(frame(false), &[light]);
+        assert_eq!(plan.paths[0], ShadowPath::Refined);
+        assert!(plan.needs_polar(0));
+    }
+
+    #[test]
+    fn cached_polar_work_is_not_charged_as_a_rebuild() {
+        let light = simple(1);
+        assert!(light_work(light, ShadowPath::Polar).cpu > 0.);
+        assert_eq!(light_work(LightInput { polar_cached: true, ..light }, ShadowPath::Polar).cpu, 0.);
     }
 
     #[test]

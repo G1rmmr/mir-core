@@ -256,7 +256,7 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         let mut samples = 0;
         let mut rgb = (0_f64, 0, 0);
         let mut peak_bytes = 0;
-        let mut path_totals = [0u64; 5];
+        let mut path_totals = [0u64; 7];
         let mut collect = |pass: super::profiling::GpuPassTiming| {
             if pass.name == "MIR distance field" {
                 distance_passes += 1;
@@ -285,6 +285,8 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
             path_totals[2] += u64::from(paths.refined_lights);
             path_totals[3] += u64::from(paths.polar_rows_built);
             path_totals[4] += u64::from(paths.field_reused);
+            path_totals[5] += u64::from(paths.eligible_distance_lights);
+            path_totals[6] += u64::from(paths.eligible_refined_lights);
             gpu.wait_for_gpu();
             if index >= 30 { waited.push(start.elapsed().as_secs_f64() * 1000.); }
             gpu.poll_render_profile(&mut collect);
@@ -318,7 +320,7 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         }
         // An allocated texture is not proof that the candidate executed rather than fell back.
         // Count the actual pass labels, including warm-up; a cached field need not dispatch every frame.
-        println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}, polar/jfa/refined/rows built/cache hits={path_totals:?}");
+        println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}, polar/jfa/refined/rows built/cache hits/eligible jfa/eligible refined={path_totals:?}");
         if status.timestamps_supported && status.submissions_dropped == 0 && status.readbacks_failed == 0 {
             if shadow == DistanceShadowMode::Polar { assert_eq!(distance_passes, 0, "polar path must not build a field"); }
             assert_eq!(radiance_passes > 0, quality.is_some(), "radiance path execution");
@@ -364,4 +366,79 @@ fn adaptive_shadow_routes_cache_and_fallback() {
     gpu.render(&project.scene, &view, None).unwrap();
     assert_eq!(gpu.shadow_stats().polar_lights, 1);
     assert!(!gpu.shadow_stats().field_built);
+}
+
+
+/// Render a real tile/spotlight level with multiple density and camera phases.
+/// This keeps a parallel light on Polar while independently eligible lights
+/// can share one field. Report quality and work, not just the requested mode.
+#[test]
+#[ignore = "requires native GPU for adaptive mixed-route performance and pixels"]
+fn adaptive_shadow_density_benchmark() {
+    use super::DistanceShadowMode;
+    use crate::{Entity, effects::Light2D, tilemap::{Layer, Tile}};
+    let size = std::env::var("MIR_LIGHTING_SIZE").map_or([1280,720], |value| {
+        let (w,h) = value.split_once('x').unwrap(); [w.parse().unwrap(),h.parse().unwrap()]
+    });
+    for count in [4, 12] {
+        let mut project = Project::new("adaptive mixed level".into(), "empty").unwrap();
+        project.scene.entities.clear();
+        project.scene.tiles.clear();
+        project.scene.graphics = Default::default();
+        for x in (-5..=5).step_by(2) {
+            for y in [-3,2] {
+                project.scene.tiles.push(Tile { cell: [x,y], layer: Layer::Ground, texture: None, region: None });
+            }
+        }
+        for i in 0..count {
+            let x = (i % 6) as f32 * 1.3 - 3.25;
+            let y = if i < 6 { -0.75 } else { 0.75 };
+            let mut e = Entity::empty("Lamp", [x,y,0.]);
+            e.light = Some(Light2D { radius: 4.1, color: [1.,0.8,0.6,0.35], ..Default::default() });
+            project.scene.entities.push(e);
+        }
+        let mut parallel = Entity::empty("Parallel", [0.,4.,0.]);
+        parallel.light = Some(Light2D { radius: 6., parallel_width: Some(5.), ..Default::default() });
+        project.scene.entities.push(parallel);
+        project.settings.light_limit = count+1;
+        if count == 12 {
+            if let Some(path) = std::env::var_os("MIR_ADAPTIVE_STRESS_PACKAGE") {
+                let package = GamePackage::new(project.clone());
+                std::fs::write(path, package.to_json().unwrap()).unwrap();
+            }
+        }
+        let mut reference = Vec::new();
+        for mode in [DistanceShadowMode::Polar, DistanceShadowMode::DistanceField, DistanceShadowMode::Adaptive] {
+            let mut gpu = pollster::block_on(Renderer::offscreen(size[0],size[1])).unwrap();
+            gpu.set_light_limit(count+1).unwrap();
+            assert!(gpu.set_distance_shadow_mode(mode));
+            let mut view = View { zoom: 6., grid: false, ..Default::default() };
+            let mut times = Vec::new();
+            let mut totals = [0u64; 7];
+            let mut errors = (0_f64,0usize,0usize);
+            let mut samples=0;
+            for frame in 0..90 {
+                // Distinguish stable field reuse, moving camera, and stopped camera.
+                view.center[0] = if frame < 30 {0.} else if frame < 60 { (frame-30) as f32*0.02 } else {0.6};
+                let start = Instant::now();
+                gpu.render(&project.scene,&view,None).unwrap();
+                gpu.wait_for_gpu();
+                if frame >= 12 { times.push(start.elapsed().as_secs_f64()*1000.); }
+                let stats = gpu.shadow_stats();
+                for (total, value) in totals.iter_mut().zip([stats.polar_lights,stats.distance_lights,stats.refined_lights,stats.polar_rows_built,u32::from(stats.field_built),u32::from(stats.field_reused),stats.eligible_distance_lights+stats.eligible_refined_lights]) { *total += u64::from(value); }
+                assert!(stats.polar_lights >= 1, "parallel beam must stay polar");
+                if [20,50,80].contains(&frame) {
+                    let pixels = gpu.pixels().unwrap();
+                    if mode == DistanceShadowMode::Polar { reference.push(pixels); }
+                    else { let e=super::rgb_error(&reference[samples], &pixels); errors=(errors.0.max(e.0),errors.1.max(e.1),errors.2.max(e.2)); }
+                    samples+=1;
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!("Adaptive density {}x{} lights={} {:?} waited p50={:.3} p95={:.3} ms field_reserved={} RGB mean/p99/max={:?} polar/jfa/refined/rows/builds/reuses/eligible={:?}",size[0],size[1],count+1,mode,times[times.len()/2],times[(times.len()*95).div_ceil(100)-1],gpu.gpu_lighting_reserved_bytes(),errors,totals);
+            if mode == DistanceShadowMode::Adaptive && count == 12 && size[0]>=1280 {
+                assert!(totals[1]+totals[2]>0 && totals[4]>0 && totals[5]>0, "adaptive must actually choose/reuse a field in this eligible dense level");
+            }
+        }
+    }
 }

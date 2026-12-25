@@ -167,9 +167,8 @@ Polar remains the default. Native hosts may request
 `MIR_GPU_DISTANCE_SHADOWS=adaptive`; browser hosts may pass `adaptive`
 to `set_distance_shadow_mode`. The `1` / `jfa` mode forces eligible
 distance-field paths; `legacy` retains the original min-of-polar-and-JFA
-comparison path for benchmarking. Complex, thin, offscreen and unsupported
-geometry stays on Polar. Adaptive uses deterministic work estimates and a
-three-observation entry hysteresis. These estimates are not device-calibrated.
+comparison path for benchmarking. Parallel beams, unresolvable thin geometry and lights with offscreen centers stay on Polar. Radial spotlights and clipped support may use the hybrid route with a prepared polar fallback; the fully independent route retains its stricter coverage and rectangle checks. Adaptive uses deterministic work estimates and a
+three-observation entry hysteresis. The cost model accounts for exact Polar row cache hits and the actual clipped footprint. These estimates are not device-calibrated. Adaptive preallocates a 512-texel maximum field; forced/legacy modes retain the 1024-texel maximum. No per-frame texture allocation is used to change tiers.
 
 A light may use the field independently when the projected support is
 inside the field, relevant blockers are sufficiently thick axis-aligned
@@ -182,10 +181,10 @@ Quality and performance must be measured before adoption.
 
 The field stores 10-bit X and Y coordinates in R32Uint seeds, retaining
 the original integer tie-break, and fuses the initial and final dispatches.
-Exact projected geometry reuse skips rasterization and flood dispatches;
+Fully offscreen polygons are omitted from the screen mask, never from world-space Polar shadows. Exact projected geometry reuse skips rasterization and flood dispatches;
 submission ordering protects multiple views. Polar rows cache by light and
 ordered wall revision. GI continues to request its required Polar rows.
 `Renderer::shadow_stats` reports the last view's selected light counts,
 rebuilt Polar rows and field generation/reuse. The Nightwatch probe compares
 legacy, forced and adaptive modes with path counts. No default adoption or
-new sample-resolution tier is implied by these changes.
+default change is implied by these changes. The density benchmark reports mixed-path counters, cache reuse, waited timings and pixel differences while the camera moves.

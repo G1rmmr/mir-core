@@ -93,6 +93,10 @@ pub struct ShadowStats {
     pub distance_lights: u32,
     /// Number of field lights with prepared polar fallback.
     pub refined_lights: u32,
+    /// Lights eligible for independent distance-field sampling before the cost gate.
+    pub eligible_distance_lights: u32,
+    /// Lights eligible for the hybrid path before the cost gate.
+    pub eligible_refined_lights: u32,
     /// Polar rows rebuilt on CPU (excluding cached rows).
     pub polar_rows_built: u32,
     /// Whether a field update was scheduled.
@@ -3274,7 +3278,10 @@ impl Renderer {
         self.shadow_classifier.reset();
         self.field_cache_hint = None;
         self.distance_field = (self.distance_mode != DistanceShadowMode::Polar).then(|| {
-            let mut field = distance_field::DistanceField::new(&self.device, self.config.width, self.config.height);
+            // Adaptive reserves a smaller bounded field once, never reallocates a tier per frame.
+            let edge = if self.distance_mode == DistanceShadowMode::Adaptive { 512 } else { 1024 };
+            let [width, height] = shadow_inputs::field_size(self.config.width, self.config.height, edge);
+            let mut field = distance_field::DistanceField::new(&self.device, width, height);
             if self.distance_mode == DistanceShadowMode::Debug {
                 field.prepare_debug(&self.device, self.config.format);
             }
@@ -3762,16 +3769,21 @@ impl Renderer {
         let revision = self.occluders.shadow_revision();
         let supported = view.mode == "2d" && clip[2] > 0 && clip[3] > 0
             && self.distance_field.is_some();
-        let field_size = shadow_inputs::field_size(self.config.width, self.config.height);
+        let edge = if self.distance_mode == DistanceShadowMode::Adaptive { 512 } else { 1024 };
+        let field_size = shadow_inputs::field_size(self.config.width, self.config.height, edge);
         let frame_input = ShadowFrameInput {
             supported,
             field_cached: revision != u64::MAX && self.field_cache_hint == Some((revision, projection)),
             field_pixels: field_size[0] * field_size[1],
             flood_dispatches: field_size[0].max(field_size[1]).next_power_of_two().ilog2() as u8 + 1,
         };
-        let inputs = shadow_inputs::collect(scene, walls, &self.light_maps[..light_count],
+        let mut inputs = shadow_inputs::collect(scene, walls, &self.light_maps[..light_count],
             projection, field_size, [self.config.width, self.config.height], flags.gi,
             matches!(self.distance_mode, DistanceShadowMode::Adaptive | DistanceShadowMode::DistanceField) && supported);
+        for (input, cached) in inputs.iter_mut().zip(crate::effects::polar_cache_hits(scene,
+            &self.light_maps[..light_count], revision, &self.polar_cache)) {
+            input.polar_cached = cached;
+        }
         let adaptive = matches!(self.distance_mode, DistanceShadowMode::Adaptive | DistanceShadowMode::DistanceField);
         let legacy = matches!(self.distance_mode, DistanceShadowMode::LegacyCombined | DistanceShadowMode::Debug);
         let mut plan = if self.distance_mode == DistanceShadowMode::Adaptive {
@@ -3798,6 +3810,10 @@ impl Renderer {
             polar_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::Polar).count() as u32,
             distance_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::DistanceField).count() as u32,
             refined_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::Refined).count() as u32,
+            eligible_distance_lights: inputs[..light_count].iter().filter(|&&input|
+                shadow_classifier::candidate(frame_input, input) == ShadowPath::DistanceField).count() as u32,
+            eligible_refined_lights: inputs[..light_count].iter().filter(|&&input|
+                shadow_classifier::candidate(frame_input, input) == ShadowPath::Refined).count() as u32,
             polar_rows_built: polar_rebuilt as u32,
             field_built: distance_build,
             field_reused: distance_active && !distance_build,

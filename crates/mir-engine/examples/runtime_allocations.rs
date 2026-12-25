@@ -3537,6 +3537,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "render")]
     let (mut submission, mut completion, mut timings) =
         (Sample::default(), Sample::default(), Vec::new());
+    #[cfg(feature = "render")]
+    let mut shadow_paths = [0u64; 5];
     let mut cameras = Sample::default();
     let (mut ticks, mut first, mut warm, mut owned) = (
         Sample::default(),
@@ -3861,6 +3863,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let result = submission.record(|| renderer.render(scene, &view, None));
                     TRACE_TICK.store(0, Ordering::Relaxed);
                     result?;
+                    let paths = renderer.shadow_stats();
+                    for (total,value) in shadow_paths.iter_mut().zip([paths.polar_lights, paths.distance_lights,
+                        paths.refined_lights, u32::from(paths.field_built), u32::from(paths.field_reused)]) {
+                        *total += u64::from(value);
+                    }
                     completion.record(|| renderer.wait_for_gpu());
                     timings.push(started.elapsed());
                 } else {
@@ -3874,6 +3881,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(mut report), Some(renderer)) = (profile_report, renderer.as_mut()) {
         report.poll(renderer, true);
         report.print();
+    }
+    #[cfg(feature = "render")]
+    if renderer.is_some() {
+        println!("Measured shadow routes polar/jfa/refined/field builds/reuses: {shadow_paths:?}");
     }
     #[cfg(feature = "native-audio")]
     let after_workers = other_threads();

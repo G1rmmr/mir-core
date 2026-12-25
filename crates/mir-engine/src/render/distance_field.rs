@@ -90,6 +90,14 @@ fn jump_schedule(size: [u32; 2]) -> arrayvec::ArrayVec<i32, 12> {
 fn gather(vertices: &mut Vec<[f32; 2]>, walls: &[Wall], projection: Mat4) -> bool {
     vertices.clear();
     for wall in walls {
+        // Geometry outside one common clip plane cannot contribute to this
+        // screen-space mask. Retain crossing polygons; world-space Polar
+        // still receives every blocker, including those outside the camera.
+        let start = vertices.len();
+        let sides = |p: [f32;2]| -> u8 {
+            u8::from(p[0] < -1.) | (u8::from(p[0] > 1.) << 1)
+                | (u8::from(p[1] < -1.) << 2) | (u8::from(p[1] > 1.) << 3)
+        };
         let required = wall.outline.len().saturating_sub(2).saturating_mul(3);
         if required > VERTICES.saturating_sub(vertices.len()) {
             return false;
@@ -112,13 +120,16 @@ fn gather(vertices: &mut Vec<[f32; 2]>, walls: &[Wall], projection: Mat4) -> boo
             let Some(mut previous) = project(wall.outline[1]) else {
                 return false;
             };
+            let mut outside = sides(first) & sides(previous);
             for &point in &wall.outline[2..] {
                 let Some(next) = project(point) else {
                     return false;
                 };
+                outside &= sides(next);
                 vertices.extend([first, previous, next]);
                 previous = next;
             }
+            if outside != 0 { vertices.truncate(start); }
         }
     }
     true
@@ -631,6 +642,8 @@ mod tests {
         ));
         assert!((vertices[0][0] - (first[0] + 1.0)).abs() < 0.0001);
         assert_eq!(vertices.capacity(), VERTICES);
+        assert!(gather(&mut vertices, &walls, Mat4::from_translation(glam::Vec3::X * 3.)));
+        assert!(vertices.is_empty(), "fully off-camera polygon must not enter the screen mask");
         assert!(!gather(&mut vertices, &walls, Mat4::ZERO));
         let too_many = [Wall {
             outline: vec![Vec2::ZERO; VERTICES],

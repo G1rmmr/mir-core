@@ -95,6 +95,14 @@ fn jfa_shadow_impl(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32
     if total < 1.0 { return 1.0; }
     let direction = delta / total;
     let radius_pixel = max(length(field_pixel(center + vec2<f32>(source_radius_world, 0.0)) - end), 1.0);
+    // A clipped refinement must not estimate a penumbra from missing off-screen
+    // cells. The segment is inside a convex inset iff both endpoints are inside.
+    if !independent {
+        let guard = vec2<f32>(radius_pixel + 2.0);
+        if any(start < guard) || any(end < guard) || any(start >= extent - guard) || any(end >= extent - guard) {
+            return -1.0;
+        }
+    }
     var travelled = 1.0;
     var visibility = 1.0;
     // Subtract the seed-cell footprint and JFA approximation guard. This

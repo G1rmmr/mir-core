@@ -756,6 +756,16 @@ pub(crate) struct PolarMapCache {
     rows: [Option<PolarRowKey>; MAX_LIGHT_LIMIT],
 }
 
+/// Exact cache keys used by the adaptive cost model, without casting or allocating.
+#[cfg(any(feature = "render", test))]
+pub(crate) fn polar_cache_hits<'a>(scene: &'a Scene, maps: &'a [ShadowMap], revision: u64,
+    cache: &'a PolarMapCache) -> impl Iterator<Item = bool> + 'a {
+    maps.iter().zip(polar_sources(scene)).zip(&cache.rows).map(move |((map, (owner, light)), cached)| {
+        revision != u64::MAX && *cached == Some(PolarRowKey::new(map, owner, light.parallel_width, revision))
+            && map.depths.len() == SHADOW_SAMPLES && map.blockers.len() == SHADOW_SAMPLES
+    })
+}
+
 /// Returns the number of polar rows actually rebuilt. Cached rows are valid
 /// only for exact geometry/light keys and complete resident sample buffers.
 #[cfg(any(feature = "render", test))]
