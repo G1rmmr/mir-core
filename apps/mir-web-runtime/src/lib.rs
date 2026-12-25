@@ -187,6 +187,8 @@ impl Viewport {
         let mode = match mode {
             "polar" => DistanceShadowMode::Polar,
             "jfa" => DistanceShadowMode::DistanceField,
+            "adaptive" => DistanceShadowMode::Adaptive,
+            "legacy" => DistanceShadowMode::LegacyCombined,
             "debug" => DistanceShadowMode::Debug,
             _ => return Err(js_error("Unknown distance shadow mode")),
         };

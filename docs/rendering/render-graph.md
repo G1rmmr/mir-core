@@ -160,3 +160,32 @@ tick. Run the thin-wall distance regression and relief tests separately.
 These are candidate paths; no default adoption is justified until physical
 Windows/macOS and actual browser quality, timings, and warmed zero-allocation
 results meet the project's acceptance criteria.
+
+### Adaptive direct shadows (experimental)
+
+Polar remains the default. Native hosts may request
+`MIR_GPU_DISTANCE_SHADOWS=adaptive`; browser hosts may pass `adaptive`
+to `set_distance_shadow_mode`. The `1` / `jfa` mode forces eligible
+distance-field paths; `legacy` retains the original min-of-polar-and-JFA
+comparison path for benchmarking. Complex, thin, offscreen and unsupported
+geometry stays on Polar. Adaptive uses deterministic work estimates and a
+three-observation entry hysteresis. These estimates are not device-calibrated.
+
+A light may use the field independently when the projected support is
+inside the field, relevant blockers are sufficiently thick axis-aligned
+rectangles, and owner exclusion is unnecessary. Otherwise eligible
+non-owner samples can use JFA with an existing Polar row as a fallback.
+The independent path has a bounded occupancy-cell traversal for exhausted
+rays. JFA+1 and soft cone visibility remain approximations; neither the
+rectangle check nor the traversal proves exact geometric soft shadows.
+Quality and performance must be measured before adoption.
+
+The field stores 10-bit X and Y coordinates in R32Uint seeds, retaining
+the original integer tie-break, and fuses the initial and final dispatches.
+Exact projected geometry reuse skips rasterization and flood dispatches;
+submission ordering protects multiple views. Polar rows cache by light and
+ordered wall revision. GI continues to request its required Polar rows.
+`Renderer::shadow_stats` reports the last view's selected light counts,
+rebuilt Polar rows and field generation/reuse. The Nightwatch probe compares
+legacy, forced and adaptive modes with path counts. No default adoption or
+new sample-resolution tier is implied by these changes.

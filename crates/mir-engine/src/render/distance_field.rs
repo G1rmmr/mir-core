@@ -1,8 +1,8 @@
 //! Optional screen-space JFA blocker distance field.
 //!
 //! The existing shadow/transport wall collector supplies convex polygons
-//! (including alpha-derived sprite outlines and merged ground tiles). Every
-//! frame rasterizes those into a mask, seeds occupied texel centers, then
+//! (including alpha-derived sprite outlines and merged ground tiles). Changed
+//! projected geometry rasterizes into a mask, seeds occupied texel centers, then
 //! runs a ping-pong jump flood with one extra unit jump. Consumers must fall
 //! back to owner-aware/world-space shadows outside this field or when a wall
 //! cannot be represented. The field is unsigned, in field-texel units.
@@ -13,9 +13,9 @@ use wgpu::{self as gpu, util::DeviceExt};
 const EDGE: u32 = 1024;
 const LANES: u32 = 8;
 const VERTICES: usize = 131_070; // bounded upload, strictly below 1 MiB.
-// Seed coordinates are bounded by EDGE, and -1 is the sentinel. 16-bit
-// channels preserve the exact integer result and halve seed-map bandwidth.
-const SEED_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Sint;
+// Two exact 10-bit seed coordinates are packed in one unsigned 32-bit
+// channel. The all-ones value is reserved as the invalid sentinel.
+const SEED_FORMAT: gpu::TextureFormat = gpu::TextureFormat::R32Uint;
 const FIELD_FORMAT: gpu::TextureFormat = gpu::TextureFormat::R32Float;
 const MASK_FORMAT: gpu::TextureFormat = gpu::TextureFormat::R8Unorm;
 
@@ -108,11 +108,17 @@ fn gather(vertices: &mut Vec<[f32; 2]>, walls: &[Wall], projection: Mat4) -> boo
         let Some(first) = project(first) else {
             return false;
         };
-        for edge in wall.outline[1..].windows(2) {
-            let (Some(a), Some(b)) = (project(edge[0]), project(edge[1])) else {
+        if wall.outline.len() >= 3 {
+            let Some(mut previous) = project(wall.outline[1]) else {
                 return false;
             };
-            vertices.extend([first, a, b]);
+            for &point in &wall.outline[2..] {
+                let Some(next) = project(point) else {
+                    return false;
+                };
+                vertices.extend([first, previous, next]);
+                previous = next;
+            }
         }
     }
     true
@@ -138,16 +144,21 @@ pub(super) struct DistanceField {
     distance_view: gpu::TextureView,
     raster: gpu::RenderPipeline,
     debug: Option<DebugView>,
-    seed: gpu::ComputePipeline,
-    seed_group: gpu::BindGroup,
+    first: gpu::ComputePipeline,
+    first_group: Option<gpu::BindGroup>,
     flood: gpu::ComputePipeline,
     jump_groups: arrayvec::ArrayVec<gpu::BindGroup, 12>,
     finalize: gpu::ComputePipeline,
-    final_group: gpu::BindGroup,
+    final_group: Option<gpu::BindGroup>,
+    singleton: gpu::ComputePipeline,
+    singleton_group: gpu::BindGroup,
+    empty: gpu::ComputePipeline,
+    empty_group: gpu::BindGroup,
     buffer: gpu::Buffer,
     vertices: Vec<[f32; 2]>,
     uploaded_vertices: Vec<[f32; 2]>,
     vertex_count: u32,
+    valid: bool,
 }
 
 impl DistanceField {
@@ -227,7 +238,14 @@ impl DistanceField {
                 cache: None,
             })
         };
-        let [seed, flood, finalize] = ["seed", "flood", "finalize"].map(compute);
+        let [first, flood, finalize, singleton, empty] = [
+            "first_flood",
+            "flood",
+            "final_flood",
+            "singleton",
+            "empty_field",
+        ]
+        .map(compute);
         let bind = |pipeline: &gpu::ComputePipeline, entries: &[gpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&gpu::BindGroupDescriptor {
                 label: Some("MIR JFA stage"),
@@ -235,27 +253,42 @@ impl DistanceField {
                 entries,
             })
         };
-        let seed_group = bind(
-            &seed,
-            &[view_resource(0, &mask), view_resource(2, &seeds[0])],
-        );
         let jumps = jump_schedule(size);
+        let step_buffer = |jump: i32| {
+            // Each dispatch owns an immutable step buffer; writes to one reused
+            // uniform before submission would make all dispatches see one step.
+            device.create_buffer_init(&gpu::util::BufferInitDescriptor {
+                label: Some("MIR JFA jump"),
+                contents: bytemuck::cast_slice(&[jump, 0, 0, 0]),
+                usage: gpu::BufferUsages::UNIFORM,
+            })
+        };
+        let first_group = jumps.first().map(|&jump| {
+            let uniform = step_buffer(jump);
+            bind(
+                &first,
+                &[
+                    view_resource(0, &mask),
+                    view_resource(2, &seeds[0]),
+                    gpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            )
+        });
         let jump_groups = jumps
             .iter()
             .enumerate()
+            .skip(1)
+            .take(jumps.len().saturating_sub(2))
             .map(|(index, &jump)| {
-                // Each pass owns an immutable step buffer. Updating one uniform
-                // before submission would make every pass see the final step.
-                let uniform = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
-                    label: Some("MIR JFA jump"),
-                    contents: bytemuck::cast_slice(&[jump, 0, 0, 0]),
-                    usage: gpu::BufferUsages::UNIFORM,
-                });
+                let uniform = step_buffer(jump);
                 bind(
                     &flood,
                     &[
-                        view_resource(1, &seeds[index % 2]),
-                        view_resource(2, &seeds[(index + 1) % 2]),
+                        view_resource(1, &seeds[(index - 1) % 2]),
+                        view_resource(2, &seeds[index % 2]),
                         gpu::BindGroupEntry {
                             binding: 3,
                             resource: uniform.as_entire_binding(),
@@ -264,13 +297,25 @@ impl DistanceField {
                 )
             })
             .collect();
-        let final_group = bind(
-            &finalize,
-            &[
-                view_resource(1, &seeds[jumps.len() % 2]),
-                view_resource(4, &distance_view),
-            ],
+        let final_group = jumps.last().map(|&jump| {
+            let uniform = step_buffer(jump);
+            bind(
+                &finalize,
+                &[
+                    view_resource(1, &seeds[(jumps.len() - 2) % 2]),
+                    gpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    view_resource(4, &distance_view),
+                ],
+            )
+        });
+        let singleton_group = bind(
+            &singleton,
+            &[view_resource(0, &mask), view_resource(4, &distance_view)],
         );
+        let empty_group = bind(&empty, &[view_resource(4, &distance_view)]);
         let buffer = device.create_buffer(&gpu::BufferDescriptor {
             label: Some("MIR mask polygon vertices"),
             size: (VERTICES * 8) as u64,
@@ -284,16 +329,21 @@ impl DistanceField {
             distance_view,
             raster,
             debug: None,
-            seed,
-            seed_group,
+            first,
+            first_group,
             flood,
             jump_groups,
             finalize,
             final_group,
+            singleton,
+            singleton_group,
+            empty,
+            empty_group,
             buffer,
             vertices: Vec::with_capacity(VERTICES),
             uploaded_vertices: Vec::with_capacity(VERTICES),
             vertex_count: 0,
+            valid: false,
         }
     }
 
@@ -305,14 +355,27 @@ impl DistanceField {
             return false;
         }
         self.vertex_count = self.vertices.len() as u32;
-        // Empty masks draw no vertices; the buffer retains its last upload.
-        // Use exact projected geometry, never scene identity or a lossy hash,
-        // so camera motion and thin walls cannot leave old positions resident.
-        if !self.vertices.is_empty() && self.vertices != self.uploaded_vertices {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
+        // The uploaded vertices are also the exact key for the cached field.
+        // Even an empty key must replace the previous geometry.
+        if self.vertices != self.uploaded_vertices {
+            self.valid = false;
+            if !self.vertices.is_empty() {
+                queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
+            }
             std::mem::swap(&mut self.vertices, &mut self.uploaded_vertices);
         }
         true
+    }
+
+    /// Whether the prepared field requires GPU work before use.
+    pub(super) fn needs_update(&self) -> bool {
+        !self.valid
+    }
+
+    /// Publish only after the command buffer that built this field is submitted.
+    /// Queue ordering then guarantees later views see the correct field.
+    pub(super) fn mark_submitted(&mut self) {
+        self.valid = true;
     }
 
     /// Record mask, seed, jump-flood and final distance passes in dependency
@@ -372,16 +435,24 @@ impl DistanceField {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(x, y, 1);
         };
-        pass.set_pipeline(&self.seed);
-        dispatch(&mut pass, &self.seed_group);
-        if !self.jump_groups.is_empty() {
-            pass.set_pipeline(&self.flood);
-            for group in &self.jump_groups {
-                dispatch(&mut pass, group);
+        if self.vertex_count == 0 {
+            pass.set_pipeline(&self.empty);
+            dispatch(&mut pass, &self.empty_group);
+        } else if let (Some(first), Some(last)) = (&self.first_group, &self.final_group) {
+            pass.set_pipeline(&self.first);
+            dispatch(&mut pass, first);
+            if !self.jump_groups.is_empty() {
+                pass.set_pipeline(&self.flood);
+                for group in &self.jump_groups {
+                    dispatch(&mut pass, group);
+                }
             }
+            pass.set_pipeline(&self.finalize);
+            dispatch(&mut pass, last);
+        } else {
+            pass.set_pipeline(&self.singleton);
+            dispatch(&mut pass, &self.singleton_group);
         }
-        pass.set_pipeline(&self.finalize);
-        dispatch(&mut pass, &self.final_group);
     }
 
     /// Prepare a full-screen debug pipeline once, outside the frame loop.
@@ -471,8 +542,8 @@ impl DistanceField {
 
     pub(super) fn reserved_bytes(&self) -> u64 {
         let pixels = u64::from(self.distance.width()) * u64::from(self.distance.height());
-        // R8 mask + two RGBA16Sint seed maps + R32Float output.
-        pixels * 21 + self.buffer.size() + self.jump_groups.len() as u64 * 16
+        // R8 mask + two R32Uint seed maps + R32Float output.
+        pixels * 13 + self.buffer.size() + jump_schedule(self.size).len() as u64 * 16
     }
 }
 
@@ -501,8 +572,9 @@ mod tests {
         assert_eq!(&jump_schedule([17, 13])[..], &[16, 8, 4, 2, 1, 1]);
         assert!(jump_schedule([1, 1]).is_empty());
         assert_eq!(jump_schedule([1024, 1024]).len(), 11);
-        // Every seed (including the sentinel -1) fits the storage format.
-        assert!(EDGE <= i16::MAX as u32);
+        // Every seed fits into two 10-bit fields, apart from the invalid sentinel.
+        assert!(EDGE <= 1024);
+        assert_ne!(((EDGE - 1) << 10) | (EDGE - 1), u32::MAX);
         // Browser adapters report guaranteed WebGPU format capabilities.
         // The seed image must not require optional native-only features.
         let guaranteed = SEED_FORMAT.guaranteed_format_features(gpu::Features::empty());
@@ -516,6 +588,24 @@ mod tests {
                 .flags
                 .contains(gpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
         );
+    }
+
+    #[test]
+    fn packed_seed_preserves_every_coordinate_and_tie_order() {
+        let mut before = None;
+        for y in 0..EDGE {
+            for x in 0..EDGE {
+                let packed = (y << 10) | x;
+                assert_eq!([packed & 1023, packed >> 10], [x, y]);
+                assert_ne!(packed, u32::MAX);
+                if let Some(before) = before {
+                    assert!(packed > before);
+                }
+                before = Some(packed);
+            }
+        }
+        let far = i64::from(EDGE - 1);
+        assert!(2 * far * far < i64::from(i32::MAX));
     }
 
     #[test]
@@ -584,7 +674,15 @@ mod tests {
         });
         // Repeat unchanged geometry and then remove/reintroduce it to test that
         // skipping an identical upload does not leave obsolete raster data.
-        for column in [Some(31u32), Some(31), Some(48), Some(63), None, Some(63)] {
+        for (column, expected_dirty) in [
+            (Some(31u32), true),
+            (Some(31), false),
+            (Some(48), true),
+            (Some(63), true),
+            (None, true),
+            (None, false),
+            (Some(63), true),
+        ] {
             let wall = column.map(|x| {
                 // One field texel wide, touching both screen boundaries.
                 let a = x as f32 / 32.0 - 1.0;
@@ -602,7 +700,11 @@ mod tests {
             });
             assert!(field.prepare(&queue, wall.as_slice(), Mat4::IDENTITY));
             let mut encoder = device.create_command_encoder(&Default::default());
-            field.encode(&mut encoder);
+            let dirty = field.needs_update();
+            assert_eq!(dirty, expected_dirty);
+            if dirty {
+                field.encode(&mut encoder);
+            }
             encoder.copy_texture_to_buffer(
                 field.distance.as_image_copy(),
                 gpu::TexelCopyBufferInfo {
@@ -616,6 +718,9 @@ mod tests {
                 field.distance.size(),
             );
             queue.submit([encoder.finish()]);
+            if dirty {
+                field.mark_submitted();
+            }
             let (send, receive) = std::sync::mpsc::channel();
             readback
                 .slice(..)

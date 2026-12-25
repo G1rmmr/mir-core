@@ -414,8 +414,17 @@ pub(crate) struct OccluderScratch {
     pub(crate) walls: Vec<Wall>,
     skins: Vec<usize>,
     ground_cells: Vec<crate::tilemap::SolidCell>,
+    // Compare the projected geometry while overwriting it; no extra snapshot
+    // allocation and no collisions from using a geometry hash as a cache key.
+    shadow_revision: u64,
+    shadow_wall_count: usize,
 }
 impl OccluderScratch {
+    #[cfg(feature = "render")]
+    pub(crate) fn shadow_revision(&self) -> u64 {
+        self.shadow_revision
+    }
+
     // Procedural body visuals may need several convex occluders. Reserve at package load, including
     // inactive rows, so their wall Vecs never grow when one of these shapes enters a scene.
     #[cfg(feature = "render")]
@@ -467,20 +476,28 @@ impl OccluderScratch {
             std::array::from_fn(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 20.) * 0.5);
         let mut count = 0;
         let walls = &mut self.walls;
+        let mut geometry_changed = false;
         let mut write_wall = |owner, albedo, outline: &[Vec2], matrix: glam::Mat4, size: Vec2| {
             if count == walls.len() {
                 walls.push(Wall::default());
             }
             let wall = &mut walls[count];
             count += 1;
+            geometry_changed |= wall.owner != owner || wall.outline.len() != outline.len();
             wall.owner = owner;
             wall.albedo = albedo;
-            wall.outline.clear();
-            wall.outline.extend(
-                outline
-                    .iter()
-                    .map(|p| matrix.transform_point3((*p * size).extend(0.)).truncate()),
-            );
+            let project = |p: Vec2| matrix.transform_point3((p * size).extend(0.)).truncate();
+            if wall.outline.len() == outline.len() {
+                for (old, &p) in wall.outline.iter_mut().zip(outline) {
+                    let new = project(p);
+                    geometry_changed |= old.x.to_bits() != new.x.to_bits()
+                        || old.y.to_bits() != new.y.to_bits();
+                    *old = new;
+                }
+            } else {
+                wall.outline.clear();
+                wall.outline.extend(outline.iter().copied().map(project));
+            }
         };
         let skins = &mut self.skins;
         skins.clear();
@@ -600,6 +617,12 @@ impl OccluderScratch {
                 );
             },
         );
+        if geometry_changed || count != self.shadow_wall_count {
+            // A saturated revision disables cache hits rather than aliasing
+            // geometry after an integer wrap.
+            self.shadow_revision = self.shadow_revision.saturating_add(1);
+        }
+        self.shadow_wall_count = count;
         count
     }
 }
@@ -623,14 +646,29 @@ pub(crate) fn light_maps_into(
     maps: &mut Vec<ShadowMap>,
     limit: usize,
 ) -> usize {
+    let count = light_parameters_into(scene, matrix_at, maps, limit);
+    build_light_maps_selected(scene, walls, &mut maps[..count], &[true; MAX_LIGHT_LIMIT][..count]);
+    count
+}
+
+/// Collect light properties without casting rays. Row order matches the legacy
+/// shadow maps and is independent of whether a row will contain polar depths.
+/// Before any consumer reads a row, call a selective builder to update it.
+pub(crate) fn light_parameters_into(
+    scene: &Scene,
+    matrix_at: impl Fn(usize) -> glam::Mat4,
+    maps: &mut Vec<ShadowMap>,
+    limit: usize,
+) -> usize {
     let mut count = 0;
     for (index, e) in scene.entities.iter().enumerate() {
-        if count == limit.min(MAX_LIGHT_LIMIT) { break; }
+        if count == limit.min(MAX_LIGHT_LIMIT) {
+            break;
+        }
         let Some(light) = e.light.as_ref() else {
             continue;
         };
         let matrix = matrix_at(index);
-        let center = matrix.w_axis.truncate().truncate();
         if count == maps.len() {
             maps.push(ShadowMap::default());
         }
@@ -644,73 +682,186 @@ pub(crate) fn light_maps_into(
             let half = light.beam_angle.to_radians() * 0.5;
             (
                 axis,
-                light
-                    .parallel_width
-                    .map_or(half.tan(), |w| -0.5 * w / light.radius),
+                light.parallel_width.map_or(half.tan(), |w| -0.5 * w / light.radius),
             )
         });
-        map.center = center;
+        map.center = matrix.w_axis.truncate().truncate();
         map.radius = light.radius;
         map.height = light.height;
         map.color = light.color;
-        map.depths.clear();
-        map.depths.resize(SHADOW_SAMPLES, light.radius);
-        map.blockers.clear();
-        map.blockers.resize(SHADOW_SAMPLES, (0, light.radius));
-        static DIRECTIONS: std::sync::OnceLock<[Vec2; SHADOW_SAMPLES]> = std::sync::OnceLock::new();
-        let directions = DIRECTIONS.get_or_init(|| {
-            std::array::from_fn(|j| {
-                Vec2::from_angle(j as f32 * std::f32::consts::TAU / SHADOW_SAMPLES as f32)
-            })
+    }
+    count
+}
+
+fn polar_sources(scene: &Scene) -> impl Iterator<Item = (u32, &Light2D)> {
+    scene.entities.iter().enumerate().filter_map(|(index, e)| {
+        e.light.as_ref().map(|light| (index as u32 + 2, light))
+    })
+}
+
+/// Populate only rows explicitly requested by direct light, transport or
+/// fallback. Unselected rows have no valid depth data (but retain capacity).
+pub(crate) fn build_light_maps_selected(
+    scene: &Scene,
+    walls: &[Wall],
+    maps: &mut [ShadowMap],
+    selected: &[bool],
+) {
+    assert_eq!(maps.len(), selected.len());
+    for ((map, &required), (owner, light)) in
+        maps.iter_mut().zip(selected).zip(polar_sources(scene))
+    {
+        if required {
+            build_polar_row(map, owner, light.parallel_width, walls);
+        } else {
+            map.depths.clear();
+            map.blockers.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(any(feature = "render", test))]
+struct PolarRowKey {
+    revision: u64,
+    owner: u32,
+    center: [u32; 2],
+    radius: u32,
+    // Beam direction affects ray placement; width also affects the existing
+    // geometric culling predicate. Both must be compared without rounding.
+    cone: Option<[u32; 3]>,
+    parallel_width: Option<u32>,
+}
+#[cfg(any(feature = "render", test))]
+impl PolarRowKey {
+    fn new(map: &ShadowMap, owner: u32, width: Option<f32>, revision: u64) -> Self {
+        Self {
+            revision,
+            owner,
+            center: [map.center.x.to_bits(), map.center.y.to_bits()],
+            radius: map.radius.to_bits(),
+            cone: map.cone.map(|(axis, spread)| {
+                [axis.x.to_bits(), axis.y.to_bits(), spread.to_bits()]
+            }),
+            parallel_width: width.map(f32::to_bits),
+        }
+    }
+}
+
+/// Cache the inputs of each already generated row. Geometry revisions are
+/// meaningful only for the associated OccluderScratch in the same renderer.
+#[derive(Default)]
+#[cfg(any(feature = "render", test))]
+pub(crate) struct PolarMapCache {
+    rows: [Option<PolarRowKey>; MAX_LIGHT_LIMIT],
+}
+
+/// Returns the number of polar rows actually rebuilt. Cached rows are valid
+/// only for exact geometry/light keys and complete resident sample buffers.
+#[cfg(any(feature = "render", test))]
+pub(crate) fn build_light_maps_cached(
+    scene: &Scene,
+    walls: &[Wall],
+    maps: &mut [ShadowMap],
+    selected: &[bool],
+    revision: u64,
+    cache: &mut PolarMapCache,
+) -> usize {
+    assert_eq!(maps.len(), selected.len());
+    cache.rows[maps.len()..].fill(None);
+    let mut rebuilt = 0;
+    for (((map, &required), (owner, light)), cached) in maps
+        .iter_mut()
+        .zip(selected)
+        .zip(polar_sources(scene))
+        .zip(&mut cache.rows)
+    {
+        if !required {
+            map.depths.clear();
+            map.blockers.clear();
+            *cached = None;
+            continue;
+        }
+        let key = PolarRowKey::new(map, owner, light.parallel_width, revision);
+        if revision != u64::MAX
+            && *cached == Some(key)
+            && map.depths.len() == SHADOW_SAMPLES
+            && map.blockers.len() == SHADOW_SAMPLES
+        {
+            continue;
+        }
+        build_polar_row(map, owner, light.parallel_width, walls);
+        rebuilt += 1;
+        *cached = Some(key);
+    }
+    rebuilt
+}
+
+fn build_polar_row(map: &mut ShadowMap, light_owner: u32, parallel_width: Option<f32>, walls: &[Wall]) {
+    let center = map.center;
+    let radius = map.radius;
+    map.depths.clear();
+    map.depths.resize(SHADOW_SAMPLES, radius);
+    map.blockers.clear();
+    map.blockers.resize(SHADOW_SAMPLES, (0, radius));
+    static DIRECTIONS: std::sync::OnceLock<[Vec2; SHADOW_SAMPLES]> = std::sync::OnceLock::new();
+    let directions = DIRECTIONS.get_or_init(|| {
+        std::array::from_fn(|j| {
+            Vec2::from_angle(j as f32 * std::f32::consts::TAU / SHADOW_SAMPLES as f32)
+        })
+    });
+    // The parallel beam origin varies by sample but not by wall or edge.
+    // Compute its offset once, preserving the original arithmetic order.
+    let parallel = map.cone.filter(|(_, width)| *width < 0.).map(|(axis, width)| {
+        let offsets: [Vec2; SHADOW_SAMPLES] = std::array::from_fn(|j| {
+            let u = (j as f32 + 0.5) / SHADOW_SAMPLES as f32 * 2. - 1.;
+            axis.perp() * (u * (-width) * radius)
         });
-        for surface in walls {
-            let owner_id = surface.owner;
-            if owner_id == index as u32 + 2 {
-                continue;
-            }
-            let wall = &surface.outline;
-            let lo = wall.iter().copied().reduce(Vec2::min).unwrap();
-            let hi = wall.iter().copied().reduce(Vec2::max).unwrap();
-            if center.distance_squared(center.clamp(lo, hi))
-                > light.radius * light.radius + light.parallel_width.unwrap_or(0.).powi(2) * 0.25
-            {
-                continue;
-            }
-            for i in 0..wall.len() {
-                let a = wall[i] - center;
-                let edge = wall[(i + 1) % wall.len()] - wall[i];
-                for (j, depth) in map.depths.iter_mut().enumerate() {
-                    let (dir, a) = if let Some((axis, width)) = map.cone
-                        && width < 0.
-                    {
-                        let u = (j as f32 + 0.5) / SHADOW_SAMPLES as f32 * 2. - 1.;
-                        (axis, a - axis.perp() * (u * (-width) * light.radius))
+        (axis, offsets)
+    });
+    let radius_squared = radius * radius + parallel_width.unwrap_or(0.).powi(2) * 0.25;
+
+    for surface in walls {
+        let owner_id = surface.owner;
+        if owner_id == light_owner || surface.outline.is_empty() {
+            continue;
+        }
+        let wall = &surface.outline;
+        let lo = wall.iter().copied().reduce(Vec2::min).unwrap();
+        let hi = wall.iter().copied().reduce(Vec2::max).unwrap();
+        if center.distance_squared(center.clamp(lo, hi)) > radius_squared {
+            continue;
+        }
+        for i in 0..wall.len() {
+            let a = wall[i] - center;
+            let edge = wall[(i + 1) % wall.len()] - wall[i];
+            for (j, (depth, blocker)) in map.depths.iter_mut().zip(&mut map.blockers).enumerate() {
+                let (dir, a) = if let Some((axis, offsets)) = &parallel {
+                    (*axis, a - offsets[j])
+                } else {
+                    (directions[j], a)
+                };
+                let det = dir.perp_dot(edge);
+                if det.abs() < 0.00001 {
+                    continue;
+                }
+                let t = a.perp_dot(edge) / det;
+                let u = a.perp_dot(dir) / det;
+                if t >= 0. && (0.0..=1.).contains(&u) {
+                    let (first_owner, behind) = blocker;
+                    if *first_owner == owner_id {
+                        *depth = depth.min(t);
+                    } else if t < *depth {
+                        *behind = *depth;
+                        *depth = t;
+                        *first_owner = owner_id;
                     } else {
-                        (directions[j], a)
-                    };
-                    let det = dir.perp_dot(edge);
-                    if det.abs() < 0.00001 {
-                        continue;
-                    }
-                    let t = a.perp_dot(edge) / det;
-                    let u = a.perp_dot(dir) / det;
-                    if t >= 0. && (0.0..=1.).contains(&u) {
-                        let (first_owner, behind) = &mut map.blockers[j];
-                        if *first_owner == owner_id {
-                            *depth = depth.min(t);
-                        } else if t < *depth {
-                            *behind = *depth;
-                            *depth = t;
-                            *first_owner = owner_id;
-                        } else {
-                            *behind = behind.min(t);
-                        }
+                        *behind = behind.min(t);
                     }
                 }
             }
         }
     }
-    count
 }
 
 #[cfg(test)]
@@ -747,6 +898,137 @@ mod tests {
         project.settings.light_limit = MAX_LIGHT_LIMIT + 1;
         assert!(project.validate().unwrap_err().contains("light limit"));
     }
+    #[test]
+    fn selective_maps_and_exact_geometry_cache_preserve_rows() {
+        let mut project = Project::new("Selective shadows".into(), "empty").unwrap();
+        let mut a = Entity::empty("Point", [-1., 2., 0.]);
+        a.light = Some(Light2D::default());
+        let mut b = Entity::empty("Beam", [1., 2., 0.]);
+        b.light = Some(Light2D { parallel_width: Some(3.), ..Default::default() });
+        let mut wall = Entity::sprite("Wall", [0.; 3], [2., 1., 1.], [1.; 4]);
+        wall.body = Some(Body::default());
+        project.scene.entities = vec![a, b, wall];
+        let textures = Silhouettes::default();
+        let mut scratch = OccluderScratch::default();
+        let mut maps = Vec::with_capacity(2);
+        let mut cache = PolarMapCache::default();
+        let mut prepare = |scene: &Scene, selected: &[bool]| {
+            let matrix_at = |i: usize| scene.entities[i].transform.matrix();
+            let n = scratch.update(scene, &textures, matrix_at);
+            let count = light_parameters_into(scene, matrix_at, &mut maps, 2);
+            assert_eq!(count, 2);
+            let rebuilt = build_light_maps_cached(
+                scene, &scratch.walls[..n], &mut maps[..count], selected,
+                scratch.shadow_revision, &mut cache,
+            );
+            let mut baseline = Vec::new();
+            light_maps_into(scene, matrix_at, &scratch.walls[..n], &mut baseline, 2);
+            for (i, map) in maps[..count].iter().enumerate() {
+                assert_eq!(map.center, baseline[i].center);
+                if selected[i] {
+                    assert!(map == &baseline[i], "slot {i}");
+                } else {
+                    assert!(map.depths.is_empty() && map.blockers.is_empty());
+                    if i == 0 {
+                        assert!(map.depths.capacity() >= SHADOW_SAMPLES);
+                    }
+                }
+            }
+            rebuilt
+        };
+        assert_eq!(prepare(&project.scene, &[true, true]), 2);
+        assert_eq!(prepare(&project.scene, &[true, true]), 0);
+        project.scene.entities[0].light.as_mut().unwrap().color[0] = 0.5;
+        assert_eq!(prepare(&project.scene, &[true, true]), 0);
+        project.scene.entities[2].visual.as_mut().unwrap().color[0] = 0.75;
+        assert_eq!(prepare(&project.scene, &[true, true]), 0);
+        project.scene.entities[1].transform.position[0] += 0.25;
+        assert_eq!(prepare(&project.scene, &[true, true]), 1);
+        assert_eq!(prepare(&project.scene, &[false, true]), 0);
+        assert_eq!(prepare(&project.scene, &[true, true]), 1);
+        project.scene.entities[2].transform.position[0] += 0.125;
+        assert_eq!(prepare(&project.scene, &[true, true]), 2);
+        project.scene.entities.pop();
+        assert_eq!(prepare(&project.scene, &[true, true]), 2);
+        assert_eq!(prepare(&project.scene, &[true, true]), 0);
+    }
+
+    #[test]
+    fn parallel_precomputed_offsets_match_legacy_rays_bit_for_bit() {
+        // A scalar copy of the original ray loop serves as an independent
+        // oracle for the change in parallel-ray origin computation.
+        fn legacy_row(map: &mut ShadowMap, owner: u32, width: Option<f32>, walls: &[Wall]) {
+            map.depths = vec![map.radius; SHADOW_SAMPLES];
+            map.blockers = vec![(0, map.radius); SHADOW_SAMPLES];
+            let directions: [Vec2; SHADOW_SAMPLES] = std::array::from_fn(|j| {
+                Vec2::from_angle(j as f32 * std::f32::consts::TAU / SHADOW_SAMPLES as f32)
+            });
+            for surface in walls {
+                if surface.owner == owner { continue; }
+                let wall = &surface.outline;
+                let lo = wall.iter().copied().reduce(Vec2::min).unwrap();
+                let hi = wall.iter().copied().reduce(Vec2::max).unwrap();
+                if map.center.distance_squared(map.center.clamp(lo, hi))
+                    > map.radius * map.radius + width.unwrap_or(0.).powi(2) * 0.25
+                { continue; }
+                for i in 0..wall.len() {
+                    let a = wall[i] - map.center;
+                    let edge = wall[(i + 1) % wall.len()] - wall[i];
+                    for (j, depth) in map.depths.iter_mut().enumerate() {
+                        let (dir, a) = if let Some((axis, width)) = map.cone && width < 0. {
+                            let u = (j as f32 + 0.5) / SHADOW_SAMPLES as f32 * 2. - 1.;
+                            (axis, a - axis.perp() * (u * (-width) * map.radius))
+                        } else {
+                            (directions[j], a)
+                        };
+                        let det = dir.perp_dot(edge);
+                        if det.abs() < 0.00001 { continue; }
+                        let t = a.perp_dot(edge) / det;
+                        let u = a.perp_dot(dir) / det;
+                        if t >= 0. && (0.0..=1.).contains(&u) {
+                            let (first, behind) = &mut map.blockers[j];
+                            if *first == surface.owner {
+                                *depth = depth.min(t);
+                            } else if t < *depth {
+                                *behind = *depth; *depth = t; *first = surface.owner;
+                            } else {
+                                *behind = behind.min(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let walls: Vec<_> = (0..12).map(|i| {
+            let center = Vec2::new((i % 4) as f32 * 1.1 - 2., (i / 4) as f32 * 1.3 - 2.);
+            let outline = [Vec2::new(-0.4, -0.5), Vec2::new(0.6, -0.3),
+                Vec2::new(0.3, 0.7), Vec2::new(-0.5, 0.2)]
+                .into_iter().map(|v| v + center).collect();
+            Wall { owner: 2 + i / 2, outline, albedo: [0.; 3] }
+        }).collect();
+        for radius in [0.1, 3., 6.7] {
+            for center in [Vec2::ZERO, Vec2::new(1.4, 2.6)] {
+                for (cone, width) in [
+                    (None, None),
+                    (Some((Vec2::from_angle(0.37), 0.25)), None),
+                    (Some((Vec2::from_angle(-1.42), -2. / radius)), Some(4.)),
+                ] {
+                    let mut expected = ShadowMap { cone, center, radius, ..Default::default() };
+                    let mut actual = expected.clone();
+                    legacy_row(&mut expected, 3, width, &walls);
+                    build_polar_row(&mut actual, 3, width, &walls);
+                    for (&a, &b) in actual.depths.iter().zip(&expected.depths) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                    for (&(a, x), &(b, y)) in actual.blockers.iter().zip(&expected.blockers) {
+                        assert_eq!((a, x.to_bits()), (b, y.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn light_fades_to_zero_and_a_blocker_casts_a_partial_shadow() {
         let mut map = ShadowMap {

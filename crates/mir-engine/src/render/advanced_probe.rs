@@ -233,7 +233,9 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
     let mut reference_images = Vec::new();
     for (name, shadow, quality) in [
         ("cpu", DistanceShadowMode::Polar, None),
+        ("legacy-jfa", DistanceShadowMode::LegacyCombined, None),
         ("jfa", DistanceShadowMode::DistanceField, None),
+        ("adaptive", DistanceShadowMode::Adaptive, None),
         ("rc-low", DistanceShadowMode::Polar, Some(RadianceCascadeQuality::Low)),
         ("rc-high", DistanceShadowMode::Polar, Some(RadianceCascadeQuality::High)),
         ("combined", DistanceShadowMode::DistanceField, Some(RadianceCascadeQuality::High)),
@@ -254,6 +256,7 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         let mut samples = 0;
         let mut rgb = (0_f64, 0, 0);
         let mut peak_bytes = 0;
+        let mut path_totals = [0u64; 5];
         let mut collect = |pass: super::profiling::GpuPassTiming| {
             if pass.name == "MIR distance field" {
                 distance_passes += 1;
@@ -276,6 +279,12 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
             let scene = presentation.update(&runtime, &view);
             let start = Instant::now();
             gpu.render(scene, &view, None).unwrap();
+            let paths = gpu.shadow_stats();
+            path_totals[0] += u64::from(paths.polar_lights);
+            path_totals[1] += u64::from(paths.distance_lights);
+            path_totals[2] += u64::from(paths.refined_lights);
+            path_totals[3] += u64::from(paths.polar_rows_built);
+            path_totals[4] += u64::from(paths.field_reused);
             gpu.wait_for_gpu();
             if index >= 30 { waited.push(start.elapsed().as_secs_f64() * 1000.); }
             gpu.poll_render_profile(&mut collect);
@@ -309,12 +318,50 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         }
         // An allocated texture is not proof that the candidate executed rather than fell back.
         // Count the actual pass labels, including warm-up; a cached field need not dispatch every frame.
-        println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}");
+        println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}, polar/jfa/refined/rows built/cache hits={path_totals:?}");
         if status.timestamps_supported && status.submissions_dropped == 0 && status.readbacks_failed == 0 {
-            assert_eq!(distance_passes > 0, shadow != DistanceShadowMode::Polar, "distance path execution");
+            if shadow == DistanceShadowMode::Polar { assert_eq!(distance_passes, 0, "polar path must not build a field"); }
             assert_eq!(radiance_passes > 0, quality.is_some(), "radiance path execution");
         } else if require_candidates {
             panic!("candidate pass execution could not be verified through GPU profiling");
         }
     }
+}
+
+/// A tile-only light certifies the owner-independent path. A camera cut,
+/// geometry removal, and the legacy route must never read a stale field or map.
+#[test]
+#[ignore = "requires a native compute-capable GPU"]
+fn adaptive_shadow_routes_cache_and_fallback() {
+    use crate::{Entity, Project, effects::Light2D, tilemap::{Layer, Tile}};
+    use super::DistanceShadowMode;
+    let mut project = Project::new("Shadow path regression".into(), "empty").unwrap();
+    project.scene.entities.clear();
+    project.scene.tiles.clear();
+    project.scene.graphics = Default::default();
+    project.scene.tiles.push(Tile { cell: [0, 0], layer: Layer::Ground, texture: None, region: None });
+    let mut light = Entity::empty("Light", [-2., 0.5, 0.]);
+    light.light = Some(Light2D { radius: 4., ..Default::default() });
+    project.scene.entities.push(light);
+    let mut view = View { zoom: 10., grid: false, ..Default::default() };
+    let mut gpu = pollster::block_on(Renderer::offscreen(256, 256)).unwrap();
+    assert!(gpu.set_distance_shadow_mode(DistanceShadowMode::DistanceField));
+    gpu.render(&project.scene, &view, None).unwrap();
+    let first = gpu.shadow_stats();
+    assert_eq!(first.distance_lights, 1);
+    assert_eq!(first.polar_rows_built, 0);
+    assert!(first.field_built);
+    let pixels = gpu.pixels().unwrap();
+    gpu.render(&project.scene, &view, None).unwrap();
+    assert!(gpu.shadow_stats().field_reused);
+    assert_eq!(gpu.pixels().unwrap(), pixels);
+    view.center[0] = 15.;
+    gpu.render(&project.scene, &view, None).unwrap();
+    assert_eq!(gpu.shadow_stats().polar_lights, 1);
+    assert!(!gpu.shadow_stats().field_built);
+    view.center[0] = 0.;
+    project.scene.tiles.clear();
+    gpu.render(&project.scene, &view, None).unwrap();
+    assert_eq!(gpu.shadow_stats().polar_lights, 1);
+    assert!(!gpu.shadow_stats().field_built);
 }

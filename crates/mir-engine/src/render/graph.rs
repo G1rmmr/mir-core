@@ -291,6 +291,7 @@ pub(super) enum Visibility {
 pub(super) struct ViewKey {
     pub visibility: Visibility,
     pub distance_field: bool,
+    pub distance_cached: bool,
     pub distance_debug: bool,
     pub radiance_cascades: bool,
     pub reflection_levels: u8,
@@ -318,7 +319,7 @@ impl ViewKey {
             self::Visibility::Resident => world_inputs.push(graph.import(Storage::VisibleInstances)),
             self::Visibility::Cull => world_inputs.push(graph.write(Visibility, &[scene], Storage::VisibleInstances)),
         }
-        let distance_field = self.distance_field.then(|| graph.write(DistanceField, &[scene], Storage::DistanceField));
+        let distance_field = if self.distance_field { Some(graph.write(DistanceField, &[scene], Storage::DistanceField)) } else if self.distance_cached { Some(graph.import(Storage::DistanceField)) } else { None };
         if let Some(field) = distance_field { world_inputs.push(field); }
         if self.radiance_cascades {
             world_inputs.push(graph.write(RadianceCascades, &[scene], Storage::RadianceField));
@@ -471,6 +472,7 @@ mod tests {
             visibility: Visibility::Direct,
             reflection_levels: 0,
             distance_field: false,
+            distance_cached: false,
             distance_debug: false,
             radiance_cascades: false,
             bloom: false,
@@ -497,6 +499,15 @@ mod tests {
         let plan = key.compile().unwrap();
         assert_eq!(plan.steps[0].kind, PassKind::Reflection);
         assert!(plan.steps[0].reads.contains(&visible));
+    }
+
+    #[test]
+    fn cached_distance_is_imported_for_world_and_debug_without_flood() {
+        let plan = ViewKey { distance_cached: true, distance_debug: true, ..view_key() }.compile().unwrap();
+        assert!(!plan.steps.iter().any(|p| p.kind == PassKind::DistanceField));
+        for kind in [PassKind::World, PassKind::DistanceDebug] {
+            assert!(plan.steps.iter().find(|p| p.kind == kind).unwrap().reads.contains(&Attachment::Fixed(Storage::DistanceField)));
+        }
     }
 
     #[test]
@@ -557,6 +568,7 @@ mod tests {
             visibility: self::Visibility::Direct,
             reflection_levels: 3,
             distance_field: false,
+            distance_cached: false,
             distance_debug: false,
             radiance_cascades: false,
             bloom: true,
@@ -601,6 +613,7 @@ mod tests {
         let key = ViewKey {
             visibility: self::Visibility::Cull,
             distance_field: true,
+            distance_cached: false,
             distance_debug: true,
             radiance_cascades: true,
             reflection_levels: 7,

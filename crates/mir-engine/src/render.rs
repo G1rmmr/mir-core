@@ -63,6 +63,9 @@ pub mod shader_reload;
 pub use tile_stream::TileStreamMetrics;
 mod transport;
 mod distance_field;
+mod shadow_classifier;
+mod shadow_inputs;
+use shadow_classifier::{FrameInput as ShadowFrameInput, ShadowClassifier, ShadowPath};
 mod radiance_cascades;
 pub use radiance_cascades::RadianceCascadeQuality;
 
@@ -74,8 +77,28 @@ pub enum DistanceShadowMode {
     Polar,
     /// GPU distance-field soft shadows with polar fallback.
     DistanceField,
+    /// Select the lowest estimated cost safe shadow route per light.
+    Adaptive,
+    /// Original experimental conservative combination for comparative profiling.
+    LegacyCombined,
     /// Display the distance field over the completed view.
     Debug,
+}
+/// Shadow work selected for the most recently encoded view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowStats {
+    /// Number of lights using only polar sampling.
+    pub polar_lights: u32,
+    /// Number of owner-independent field lights.
+    pub distance_lights: u32,
+    /// Number of field lights with prepared polar fallback.
+    pub refined_lights: u32,
+    /// Polar rows rebuilt on CPU (excluding cached rows).
+    pub polar_rows_built: u32,
+    /// Whether a field update was scheduled.
+    pub field_built: bool,
+    /// Whether a valid previously submitted field was reused.
+    pub field_reused: bool,
 }
 mod camera_targets;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -228,7 +251,7 @@ fn shadow_depth(index:i32,row:i32,receiver:f32)->f32 {
     let hit=textureLoad(depth_map,vec2<i32>(((index%n)+n)%n,row),0);
     return select(hit.x,hit.y,receiver>1. && hit.z==receiver);
 }
-fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
+fn polar_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
         let n=i32(textureDimensions(depth_map).x);
         let bins_per_radian=f32(n)/6.2831853;
         let angle=atan2(ray.y,ray.x)*bins_per_radian;
@@ -246,13 +269,29 @@ fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f
             let continuous=clamp((mix(d.x,d.y,fract(a))-r)/0.012+0.5,0.,1.);
             visible+=select(mix(v.x,v.y,fract(a)),continuous,abs(d.x-d.y)<0.025);
         }
-    let polar=visible/11.;
-    // JFA can only reduce polar visibility. Skip the ray march when the
-    // conservative bound is already zero or the receiver needs owner-aware fallback.
-    if lights.count.z < 0.5 || polar <= 0. || receiver > 1. { return polar; }
+    return visible/11.;
+}
+fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
     let lamp=lights.lamps[row];
-    let jfa=jfa_shadow(lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z,
-        lamp.position_radius.xy,source_radius*lamp.position_radius.z,receiver);
+    let path=u32(abs(lamp.position_radius.w))-1u;
+    if path==3u { return 1.; }
+    if path==0u || lights.count.z<0.5 { return polar_visibility(ray,r,row,source_radius,receiver); }
+    let world=lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z;
+    let radius=source_radius*lamp.position_radius.z;
+    if path==1u {
+        // The classifier excludes owner-sensitive blockers and certifies this light's
+        // full support lies within the field. Never read an unbuilt polar row.
+        let jfa=jfa_shadow_in_field(world,lamp.position_radius.xy,radius,0.);
+        return clamp(jfa,0.,1.);
+    }
+    if path==2u {
+        let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
+        if jfa>=0. { return jfa; }
+        return polar_visibility(ray,r,row,source_radius,receiver);
+    }
+    let polar=polar_visibility(ray,r,row,source_radius,receiver);
+    if polar<=0. || receiver>1. { return polar; }
+    let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
     return select(polar,min(polar,jfa),jfa>=0.);
 }
 fn beam_envelope(lamp:Lamp,ray:vec2<f32>,r:f32)->f32 {
@@ -268,6 +307,7 @@ fn spotlight(world:vec2<f32>, row:i32, bias:f32, receiver:f32)->f32 {
     let lamp=lights.lamps[row];
     let ray=(world-lamp.position_radius.xy)/lamp.position_radius.z;
     let r=length(ray);
+    if lamp.position_radius.w<0. && r>=1. {return 0.;}
     if lamp.position_radius.w<0. {return exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,max(0.,r-bias/lamp.position_radius.z),row,0.105,receiver);}
     let power=beam_envelope(lamp,ray,r);
     if lamp.cone.z<0. {
@@ -984,6 +1024,10 @@ pub struct Renderer {
     radiance_supported: bool,
     distance_mode: DistanceShadowMode,
     distance_field: Option<distance_field::DistanceField>,
+    shadow_classifier: ShadowClassifier,
+    polar_cache: crate::effects::PolarMapCache,
+    field_cache_hint: Option<(u64, Mat4)>,
+    shadow_stats: ShadowStats,
     radiance_quality: Option<RadianceCascadeQuality>,
     radiance_cascades: Option<radiance_cascades::RadianceCascades>,
     lamp_layout: wgpu::BindGroupLayout,
@@ -1015,6 +1059,7 @@ pub struct Renderer {
     last_lamps: Option<[[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]>,
     last_camera: Option<[f32; 16]>,
     last_shadow: Vec<[f32; 4]>,
+    last_shadow_valid: [bool; MAX_LIGHT_LIMIT],
     last_transport: Vec<u8>,
     lamp_group: wgpu::BindGroup,
     camera: wgpu::Buffer,
@@ -1824,6 +1869,7 @@ impl Renderer {
             last_lamps: None,
             last_camera: None,
             last_shadow: Vec::new(),
+            last_shadow_valid: [false; MAX_LIGHT_LIMIT],
             last_transport: Vec::new(),
             lamp_data,
             lamp_group,
@@ -1832,6 +1878,10 @@ impl Renderer {
             radiance_supported,
             distance_mode: DistanceShadowMode::Polar,
             distance_field: None,
+            shadow_classifier: Default::default(),
+            polar_cache: Default::default(),
+            field_cache_hint: None,
+            shadow_stats: Default::default(),
             radiance_quality: None,
             radiance_cascades: None,
             camera,
@@ -1880,6 +1930,8 @@ impl Renderer {
         {
             match std::env::var("MIR_GPU_DISTANCE_SHADOWS").as_deref() {
                 Ok("1") => { renderer.set_distance_shadow_mode(DistanceShadowMode::DistanceField); }
+                Ok("adaptive") => { renderer.set_distance_shadow_mode(DistanceShadowMode::Adaptive); }
+                Ok("legacy") => { renderer.set_distance_shadow_mode(DistanceShadowMode::LegacyCombined); }
                 Ok("debug") => { renderer.set_distance_shadow_mode(DistanceShadowMode::Debug); }
                 _ => {}
             }
@@ -2371,6 +2423,9 @@ impl Renderer {
         Ok(())
     }
 
+    /// Returns shadow diagnostics for the last view.
+    pub fn shadow_stats(&self) -> ShadowStats { self.shadow_stats }
+
     /// Draw calls and quads of the last rendered frame.
     pub fn last_frame_stats(&self) -> FrameStats {
         self.frame_stats
@@ -2407,6 +2462,7 @@ impl Renderer {
         self.last_shadow.reserve((SHADOW_SAMPLES * limit).saturating_sub(self.last_shadow.len()));
         self.last_lamps = None;
         self.last_shadow.clear();
+        self.last_shadow_valid.fill(false);
         self.surface_image_valid = false;
         self.presented_solid_frame = None;
         Ok(())
@@ -2735,19 +2791,39 @@ impl Renderer {
             );
             list.quads.last_mut().unwrap().disc = -1. - slot as f32;
         }
-        if self.last_shadow.as_slice() != packed {
-            self.last_shadow.clear();
-            self.last_shadow.extend_from_slice(packed);
+        let mut first = lights.len();
+        let mut end = 0;
+        for (slot, light) in lights.iter().enumerate() {
+            if light.depths.is_empty() {
+                self.last_shadow_valid[slot] = false;
+                continue;
+            }
+            let row = slot * SHADOW_SAMPLES..(slot + 1) * SHADOW_SAMPLES;
+            if !self.last_shadow_valid[slot] || self.last_shadow.get(row.clone()) != Some(&packed[row]) {
+                first = first.min(slot);
+                end = slot + 1;
+            }
+        }
+        self.last_shadow_valid[lights.len()..].fill(false);
+        if end > first {
+            self.last_shadow.resize(packed.len(), [1., 1., 0., 0.]);
+            let range = first * SHADOW_SAMPLES..end * SHADOW_SAMPLES;
+            self.last_shadow[range.clone()].copy_from_slice(&packed[range.clone()]);
+            for slot in first..end {
+                self.last_shadow_valid[slot] = !lights[slot].depths.is_empty();
+            }
             let texture = &self.light_depth;
+            let mut copy = texture.as_image_copy();
+            copy.origin.y = first as u32;
             self.queue.write_texture(
-                texture.as_image_copy(),
-                bytemuck::cast_slice(packed),
+                copy,
+                bytemuck::cast_slice(&packed[range]),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(SHADOW_SAMPLES as u32 * 16),
-                    rows_per_image: Some(lights.len() as u32),
+                    rows_per_image: Some((end-first) as u32),
                 },
-                wgpu::Extent3d { width: SHADOW_SAMPLES as u32, height: lights.len() as u32, depth_or_array_layers: 1 },
+                wgpu::Extent3d { width: SHADOW_SAMPLES as u32, height: (end-first) as u32, depth_or_array_layers: 1 },
             );
         }
         list.batch(
@@ -3195,6 +3271,8 @@ impl Renderer {
     }
 
     fn rebuild_distance_field(&mut self) {
+        self.shadow_classifier.reset();
+        self.field_cache_hint = None;
         self.distance_field = (self.distance_mode != DistanceShadowMode::Polar).then(|| {
             let mut field = distance_field::DistanceField::new(&self.device, self.config.width, self.config.height);
             if self.distance_mode == DistanceShadowMode::Debug {
@@ -3678,16 +3756,53 @@ impl Renderer {
             0
         };
         let walls = &self.occluders.walls[..wall_count];
-        let light_count = crate::effects::light_maps_into(
-            scene,
-            |i| self.transforms.at(i),
-            walls,
-            &mut self.light_maps,
-            self.light_limit,
+        let light_count = crate::effects::light_parameters_into(
+            scene, |i| self.transforms.at(i), &mut self.light_maps, self.light_limit,
         );
-        let lights = &self.light_maps[..light_count];
-        let distance_active = view.mode == "2d" && clip[2] > 0 && clip[3] > 0
+        let revision = self.occluders.shadow_revision();
+        let supported = view.mode == "2d" && clip[2] > 0 && clip[3] > 0
+            && self.distance_field.is_some();
+        let field_size = shadow_inputs::field_size(self.config.width, self.config.height);
+        let frame_input = ShadowFrameInput {
+            supported,
+            field_cached: revision != u64::MAX && self.field_cache_hint == Some((revision, projection)),
+            field_pixels: field_size[0] * field_size[1],
+            flood_dispatches: field_size[0].max(field_size[1]).next_power_of_two().ilog2() as u8 + 1,
+        };
+        let inputs = shadow_inputs::collect(scene, walls, &self.light_maps[..light_count],
+            projection, field_size, [self.config.width, self.config.height], flags.gi,
+            matches!(self.distance_mode, DistanceShadowMode::Adaptive | DistanceShadowMode::DistanceField) && supported);
+        let adaptive = matches!(self.distance_mode, DistanceShadowMode::Adaptive | DistanceShadowMode::DistanceField);
+        let legacy = matches!(self.distance_mode, DistanceShadowMode::LegacyCombined | DistanceShadowMode::Debug);
+        let mut plan = if self.distance_mode == DistanceShadowMode::Adaptive {
+            self.shadow_classifier.classify(frame_input, &inputs[..light_count])
+        } else {
+            self.shadow_classifier.classify_forced(ShadowFrameInput {
+                supported: frame_input.supported && adaptive, ..frame_input
+            }, &inputs[..light_count])
+        };
+        let needs_field = plan.needs_field || (legacy && (light_count > 0 || self.distance_mode == DistanceShadowMode::Debug));
+        let distance_active = supported && needs_field
             && self.distance_field.as_mut().is_some_and(|field| field.prepare(&self.queue, walls, projection));
+        if !distance_active {
+            plan.fallback_to_polar();
+        }
+        let distance_build = distance_active && self.distance_field.as_ref().unwrap().needs_update();
+        let polar_selected: [bool; MAX_LIGHT_LIMIT] = std::array::from_fn(|i| i < light_count && (!adaptive || plan.needs_polar(i)));
+        let polar_rebuilt = crate::effects::build_light_maps_cached(
+            scene, walls, &mut self.light_maps[..light_count], &polar_selected[..light_count],
+            if wall_count == 0 && !scene.entities.iter().any(|e| e.light.is_some()) { u64::MAX } else { revision },
+            &mut self.polar_cache,
+        );
+        self.shadow_stats = ShadowStats {
+            polar_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::Polar).count() as u32,
+            distance_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::DistanceField).count() as u32,
+            refined_lights: plan.paths[..light_count].iter().filter(|&&p| p == ShadowPath::Refined).count() as u32,
+            polar_rows_built: polar_rebuilt as u32,
+            field_built: distance_build,
+            field_reused: distance_active && !distance_build,
+        };
+        let lights = &self.light_maps[..light_count];
         let radiance_active = transport && clip[2] > 0 && clip[3] > 0
             && self.radiance_quality.is_some_and(|quality| {
                 self.radiance_cascades.as_mut().is_some_and(|field| field.prepare(
@@ -3762,6 +3877,8 @@ impl Renderer {
                 params[mode][1] = 1.;
             }
             params[i * 3 + 1][3] = light.height;
+            let route = if legacy && distance_active { 4 } else { plan.paths[i] as u8 };
+            params[i * 3][3] *= f32::from(route + 1);
         }
         if self.last_lamps != Some(params) {
             self.queue
@@ -4049,7 +4166,8 @@ impl Renderer {
                 Some(_) => graph::Visibility::Resident,
                 None => graph::Visibility::Direct,
             },
-            distance_field: distance_active,
+            distance_field: distance_build,
+            distance_cached: distance_active && !distance_build,
             distance_debug: distance_active && self.distance_mode == DistanceShadowMode::Debug,
             radiance_cascades: radiance_active,
             reflection_levels: if reflect { self.reflection.as_ref().unwrap().levels.len() as u8 } else { 0 },
@@ -4427,6 +4545,10 @@ impl Renderer {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         let submit = profile_region!(self, "MIR submit render commands");
         let submission = self.submit_frame(encoder);
+        if distance_build {
+            self.distance_field.as_mut().unwrap().mark_submitted();
+            self.field_cache_hint = Some((revision, projection));
+        }
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         {
             finish_region!(self, submit, submit);
