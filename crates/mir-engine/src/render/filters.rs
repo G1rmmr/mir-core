@@ -92,6 +92,10 @@ impl Target {
                     binding: 4,
                     resource: BindingResource::TextureView(&view),
                 },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::TextureView(&view),
+                },
             ],
         });
         Target {
@@ -100,6 +104,9 @@ impl Target {
             view,
             group,
         }
+    }
+    pub(super) fn render_view(&self) -> TextureView {
+        self.texture.create_view(&Default::default())
     }
     pub(super) fn dimensions(&self) -> (u32, u32) {
         (self.texture.width(), self.texture.height())

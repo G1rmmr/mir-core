@@ -400,6 +400,15 @@ pub struct Material2D {
     /// Tangent-space normal map encoded in raw RGB, with +X right, +Y up and +Z toward the viewer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normal_map: Option<Uuid>,
+    /// Tangent normal XY strength, 0-4; defaults to 1 (authored normal).
+    #[serde(skip_serializing_if = "Material2D::default_strength")]
+    pub normal_strength: f32,
+    /// Linear red-channel relief height, from zero to the authored world-unit strength.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_map: Option<Uuid>,
+    /// Maximum relief height in world units, 0-4; defaults to 1.
+    #[serde(skip_serializing_if = "Material2D::default_strength")]
+    pub height_strength: f32,
     /// Optional additional color texture sampled in original-image UV by WGSL v2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_texture: Option<Uuid>,
@@ -409,21 +418,28 @@ pub struct Material2D {
 }
 impl Material2D {
     fn default_parameters(parameters: &[f32; 4]) -> bool { *parameters == [0.; 4] }
+    fn default_strength(value: &f32) -> bool { *value == 1. }
 
     /// Textures bound in addition to the sprite color image.
-    pub fn maps(self) -> [Option<Uuid>; 3] {
-        [self.parameter_map, self.normal_map, self.extra_texture]
+    pub fn maps(self) -> [Option<Uuid>; 4] {
+        [self.parameter_map, self.normal_map, self.extra_texture, self.height_map]
+    }
+
+    /// Whether the material needs the relief-capable player profile.
+    pub fn uses_relief(self) -> bool {
+        self.height_map.is_some() || self.normal_strength != 1. || self.height_strength != 1.
     }
 
     /// Whether the new material inputs differ from the legacy defaults.
     pub fn uses_extended_inputs(self) -> bool {
-        self.normal_map.is_some() || self.extra_texture.is_some()
+        self.normal_map.is_some() || self.extra_texture.is_some() || self.uses_relief()
             || !Self::default_parameters(&self.user_parameters)
     }
 
     /// Whether material user values fit the portable input range.
     pub fn valid_parameters(self) -> bool {
         self.user_parameters.iter().all(|v| (-1024. ..=1024.).contains(v))
+            && (0. ..=4.).contains(&self.normal_strength) && (0. ..=4.).contains(&self.height_strength)
     }
 }
 impl Default for Material2D {
@@ -435,6 +451,9 @@ impl Default for Material2D {
             emission: 0.,
             parameter_map: None,
             normal_map: None,
+            normal_strength: 1.,
+            height_map: None,
+            height_strength: 1.,
             extra_texture: None,
             user_parameters: [0.; 4],
         }

@@ -202,3 +202,91 @@ fn coarse_indirect_light_preserves_protected_translucent_pixels() {
         );
     }
 }
+
+// Run on each real target backend with the same package and replay inputs.
+// The GPU paths are candidates, not adopted defaults; metrics are printed
+// instead of asserting an arbitrary visual/performance threshold.
+#[cfg(feature = "render-profiling")]
+#[test]
+#[ignore = "requires a native GPU and the compiled nightwatch-harbour package"]
+fn gpu_lighting_candidates_on_nightwatch_harbour() {
+    use super::{DistanceShadowMode, RadianceCascadeQuality};
+    use std::collections::BTreeMap;
+    let game_path = std::env::var_os("MIR_RADIANCE_GAME")
+        .expect("Set MIR_RADIANCE_GAME to the nightwatch-harbour package");
+    let game = GamePackage::from_json(&std::fs::read(game_path).unwrap()).unwrap();
+    assert!(game.project.scene.graphics.gi);
+    let inputs = exposure_trace::read_inputs(
+        File::open(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/nightwatch-harbour/profile-inputs.json")).unwrap(),
+    ).unwrap();
+    let mut reference_states = Vec::new();
+    let mut reference_images = Vec::new();
+    for (name, shadow, quality) in [
+        ("cpu", DistanceShadowMode::Polar, None),
+        ("jfa", DistanceShadowMode::DistanceField, None),
+        ("rc-low", DistanceShadowMode::Polar, Some(RadianceCascadeQuality::Low)),
+        ("rc-high", DistanceShadowMode::Polar, Some(RadianceCascadeQuality::High)),
+        ("combined", DistanceShadowMode::DistanceField, Some(RadianceCascadeQuality::High)),
+    ] {
+        let mut gpu = pollster::block_on(Renderer::offscreen_with_pass_profiling(SIZE[0], SIZE[1])).unwrap();
+        if !gpu.set_distance_shadow_mode(shadow) || !gpu.set_radiance_cascade_quality(quality) {
+            println!("{} {:?} {name}: unsupported, not verified", gpu.adapter_name, gpu.adapter_backend);
+            continue;
+        }
+        gpu.load_textures(&game).unwrap();
+        let mut runtime = Runtime::from_current_scene(&game.project).unwrap();
+        let mut presentation = PresentationFrame::default();
+        let mut waited = Vec::new();
+        let mut gpu_times = BTreeMap::<u64, f64>::new();
+        let mut invalid = 0;
+        let mut samples = 0;
+        let mut rgb = (0_f64, 0, 0);
+        let mut peak_bytes = 0;
+        let mut collect = |pass: super::profiling::GpuPassTiming| {
+            if pass.frame > 30 {
+                if let Some(ms) = pass.milliseconds {
+                    *gpu_times.entry(pass.frame).or_default() += ms;
+                } else {
+                    invalid += 1;
+                }
+            }
+        };
+        for index in 0..FRAMES {
+            exposure_trace::step(&mut runtime, &inputs, index);
+            let mut view = runtime.play_camera().unwrap_or_else(|| View { grid: false, ..Default::default() });
+            if index >= 90 { view.center[0] += 2.; }
+            let scene = presentation.update(&runtime, &view);
+            let start = Instant::now();
+            gpu.render(scene, &view, None).unwrap();
+            gpu.wait_for_gpu();
+            if index >= 30 { waited.push(start.elapsed().as_secs_f64() * 1000.); }
+            gpu.poll_render_profile(&mut collect);
+            peak_bytes = peak_bytes.max(gpu.cpu_render_profile().unwrap().reserved_bytes);
+            let state = serde_json::to_vec(&exposure_trace::Tick::capture(&runtime, index + 1)).unwrap();
+            if name == "cpu" { reference_states.push(state); }
+            else { assert_eq!(state, reference_states[index], "replay tick {index}"); }
+            if SAMPLES.get(samples) == Some(&index) {
+                let pixels = gpu.pixels().unwrap();
+                if name == "cpu" { reference_images.push(pixels); }
+                else {
+                    let error = super::rgb_error(&reference_images[samples], &pixels);
+                    rgb = (rgb.0.max(error.0), rgb.1.max(error.1), rgb.2.max(error.2));
+                }
+                samples += 1;
+            }
+        }
+        let status = gpu.flush_render_profile(&mut collect).unwrap();
+        let percentile = |mut values: Vec<f64>, p: usize| {
+            values.sort_by(f64::total_cmp);
+            (!values.is_empty()).then(|| values[(values.len()*p).div_ceil(100)-1])
+        };
+        let complete_gpu_times = invalid == 0 && status.submissions_dropped == 0 && status.readbacks_failed == 0
+            && gpu_times.len() == waited.len();
+        println!("{} {:?} {name}: waited median={:?} p95={:?} ms, GPU p95={:?} ms (complete={complete_gpu_times}), logical peak bytes={peak_bytes}, RGB mean/p99/max={rgb:?}",
+            gpu.adapter_name, gpu.adapter_backend,
+            percentile(waited.clone(), 50), percentile(waited, 95),
+            if complete_gpu_times { percentile(gpu_times.into_values().collect(), 95) } else { None });
+        if name != "cpu" { assert!(gpu.gpu_lighting_reserved_bytes() > 0, "candidate never allocated"); }
+    }
+}

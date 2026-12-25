@@ -39,6 +39,7 @@ impl Image {
                 BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&renderer.white.parameter_view) },
                 BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&renderer.white.parameter_view) },
                 BindGroupEntry { binding: 4, resource: BindingResource::TextureView(&renderer.white.view) },
+                BindGroupEntry { binding: 5, resource: BindingResource::TextureView(&renderer.white.parameter_view) },
             ],
         });
         let nearest = group(&renderer.sampler);

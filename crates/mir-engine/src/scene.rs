@@ -172,7 +172,7 @@ pub struct Visual {
     /// Custom material program for a regular sprite; replaces the shared material's program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_program: Option<crate::material::MaterialProgram>,
-    /// Per-entity surface parameters: roughness and metallic 0 to 1, emission 0 to 8, and an optional parameter map texture.
+    /// Per-entity surface parameters, normal/height maps, and optional custom material inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<crate::authoring::Material2D>,
     /// Frame clip that swaps the sprite texture over time.
@@ -3128,6 +3128,7 @@ impl Project {
             if e.light.as_ref().is_some_and(|l| {
                 l.parallel_width.is_some_and(|w| !(0.05..=64.).contains(&w))
                     || !(0.1..=64.).contains(&l.radius)
+                    || !(0.01..=64.).contains(&l.height)
                     || (l.beam_angle != 0. && !(5.0..=175.).contains(&l.beam_angle))
                     || l.color.iter().any(|c| !(0.0..=1.).contains(c))
             }) {

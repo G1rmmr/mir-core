@@ -62,6 +62,21 @@ pub mod shader_reload;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tile_stream::TileStreamMetrics;
 mod transport;
+mod distance_field;
+mod radiance_cascades;
+pub use radiance_cascades::RadianceCascadeQuality;
+
+/// Selects the optional GPU distance-field path; polar shadows remain the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DistanceShadowMode {
+    /// Original owner-aware polar shadow maps.
+    #[default]
+    Polar,
+    /// GPU distance-field soft shadows with polar fallback.
+    DistanceField,
+    /// Display the distance field over the completed view.
+    Debug,
+}
 mod camera_targets;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod advanced_probe;
@@ -94,6 +109,8 @@ enum TimingMode {
 struct DeviceRenderOptions {
     timing: TimingMode,
     enable_visibility: bool,
+    distance_field_supported: bool,
+    radiance_supported: bool,
     bindless_requested: bool,
     bindless_slots: Option<usize>,
 }
@@ -121,7 +138,9 @@ struct Quad {
     // u = 0, corners 2 and 3 at v = 0.
     uv: [f32; 4],
     disc: f32,
-    emission: f32,
+    // Emitter intensity bits, or two 16-bit Q3.13 material strengths for a lit mapped sprite.
+    // This preserves the 192-byte quad stride and the 31-component portable varying limit.
+    emission_or_relief: u32,
     receives_light: f32,
     bounce_albedo: [f32; 3],
     surface: [f32; 4],
@@ -163,12 +182,13 @@ struct LightData { lamps:array<Lamp,16>, mode:vec4<f32>, count:vec4<f32> };
 @group(1) @binding(2) var material_parameters: texture_2d<f32>;
 @group(1) @binding(3) var material_normal_map: texture_2d<f32>;
 @group(1) @binding(4) var material_extra: texture_2d<f32>;
-struct Output { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) uv: vec2<f32>, @location(2) disc: f32, @location(3) emission: f32, @location(4) world:vec2<f32>, @location(5) @interpolate(flat) receiver_surface_flags:u32, @location(6) bounce_albedo:vec3<f32>, @location(7) surface:vec3<f32>, @location(8) @interpolate(flat) protected_uv:vec4<f32>, @location(9) @interpolate(flat) packed_sheet:vec2<u32>, @location(10) image_uv:vec2<f32>, @location(11) local:vec2<f32>, @location(12) @interpolate(flat) user_parameters:vec4<f32> };
+@group(1) @binding(5) var material_height_map: texture_2d<f32>;
+struct Output { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) uv: vec2<f32>, @location(2) disc: f32, @location(3) @interpolate(flat) emission_or_relief:u32, @location(4) world:vec2<f32>, @location(5) @interpolate(flat) receiver_surface_flags:u32, @location(6) bounce_albedo:vec3<f32>, @location(7) surface:vec3<f32>, @location(8) @interpolate(flat) protected_uv:vec4<f32>, @location(9) @interpolate(flat) packed_sheet:vec2<u32>, @location(10) image_uv:vec2<f32>, @location(11) local:vec2<f32>, @location(12) @interpolate(flat) user_parameters:vec4<f32> };
 // A quad's corner coordinates: `rect` holds [u, v] at 0 and [u, v] at 1.
 fn corner_uv(rect: vec4<f32>, high: vec2<bool>) -> vec2<f32> {
     return vec2<f32>(select(rect.x, rect.z, high.x), select(rect.y, rect.w, high.y));
 }
-@vertex fn vs_main(@builtin(vertex_index) index: u32, @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, @location(2) c2: vec4<f32>, @location(3) color: vec4<f32>, @location(4) uv_rect: vec4<f32>, @location(5) disc: f32, @location(6) emission:f32, @location(7) receives_light:f32, @location(8) bounce_albedo:vec3<f32>,@location(9) surface:vec4<f32>, @location(10) protected_uv:vec4<f32>, @location(11) sheet:vec4<u32>, @location(12) image_rect:vec4<f32>, @location(13) local_rect:vec4<f32>, @location(14) user_parameters:vec4<f32>) -> Output {
+@vertex fn vs_main(@builtin(vertex_index) index: u32, @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, @location(2) c2: vec4<f32>, @location(3) color: vec4<f32>, @location(4) uv_rect: vec4<f32>, @location(5) disc: f32, @location(6) emission_or_relief:u32, @location(7) receives_light:f32, @location(8) bounce_albedo:vec3<f32>,@location(9) surface:vec4<f32>, @location(10) protected_uv:vec4<f32>, @location(11) sheet:vec4<u32>, @location(12) image_rect:vec4<f32>, @location(13) local_rect:vec4<f32>, @location(14) user_parameters:vec4<f32>) -> Output {
     var order = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
     let corner = order[index];
     var corners = array<vec3<f32>, 4>(c0.xyz, vec3<f32>(c0.w, c1.xy), vec3<f32>(c1.zw, c2.x), c2.yzw);
@@ -180,12 +200,12 @@ fn corner_uv(rect: vec4<f32>, high: vec2<bool>) -> vec2<f32> {
     out.color = color;
     out.uv = corner_uv(uv_rect, high);
     out.disc = disc;
-    out.emission = emission;
+    out.emission_or_relief = emission_or_relief;
     out.world = position.xy;
     // The receiver is an integer owner row (or -1 for debug overlays), and
-    // the material kind and map flags use seven bits. Keep both values exact
+    // the material kind and map flags use eight bits. Keep both values exact
     // in one flat varying to satisfy the portable 31-component stage limit.
-    out.receiver_surface_flags = (u32(i32(receives_light) + 1) << 7u) | u32(surface.x);
+    out.receiver_surface_flags = (u32(i32(receives_light) + 1) << 8u) | u32(surface.x);
     out.surface=surface.yzw;
     out.bounce_albedo = bounce_albedo;
     out.protected_uv = protected_uv;
@@ -226,7 +246,12 @@ fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f
             let continuous=clamp((mix(d.x,d.y,fract(a))-r)/0.012+0.5,0.,1.);
             visible+=select(mix(v.x,v.y,fract(a)),continuous,abs(d.x-d.y)<0.025);
         }
-    return visible/11.;
+    let polar=visible/11.;
+    if lights.count.z < 0.5 { return polar; }
+    let lamp=lights.lamps[row];
+    let jfa=jfa_shadow(lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z,
+        lamp.position_radius.xy,source_radius*lamp.position_radius.z,receiver);
+    return select(polar,min(polar,jfa),jfa>=0.);
 }
 fn beam_envelope(lamp:Lamp,ray:vec2<f32>,r:f32)->f32 {
     let down=dot(ray,lamp.cone.xy);
@@ -281,10 +306,15 @@ fn transport_at(pixel:vec2<f32>)->vec4<f32> {
 fn material(rgb:vec3<f32>, emitting:bool)->vec3<f32> {
     return select(rgb,vec3<f32>(dot(rgb,vec3<f32>(0.2126,0.7152,0.0722))),lights.mode.x>0.5 && !emitting);
 }
+fn emitter_intensity(in: Output) -> f32 {
+    // Lit mapped materials repurpose the otherwise-zero emitter word.
+    if (in.receiver_surface_flags >> 8u) > 1u && (in.receiver_surface_flags & 144u) != 0u { return 0.; }
+    return bitcast<f32>(in.emission_or_relief);
+}
 fn shade(in: Output) -> vec4<f32> {
     let sheet = unpack_sheet(in.packed_sheet);
-    let surface_flags = in.receiver_surface_flags & 127u;
-    let receiver = f32(i32(in.receiver_surface_flags >> 7u) - 1);
+    let surface_flags = in.receiver_surface_flags & 255u;
+    let receiver = f32(i32(in.receiver_surface_flags >> 8u) - 1);
     let du=dpdx(in.uv); let dv=dpdy(in.uv);
     let ddx_world=dpdx(in.world); let ddy_world=dpdy(in.world);
     // Geometry effects and standalone parameter maps cover the logical sprite.
@@ -315,11 +345,13 @@ fn shade(in: Output) -> vec4<f32> {
     // take the wrapped coordinates, while its disc edge and glow cover the whole sprite.
     let copy_uv = select(local_uv, fract(local_uv), repeat);
     let image_uv = select(select(in.uv, in.image_uv, in.image_uv.x > -0.5), copy_uv, repeat);
+    // Derivatives of the unwrapped material coordinate avoid a discontinuity at repeated seams.
+    let map_dx = dpdx(local_uv); let map_dy = dpdy(local_uv);
     let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
     let sampled=texel*in.color;
     if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
     let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
-    let color=vec4<f32>(material(authored.rgb,in.emission>0.),authored.a);
+    let color=vec4<f32>(material(authored.rgb,emitter_intensity(in)>0.),authored.a);
     if in.disc < -0.5 {
         let ray=(in.uv*2.-1.)*vec2<f32>(1.,-1.);
         let r=length(ray);
@@ -400,7 +432,7 @@ fn shade(in: Output) -> vec4<f32> {
         return vec4<f32>(mix(color.rgb, vec3<f32>(1.),core*0.75),color.a*glow);
     }
     if (in.disc > 0.5 && distance(local_uv, vec2<f32>(0.5)) > 0.5) || color.a <= 0.001 { discard; }
-    // Orthographic 2D microfacet response. Point emitters sit one world unit in front of the flat surface.
+    // Orthographic 2D microfacet response. Height zero and emitter height one reproduce the legacy surface.
     if surface_flags>0u && receiver>0. {
         let kind = f32(surface_flags & 3u);
         var parameters = vec3<f32>(1.0);
@@ -411,14 +443,44 @@ fn shade(in: Output) -> vec4<f32> {
         // Convert a tangent-space normal to world axes using the sprite's UV mapping.
         // Texture V grows down the image, while the encoded +Y points upward.
         var normal = vec3<f32>(0., 0., 1.);
-        if (flags & 16u) != 0u {
-            let raw = sample_map(material_normal_map, copy_uv, (flags & 32u) != 0u) * 2. - 1.;
+        var relief = 0.;
+        let normal_strength = f32(in.emission_or_relief & 65535u) / 8192.;
+        let height_strength = f32(in.emission_or_relief >> 16u) / 8192.;
+        let mapped = (flags & 144u) != 0u;
+        if mapped {
+            let linear_filter = (flags & 32u) != 0u;
+            var raw = vec3<f32>(0., 0., 1.);
+            if (flags & 16u) != 0u {
+                raw = sample_map(material_normal_map, copy_uv, linear_filter) * 2. - 1.;
+                raw = vec3<f32>(raw.xy * normal_strength, max(0.001, raw.z));
+            }
+            if (flags & 128u) != 0u && height_strength > 0. {
+                relief = sample_map(material_height_map, copy_uv, linear_filter).r * height_strength;
+            }
             let determinant = du.x * dv.y - du.y * dv.x;
-            if abs(determinant) > 1e-12 && dot(raw, raw) > 1e-8 {
+            if abs(determinant) > 1e-12 {
                 let right = (dv.y * ddx_world - du.y * ddy_world) / determinant;
                 let up = (dv.x * ddx_world - du.x * ddy_world) / determinant;
                 if dot(right, right) > 1e-12 && dot(up, up) > 1e-12 {
-                    normal = normalize(vec3<f32>(normalize(right)*raw.x + normalize(up)*raw.y, max(0.001, raw.z)));
+                    var gradient = vec2<f32>(0.);
+                    if (flags & 128u) != 0u && height_strength > 0. {
+                        let map_det = map_dx.x * map_dy.y - map_dx.y * map_dy.x;
+                        if abs(map_det) > 1e-12 {
+                            let map_right = (map_dy.y * ddx_world - map_dx.y * ddy_world) / map_det;
+                            let map_up = (map_dy.x * ddx_world - map_dx.x * ddy_world) / map_det;
+                            let texel_step = 1. / vec2<f32>(textureDimensions(material_height_map));
+                            let x = vec2<f32>(texel_step.x, 0.);
+                            let y = vec2<f32>(0., texel_step.y);
+                            let hx = sample_map(material_height_map, copy_uv+x, linear_filter).r
+                                   - sample_map(material_height_map, copy_uv-x, linear_filter).r;
+                            let hy = sample_map(material_height_map, copy_uv-y, linear_filter).r
+                                   - sample_map(material_height_map, copy_uv+y, linear_filter).r;
+                            gradient = vec2<f32>(hx, hy) * height_strength /
+                                max(vec2<f32>(1e-6), 2. * texel_step * vec2<f32>(length(map_right), length(map_up)));
+                        }
+                    }
+                    let tangent = raw.xy - gradient * raw.z;
+                    normal = normalize(vec3<f32>(normalize(right)*tangent.x + normalize(up)*tangent.y, raw.z));
                 }
             }
         }
@@ -430,11 +492,14 @@ fn shade(in: Output) -> vec4<f32> {
         var sum=base*(1.-field.a+emission)+material(texel.rgb*in.bounce_albedo,false)*field.rgb;
         for(var i=0;i<i32(lights.count.x);i++){
             let lamp=lights.lamps[i]; if lamp.position_radius.w==0. {continue;}
-            let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,1.));
+            // The existing polar footprint remains planar. Relief only changes the PBR light vector.
+            let z = lamp.cone.w - relief;
+            if z <= 0. { continue; }
+            let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,z));
             let h=normalize(l+vec3<f32>(0.,0.,1.));
             var nl = l.z;
             var nh = h.z;
-            if (flags & 16u) != 0u {
+            if mapped {
                 nl = clamp(dot(normal, l), 0., 1.);
                 nh = clamp(dot(normal, h), 0., 1.);
             }
@@ -489,7 +554,7 @@ struct LitPixel { @location(0) scene:vec4<f32>, @location(1) emission:vec4<f32> 
 @fragment fn fs_lit(in:Output)->LitPixel { return lit_pixel(in); }
 fn lit_pixel(in:Output)->LitPixel {
     let c=shade(in);
-    var radiance=c.rgb*in.emission;
+    var radiance=c.rgb*emitter_intensity(in);
     if in.disc < -0.5 {
         let r=length(in.uv*2.-1.);
         radiance=c.rgb*(1.-smoothstep(0.,0.055,r));
@@ -686,7 +751,7 @@ fn primitive_source_with_water(material: &str, views: SpriteViews, extended: boo
     let bloom = BLOOM_OUTPUT_SHADER;
     #[cfg(not(feature = "post-fx"))]
     let bloom = "";
-    format!("{material}\n{water}\n{PRIMITIVE_SHADER}{wrapper}{}{bloom}", views.parameter_shader())
+    format!("{material}\n{water}\n{PRIMITIVE_SHADER}{wrapper}{}\n{}{bloom}", views.parameter_shader(), include_str!("render/distance_shadow.wgsl"))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -913,6 +978,13 @@ pub struct Renderer {
     #[cfg(feature = "post-fx")]
     filters: Option<filters::Filters>,
     transport: Option<filters::Target>,
+    distance_field_supported: bool,
+    radiance_supported: bool,
+    distance_mode: DistanceShadowMode,
+    distance_field: Option<distance_field::DistanceField>,
+    radiance_quality: Option<RadianceCascadeQuality>,
+    radiance_cascades: Option<radiance_cascades::RadianceCascades>,
+    lamp_layout: wgpu::BindGroupLayout,
     transport_sampler: wgpu::Sampler,
     device: wgpu::Device,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -947,7 +1019,7 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sprite_views: SpriteViews,
-    material_maps: BTreeMap<(Option<Uuid>, [Option<Uuid>; 3], bool), wgpu::BindGroup>,
+    material_maps: BTreeMap<(Option<Uuid>, [Option<Uuid>; 4], bool), wgpu::BindGroup>,
     sampler: wgpu::Sampler,
     white: GpuTexture,
     light_depth: wgpu::Texture,
@@ -1034,7 +1106,7 @@ fn primitive_pipeline(
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Quad>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32,6=>Float32,7=>Float32,8=>Float32x3,9=>Float32x4,10=>Float32x4,11=>Uint16x4,12=>Float32x4,13=>Float32x4,14=>Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32,6=>Uint32,7=>Float32,8=>Float32x3,9=>Float32x4,10=>Float32x4,11=>Uint16x4,12=>Float32x4,13=>Float32x4,14=>Float32x4],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -1362,6 +1434,9 @@ impl Renderer {
             && !required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             && std::env::var_os("MIR_GPU_VISIBILITY").is_some_and(|value| value == "1")
             && visibility::request_limits(&adapter, &mut limits);
+        let distance_field_supported = distance_field::request_limits(&adapter, &mut limits);
+        let radiance_supported = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float)
+            .allowed_usages.contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let bindless_requested = !cfg!(target_arch = "wasm32")
             && std::env::var_os("MIR_BINDLESS_TEXTURES").is_some_and(|v| v == "1");
         let bindless_slots = if bindless_requested {
@@ -1432,7 +1507,7 @@ impl Renderer {
         Self::from_device(
             surface, config, canvas_config, device, queue, device_lost,
             (adapter_name, adapter_backend, sprite_views),
-            DeviceRenderOptions { timing, enable_visibility, bindless_requested, bindless_slots },
+            DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
         ).await
     }
 
@@ -1446,7 +1521,7 @@ impl Renderer {
         (adapter_name, adapter_backend, sprite_views): (String, wgpu::Backend, SpriteViews),
         options: DeviceRenderOptions,
     ) -> Result<Self, String> {
-        let DeviceRenderOptions { timing, enable_visibility, bindless_requested, bindless_slots } = options;
+        let DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
         let _ = (timing, bindless_requested);
         let format = config.format;
         let required_features = device.features();
@@ -1462,7 +1537,7 @@ impl Renderer {
             label: Some("Camera layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -1528,6 +1603,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1585,6 +1670,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let depth_view = light_depth.create_view(&Default::default());
@@ -1599,6 +1694,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: lamp_data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
                 },
             ],
         });
@@ -1657,7 +1756,8 @@ impl Renderer {
         let viewport_timer = (matches!(timing, TimingMode::Viewport)
             && required_features.contains(wgpu::Features::TIMESTAMP_QUERY))
             .then(|| timing::ViewportTimer::new(&device, adapter_backend));
-        Ok(Self {
+        #[allow(unused_mut)]
+        let mut renderer = Self {
             #[cfg(not(target_arch = "wasm32"))]
             timing_mode: timing,
             graph_cache: graph::Cache::default(),
@@ -1725,6 +1825,13 @@ impl Renderer {
             last_transport: Vec::new(),
             lamp_data,
             lamp_group,
+            lamp_layout,
+            distance_field_supported,
+            radiance_supported,
+            distance_mode: DistanceShadowMode::Polar,
+            distance_field: None,
+            radiance_quality: None,
+            radiance_cascades: None,
             camera,
             bind_group,
             texture_layout,
@@ -1765,7 +1872,22 @@ impl Renderer {
             adapter_name,
             adapter_backend,
             presented_frames: 0,
-        })
+        };
+        // Developer opt-in only; packaged scenes retain their original CPU/polar paths.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match std::env::var("MIR_GPU_DISTANCE_SHADOWS").as_deref() {
+                Ok("1") => { renderer.set_distance_shadow_mode(DistanceShadowMode::DistanceField); }
+                Ok("debug") => { renderer.set_distance_shadow_mode(DistanceShadowMode::Debug); }
+                _ => {}
+            }
+            match std::env::var("MIR_GPU_RADIANCE_CASCADES").as_deref() {
+                Ok("low") => { renderer.set_radiance_cascade_quality(Some(RadianceCascadeQuality::Low)); }
+                Ok("high") => { renderer.set_radiance_cascade_quality(Some(RadianceCascadeQuality::High)); }
+                _ => {}
+            }
+        }
+        Ok(renderer)
     }
     fn upload_texture(
         device: &wgpu::Device,
@@ -1839,6 +1961,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&parameter_view),
                     },
                 ],
             })
@@ -2030,13 +2156,13 @@ impl Renderer {
         }
     }
 
-    fn prepare_material_map(&mut self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) {
+    fn prepare_material_map(&mut self, base: Option<Uuid>, maps: [Option<Uuid>; 4], smooth: bool) {
         if maps.iter().all(Option::is_none) { return; }
         let get = |id: Option<Uuid>| match id {
             Some(id) => self.textures.get(&id),
             None => Some(&self.white),
         };
-        let [Some(parameters), Some(normal), Some(extra)] = maps.map(get) else { return };
+        let [Some(parameters), Some(normal), Some(extra), Some(height)] = maps.map(get) else { return };
         let diffuse = match base {
             Some(id) => {
                 let Some(texture) = self.textures.get(&id) else { return };
@@ -2065,6 +2191,9 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4, resource: wgpu::BindingResource::TextureView(&extra.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5, resource: wgpu::BindingResource::TextureView(&height.parameter_view),
                     },
                 ],
             })
@@ -2182,10 +2311,14 @@ impl Renderer {
             DeviceRenderOptions {
                 timing: self.timing_mode,
                 enable_visibility: self.visibility.is_some(),
+                distance_field_supported: self.distance_field_supported,
+                radiance_supported: self.radiance_supported,
                 bindless_requested,
                 bindless_slots: self.bindless.as_ref().map(bindless::Bindless::slots),
             },
         ))?;
+        staged.set_distance_shadow_mode(self.distance_mode);
+        staged.set_radiance_cascade_quality(self.radiance_quality);
         staged.set_material_programs_enabled(!baseline);
         staged.load_streamed_textures(game)?;
         #[cfg(feature = "shader-hot-reload")]
@@ -2802,7 +2935,15 @@ impl Renderer {
             *slot = remaining.min(UPLOAD_CHUNK as u64);
             remaining -= *slot;
         }
-        self.device.reserve_frame_resources(2, self.draw.order.capacity(), &uploads)
+        let mut slots = arrayvec::ArrayVec::<u64, 16>::from_iter(uploads);
+        if let Some(field) = &self.distance_field {
+            slots.push(field.upload_capacity_bytes());
+        }
+        if let Some(field) = &self.radiance_cascades {
+            slots.push(field.upload_capacity_bytes());
+            slots.extend([64; 4]); // each cascade and resolve parameter uniform
+        }
+        self.device.reserve_frame_resources(2, self.draw.order.capacity(), &slots)
     }
 
     fn create_frame_image(&mut self) {
@@ -3018,6 +3159,64 @@ impl Renderer {
     pub fn pixels_bgra(&self) -> Result<Vec<u8>, String> {
         self.read_pixels(self.offscreen.as_ref().ok_or("No offscreen frame")?, true)
     }
+    /// Configures experimental distance-field shadows. Returns false if the adapter
+    /// cannot support the requested mode; polar shadows remain active in that case.
+    pub fn set_distance_shadow_mode(&mut self, mode: DistanceShadowMode) -> bool {
+        let supported = mode == DistanceShadowMode::Polar || self.distance_field_supported;
+        let mode = if supported { mode } else { DistanceShadowMode::Polar };
+        if self.distance_mode != mode {
+            self.distance_mode = mode;
+            self.rebuild_distance_field();
+            self.surface_image_valid = false;
+        }
+        supported
+    }
+
+    fn rebuild_distance_field(&mut self) {
+        self.distance_field = (self.distance_mode != DistanceShadowMode::Polar).then(|| {
+            let mut field = distance_field::DistanceField::new(&self.device, self.config.width, self.config.height);
+            if self.distance_mode == DistanceShadowMode::Debug {
+                field.prepare_debug(&self.device, self.config.format);
+            }
+            field
+        });
+        let legacy = self.light_depth.create_view(&Default::default());
+        let field = self.distance_field.as_ref().map_or(&legacy, |field| field.view());
+        self.lamp_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Surface illumination"),
+            layout: &self.lamp_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&legacy) },
+                wgpu::BindGroupEntry { binding: 1, resource: self.lamp_data.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(field) },
+            ],
+        });
+    }
+
+    /// Selects a GPU indirect-light quality tier. None preserves the existing CPU
+    /// transport implementation; unsupported per-view configurations use CPU transport.
+    pub fn set_radiance_cascade_quality(&mut self, quality: Option<RadianceCascadeQuality>) -> bool {
+        let supported = quality.is_none() || self.radiance_supported;
+        let quality = quality.filter(|_| supported);
+        if self.radiance_quality != quality {
+            self.radiance_quality = quality;
+            self.radiance_cascades = quality.map(|_| radiance_cascades::RadianceCascades::new(&self.device));
+            self.surface_image_valid = false;
+        }
+        supported
+    }
+
+    /// Bytes uploaded for the latest radiance cascade preparation, including uniforms.
+    pub fn gpu_radiance_upload_bytes(&self) -> u64 {
+        self.radiance_cascades.as_ref().map_or(0, |field| field.upload_bytes())
+    }
+
+    /// Logical bytes reserved for the optional GPU lighting paths (not physical VRAM).
+    pub fn gpu_lighting_reserved_bytes(&self) -> u64 {
+        self.distance_field.as_ref().map_or(0, |field| field.reserved_bytes())
+            + self.radiance_cascades.as_ref().map_or(0, |field| field.allocated_bytes())
+    }
+
     /// Resizes the render target in pixels, clamped to the device's texture limit; zero sizes are ignored.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
@@ -3034,6 +3233,7 @@ impl Renderer {
         self.surface_image_valid = false;
         self.config.width = w;
         self.config.height = h;
+        if self.distance_field.is_some() { self.rebuild_distance_field(); }
         if let Some(canvas) = &mut self.canvas_config {
             canvas.width = w;
             canvas.height = h;
@@ -3300,7 +3500,7 @@ impl Renderer {
         });
         self.quads.size() + self.alternate_quads.as_ref().map_or(0, wgpu::Buffer::size)
             + self.visibility.as_ref().map_or(0, visibility::Visibility::reserved_bytes)
-            + color_pixels * color_bytes + pixels * 4 + transport_bytes
+            + color_pixels * color_bytes + pixels * 4 + transport_bytes + self.gpu_lighting_reserved_bytes()
     }
 
     fn render_single(
@@ -3449,7 +3649,7 @@ impl Renderer {
             self.filters.as_mut().unwrap().prepare_authored(&self.device, custom_passes);
         }
         let transport = flags.gi || flags.ao;
-        let wall_count = if transport || scene.entities.iter().any(|e| e.light.is_some()) {
+        let wall_count = if transport || self.distance_mode != DistanceShadowMode::Polar || scene.entities.iter().any(|e| e.light.is_some()) {
             self.occluders
                 .update(scene, &self.silhouettes, |i| self.transforms.at(i))
         } else {
@@ -3464,7 +3664,17 @@ impl Renderer {
             self.light_limit,
         );
         let lights = &self.light_maps[..light_count];
-        if transport && clip[2] > 0 && clip[3] > 0 {
+        let distance_active = view.mode == "2d" && clip[2] > 0 && clip[3] > 0
+            && self.distance_field.as_mut().is_some_and(|field| field.prepare(&self.queue, walls, projection));
+        let radiance_active = transport && clip[2] > 0 && clip[3] > 0
+            && self.radiance_quality.is_some_and(|quality| {
+                self.radiance_cascades.as_mut().is_some_and(|field| field.prepare(
+                    &self.device, &self.queue, &self.texture_layout, &self.transport_sampler, view,
+                    self.config.width as f32 / self.config.height as f32, flags, walls, lights,
+                    framing_active.then_some(projection), quality,
+                ))
+            });
+        if transport && !radiance_active && clip[2] > 0 && clip[3] > 0 {
             #[cfg(test)]
             let rows = self.transport_rows;
             #[cfg(not(test))]
@@ -3508,6 +3718,7 @@ impl Renderer {
         let mut params = [[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2];
         let mode = MAX_LIGHT_LIMIT * 3;
         params[mode + 1][0] = light_count as f32;
+        params[mode + 1][2] = u8::from(distance_active) as f32;
         // No time-dependent uniform writes for legacy materials.
         if scene.entities.iter().any(|entity| entity.visual.as_ref().is_some_and(|visual|
             matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. }))))
@@ -3528,6 +3739,7 @@ impl Renderer {
                 params[i * 3 + 2] = light.color;
                 params[mode][1] = 1.;
             }
+            params[i * 3 + 1][3] = light.height;
         }
         if self.last_lamps != Some(params) {
             self.queue
@@ -3563,6 +3775,7 @@ impl Renderer {
             && !view.grid
             && !has_hud_draws
             && light_count == 0
+            && !distance_active
             && flags.disabled()
             && scene.post_process.is_empty()
             && view.effects.is_neutral()
@@ -3797,10 +4010,11 @@ impl Renderer {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         let mut pass_batch = self.profiler.as_mut()
             .and_then(|profiler| profiler.begin(self.presented_frames + 1, view.camera_id));
-        let transport_group = self
-            .transport
-            .as_ref()
-            .map_or(&self.white.bind_group, |field| &field.group);
+        let transport_group = if radiance_active {
+            self.radiance_cascades.as_ref().unwrap().group()
+        } else {
+            self.transport.as_ref().map_or(&self.white.bind_group, |field| &field.group)
+        };
         let has_controls = hud && has_hud_draws;
         let hud_depth_reset = self.hud_depth_reset.as_ref().filter(|_| {
             game && has_controls && !scan && !grain && !filter
@@ -3813,6 +4027,9 @@ impl Renderer {
                 Some(_) => graph::Visibility::Resident,
                 None => graph::Visibility::Direct,
             },
+            distance_field: distance_active,
+            distance_debug: distance_active && self.distance_mode == DistanceShadowMode::Debug,
+            radiance_cascades: radiance_active,
             reflection_levels: if reflect { self.reflection.as_ref().unwrap().levels.len() as u8 } else { 0 },
             bloom: flags.bloom,
             fxaa: flags.aa,
@@ -3885,6 +4102,18 @@ impl Renderer {
                     });
                     self.visibility.as_mut().unwrap().encode(
                         &mut encoder, visibility_dispatch.unwrap(), label, timestamps,
+                    );
+                }
+                graph::PassKind::DistanceField => {
+                    self.distance_field.as_ref().unwrap().encode_with_timestamps(
+                        &mut encoder, pass_timestamps!(pass_batch.as_ref(), "MIR distance field", None),
+                    );
+                }
+                graph::PassKind::RadianceCascades => {
+                    self.radiance_cascades.as_ref().unwrap().encode(
+                        &mut encoder,
+                        #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+                        pass_batch.as_ref(),
                     );
                 }
                 graph::PassKind::Reflection | graph::PassKind::World => {
@@ -4115,6 +4344,9 @@ impl Renderer {
                     }
                     self.hud_draws.draw(&mut pass);
                 }
+                graph::PassKind::DistanceDebug => {
+                    self.distance_field.as_ref().unwrap().encode_debug(&mut encoder, target);
+                }
                 graph::PassKind::PresentCopy => {
                     self.frame_image.as_ref().unwrap().copy_to(&mut encoder, output);
                 }
@@ -4325,7 +4557,7 @@ impl draw_list::Resources for Renderer {
     fn viewport(&self, id: Uuid) -> Option<(draw_list::TextureInfo, [f32; 4])> {
         Some((self.viewport_texture_info(id)?, self.viewport_uv(id)?))
     }
-    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) -> bool {
+    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 4], smooth: bool) -> bool {
         self.material_maps.contains_key(&(base, maps, smooth))
     }
     fn material_slot(&self, program: &crate::material::MaterialProgram) -> Option<usize> {
@@ -4350,7 +4582,7 @@ fn quad(out: &mut Vec<Quad>, corners: [[f32; 3]; 4], matrix: Mat4, color: [f32; 
         corners: corners.map(|corner| matrix.transform_point3(Vec3::from(corner)).to_array()),
         color,
         disc: 0.,
-        emission: 0.,
+        emission_or_relief: 0,
         receives_light: 1.,
         surface: [0.; 4],
         protected_uv: [0.; 4],
@@ -4665,6 +4897,69 @@ mod tests {
         gpu.render(&scene, &view, None).unwrap();
         let flat_right = sample(&gpu);
         assert!(flat_left.abs_diff(flat_right) <= 3, "{flat_left}, {flat_right}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn pbr_relief_follows_mirror_rotation_filter_and_emitter_height() {
+        use crate::{Entity, Project, authoring::Material2D, effects::Light2D, texture::{DecodedTexture, encode_png}};
+        let mut gpu = pollster::block_on(Renderer::offscreen(65, 65)).unwrap();
+        let [base, ramp, half_height] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for (id, width, rgba) in [
+            (base, 1, vec![255; 4]),
+            (ramp, 4, vec![0,0,0,255, 85,0,0,255, 170,0,0,255, 255,0,0,255]),
+            (half_height, 1, vec![128,0,0,255]),
+        ] {
+            gpu.set_texture(id, &encode_png(&DecodedTexture { width, height: 1, rgba }).unwrap()).unwrap();
+        }
+        let mut scene = Project::new("Relief".into(), "empty").unwrap().scene;
+        let mut sprite = Entity::sprite("Surface", [0.; 3], [0.7, 0.7, 1.], [0.12,0.12,0.12,1.]);
+        sprite.visual.as_mut().unwrap().texture = Some(base);
+        sprite.visual.as_mut().unwrap().material = Some(Material2D::default());
+        let mut lamp = Entity::empty("Lamp", [-0.9,0.,0.]);
+        lamp.light = Some(Light2D { radius: 3., color: [1.,1.,1.,0.3], ..Default::default() });
+        scene.entities = vec![sprite, lamp];
+        let view = View { grid: false, zoom: 1.5, ..Default::default() };
+        let sample = |gpu: &mut Renderer, scene: &crate::Scene| -> u8 {
+            gpu.render(scene, &view, None).unwrap();
+            gpu.pixels().unwrap()[(32 * 65 + 32) * 4]
+        };
+        let flat = sample(&mut gpu, &scene);
+        scene.entities[0].visual.as_mut().unwrap().material = Some(Material2D {
+            height_map: Some(ramp), height_strength: 0., ..Default::default()
+        });
+        assert_eq!(sample(&mut gpu, &scene), flat);
+        scene.entities[0].visual.as_mut().unwrap().material.as_mut().unwrap().height_strength = 0.7;
+        for smooth in [false, true] {
+            scene.smooth_sprites = smooth;
+            scene.entities[1].transform.position = [-0.9,0.,0.];
+            scene.entities[0].visual.as_mut().unwrap().flip_x = false;
+            let left = sample(&mut gpu, &scene);
+            scene.entities[1].transform.position = [0.9,0.,0.];
+            let right = sample(&mut gpu, &scene);
+            assert!(left > right + 3, "ramp smooth={smooth} left={left} right={right}");
+            scene.entities[0].visual.as_mut().unwrap().flip_x = true;
+            let mirror = sample(&mut gpu, &scene);
+            assert!(mirror > right + 3, "ramp mirrored={mirror} right={right}");
+        }
+        scene.entities[0].visual.as_mut().unwrap().flip_x = false;
+        scene.entities[0].transform.rotation = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+        scene.entities[1].transform.position = [0.,-0.9,0.];
+        let below = sample(&mut gpu, &scene);
+        scene.entities[1].transform.position = [0.,0.9,0.];
+        let above = sample(&mut gpu, &scene);
+        assert!(below > above + 3, "rotated ramp below={below} above={above}");
+        scene.entities[0].visual.as_mut().unwrap().material = Some(Material2D {
+            height_map: Some(half_height), ..Default::default()
+        });
+        scene.entities[1].transform.position = [0.,0.,0.];
+        scene.entities[1].light.as_mut().unwrap().height = 0.4;
+        let blocked = sample(&mut gpu, &scene);
+        scene.entities[1].light.as_mut().unwrap().height = 0.6;
+        let lit = sample(&mut gpu, &scene);
+        // Raw 128 is ~0.502, not gamma-decoded ~0.216: lamp 0.4 must sit below it.
+        assert!(lit > blocked + 3, "raw relief: blocked={blocked} lit={lit}");
     }
 
     #[test]

@@ -68,9 +68,17 @@ export class Viewport {
      */
     set_atlas(atlas: string, textures: string): void;
     /**
+     * Select experimental GPU lighting; returns false when the adapter cannot support it.
+     */
+    set_distance_shadow_mode(mode: string): boolean;
+    /**
      * Set the project's light budget before rendering its scenes.
      */
     set_light_limit(limit: number): void;
+    /**
+     * Select CPU transport or the experimental GPU radiance quality; false means CPU fallback.
+     */
+    set_radiance_cascade_quality(quality: string): boolean;
     set_texture(id: string, bytes: Uint8Array): void;
     /**
      * Reload the font database from the ordered project paths and encoded package assets.
@@ -99,6 +107,11 @@ export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
  * Advertises extended sprite maps and the configurable light budget.
  */
 export function extended_materials_profile(): string;
+
+/**
+ * Advertises height maps, normal strength and emitter height.
+ */
+export function pbr_relief_profile(): string;
 
 /**
  * Capability for extended key bindings and additional input sources.

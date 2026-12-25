@@ -6,7 +6,7 @@ use arrayvec::ArrayVec;
 // renderer's fixed world, bloom, camera, overlay and presentation passes.
 const MAX_PASSES: usize = 32;
 const MAX_RESOURCES: usize = MAX_PASSES + 8;
-const MAX_LINKS: usize = 4;
+const MAX_LINKS: usize = 6;
 const VIEW_CACHE_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub(super) enum Scale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Storage {
     SceneInputs,
+    DistanceField,
+    RadianceField,
     VisibleInstances,
     ViewportHistory,
     ViewColor,
@@ -50,6 +52,9 @@ pub(super) enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PassKind {
     Visibility,
+    DistanceField,
+    DistanceDebug,
+    RadianceCascades,
     Reflection,
     ReflectionMip(u8),
     World,
@@ -285,6 +290,9 @@ pub(super) enum Visibility {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ViewKey {
     pub visibility: Visibility,
+    pub distance_field: bool,
+    pub distance_debug: bool,
+    pub radiance_cascades: bool,
     pub reflection_levels: u8,
     pub bloom: bool,
     pub fxaa: bool,
@@ -309,6 +317,11 @@ impl ViewKey {
             self::Visibility::Direct => {}
             self::Visibility::Resident => world_inputs.push(graph.import(Storage::VisibleInstances)),
             self::Visibility::Cull => world_inputs.push(graph.write(Visibility, &[scene], Storage::VisibleInstances)),
+        }
+        let distance_field = self.distance_field.then(|| graph.write(DistanceField, &[scene], Storage::DistanceField));
+        if let Some(field) = distance_field { world_inputs.push(field); }
+        if self.radiance_cascades {
+            world_inputs.push(graph.write(RadianceCascades, &[scene], Storage::RadianceField));
         }
         if self.reflection_levels > 0 {
             let [mut mip, _] = graph.add(
@@ -365,6 +378,11 @@ impl ViewKey {
         if self.hud {
             [color, _] = graph.add(Hud, &[color, history], [output, Storage::Depth]);
         }
+        if self.distance_debug {
+            if let Some(field) = distance_field {
+                color = graph.write(DistanceDebug, &[color, field], output);
+            }
+        }
         if self.copy_to_output {
             color = graph.write(PresentCopy, &[color], Storage::PresentColor);
         }
@@ -383,7 +401,7 @@ impl CompositionKey {
         let mut graph = Graph::default();
         let scene = graph.import(Storage::SceneInputs);
         let history = graph.import(Storage::ViewportHistory);
-        let views: ArrayVec<_, MAX_LINKS> = (0..self.views)
+        let views: ArrayVec<_, 4> = (0..self.views)
             .map(|index| {
                 graph.write(
                     PassKind::View(index),
@@ -452,6 +470,9 @@ mod tests {
         ViewKey {
             visibility: Visibility::Direct,
             reflection_levels: 0,
+            distance_field: false,
+            distance_debug: false,
+            radiance_cascades: false,
             bloom: false,
             fxaa: false,
             camera: CameraFilter::Neutral,
@@ -535,6 +556,9 @@ mod tests {
         let key = ViewKey {
             visibility: self::Visibility::Direct,
             reflection_levels: 3,
+            distance_field: false,
+            distance_debug: false,
+            radiance_cascades: false,
             bloom: true,
             fxaa: true,
             camera: CameraFilter::Blur,
@@ -570,6 +594,30 @@ mod tests {
         assert_eq!(plan.quarter_slots, 2);
         assert_eq!(plan.steps[3].writes[1], plan.steps[7].writes[0]);
         assert_ne!(plan.steps[3].writes[0], plan.steps[7].writes[0]);
+    }
+
+    #[test]
+    fn gpu_light_fields_precede_reflections_and_world_at_maximum_graph_size() {
+        let key = ViewKey {
+            visibility: self::Visibility::Cull,
+            distance_field: true,
+            distance_debug: true,
+            radiance_cascades: true,
+            reflection_levels: 7,
+            bloom: true,
+            fxaa: true,
+            camera: CameraFilter::Blur,
+            authored: 8,
+            overlay: true,
+            hud: true,
+            copy_to_output: true,
+        };
+        let plan = key.compile().unwrap();
+        let index = |kind| plan.steps.iter().position(|step| step.kind == kind).unwrap();
+        for kind in [PassKind::DistanceField, PassKind::RadianceCascades] {
+            assert!(index(kind) < index(PassKind::Reflection));
+            assert!(index(kind) < index(PassKind::World));
+        }
     }
 
     #[test]

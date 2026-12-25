@@ -11,7 +11,7 @@ use wgpu::{BindGroup, Limits};
 
 const MAX_SLOTS: usize = 64;
 // Includes the regular sprite bindings, the light depth map and the transport layout.
-const OTHER_TEXTURES: u32 = 9;
+const OTHER_TEXTURES: u32 = 12;
 const FEATURES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
     .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
 
@@ -37,7 +37,7 @@ fn capacity(features: wgpu::Features, limits: &Limits) -> Option<usize> {
         .saturating_sub(OTHER_TEXTURES)
         .min(MAX_SLOTS as u32);
     (features.contains(FEATURES)
-        && limits.max_bindings_per_bind_group >= 6
+        && limits.max_bindings_per_bind_group >= 7
         && limits.max_non_sampler_bindings >= slots + OTHER_TEXTURES + 2
         && slots >= 3)
         .then_some(slots as usize)
@@ -49,7 +49,7 @@ fn source(views: SpriteViews) -> String {
     primitive_source(DEFAULT_MATERIAL, views)
         .replacen(
             "fn shade(in: Output)",
-            "@group(1) @binding(5) var sprite_table: binding_array<texture_2d<f32>>;\nfn shade(in: Output)",
+            "@group(1) @binding(6) var sprite_table: binding_array<texture_2d<f32>>;\nfn shade(in: Output)",
             1,
         )
         .replacen("textureDimensions(sprite_texture)", "textureDimensions(sprite_table[u32(in.user_parameters.w)])", 1)
@@ -104,14 +104,15 @@ impl Bindless {
             texture,
             texture,
             texture,
+            texture,
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MIR sprite texture table"),
-            entries: &std::array::from_fn::<_, 6, _>(|binding| wgpu::BindGroupLayoutEntry {
+            entries: &std::array::from_fn::<_, 7, _>(|binding| wgpu::BindGroupLayoutEntry {
                 binding: binding as u32,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: entries[binding],
-                count: if binding == 5 {
+                count: if binding == 6 {
                     NonZeroU32::new(slots as u32)
                 } else {
                     None
@@ -198,10 +199,14 @@ impl Bindless {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: map,
+                        resource: map.clone(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
+                        resource: map,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
                         resource: wgpu::BindingResource::TextureViewArray(&views),
                     },
                 ],

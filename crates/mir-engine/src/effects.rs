@@ -33,16 +33,22 @@ pub struct Light2D {
     /// Full opening angle about local -Y. Zero is an omnidirectional light.
     #[serde(default, skip_serializing_if = "crate::scene::is_zero")]
     pub beam_angle: f32,
+    /// Height of the point emitter above the 2D surface, in world units, 0.01-64.
+    #[serde(default = "default_light_height", skip_serializing_if = "is_default_light_height")]
+    pub height: f32,
     /// Reach in world units, in `[0.1, 64]`.
     pub radius: f32,
     /// RGBA color, each component in `[0, 1]`.
     pub color: [f32; 4],
 }
+fn default_light_height() -> f32 { 1. }
+fn is_default_light_height(value: &f32) -> bool { *value == default_light_height() }
 impl Default for Light2D {
     fn default() -> Self {
         Self {
             parallel_width: None,
             beam_angle: 0.,
+            height: default_light_height(),
             radius: 5.,
             color: [1., 0.73, 0.39, 0.78],
         }
@@ -118,6 +124,8 @@ pub struct ShadowMap {
     pub center: Vec2,
     /// Light reach in world units.
     pub radius: f32,
+    /// Emitter height, independent of the planar shadow footprint.
+    pub height: f32,
     /// Light RGBA color.
     pub color: [f32; 4],
     /// Distance in world units to the nearest blocker per sample; `radius` where nothing blocks.
@@ -643,6 +651,7 @@ pub(crate) fn light_maps_into(
         });
         map.center = center;
         map.radius = light.radius;
+        map.height = light.height;
         map.color = light.color;
         map.depths.clear();
         map.depths.resize(SHADOW_SAMPLES, light.radius);
@@ -744,6 +753,7 @@ mod tests {
             cone: None,
             center: Vec2::ZERO,
             radius: 5.,
+            height: 1.,
             color: [1.; 4],
             depths: vec![5.; 256],
             blockers: vec![(0, 5.); 256],
@@ -766,6 +776,7 @@ mod tests {
             cone: Some((-Vec2::Y, 1.)),
             center: Vec2::ZERO,
             radius: 1.,
+            height: 1.,
             color: [1.; 4],
             depths: vec![1.; SHADOW_SAMPLES],
             blockers: vec![(0, 1.); SHADOW_SAMPLES],

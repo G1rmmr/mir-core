@@ -290,6 +290,8 @@ pub const PLAYER_LOGIC_GRAPHS: &str = "MIR_PLAYER_LOGIC_GRAPHS_1";
 pub const PLAYER_PRODUCTION_2D: &str = "MIR_PLAYER_PRODUCTION_2D_1";
 /// Native player marker for configurable light budgets and extended sprite materials.
 pub const PLAYER_EXTENDED_MATERIALS: &str = "MIR_PLAYER_EXTENDED_MATERIALS_1";
+/// Player marker for authored normal strength, relief maps and emitter height.
+pub const PLAYER_PBR_RELIEF: &str = "MIR_PLAYER_PBR_RELIEF_1";
 /// Player marker for per-component instance limits.
 pub const PLAYER_COMPONENT_INSTANCE_LIMITS: &str = "MIR_PLAYER_COMPONENT_INSTANCE_LIMITS_1";
 /// Player marker for scenes that simulate props with Rapier.
@@ -862,6 +864,14 @@ pub(crate) fn any_visual(project: &Project, mut test: impl FnMut(&crate::Visual)
             .any(|prefab| prefab.spawnable() && prefab.entities.iter().any(&mut entity))
 }
 
+fn uses_pbr_relief(project: &Project) -> bool {
+    any_visual(project, |visual| visual.material.is_some_and(|surface| surface.uses_relief()))
+        || project.settings.materials.values().any(|asset| asset.surface.uses_relief())
+        || project.scenes().flat_map(|scene| &scene.entities)
+            .chain(project.prefabs.values().filter(|prefab| prefab.spawnable()).flat_map(|prefab| &prefab.entities))
+            .any(|entity| entity.light.as_ref().is_some_and(|light| light.height != 1.))
+}
+
 // A package may first encounter a region in a later scene or a spawned prefab.
 // Sheet metadata also needs a compatible reader even before a region is selected.
 fn uses_texture_regions(project: &Project) -> bool {
@@ -981,6 +991,9 @@ pub fn check_web_player_features(
         || project.settings.materials.values().any(|asset| asset.surface.uses_extended_inputs());
     if extended && !web_profile(wasm, javascript, PLAYER_EXTENDED_MATERIALS, "extended_materials_profile") {
         return Err(format!("Rebuild the browser player for configurable 2D lights and extended maps ({PLAYER_EXTENDED_MATERIALS})"));
+    }
+    if uses_pbr_relief(project) && !web_profile(wasm, javascript, PLAYER_PBR_RELIEF, "pbr_relief_profile") {
+        return Err(format!("Rebuild the browser player for 2D material relief ({PLAYER_PBR_RELIEF})"));
     }
     if any_visual(project, |visual| visual.viewport_texture.is_some())
         && !web_profile(wasm, javascript, PLAYER_VIEWPORT_TEXTURE, "viewport_texture_profile")
@@ -1231,6 +1244,9 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
         }))
         && !includes(PLAYER_EXTENDED_MATERIALS) {
         return Err(format!("Rebuild the player template for configurable 2D lights and extended materials ({PLAYER_EXTENDED_MATERIALS})"));
+    }
+    if uses_pbr_relief(project) && !includes(PLAYER_PBR_RELIEF) {
+        return Err(format!("Rebuild the player template for 2D material relief ({PLAYER_PBR_RELIEF})"));
     }
     PlayerProfile {
         post_filters: !includes(PLAYER_WITHOUT_POST_FILTERS),
@@ -2453,6 +2469,63 @@ mod tests {
         check_browser_profile(&project, PLAYER_CAMERA_FRAMING,
             r#"(func (export "camera_framing_profile"))"#,
             b"function camera_framing_profile() {}", b"legacy");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relief_defaults_preserve_legacy_files_and_new_profiles_are_explicit() {
+        use crate::{authoring::Material2D, effects::Light2D};
+        let mut project = Project::new("Relief profile".into(), "empty").unwrap();
+        let surface = serde_json::from_str::<Material2D>("{}").unwrap();
+        assert_eq!(surface, Material2D::default());
+        let serialized = serde_json::to_value(surface).unwrap();
+        for key in ["height_map", "height_strength", "normal_strength"] {
+            assert!(serialized.get(key).is_none());
+        }
+        let light = serde_json::from_str::<Light2D>(r#"{"radius":5,"color":[1,1,1,1]}"#).unwrap();
+        assert_eq!(light.height, 1.);
+        assert!(serde_json::to_value(&light).unwrap().get("height").is_none());
+        let mut lamp = crate::Entity::empty("Lamp", [0.; 3]);
+        lamp.light = Some(light);
+        project.scene.entities.push(lamp);
+        let legacy = v4(PLAYER_MAP_FX_CAPABILITY.as_bytes());
+        check_player_features(&legacy, &project).unwrap();
+        check_web_player_features(&project, b"legacy", b"legacy").unwrap();
+        project.scene.entities.last_mut().unwrap().light.as_mut().unwrap().height = 2.;
+        assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_PBR_RELIEF));
+        check_player_features(&v4(format!("{PLAYER_PBR_RELIEF} {PLAYER_MAP_FX_CAPABILITY}").as_bytes()), &project).unwrap();
+        check_browser_profile(&project, PLAYER_PBR_RELIEF,
+            r#"(func (export "pbr_relief_profile"))"#,
+            b"function pbr_relief_profile() {}", b"legacy");
+        project.scene.entities.last_mut().unwrap().light.as_mut().unwrap().height = 0.;
+        assert!(project.validate().unwrap_err().contains("Invalid 2D light"));
+    }
+
+    #[test]
+    fn relief_texture_is_validated_and_excluded_from_atlas() {
+        use crate::{authoring::Material2D, texture::{DecodedTexture, TextureAsset, encode_png}};
+        let mut project = Project::new("Relief map".into(), "empty").unwrap();
+        let [base, height, plain] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let png = encode_png(&DecodedTexture { width: 1, height: 1, rgba: vec![128; 4] }).unwrap();
+        for id in [base, height, plain] {
+            project.textures.insert(id, TextureAsset::from_png(id.to_string(), &png).unwrap());
+        }
+        let mut sprite = crate::Entity::sprite("Mapped", [0.; 3], [1.; 3], [1.; 4]);
+        let visual = sprite.visual.as_mut().unwrap();
+        visual.texture = Some(base);
+        visual.material = Some(Material2D { height_map: Some(height), ..Default::default() });
+        let mut plain_sprite = crate::Entity::sprite("Plain", [1., 0., 0.], [1.; 3], [1.; 4]);
+        plain_sprite.visual.as_mut().unwrap().texture = Some(plain);
+        project.scene.entities = vec![sprite, plain_sprite];
+        project.validate().unwrap();
+        assert!(project.render_texture_ids().contains(&height));
+        let candidates = atlas::atlas_candidates(&project);
+        assert!(candidates.contains(&plain) && !candidates.contains(&base) && !candidates.contains(&height));
+        project.scene.entities[0].visual.as_mut().unwrap().material.as_mut().unwrap().height_strength = 4.01;
+        assert!(project.validate().is_err());
+        project.scene.entities[0].visual.as_mut().unwrap().material.as_mut().unwrap().height_strength = 1.;
+        project.textures.remove(&height);
+        assert!(project.validate().is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

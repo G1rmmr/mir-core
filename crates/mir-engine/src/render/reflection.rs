@@ -62,6 +62,10 @@ impl Reflection {
                         binding: 4,
                         resource: BindingResource::TextureView(view),
                     },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::TextureView(view),
+                    },
                 ],
             })
         };

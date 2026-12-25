@@ -82,7 +82,7 @@ impl SolidFrame {
 fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
     // Only the stock solid shader with opaque input has position-independent color.
     if quad.disc != 0.
-        || quad.emission != 0.
+        || quad.emission_or_relief != 0
         || quad.surface[0] != 0.
         || quad.color[3] != 1.
         || !quad

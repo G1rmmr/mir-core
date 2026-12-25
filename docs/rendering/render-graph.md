@@ -115,3 +115,48 @@ cargo test --locked -p mir-engine --features render-profiling --lib bindless -- 
 cargo run --locked -p mir-engine --example runtime_allocations --features render-profiling -- \
   game.json replay.json --render --profile-render --print-hash
 ```
+
+## Experimental 2D GPU lighting
+
+The default is still the existing polar shadow maps and CPU indirect transport.
+The experimental renderer options are independent of saved scene state:
+
+- `MIR_GPU_DISTANCE_SHADOWS=1` selects the GPU blocker distance field;
+  `debug` displays its full-screen distance map. The owner-aware polar shadows
+  remain a conservative bound and fallback for offscreen, owner-sensitive,
+  subpixel or unsupported cases.
+- `MIR_GPU_RADIANCE_CASCADES=low` or `high` selects directional radiance
+  cascades at the corresponding quality tier. The existing scene GI and AO
+  switches still control which effects are active.
+
+Native hosts can call `Renderer::set_distance_shadow_mode` and
+`Renderer::set_radiance_cascade_quality`. Browser hosts can use the corresponding
+Viewport methods with `polar`/`jfa`/`debug` and `cpu`/`low`/`high`; a false
+return means unsupported on the adapter. A later view can also fall back when
+its geometry exceeds a bounded field. The graph orders both optional fields
+before reflection and world rendering, and the debug view after compositing,
+before presentation. The fields use their own persistent resources, not
+transient camera-color slots.
+
+JFA currently rasterizes the existing convex alpha-derived caster outlines and
+tile polygons, not pixel-exact alpha holes. The unsigned distance field is at
+most 1024 texels along its longer dimension. GPU GI retains the CPU rasterized
+surface input and computes directional interval radiance and hierarchical
+merging on the GPU. The JFA field uses screen-space coordinates; the radiance
+grid is padded beyond the view to account for external surfaces. Sharing the
+JFA field is not enabled without comparative quality and performance evidence.
+
+`gpu_lighting_reserved_bytes` reports logical GPU resource bytes, not measured
+driver VRAM; `gpu_radiance_upload_bytes` reports the latest surface/uniform
+upload. The profiling build aggregates physical cascade pass intervals by graph
+node; missing GPU timestamps remain unverified.
+
+For real-device comparison, run the ignored
+`gpu_lighting_candidates_on_nightwatch_harbour` test with the same
+`MIR_RADIANCE_GAME` package and `WGPU_BACKEND` for all modes. It prints waited
+frame median/p95, complete GPU timing p95 when available, logical peak resource
+bytes, sampled pixel errors, and compares deterministic replay state at every
+tick. Run the thin-wall distance regression and relief tests separately.
+These are candidate paths; no default adoption is justified until physical
+Windows/macOS and actual browser quality, timings, and warmed zero-allocation
+results meet the project's acceptance criteria.

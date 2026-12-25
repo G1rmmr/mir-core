@@ -61,6 +61,12 @@ pub fn extended_materials_profile() -> String {
     mir_engine::package::PLAYER_EXTENDED_MATERIALS.into()
 }
 
+/// Advertises height maps, normal strength and emitter height.
+#[wasm_bindgen]
+pub fn pbr_relief_profile() -> String {
+    mir_engine::package::PLAYER_PBR_RELIEF.into()
+}
+
 /// Capability advertised to the exporter for package atlas pages.
 #[wasm_bindgen]
 pub fn texture_atlas_profile() -> String {
@@ -174,6 +180,28 @@ impl Viewport {
     /// Set the project's light budget before rendering its scenes.
     pub fn set_light_limit(&mut self, limit: usize) -> Result<(), JsValue> {
         self.renderer.set_light_limit(limit).map_err(js_error)
+    }
+    /// Select experimental GPU lighting; returns false when the adapter cannot support it.
+    pub fn set_distance_shadow_mode(&mut self, mode: &str) -> Result<bool, JsValue> {
+        use mir_engine::render::DistanceShadowMode;
+        let mode = match mode {
+            "polar" => DistanceShadowMode::Polar,
+            "jfa" => DistanceShadowMode::DistanceField,
+            "debug" => DistanceShadowMode::Debug,
+            _ => return Err(js_error("Unknown distance shadow mode")),
+        };
+        Ok(self.renderer.set_distance_shadow_mode(mode))
+    }
+    /// Select CPU transport or the experimental GPU radiance quality; false means CPU fallback.
+    pub fn set_radiance_cascade_quality(&mut self, quality: &str) -> Result<bool, JsValue> {
+        use mir_engine::render::RadianceCascadeQuality;
+        let quality = match quality {
+            "cpu" => None,
+            "low" => Some(RadianceCascadeQuality::Low),
+            "high" => Some(RadianceCascadeQuality::High),
+            _ => return Err(js_error("Unknown radiance cascade quality")),
+        };
+        Ok(self.renderer.set_radiance_cascade_quality(quality))
     }
     /// Loads a package's atlas pages; `textures` is the project's texture metadata.
     /// Call after `retain_textures`, which keeps only the ids it is given.
