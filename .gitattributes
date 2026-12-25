@@ -8,3 +8,6 @@ crates/mir-engine/tests/fixtures/schema-v*.json -text
 apps/mir-web-runtime/web/preview.js text eol=lf linguist-generated
 apps/mir-web-runtime/web/runtime-worker.js text eol=lf linguist-generated
 apps/mir-web-runtime/web/types/wasm/mir_web_runtime.d.ts text eol=lf linguist-generated
+
+# Bash allocation checks must remain executable under Windows autocrlf.
+scripts/ci-allocations.sh text eol=lf

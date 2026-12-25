@@ -182,6 +182,31 @@ jobs:
           echo "$smoke"
           grep -q "MIR smoke passed: project=Pressure Plate Room" <<< "$smoke"
           rm -rf "$work"
+      # Reuse the acquired macOS runner and its build directory for strict allocation
+      # checks. A failure in any of these steps still fails the platforms job.
+      - name: Zero allocations per simulation tick
+        if: runner.os == 'macOS'
+        run: bash scripts/ci-allocations.sh simulation
+      - name: Zero allocations on scene transitions
+        if: runner.os == 'macOS'
+        # Restarts, scene changes and world rewinds must not allocate either.
+        run: bash scripts/ci-allocations.sh transitions
+      - name: Zero allocations in input routing and paused controls
+        if: runner.os == 'macOS'
+        run: bash scripts/ci-allocations.sh input
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      - name: Compare large physics islands across worker counts
+        if: runner.os == 'macOS'
+        # Reuse the allocation job's build. True serial and release measurements
+        # remain separate controls; one parallel worker still uses the parallel build.
+        run: bash scripts/ci-allocations.sh islands
+      - name: Compare worker warm-up under parallel process load
+        if: runner.os == 'macOS'
+        # Three batches let every warm-up mode run first once.
+        run: bash scripts/ci-allocations.sh warmup
       # Save after all validation. PRs can consume the base cache but never publish.
       - name: Stage only dependency artifacts
         id: stage
@@ -210,11 +235,11 @@ jobs:
   allocations:
     # Fixed ticks must not allocate once a scene is loaded. The check runs on macOS too:
     # its pthread-based std::sync::Mutex allocates on first lock, which Linux and
-    # Windows locks do not.
+    # Windows locks do not. The macOS platform job above runs the same checks.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2022]
+        os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -224,6 +249,8 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -235,41 +262,27 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libasound2-dev libudev-dev pkg-config
       - name: Zero allocations per simulation tick
-        run: |
-          for fixture in --rapier-fixture --rapier-ccd-fixture --gameplay-fixture --logic-fixture --user-events-fixture; do
-            cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation
-          done
-          for fixture in --physics-v2-fixture --collider-shapes-fixture --collider-strip-fixture --collider-two-strips-fixture --collider-four-strips-fixture --collider-bridge-strips-fixture --prefab-spawn-fixture --prefab-spawn-mixed-fixture --node-clone-fixture --large-island-fixture --large-island-contacts-fixture; do
-            cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display
-          done
-          cargo run --locked -p mir-engine --example runtime_allocations -- --tile-contact-fixture --require-zero-simulation --require-zero-display
-          cargo run --locked -p mir-engine --example runtime_allocations -- --particle-fixture --require-zero-simulation --require-zero-display
+        run: bash scripts/ci-allocations.sh simulation
       - name: Zero allocations on scene transitions
         # Restarts, scene changes and world rewinds must not allocate either.
-        run: |
-          for fixture in --rapier-restart-fixture --persist-restart-fixture --persist-components-fixture --room-restart-fixture --scene-flow-fixture --persist-fixture --physics-v2-restart-fixture --collider-scale-fixture; do
-            cargo run --locked -p mir-engine --example runtime_allocations -- "$fixture" --require-zero-simulation --require-zero-display --require-zero-transitions
-          done
+        run: bash scripts/ci-allocations.sh transitions
       - name: Zero allocations in input routing and paused controls
-        run: cargo run --locked -p mir-engine --example input_allocations
+        run: bash scripts/ci-allocations.sh input
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Compare large physics islands across worker counts
         # Reuse the allocation job's build. True serial and release measurements
         # remain separate controls; one parallel worker still uses the parallel build.
-        run: |
-          cargo tree --locked -p mir-engine -e features -i rapier2d > "$RUNNER_TEMP/physics-features.txt"
-          python scripts/issue-6-physics.py --parallel-only --parallel-exe target/debug/examples/runtime_allocations --parallel-features "$RUNNER_TEMP/physics-features.txt" --rounds 1
+        run: bash scripts/ci-allocations.sh islands
       - name: Compare worker warm-up under parallel process load
         # Three batches let every warm-up mode run first once.
-        run: |
-          python scripts/issue-4-measure.py --exe target/debug/examples/runtime_allocations --rounds 12 --workers 4 --compare-warmup
+        run: bash scripts/ci-allocations.sh warmup
       - name: Stress Windows Persist with a large global Rayon pool
         if: runner.os == 'Windows'
         env:
           RAYON_NUM_THREADS: "32"
-        run: python scripts/issue-4-measure.py --exe target/debug/examples/runtime_allocations --rounds 400 --workers 4 --persist-only
+        run: bash scripts/ci-allocations.sh windows-persist
   engine-only:
     # A program outside the workspace that depends only on mir-engine, built against the
     # crates.io releases of wgpu and Rapier instead of vendor/. For these examples its

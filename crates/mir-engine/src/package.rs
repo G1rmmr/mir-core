@@ -99,15 +99,26 @@ pub fn visit_scene_sound_paths<'a>(project: &Project, scene: &'a crate::Scene, m
     });
 }
 
-/// Whether the project needs camera effect pipelines before its first frame.
-pub(crate) fn uses_camera_effects(project: &Project) -> bool {
-    project.scenes().any(|scene| scene.entities.iter().any(|entity| {
+/// Name the first authored scene, prefab or compiled script requiring camera effects.
+fn camera_effects_source(project: &Project) -> Option<(&'static str, &str)> {
+    let active = |entities: &[crate::Entity]| entities.iter().any(|entity| {
         entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
-    })) || project.prefabs.values().any(|prefab| prefab.entities.iter().any(|entity| {
-        entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
-    })) || project.rust_modules.values().any(|encoded| {
+    });
+    if let Some(scene) = project.scenes().find(|scene| active(&scene.entities)) {
+        return Some(("Scene", &scene.name));
+    }
+    if let Some(prefab) = project.prefabs.values().find(|prefab| active(&prefab.entities)) {
+        return Some(("Prefab", &prefab.name));
+    }
+    project.rust_modules.iter().find(|(_, encoded)| {
         STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
-    })
+    }).map(|(path, _)| ("Script", path.as_str()))
+}
+
+/// Whether the project needs camera effect pipelines before its first frame.
+#[cfg(all(feature = "render", feature = "post-fx"))]
+pub(crate) fn uses_camera_effects(project: &Project) -> bool {
+    camera_effects_source(project).is_some()
 }
 
 /// Both native export and the player check the same feature requirements.
@@ -124,24 +135,8 @@ impl PlayerProfile {
     pub fn check(self, project: &Project) -> Result<(), String> {
         if !self.post_filters {
             use crate::effects::GraphicsEffect::{Aa, Bloom};
-            if let Some(scene) = project.scenes().find(|scene| {
-                scene.entities.iter().any(|entity| entity.camera
-                    .is_some_and(|camera| !camera.effects.is_neutral()))
-            }) {
-                return Err(format!(
-                    "Scene '{}' requires camera effects. Use a player with post-fx enabled.",
-                    scene.name
-                ));
-            }
-            if let Some(prefab) = project.prefabs.values().find(|prefab| {
-                prefab.entities.iter().any(|entity| entity.camera.is_some_and(|camera| !camera.effects.is_neutral()))
-            }) {
-                return Err(format!("Prefab '{}' requires camera effects. Use a player with post-fx enabled.", prefab.name));
-            }
-            if let Some((path, _)) = project.rust_modules.iter().find(|(_, encoded)| {
-                STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
-            }) {
-                return Err(format!("{path} requires camera effects. Use a player with post-fx enabled."));
+            if let Some((kind, name)) = camera_effects_source(project) {
+                return Err(format!("{kind} '{name}' requires camera effects. Use a player with post-fx enabled."));
             }
             if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
                 return Err(format!(
@@ -968,8 +963,10 @@ pub fn check_web_player_features(
     {
         return Err(format!("Camera framing requires {PLAYER_CAMERA_FRAMING}. Rebuild the browser player with matching JavaScript and Wasm files."));
     }
-    if uses_camera_effects(project) && !web_profile(wasm, javascript, PLAYER_CAMERA_EFFECTS, "camera_effects_profile") {
-        return Err(format!("Camera effects require {PLAYER_CAMERA_EFFECTS}. Rebuild the browser player with matching JavaScript and Wasm files."));
+    if let Some((kind, name)) = camera_effects_source(project) {
+        if !web_profile(wasm, javascript, PLAYER_CAMERA_EFFECTS, "camera_effects_profile") {
+            return Err(format!("{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."));
+        }
     }
     if any_visual(project, |visual| matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. })))
         || project.settings.materials.values().any(|asset| matches!(asset.program, Some(crate::material::MaterialProgram::WgslV2 { .. }))) {
@@ -1200,8 +1197,10 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "Rebuild the player template to read package version {PACKAGE_VERSION}"
         ));
     }
-    if uses_camera_effects(project) && !includes(PLAYER_CAMERA_EFFECTS) {
-        return Err(format!("Camera effects require {PLAYER_CAMERA_EFFECTS}. Rebuild the player template."));
+    if let Some((kind, name)) = camera_effects_source(project) {
+        if !includes(PLAYER_CAMERA_EFFECTS) {
+            return Err(format!("{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."));
+        }
     }
     if any_visual(project, |visual| visual.viewport_texture.is_some()) && !includes(PLAYER_VIEWPORT_TEXTURE) {
         return Err(format!("Rebuild the player template for live viewport textures ({PLAYER_VIEWPORT_TEXTURE})"));
@@ -2479,8 +2478,18 @@ mod tests {
         camera.camera = Some(crate::camera::Camera2D { effects: crate::camera::CameraEffects {
             exposure_ev: 1., ..Default::default()
         }, ..Default::default() });
+        project.scene.name = "QA effects scene".into();
         project.scene.entities.push(camera);
-        assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_CAMERA_EFFECTS));
+        let expected = "Scene 'QA effects scene'";
+        let native = check_player_features(&legacy, &project).unwrap_err();
+        assert!(native.contains(expected) && native.contains(PLAYER_CAMERA_EFFECTS), "{native}");
+        let web = check_browser_profile(
+            &project, PLAYER_CAMERA_EFFECTS, r#"(func (export "camera_effects_profile"))"#,
+            b"export function camera_effects_profile(){}", b"",
+        );
+        assert!(web.contains(expected), "{web}");
+        let disabled = PlayerProfile { post_filters: false, native_audio: false }.check(&project).unwrap_err();
+        assert!(disabled.contains(expected), "{disabled}");
         check_player_features(&current, &project).unwrap();
     }
 
