@@ -403,16 +403,47 @@ new runtime capability. Migration rejects a routing-mode change and V1
 replays without a state hash. The source clone, validation and hash work
 happen at build/maintenance time, never during a live simulation tick.
 
-## Native CI cache
+## Native CI and cache
 
-The three hosted platform jobs still run all commands on each push, PR and
-manual run. Each can restore an exact OS, architecture, Rust, workspace manifest,
-lockfile, vendor tree and staging-script match. Only successful main pushes and
-manual runs can populate a missing entry. GitHub scopes manual branch entries
-to the branch. PR runs only read. The release workflow uses no such cache.
+Public Core uses only GitHub-hosted runners, including all PR checks, main
+pushes and explicit manual dispatches. Branch pushes with an open PR are
+covered by the PR event; before opening a PR, use a manual dispatch for the
+same full check. This avoids running the same native suite twice for a push
+and its PR. The required PR `merge-gate`, DCO, all platform/allocation tests,
+web tests, legal checks and API documentation checks are unchanged.
 
-Only dependency libraries, build-script state and Cargo fingerprints are staged
-after the last smoke test. MIR crates, test executables, exports and credentials
-are excluded. Each platform skips uploads above 5 GiB uncompressed or with
-less than 3 GiB free. To compare cold and warm runs, dispatch Public core twice
-on the same branch and check the restore step and job durations separately.
+Each platform can restore an exact OS, architecture, Rust, workspace
+manifests/locks, vendor tree, cache script and workflow match. Only successful
+main pushes and manual runs can populate a missing entry. GitHub scopes
+manual branch entries to the branch. PR runs only read; release jobs use no
+native binary cache. Cache service failures fall back to a normal build.
+Only dependency build-package directories are staged after the final smoke
+test; MIR workspace packages, executable exports and credentials are excluded.
+Each platform skips uploads above 5 GiB uncompressed or with less than 3 GiB
+free. Staging is removed after use; the GitHub repository cache quota and
+eviction policy still apply to compressed entries. No production artifacts
+are uploaded by this CI workflow.
+
+Download retries are bounded (Cargo and apt); compile errors, assertions,
+failed checks and cancelled jobs are never considered passing. A pending
+hosted runner has no execution to retry. Use the Actions job log to determine
+whether a run failed to provision or a test really failed. Rerun only the
+affected failed job after confirming an infrastructure error. To compare
+elapsed time separately from start lag, run:
+
+```sh
+python3 scripts/ci-report.py OWNER/REPOSITORY RUN_ID --runners
+```
+
+The report uses the existing local GitHub CLI login; runner listing requires
+repository admin permission. No token is written into the repository.
+Compare cold and warm runs by dispatching Public core twice on the same
+trusted branch (the first saves; the second restores). Look at the restore
+log as well as the job's duration. A build-package cache is already measured
+on the supported Cargo version; an additional third-party compiler cache
+is not required unless measurements establish a further benefit.
+
+Actual native/device verification is separate: the developer coordinator
+dispatches only reviewed exact revisions through the ignored local QA
+configuration and records hardware evidence. Never connect a persistent
+personal runner to the public repository or weaken fork/PR protections.
