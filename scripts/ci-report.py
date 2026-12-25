@@ -44,7 +44,10 @@ def main():
         for page in api(f"{root}/runs/{args.run}/jobs?per_page=100", True):
             for job in page["jobs"]:
                 result = job["conclusion"] or job["status"]
-                start = job["started_at"] if result != "skipped" else None
+                # GitHub sometimes sets started_at to the enqueue time for a
+                # queued/waiting job; do not present that as runner assignment.
+                start = (job["started_at"] if job["status"] in ("in_progress", "completed")
+                         and result != "skipped" else None)
                 end = job["completed_at"] if job["status"] == "completed" else None
                 print(f"{job['name']:55} {result:16} "
                       f"{duration(run['created_at'], start):12} {duration(start, end):12}")
