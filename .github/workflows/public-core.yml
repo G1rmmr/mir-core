@@ -76,6 +76,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+      - name: Restore native dependencies
+        id: deps
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target/ci-dependencies
+          key: native-v1-${{ matrix.os }}-${{ runner.arch }}-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/stage-ci-dependencies.py') }}
+      - name: Use only a complete dependency cache
+        if: steps.deps.outputs.cache-hit == 'true'
+        run: mv target/ci-dependencies target/debug
       - name: Build the mir command and the player
         run: cargo build --locked -p mir-cli -p mir-player
       - name: SDK installer smoke (Linux and macOS)
@@ -157,6 +166,21 @@ jobs:
           echo "$smoke"
           grep -q "MIR smoke passed: project=Pressure Plate Room" <<< "$smoke"
           rm -rf "$work"
+      # Save after all validation. PRs can consume the base cache but never publish.
+      - name: Stage only dependency artifacts
+        id: stage
+        if: steps.deps.outputs.cache-hit != 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        continue-on-error: true
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
+          "$py" scripts/stage-ci-dependencies.py
+      - name: Save native dependencies
+        if: steps.stage.outputs.ready == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: target/ci-dependencies
+          key: ${{ steps.deps.outputs.cache-primary-key }}
   allocations:
     # Fixed ticks must not allocate once a scene is loaded. The check runs on macOS too:
     # its pthread-based std::sync::Mutex allocates on first lock, which Linux and

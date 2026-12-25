@@ -402,3 +402,17 @@ Canonical V1 is a versioned compiler policy, not a new wire format or a
 new runtime capability. Migration rejects a routing-mode change and V1
 replays without a state hash. The source clone, validation and hash work
 happen at build/maintenance time, never during a live simulation tick.
+
+## Native CI cache
+
+The three hosted platform jobs still run all commands on each push, PR and
+manual run. Each can restore an exact OS, architecture, Rust, workspace manifest,
+lockfile, vendor tree and staging-script match. Only successful main pushes and
+manual runs can populate a missing entry. GitHub scopes manual branch entries
+to the branch. PR runs only read. The release workflow uses no such cache.
+
+Only dependency libraries, build-script state and Cargo fingerprints are staged
+after the last smoke test. MIR crates, test executables, exports and credentials
+are excluded. Each platform skips uploads above 2 GiB uncompressed or with
+less than 3 GiB free. To compare cold and warm runs, dispatch Public core twice
+on the same branch and check the restore step and job durations separately.
