@@ -109,11 +109,6 @@ export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 export function extended_materials_profile(): string;
 
 /**
- * Advertises height maps, normal strength and emitter height.
- */
-export function pbr_relief_profile(): string;
-
-/**
  * Capability for extended key bindings and additional input sources.
  */
 export function input_sources_profile(): string;
@@ -127,6 +122,11 @@ export function pad_mouse_input_profile(): string;
  * Capability for transferring the render-only particle sidecar between browser threads.
  */
 export function particle_pools_profile(): string;
+
+/**
+ * Advertises height maps, normal strength and emitter height.
+ */
+export function pbr_relief_profile(): string;
 
 /**
  * Capability for pathless kinematic placement in compiled game scripts.
