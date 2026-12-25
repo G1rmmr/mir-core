@@ -988,7 +988,7 @@ impl XkbKeymap {
             );
 
             if count == 1 {
-                *keysyms
+                keysyms.as_ref().copied().unwrap_or(0)
             } else {
                 0
             }

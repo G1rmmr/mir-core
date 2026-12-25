@@ -6,7 +6,8 @@ use std::{ffi, os, ptr};
 #[repr(C)]
 #[derive(Debug)]
 pub struct RenderDocApi {
-    api: renderdoc_sys::RENDERDOC_API_1_4_1,
+    start: unsafe extern "C" fn(Handle, Handle),
+    end: unsafe extern "C" fn(Handle, Handle) -> u32,
     lib: libloading::Library,
 }
 
@@ -82,12 +83,32 @@ impl RenderDoc {
             };
         let mut obj = ptr::null_mut();
         match unsafe { get_api(10401, &mut obj) } {
-            1 => RenderDoc::Available {
-                api: RenderDocApi {
-                    api: unsafe { *obj.cast::<renderdoc_sys::RENDERDOC_API_1_4_1>() },
-                    lib: renderdoc_lib,
-                },
-            },
+            1 => {
+                let Some(table) =
+                    ptr::NonNull::new(obj.cast::<renderdoc_sys::RENDERDOC_API_1_4_1>())
+                else {
+                    return RenderDoc::NotAvailable {
+                        reason: "RENDERDOC_GetAPI returned a null table".into(),
+                    };
+                };
+                // The bindings alias 1.4.1 to a newer, larger table. Read only
+                // the two fields guaranteed by the requested API version.
+                let table = table.as_ptr();
+                let (Some(start), Some(end)) =
+                    (unsafe { ((*table).StartFrameCapture, (*table).EndFrameCapture) })
+                else {
+                    return RenderDoc::NotAvailable {
+                        reason: "RenderDoc capture functions are missing".into(),
+                    };
+                };
+                RenderDoc::Available {
+                    api: RenderDocApi {
+                        start,
+                        end,
+                        lib: renderdoc_lib,
+                    },
+                }
+            }
             return_value => RenderDoc::NotAvailable {
                 reason: format!(
                     "Unable to get API from renderdoc library '{}': {}",
@@ -116,7 +137,7 @@ impl RenderDoc {
     pub unsafe fn start_frame_capture(&self, device_handle: Handle, window_handle: Handle) -> bool {
         match *self {
             Self::Available { api: ref entry } => {
-                unsafe { entry.api.StartFrameCapture.unwrap()(device_handle, window_handle) };
+                unsafe { (entry.start)(device_handle, window_handle) };
                 true
             }
             Self::NotAvailable { ref reason } => {
@@ -130,7 +151,7 @@ impl RenderDoc {
     pub unsafe fn end_frame_capture(&self, device_handle: Handle, window_handle: Handle) {
         match *self {
             Self::Available { api: ref entry } => {
-                unsafe { entry.api.EndFrameCapture.unwrap()(device_handle, window_handle) };
+                unsafe { (entry.end)(device_handle, window_handle) };
             }
             Self::NotAvailable { ref reason } => {
                 log::warn!("Could not end RenderDoc frame capture: {}", reason)

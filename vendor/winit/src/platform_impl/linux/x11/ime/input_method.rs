@@ -56,25 +56,34 @@ impl InputMethod {
             }
         }
 
+        // Xlib owns the array inside the returned allocation. Free it even
+        // when the descriptor contains no usable styles.
+        let descriptor = unsafe { styles.as_ref() }?;
+        let supported = if descriptor.count_styles == 0 || descriptor.supported_styles.is_null() {
+            &[][..]
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    descriptor.supported_styles,
+                    descriptor.count_styles as usize,
+                )
+            }
+        };
+
         let mut preedit_style = None;
         let mut none_style = None;
 
-        unsafe {
-            std::slice::from_raw_parts((*styles).supported_styles, (*styles).count_styles as _)
-                .iter()
-                .for_each(|style| match *style {
-                    XIM_PREEDIT_STYLE => {
-                        preedit_style = Some(Style::Preedit(*style));
-                    },
-                    XIM_NOTHING_STYLE if preedit_style.is_none() => {
-                        preedit_style = Some(Style::Nothing(*style))
-                    },
-                    XIM_NONE_STYLE => none_style = Some(Style::None(*style)),
-                    _ => (),
-                });
-
-            (xconn.xlib.XFree)(styles.cast());
-        };
+        for &style in supported {
+            match style {
+                XIM_PREEDIT_STYLE => preedit_style = Some(Style::Preedit(style)),
+                XIM_NOTHING_STYLE if preedit_style.is_none() => {
+                    preedit_style = Some(Style::Nothing(style))
+                },
+                XIM_NONE_STYLE => none_style = Some(Style::None(style)),
+                _ => (),
+            }
+        }
+        unsafe { (xconn.xlib.XFree)(styles.cast()) };
 
         if preedit_style.is_none() && none_style.is_none() {
             return None;
@@ -249,9 +258,16 @@ impl PotentialInputMethod {
     }
 
     pub fn open_im(&mut self, xconn: &Arc<XConnection>) -> Option<InputMethod> {
-        let im = unsafe { open_im(xconn, &self.name.c_string) };
-        self.successful = Some(im.is_some());
-        im.and_then(|im| InputMethod::new(xconn, im, self.name.string.clone()))
+        let method = unsafe { open_im(xconn, &self.name.c_string) }.and_then(|im| {
+            let method = InputMethod::new(xconn, im, self.name.string.clone());
+            if method.is_none() {
+                // No InputMethod took ownership of the open XIM handle.
+                let _ = unsafe { super::inner::close_im(xconn, im) };
+            }
+            method
+        });
+        self.successful = Some(method.is_some());
+        method
     }
 }
 

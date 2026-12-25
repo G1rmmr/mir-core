@@ -55,3 +55,5 @@ discards the native marked text after disarming the client, preventing delayed
 callbacks from reviving an abandoned field.
 
 The release's standalone Cargo lockfile and Cargo VCS metadata are omitted.
+
+Linux rejects missing XKB symbols and missing or empty XIM style arrays before reading them. Non-null XIM style allocations are released even on fallback.
