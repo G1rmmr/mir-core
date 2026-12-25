@@ -27,3 +27,5 @@ Apple M4에서 지속 엔티티가 있는 두 씬을 같은 입력으로 750틱�
 MIR 플레이어는 네이티브 `SurfaceTexture::try_present`를 사용해 프레임 표시 오류를 호출자에게 돌려준다. 표면 이미지를 얻는 도중의 장치 소실도 호출자에게 실패로 반환한다. 렌더러는 장치 소실 콜백을 통해 GPU 재생성 여부를 판단한다.
 
 `mir-engine`은 `zero-alloc` 기능(기본값)에서만 MIR이 추가한 진입점 `reserve_frame_resources`, `finish_for_submit`, `submit_one`, `try_present`를 호출한다. 기능을 끄면 상위 wgpu의 `finish`, `submit`, `present`를 사용하므로 워크스페이스 밖에서는 crates.io 릴리스로 빌드된다. 이때 첫 프레임 이후의 할당 검증은 제공하지 않는다. 상위 `present`는 장치 오류에서 패닉하므로 렌더러는 장치 소실을 이미 알았을 때 표시를 건너뛰고 오류를 반환한다. 표시 호출 도중의 소실은 상위 wgpu 안에서 패닉한다. `render-allocation-audit`은 `zero-alloc`을 함께 켠다.
+
+RenderDoc API 조회 시 널 테이블과 누락된 캡처 함수를 거부하고 1.4.1에서 지원하는 두 함수 포인터만 읽는다.

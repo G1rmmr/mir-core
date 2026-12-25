@@ -73,14 +73,14 @@ if unconfirmed:
 # Credentials and personal addresses. Upstream author addresses are expected in vendor/
 # and in the third-party license texts that exported games carry.
 THIRD_PARTY_TEXT = ("vendor/", "scripts/license-texts/", "crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt")
-SECRETS = [
-    ("private key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("AWS access key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
-    ("GitHub token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b")),
-    ("Slack token", re.compile(rb"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("Google API key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("API secret key", re.compile(rb"\bsk-(?:ant-|proj-|live_)?[A-Za-z0-9_-]{24,}")),
-    ("assigned secret", re.compile(rb"(?i)\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*[\"'][^\"'\s]{12,}[\"']")),
+CREDENTIAL_PATTERNS = [
+    re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(rb"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b"),
+    re.compile(rb"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(rb"\bsk-(?:ant-|proj-|live_)?[A-Za-z0-9_-]{24,}"),
+    re.compile(rb"(?i)\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*[\"'][^\"'\s]{12,}[\"']"),
 ]
 EMAIL = re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 ALLOWED_EMAIL = re.compile(rb"(?:@users\.noreply\.github\.com|@example\.(?:com|org|net)|@\d+x\.png)\Z")
@@ -88,13 +88,12 @@ for path in files:
     data = (root / path).read_bytes()
     if b"\0" in data[:8192]:
         continue
-    for name, secret in SECRETS:
-        if secret.search(data):
-            errors.append(f"{path}: looks like it contains a {name}")
-    if not path.startswith(THIRD_PARTY_TEXT):
-        for match in EMAIL.finditer(data):
-            if not ALLOWED_EMAIL.search(match.group()):
-                errors.append(f"{path}: contains the e-mail address {match.group().decode()}")
+    if any(regex.search(data) for regex in CREDENTIAL_PATTERNS):
+        errors.append(f"{path}: possible credential")
+    if not path.startswith(THIRD_PARTY_TEXT) and any(
+        not ALLOWED_EMAIL.search(match.group()) for match in EMAIL.finditer(data)
+    ):
+        errors.append(f"{path}: contains a personal e-mail address")
 
 if errors:
     print("Public file check failed:", file=sys.stderr)
