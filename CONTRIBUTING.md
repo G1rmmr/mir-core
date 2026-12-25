@@ -413,6 +413,6 @@ to the branch. PR runs only read. The release workflow uses no such cache.
 
 Only dependency libraries, build-script state and Cargo fingerprints are staged
 after the last smoke test. MIR crates, test executables, exports and credentials
-are excluded. Each platform skips uploads above 2 GiB uncompressed or with
+are excluded. Each platform skips uploads above 3 GiB uncompressed or with
 less than 3 GiB free. To compare cold and warm runs, dispatch Public core twice
 on the same branch and check the restore step and job durations separately.

@@ -10,14 +10,11 @@ GIB = 1024 ** 3
 def stage(profile, cache):
     # Move within target, never copy the full test tree. Cargo needs the build
     # script outputs and fingerprints alongside the libraries for a cache hit.
-    for name in ("build", ".fingerprint", "deps"):
-        dest = cache / name
-        dest.mkdir(parents=True)
-        for item in (profile / name).iterdir():
-            if item.is_symlink() or item.name.startswith(("mir-", "mir_", "libmir_")):
-                continue
-            if name == "deps" and item.suffix not in {".rlib", ".rmeta", ".so", ".dylib", ".dll", ".lib"}:
-                continue
+    # Cargo 1.100.1 groups fingerprint, objects and build scripts by package.
+    dest = cache / "build"
+    dest.mkdir(parents=True)
+    for item in (profile / "build").iterdir():
+        if item.is_dir() and not item.is_symlink() and not item.name.startswith("mir-"):
             item.rename(dest / item.name)
     return sum(p.stat().st_size for p in cache.rglob("*") if p.is_file())
 
@@ -26,7 +23,7 @@ if __name__ == "__main__":
     cache = Path("target/ci-dependencies")
     size = stage(Path("target/debug"), cache)
     print(f"Native dependency cache: {size / GIB:.2f} GiB")
-    if size <= 2 * GIB and shutil.disk_usage(cache).free >= 3 * GIB:
+    if size <= 3 * GIB and shutil.disk_usage(cache).free >= 3 * GIB:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("ready=true", file=output)
     else:
