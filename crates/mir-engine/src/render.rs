@@ -411,13 +411,6 @@ fn shade(in: Output) -> vec4<f32> {
     // Derivatives of the unwrapped material coordinate avoid a discontinuity at repeated seams.
     let map_dx = dpdx(local_uv); let map_dy = dpdy(local_uv);
     let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
-    let label_width = fwidth(in.uv);
-    if in.disc == -0.25 || in.disc == -0.375 {
-        if in.disc == -0.375 && distance(in.uv, vec2<f32>(0.5)) > 0.5 { discard; }
-        let label = msdf_label(in, texel, label_width);
-        if label.a <= 0.001 { discard; }
-        return label;
-    }
     let sampled=texel*in.color;
     if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
     let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
@@ -602,6 +595,22 @@ struct WaterMask { @location(0) unused: vec4<f32>, @builtin(frag_depth) depth: f
     let c = shade(in);
     return vec4<f32>(c.rgb * c.a, c.a);
 }
+// MSDF controls bind their own linear distance texture, never a packed sprite page.
+// Keep the derivative and discard path out of the world lighting entry points:
+// FXC's release optimizer cannot compile that combination reliably.
+fn shade_msdf(in: Output) -> vec4<f32> {
+    let texel = textureSample(sprite_texture, sprite_sampler, in.uv);
+    let label = msdf_label(in, texel, fwidth(in.uv));
+    if (in.disc == -0.375 && distance(in.uv, vec2<f32>(0.5)) > 0.5) || label.a <= 0.001 {
+        discard;
+    }
+    return label;
+}
+@fragment fn fs_msdf_main(in: Output) -> @location(0) vec4<f32> { return shade_msdf(in); }
+@fragment fn fs_msdf_premultiplied(in: Output) -> @location(0) vec4<f32> {
+    let c = shade_msdf(in);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
 @fragment fn fs_game_hud(in: Output) -> @location(0) vec4<f32> {
     let sheet = unpack_sheet(in.packed_sheet);
     var uv = in.uv;
@@ -648,6 +657,20 @@ fn lit_pixel(in:Output)->LitPixel {
 }
 @fragment fn fs_lit_screen(in:Output)->LitPixel {
     let lit=lit_pixel(in);
+    return LitPixel(vec4<f32>(lit.scene.rgb*lit.scene.a,lit.scene.a),vec4<f32>(lit.emission.rgb*lit.emission.a,lit.emission.a));
+}
+fn msdf_lit_pixel(in:Output)->LitPixel {
+    let c=shade_msdf(in);
+    return LitPixel(c,vec4<f32>(c.rgb*emitter_intensity(in),c.a));
+}
+@fragment fn fs_msdf_lit(in:Output)->LitPixel { return msdf_lit_pixel(in); }
+@fragment fn fs_msdf_lit_multiply(in:Output)->LitPixel {
+    let c=shade_msdf(in);
+    let tint=vec4<f32>(c.rgb*c.a,c.a);
+    return LitPixel(tint,tint);
+}
+@fragment fn fs_msdf_lit_screen(in:Output)->LitPixel {
+    let lit=msdf_lit_pixel(in);
     return LitPixel(vec4<f32>(lit.scene.rgb*lit.scene.a,lit.scene.a),vec4<f32>(lit.emission.rgb*lit.emission.a,lit.emission.a));
 }
 "#;
@@ -760,6 +783,7 @@ struct MaterialSlot {
 /// built; another mode is built when a loaded game uses it, or at its first draw.
 struct MaterialPipelines {
     shader: wgpu::ShaderModule,
+    msdf: bool,
     color: [Option<wgpu::RenderPipeline>; 4],
     #[cfg(feature = "post-fx")]
     bloom: [Option<wgpu::RenderPipeline>; 4],
@@ -787,12 +811,24 @@ impl MaterialPipelines {
     ) -> Self {
         let mut pipelines = Self {
             shader,
+            msdf: false,
             color: Default::default(),
             #[cfg(feature = "post-fx")]
             bloom: Default::default(),
         };
         pipelines.ensure(device, layout, format, modes | blend_bit(crate::BlendMode::Alpha));
         pipelines
+    }
+
+    /// Distance fields are optional; build their independent pipelines only when used.
+    fn new_msdf(shader: wgpu::ShaderModule) -> Self {
+        Self {
+            shader,
+            msdf: true,
+            color: Default::default(),
+            #[cfg(feature = "post-fx")]
+            bloom: Default::default(),
+        }
     }
 
     /// Builds the pipelines of the modes in `modes` that are not built yet.
@@ -808,19 +844,24 @@ impl MaterialPipelines {
             if modes & blend_bit(mode) == 0 || self.color[index].is_some() {
                 continue;
             }
-            let fragment = match mode {
-                Alpha | Additive => "fs_main",
-                Multiply | Screen => "fs_premultiplied",
+            let fragment = match (self.msdf, mode) {
+                (false, Alpha | Additive) => "fs_main",
+                (false, Multiply | Screen) => "fs_premultiplied",
+                (true, Alpha | Additive) => "fs_msdf_main",
+                (true, Multiply | Screen) => "fs_msdf_premultiplied",
             };
             self.color[index] = Some(primitive_pipeline(
                 device, layout, &self.shader, format, fragment, false, mode, false,
             ));
             #[cfg(feature = "post-fx")]
             {
-                let fragment = match mode {
-                    Alpha | Additive => "fs_lit",
-                    Multiply => "fs_lit_multiply",
-                    Screen => "fs_lit_screen",
+                let fragment = match (self.msdf, mode) {
+                    (false, Alpha | Additive) => "fs_lit",
+                    (false, Multiply) => "fs_lit_multiply",
+                    (false, Screen) => "fs_lit_screen",
+                    (true, Alpha | Additive) => "fs_msdf_lit",
+                    (true, Multiply) => "fs_msdf_lit_multiply",
+                    (true, Screen) => "fs_msdf_lit_screen",
                 };
                 self.bloom[index] = Some(primitive_pipeline(
                     device, layout, &self.shader, format, fragment, false, mode, true,
@@ -873,6 +914,7 @@ const SCANLINES_SHADER: &str = include_str!("scanlines.wgsl");
 
 struct PrimitivePipelines {
     sprites: MaterialPipelines,
+    msdf: MaterialPipelines,
     game_hud_pipeline: wgpu::RenderPipeline,
     direct_light: wgpu::RenderPipeline,
     #[cfg(feature = "post-fx")]
@@ -906,6 +948,7 @@ impl PrimitivePipelines {
             )
         };
         let sprites = MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes);
+        let msdf = MaterialPipelines::new_msdf(shader.clone());
         let game_hud_pipeline = primitive_pipeline(
             device,
             game_hud_layout,
@@ -922,6 +965,7 @@ impl PrimitivePipelines {
         let water_capture_mask = primitives("fs_water_mask", false, false);
         Self {
             sprites,
+            msdf,
             game_hud_pipeline,
             direct_light,
             #[cfg(feature = "post-fx")]
@@ -1112,6 +1156,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     canvas_config: Option<wgpu::SurfaceConfiguration>,
     sprites: MaterialPipelines,
+    msdf: MaterialPipelines,
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
     game_hud_pipeline: wgpu::RenderPipeline,
@@ -1216,7 +1261,7 @@ fn primitive_pipeline(
     });
     let attachments = [attachment.clone(), attachment];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("MIR primitives"),
+            label: Some(fragment),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
@@ -1846,7 +1891,7 @@ impl Renderer {
             None
         };
         let PrimitivePipelines {
-            sprites, game_hud_pipeline, direct_light,
+            sprites, msdf, game_hud_pipeline, direct_light,
             #[cfg(feature = "post-fx")]
             emissive_light,
             water_capture_mask,
@@ -1915,6 +1960,7 @@ impl Renderer {
             config,
             canvas_config,
             sprites,
+            msdf,
             blend_modes: 0,
             game_hud_pipeline,
             hud_depth_reset,
@@ -2431,6 +2477,10 @@ impl Renderer {
     pub fn set_ui_msdf(&mut self, pages: &[Option<crate::ui_msdf::Atlas>]) -> Result<(), String> {
         if let Some(fonts) = self.ui_fonts.as_mut() {
             fonts.set_pages(pages)?;
+            if fonts.has_msdf() {
+                self.msdf.ensure(&self.device, &self.primitive_layout, self.config.format,
+                    self.blend_modes | blend_bit(crate::BlendMode::Alpha));
+            }
         } else if !pages.is_empty() {
             return Err("MSDF pages require packaged fonts".into());
         }
@@ -2629,6 +2679,9 @@ impl Renderer {
             false
         });
         self.sprites.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
+        if self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf) {
+            self.msdf.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
+        }
         let per_entity = if crate::package::any_visual(&game.project, crate::Visual::is_sliced) {
             9
         } else {
@@ -4090,12 +4143,16 @@ impl Renderer {
         }
         // A blend mode the loaded game did not declare (an editor scene) is built here.
         for (_, style) in &self.draw.batches {
-            let pipelines = match style.material {
-                Some(slot) => match &mut self.material_pipelines[slot].pipeline {
-                    Ok(pipelines) => pipelines,
-                    Err(_) => &mut self.sprites,
-                },
-                None => &mut self.sprites,
+            let pipelines = if style.msdf {
+                &mut self.msdf
+            } else {
+                match style.material {
+                    Some(slot) => match &mut self.material_pipelines[slot].pipeline {
+                        Ok(pipelines) => pipelines,
+                        Err(_) => &mut self.sprites,
+                    },
+                    None => &mut self.sprites,
+                }
             };
             pipelines.ensure(
                 &self.device,
@@ -4336,12 +4393,14 @@ impl Renderer {
             filters.prepare_camera(&self.queue, view.effects, clip);
         }
         if has_controls {
-            let pipeline = if game {
-                &self.game_hud_pipeline
-            } else {
-                self.sprites.color[0].as_ref().unwrap()
-            };
             for (range, style) in draw_list::hud_batches(&self.draw.batches) {
+                let pipeline = if game {
+                    &self.game_hud_pipeline
+                } else if style.msdf {
+                    self.msdf.color[0].as_ref().expect("MSDF alpha pipeline prepared with font pages")
+                } else {
+                    self.sprites.color[0].as_ref().unwrap()
+                };
                 let group = match &style.texture {
                     Some(TextureSource::DebugWire) => &self.white.bind_group,
                     Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
@@ -4507,6 +4566,8 @@ impl Renderer {
                         let sprites = if let Some(table) = table {
                             self.frame_stats.bindless_draws += 1;
                             &table.pipelines
+                        } else if style.msdf {
+                            &self.msdf
                         } else {
                             style.material.and_then(|slot| self.material_pipelines[slot].pipeline.as_ref().ok())
                                 .unwrap_or(&self.sprites)
@@ -5420,7 +5481,8 @@ mod tests {
                     let src = src.strip_suffix(BLOOM_OUTPUT_SHADER).unwrap().to_owned();
                     src
                 },
-                &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied", "fs_game_hud"],
+                &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied",
+                    "fs_msdf_main", "fs_msdf_premultiplied", "fs_game_hud"],
             );
         }
         check(reflection::DOWNSAMPLE_SHADER, &["vs", "downsample"]);
@@ -5443,10 +5505,15 @@ mod tests {
                     "fs_water_mask",
                     "fs_main",
                     "fs_premultiplied",
+                    "fs_msdf_main",
+                    "fs_msdf_premultiplied",
                     "fs_game_hud",
                     "fs_lit",
                     "fs_lit_multiply",
                     "fs_lit_screen",
+                    "fs_msdf_lit",
+                    "fs_msdf_lit_multiply",
+                    "fs_msdf_lit_screen",
                 ],
             );
             check(

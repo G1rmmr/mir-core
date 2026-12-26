@@ -31,6 +31,7 @@ pub(super) struct DrawStyle {
     pub texture: Option<TextureSource>,
     pub material: Option<usize>,
     pub blend: crate::BlendMode,
+    pub msdf: bool,
 }
 
 /// Where a packed texture sits on its atlas page.
@@ -479,7 +480,9 @@ impl DrawList {
                     vertex.disc = disc;
                 }
             }
-            if matches!(texture, Some(TextureSource::Control(_))) && resources.control_is_msdf(entity.id) {
+            let msdf = matches!(texture, Some(TextureSource::Control(_)))
+                && resources.control_is_msdf(entity.id);
+            if msdf {
                 let outline = entity.ui.as_ref().and_then(|ui| ui.outline);
                 let [r,g,b] = outline.map_or([0.;3], |o| o.color.map(|v| f32::from(v)/255.));
                 for vertex in quads.iter_mut() {
@@ -576,7 +579,10 @@ impl DrawList {
                 .as_ref()
                 .filter(|_| pass.two_dimensional)
                 .and_then(|program| resources.material_slot(program));
-            self.batch(start, DrawStyle { texture, material, blend: visual.blend });
+            self.batch(start, DrawStyle {
+                texture, material, blend: visual.blend,
+                msdf: msdf && matches!(texture, Some(TextureSource::Control(_))),
+            });
         }
         if let Some(lights) = lights.take() {
             resources.lights(self, lights);
@@ -619,7 +625,7 @@ impl DrawList {
             }
             map_texture(&mut self.quads[start as usize..], visual.region, info, smooth)?;
         }
-        self.batch(start, DrawStyle { texture, material: None, blend: visual.blend });
+        self.batch(start, DrawStyle { texture, material: None, blend: visual.blend, msdf: false });
         Ok(())
     }
 }
