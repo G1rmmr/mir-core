@@ -39,6 +39,7 @@ mod conv;
 mod descriptor;
 mod device;
 mod instance;
+mod fxc_cache;
 mod shader_compilation;
 mod suballocation;
 mod types;
@@ -600,6 +601,8 @@ unsafe impl Send for DeviceShared {}
 unsafe impl Sync for DeviceShared {}
 
 pub struct Device {
+    // Drop the cache session before releasing the device and D3D12 library.
+    fxc_cache: Option<fxc_cache::Cache>,
     raw: Direct3D12::ID3D12Device,
     present_queue: Direct3D12::ID3D12CommandQueue,
     idler: Idler,

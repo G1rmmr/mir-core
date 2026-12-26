@@ -29,3 +29,11 @@ MIR 플레이어는 네이티브 `SurfaceTexture::try_present`를 사용해 프�
 `mir-engine`은 `zero-alloc` 기능(기본값)에서만 MIR이 추가한 진입점 `reserve_frame_resources`, `finish_for_submit`, `submit_one`, `try_present`를 호출한다. 기능을 끄면 상위 wgpu의 `finish`, `submit`, `present`를 사용하므로 워크스페이스 밖에서는 crates.io 릴리스로 빌드된다. 이때 첫 프레임 이후의 할당 검증은 제공하지 않는다. 상위 `present`는 장치 오류에서 패닉하므로 렌더러는 장치 소실을 이미 알았을 때 표시를 건너뛰고 오류를 반환한다. 표시 호출 도중의 소실은 상위 wgpu 안에서 패닉한다. `render-allocation-audit`은 `zero-alloc`을 함께 켠다.
 
 RenderDoc API 조회 시 널 테이블과 누락된 캡처 함수를 거부하고 1.4.1에서 지원하는 두 함수 포인터만 읽는다.
+
+### Windows DX12의 FXC 바이트코드 캐시
+
+DX12에서 디버그 플래그가 꺼진 FXC 파이프라인을 만들 때 `ID3D12ShaderCacheSession`으로 DXBC를 재사용한다. GPU와 드라이버별로 Windows가 관리하는 디스크 캐시를 사용한다. 세션당 메모리 4 MiB·256개 항목, 값 파일 64 MiB, 셰이더 한 개당 4 MiB로 제한한다. DXC와 다른 백엔드는 이 캐시를 사용하지 않는다.
+
+최종 HLSL, 컴파일러 DLL 내용, 소스 이름, 진입점, 셰이더 프로필, 컴파일 플래그가 키에 포함된다. 저장 형식이 바뀌면 `fxc_cache.rs`의 세션 버전도 올린다. 크기와 체크섬을 검사해 읽기 오류나 손상이 있으면 다시 컴파일한다. 저장 실패는 컴파일 결과에 영향을 주지 않는다. 캐시가 가득 차면 새 항목을 저장하지 못할 수 있다. 조회와 저장은 파이프라인 생성 중에만 일어난다.
+
+검증할 때는 같은 릴리스 실행 파일을 별도 프로세스로 실행한다. `MIR_FXC_CACHE=0`은 읽기와 쓰기를 모두 끈다. `MIR_FXC_CACHE=trace`는 표준 오류에 적중·누락·저장 여부를 출력한다. 첫 실행과 재실행의 픽셀, 리플레이 해시, 프레임 할당량을 함께 비교한다. 기본 실행은 로그를 출력하지 않는다.

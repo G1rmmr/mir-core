@@ -30,6 +30,13 @@ pub(super) fn compile_fxc(
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
     }
 
+    let entry = device.fxc_cache.as_ref().and_then(|cache| {
+        cache.entry(source, source_name, raw_ep, full_stage, compile_flags)
+    });
+    if let Some(blob) = entry.as_ref().and_then(|entry| entry.load()) {
+        return Ok(super::CompiledShader::Fxc(blob));
+    }
+
     let raw_ep = std::ffi::CString::new(raw_ep).unwrap();
     let full_stage = std::ffi::CString::new(full_stage).unwrap();
 
@@ -60,6 +67,9 @@ pub(super) fn compile_fxc(
     match hr {
         Ok(()) => {
             let shader_data = shader_data.unwrap();
+            if let Some(entry) = entry {
+                entry.store(&shader_data);
+            }
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {

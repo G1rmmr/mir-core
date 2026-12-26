@@ -173,6 +173,13 @@ impl super::Device {
         };
 
         Ok(super::Device {
+            fxc_cache: if dxc_container.is_none()
+                && !private_caps.instance_flags.contains(wgt::InstanceFlags::DEBUG)
+            {
+                super::fxc_cache::Cache::open(&raw)
+            } else {
+                None
+            },
             raw: raw.clone(),
             present_queue,
             idler: super::Idler {
