@@ -61,13 +61,15 @@ pub(super) struct LightingPipelines {
     pub(super) emissive: wgpu::RenderPipeline,
 }
 
-pub(super) fn parallel_enabled() -> bool {
-    #[cfg(all(windows, feature = "post-fx"))]
+pub(super) fn parallel_enabled(_device: &wgpu::Device) -> bool {
+    #[cfg(all(windows, feature = "post-fx", feature = "zero-alloc"))]
     {
+        // Externally supplied devices can share a DXC instance. Keep it on the caller thread.
         std::env::var_os("MIR_DX12_PARALLEL").as_deref() != Some("0".as_ref())
             && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+            && _device.dx12_uses_fxc()
     }
-    #[cfg(not(all(windows, feature = "post-fx")))]
+    #[cfg(not(all(windows, feature = "post-fx", feature = "zero-alloc")))]
     false
 }
 

@@ -1315,7 +1315,7 @@ impl Renderer {
             None
         };
         let selective = adapter_backend == wgpu::Backend::Dx12;
-        let parallel_pipelines = selective && startup::parallel_enabled();
+        let parallel_pipelines = selective && startup::parallel_enabled(&device);
         let primitives = PrimitivePipelines::new(
             &device, &pipeline_layout, &game_hud_layout, format, (!selective).then_some(0),
             primitive_source(DEFAULT_MATERIAL, sprite_views),

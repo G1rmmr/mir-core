@@ -83,8 +83,9 @@ resolution fixed. Compare pixels and replay hashes before comparing timings.
 
 - Set `MIR_DX12_PARALLEL=0` to serialize independent color and emission
   pipeline builds. The default pairs them on multi-core Windows DX12 devices
-  with `post-fx` enabled. Custom materials and hot reload keep their own error
-  scopes.
+  using FXC with `post-fx` and the vendored `zero-alloc` backend enabled.
+  DXC and unknown compiler configurations stay serial. Custom materials and
+  hot reload keep their own error scopes.
 - Set `MIR_DX12_PSO_CACHE=1` to enable persistent pipeline libraries, or
   `MIR_DX12_PSO_CACHE=trace` to check storage and hits across restarts.
   Leave it unset for the default driver cache. Measure without tracing.

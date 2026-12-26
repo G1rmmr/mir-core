@@ -371,6 +371,11 @@ impl super::Device {
         result
     }
 
+    /// True when this device compiles shaders with FXC instead of a shared DXC instance.
+    pub fn uses_fxc(&self) -> bool {
+        self.dxc_container.is_none()
+    }
+
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
         &self.raw
     }

@@ -411,6 +411,15 @@ impl Device {
         }
     }
 
+    /// Whether the active backend is DX12 and its shader compiler is FXC.
+    #[cfg(dx12)]
+    pub fn dx12_uses_fxc(&self) -> bool {
+        // SAFETY: Only read the immutable compiler selection. No handles escape the callback.
+        unsafe {
+            self.as_hal::<wgc::api::Dx12, _, _>(|device| device.is_some_and(|d| d.uses_fxc()))
+        }
+    }
+
     /// Destroy this device.
     pub fn destroy(&self) {
         self.inner.destroy()
