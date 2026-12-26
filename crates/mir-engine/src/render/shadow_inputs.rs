@@ -74,7 +74,7 @@ pub(super) fn collect(scene: &Scene, walls: &[Wall], lights: &[ShadowMap], proje
     let mut out = [LightInput::default(); MAX_LIGHT_LIMIT];
     let size = Vec2::new(field[0] as f32, field[1] as f32);
     let screen_size = Vec2::new(screen[0] as f32, screen[1] as f32);
-    for ((input, light), entity) in out.iter_mut().zip(lights).zip(scene.entities.iter().filter(|e| e.light.is_some())) {
+    for ((input, light), (entity_index, entity)) in out.iter_mut().zip(lights).zip(scene.entities.iter().enumerate().filter(|(_, e)| e.light.is_some())) {
         input.id = entity.id;
         input.needs_polar = gi;
         // Radial spotlights use the same polar angle/ray as circular lights.
@@ -105,6 +105,14 @@ pub(super) fn collect(scene: &Scene, walls: &[Wall], lights: &[ShadowMap], proje
                 input.geometry_safe=false; input.refined_safe=false; break;
             };
             if a.cmpgt(hi).any() || b.cmplt(lo).any() {continue;}
+            // Polar explicitly excludes the emitter's own body. The shared JFA
+            // mask cannot exclude an individual owner, even when off-center.
+            if wall.owner == entity_index as u32 + 2 {
+                input.geometry_safe = false;
+                input.refined_safe = false;
+                input.receiver_safe = false;
+                break;
+            }
             input.candidate_edges = input.candidate_edges.saturating_add(wall.outline.len() as u32);
             // The independent route needs the whole blocker and a thick axis-aligned mask.
             // The hybrid route may sample clipped/convex blockers, but must preserve its
@@ -149,6 +157,18 @@ mod tests {
         let size = Vec2::splat(512.);
         let sliver = Wall { outline: vec![Vec2::new(-0.8,-0.8), Vec2::new(0.8,0.8), Vec2::new(0.81,0.81), Vec2::new(-0.79,-0.8)], ..Default::default() };
         assert!(!resolved_hull(&sliver, Mat4::IDENTITY, size));
+    }
+    #[test]
+    fn own_off_center_caster_keeps_polar_even_for_refined() {
+        use crate::{Entity, Project, effects::Light2D};
+        let mut scene = Project::new("test".into(), "empty").unwrap().scene;
+        let mut entity = Entity::empty("emitter", [0.; 3]);
+        entity.light = Some(Light2D::default());
+        scene.entities = vec![entity];
+        let wall = Wall { owner: 2, outline: vec![Vec2::new(0.2,-0.1), Vec2::new(0.4,-0.1), Vec2::new(0.4,0.1), Vec2::new(0.2,0.1)], ..Default::default() };
+        let light = ShadowMap { center: Vec2::ZERO, radius: 0.65, ..Default::default() };
+        let input = collect(&scene, &[wall], &[light], Mat4::IDENTITY, [512,512], [1280,1280], false, true)[0];
+        assert!(!input.geometry_safe && !input.refined_safe && !input.fallback_safe);
     }
     #[test]
     fn rectangle_requires_four_distinct_corners_and_minimum_thickness() {

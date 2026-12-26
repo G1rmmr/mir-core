@@ -65,7 +65,7 @@ mod transport;
 mod distance_field;
 mod shadow_classifier;
 mod shadow_inputs;
-use shadow_classifier::{FrameInput as ShadowFrameInput, ShadowClassifier, ShadowPath};
+use shadow_classifier::{FrameInput as ShadowFrameInput, ViewClassifiers, ViewHistoryKey, ShadowPath};
 mod radiance_cascades;
 pub use radiance_cascades::RadianceCascadeQuality;
 
@@ -501,7 +501,7 @@ fn shade(in: Output) -> vec4<f32> {
                 raw = vec3<f32>(raw.xy * normal_strength, max(0.001, raw.z));
             }
             if (flags & 128u) != 0u && height_strength > 0. {
-                relief = sample_map(material_height_map, copy_uv, linear_filter).r * height_strength;
+                relief = sample_height(material_height_map, copy_uv, linear_filter, repeat) * height_strength;
             }
             let determinant = du.x * dv.y - du.y * dv.x;
             if abs(determinant) > 1e-12 {
@@ -517,10 +517,10 @@ fn shade(in: Output) -> vec4<f32> {
                             let texel_step = 1. / vec2<f32>(textureDimensions(material_height_map));
                             let x = vec2<f32>(texel_step.x, 0.);
                             let y = vec2<f32>(0., texel_step.y);
-                            let hx = sample_map(material_height_map, copy_uv+x, linear_filter).r
-                                   - sample_map(material_height_map, copy_uv-x, linear_filter).r;
-                            let hy = sample_map(material_height_map, copy_uv-y, linear_filter).r
-                                   - sample_map(material_height_map, copy_uv+y, linear_filter).r;
+                            let hx = sample_height(material_height_map, copy_uv+x, linear_filter, repeat)
+                                   - sample_height(material_height_map, copy_uv-x, linear_filter, repeat);
+                            let hy = sample_height(material_height_map, copy_uv-y, linear_filter, repeat)
+                                   - sample_height(material_height_map, copy_uv+y, linear_filter, repeat);
                             gradient = vec2<f32>(hx, hy) * height_strength /
                                 max(vec2<f32>(1e-6), 2. * texel_step * vec2<f32>(length(map_right), length(map_up)));
                         }
@@ -647,6 +647,20 @@ impl SpriteViews {
     fn parameter_shader(self) -> &'static str {
         match self {
             Self::SrgbAndLinear => r#"
+fn height_tap(map: texture_2d<f32>, p: vec2<f32>, size: vec2<f32>) -> f32 {
+    return sample_map(map, fract((p + 0.5) / size), false).r;
+}
+fn sample_height(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool, repeat: bool) -> f32 {
+    if !repeat { return sample_map(map, uv, linear_filter).r; }
+    let size = vec2<f32>(textureDimensions(map));
+    let p = uv * size;
+    if !linear_filter { return height_tap(map, floor(p), size); }
+    let base = floor(p - 0.5);
+    let f = fract(p - 0.5);
+    let a = mix(height_tap(map, base, size), height_tap(map, base + vec2<f32>(1.,0.), size), f.x);
+    let b = mix(height_tap(map, base + vec2<f32>(0.,1.), size), height_tap(map, base + vec2<f32>(1.,1.), size), f.x);
+    return mix(a,b,f.y);
+}
 fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
     return textureSampleLevel(map, sprite_sampler, uv, 0.0).rgb;
 }
@@ -660,6 +674,20 @@ fn parameter_texel(map: texture_2d<f32>, p: vec2<i32>, size: vec2<i32>) -> vec3<
     let encoded = select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
                          12.92 * rgb, rgb <= vec3<f32>(0.0031308));
     return round(encoded * 255.0) / 255.0;
+}
+fn height_tap(map: texture_2d<f32>, p: vec2<f32>, size: vec2<f32>) -> f32 {
+    return sample_map(map, fract((p + 0.5) / size), false).r;
+}
+fn sample_height(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool, repeat: bool) -> f32 {
+    if !repeat { return sample_map(map, uv, linear_filter).r; }
+    let size = vec2<f32>(textureDimensions(map));
+    let p = uv * size;
+    if !linear_filter { return height_tap(map, floor(p), size); }
+    let base = floor(p - 0.5);
+    let f = fract(p - 0.5);
+    let a = mix(height_tap(map, base, size), height_tap(map, base + vec2<f32>(1.,0.), size), f.x);
+    let b = mix(height_tap(map, base + vec2<f32>(0.,1.), size), height_tap(map, base + vec2<f32>(1.,1.), size), f.x);
+    return mix(a,b,f.y);
 }
 fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(map));
@@ -1028,7 +1056,7 @@ pub struct Renderer {
     radiance_supported: bool,
     distance_mode: DistanceShadowMode,
     distance_field: Option<distance_field::DistanceField>,
-    shadow_classifier: ShadowClassifier,
+    shadow_classifier: ViewClassifiers,
     polar_cache: crate::effects::PolarMapCache,
     field_cache_hint: Option<(u64, Mat4)>,
     shadow_stats: ShadowStats,
@@ -1487,7 +1515,9 @@ impl Renderer {
             && visibility::request_limits(&adapter, &mut limits);
         let distance_field_supported = distance_field::request_limits(&adapter, &mut limits);
         let radiance_supported = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float)
-            .allowed_usages.contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+            .allowed_usages.contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
+            && adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float).allowed_usages
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
         let bindless_requested = !cfg!(target_arch = "wasm32")
             && std::env::var_os("MIR_BINDLESS_TEXTURES").is_some_and(|v| v == "1");
         let bindless_slots = if bindless_requested {
@@ -2188,7 +2218,7 @@ impl Renderer {
     fn prepare_material_maps(&mut self, scene: &Scene) {
         for (base, maps) in scene.entities.iter().filter_map(|entity| {
             let visual = entity.visual.as_ref()?;
-            Some((visual.texture, visual.material?.maps()))
+            Some((visual.texture, visual.material?.all_maps()))
         }) {
             self.prepare_material_map(base, maps, scene.smooth_sprites);
         }
@@ -2200,7 +2230,7 @@ impl Renderer {
                 let Some(visual) = &entity.visual else { continue };
                 let shared = visual.material_asset.and_then(|id| project.settings.materials.get(&id));
                 let surface = visual.material.or(shared.map(|asset| asset.surface));
-                let Some(maps) = surface.map(|surface| surface.maps()) else { continue };
+                let Some(maps) = surface.map(|surface| surface.all_maps()) else { continue };
                 if maps.iter().all(Option::is_none) { continue; }
                 let base = visual.texture.or_else(|| shared.and_then(|asset| asset.texture));
                 self.prepare_material_map(base, maps, scene.smooth_sprites);
@@ -3786,10 +3816,13 @@ impl Renderer {
         }
         let adaptive = matches!(self.distance_mode, DistanceShadowMode::Adaptive | DistanceShadowMode::DistanceField);
         let legacy = matches!(self.distance_mode, DistanceShadowMode::LegacyCombined | DistanceShadowMode::Debug);
+        let classifier = self.shadow_classifier.get(ViewHistoryKey {
+            scene: scene.id, camera: view.camera_id, size: [self.config.width, self.config.height], clip,
+        });
         let mut plan = if self.distance_mode == DistanceShadowMode::Adaptive {
-            self.shadow_classifier.classify(frame_input, &inputs[..light_count])
+            classifier.classify(frame_input, &inputs[..light_count])
         } else {
-            self.shadow_classifier.classify_forced(ShadowFrameInput {
+            classifier.classify_forced(ShadowFrameInput {
                 supported: frame_input.supported && adaptive, ..frame_input
             }, &inputs[..light_count])
         };
@@ -6069,6 +6102,7 @@ mod tests {
         d.visual.as_mut().unwrap().region = Some(TextureRegion { x: 1, y: 0, width: 4, height: 4 });
         d.visual.as_mut().unwrap().nine_slice = [1; 4];
         let mut e = sprite("Mapped", -0.2, -0.6, mapped);
+        e.visual.as_mut().unwrap().repeat = [2., 1.5];
         e.visual.as_mut().unwrap().material = Some(crate::authoring::Material2D {
             parameter_map: Some(map),
             normal_map: Some(normal),

@@ -2817,7 +2817,7 @@ impl Project {
                 || !(0.0..=8.).contains(&asset.surface.emission)
                 || asset.texture.is_some_and(|id| !self.textures.contains_key(&id))
                 || !asset.surface.valid_parameters()
-                || asset.surface.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id))
+                || asset.surface.all_maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id))
             {
                 return Err(format!("Invalid shared material {}", asset.name));
             }
@@ -3030,12 +3030,12 @@ impl Project {
                         || !(0.0..=1.).contains(&m.metallic)
                         || !(0.0..=8.).contains(&m.emission)
                         || !m.valid_parameters()
-                        || m.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id)))
+                        || m.all_maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id)))
                 {
                     return Err("Invalid material parameters".into());
                 }
                 if v.material.or(shared.map(|asset| asset.surface))
-                    .is_some_and(|surface| surface.maps().into_iter().any(|m| m.is_some()) || surface.uses_extended_inputs())
+                    .is_some_and(|surface| surface.all_maps().into_iter().any(|m| m.is_some()) || surface.uses_extended_inputs())
                     && (v.shape != Shape::Sprite || entity.ui.is_some() || entity.water.is_some())
                 {
                     return Err("Material maps and user parameters require a regular world sprite".into());

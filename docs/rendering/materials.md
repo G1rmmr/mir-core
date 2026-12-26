@@ -72,3 +72,12 @@ extensions are authored. Defaults are omitted from project serialization to
 preserve legacy game identity. Relief and non-default emitter/normal/height
 strength require `MIR_PLAYER_PBR_RELIEF_1`; older templates remain valid for
 projects using only the previous extended inputs.
+
+### Rust source migration for relief inputs
+
+Saved scenes retain neutral defaults when the new fields are absent. Rust code
+using exhaustive public struct literals must supply `Light2D::height` (legacy
+value `1.0`) and the relief fields on `Material2D`, or construct using
+`..Default::default()`. The three-slot `Material2D::maps()` accessor
+retains its previous signature; use `all_maps()` when collecting height maps.
+Repeating relief textures wrap the gradient and interpolation taps across seams.

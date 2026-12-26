@@ -142,7 +142,9 @@ JFA currently rasterizes the existing convex alpha-derived caster outlines and
 tile polygons, not pixel-exact alpha holes. The unsigned distance field is at
 most 1024 texels along its longer dimension. GPU GI retains the CPU rasterized
 surface input and computes directional interval radiance and hierarchical
-merging on the GPU. The JFA field uses screen-space coordinates; the radiance
+merging on the GPU. Intermediate radiance atlases are RGBA16Float so energy
+above one survives until the final angular-average resolve; unsupported atlas
+formats fall back to CPU transport. The JFA field uses screen-space coordinates; the radiance
 grid is padded beyond the view to account for external surfaces. An unchanged rasterized
 surface and unchanged cascade/resolve uniforms reuse the previous submitted GPU
 field, skipping all cascade passes; changes, resource recreation, or a not-yet-submitted
@@ -198,3 +200,7 @@ ordered wall revision. GI continues to request its required Polar rows.
 rebuilt Polar rows and field generation/reuse. The Nightwatch probe compares
 legacy, forced and adaptive modes with path counts. No default adoption or
 default change is implied by these changes. The density benchmark reports mixed-path counters, cache reuse, waited timings and pixel differences while the camera moves.
+
+Adaptive shadow transition history is bounded and keyed by scene, camera, target
+size and clip. Shared distance masks cannot exclude a single emitter owner: if
+its own caster overlaps the light envelope, both field routes fall back to Polar.

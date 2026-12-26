@@ -3866,6 +3866,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     renderer.render(scene, &view, None)?;
                     if scene_frames > 30 {
                         report.frame(renderer, started.elapsed());
+                        let paths = renderer.shadow_stats();
+                        for (total,value) in shadow_paths.iter_mut().zip([paths.polar_lights, paths.distance_lights,
+                            paths.refined_lights, u32::from(paths.field_built), u32::from(paths.field_reused)]) {
+                            *total += u64::from(value);
+                        }
                     }
                     report.poll(renderer, false);
                     continue;

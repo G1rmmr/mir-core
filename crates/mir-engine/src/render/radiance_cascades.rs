@@ -211,7 +211,7 @@ impl RadianceCascades {
             push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("radiance_cascades.wgsl"));
-        let pipeline = |name| {
+        let pipeline = |name, format| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
@@ -229,7 +229,7 @@ impl RadianceCascades {
                     entry_point: Some(name),
                     compilation_options: Default::default(),
                     targets: &[Some(ColorTargetState {
-                        format: TextureFormat::Rgba8Unorm,
+                        format,
                         blend: None,
                         write_mask: ColorWrites::ALL,
                     })],
@@ -240,8 +240,8 @@ impl RadianceCascades {
         };
         Self {
             layout,
-            cascade: pipeline("cascade"),
-            resolve: pipeline("resolve"),
+            cascade: pipeline("cascade", TextureFormat::Rgba16Float),
+            resolve: pipeline("resolve", TextureFormat::Rgba8Unorm),
             resources: None,
             // Reserve the bounded maximum up front, not during moving-occluder updates.
             cells: Vec::with_capacity(MAX_CELLS),
@@ -507,7 +507,7 @@ impl Resources {
                 device,
                 "MIR radiance interval atlas",
                 level.atlas(),
-                TextureFormat::Rgba8Unorm,
+                TextureFormat::Rgba16Float,
                 TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
             )
         });
@@ -548,7 +548,7 @@ impl Resources {
         let output_group = bindings(device, layout, &surface_view, &views[0], &output_uniform);
         let pixels = |size: [u32; 2]| u64::from(size[0]) * u64::from(size[1]);
         let bytes = 16 * pixels(surface_size)
-            + 4 * geometry.iter().map(|g| pixels(g.atlas())).sum::<u64>()
+            + 8 * geometry.iter().map(|g| pixels(g.atlas())).sum::<u64>()
             + 4 * pixels(size)
             + (LEVELS + 1) as u64 * size_of::<Parameters>() as u64;
         Self {

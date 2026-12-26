@@ -420,8 +420,13 @@ impl Material2D {
     fn default_parameters(parameters: &[f32; 4]) -> bool { *parameters == [0.; 4] }
     fn default_strength(value: &f32) -> bool { *value == 1. }
 
-    /// Textures bound in addition to the sprite color image.
-    pub fn maps(self) -> [Option<Uuid>; 4] {
+    /// Legacy parameter, normal and extra texture slots (stable ordering).
+    pub fn maps(self) -> [Option<Uuid>; 3] {
+        [self.parameter_map, self.normal_map, self.extra_texture]
+    }
+
+    /// All additional texture slots, including the relief height map.
+    pub fn all_maps(self) -> [Option<Uuid>; 4] {
         [self.parameter_map, self.normal_map, self.extra_texture, self.height_map]
     }
 

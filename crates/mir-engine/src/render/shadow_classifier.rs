@@ -230,6 +230,51 @@ impl Default for ShadowClassifier {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewHistoryKey {
+    pub scene: Uuid,
+    pub camera: Option<Uuid>,
+    pub size: [u32; 2],
+    pub clip: [u32; 4],
+}
+
+struct ViewHistory {
+    key: Option<ViewHistoryKey>,
+    used: u64,
+    classifier: ShadowClassifier,
+}
+
+/// Histories are isolated per view without allocating when cameras switch.
+/// LRU eviction loses only the optional optimization, never shadow correctness.
+pub(super) struct ViewClassifiers {
+    entries: [ViewHistory; 16],
+    clock: u64,
+}
+
+impl Default for ViewClassifiers {
+    fn default() -> Self {
+        Self { entries: std::array::from_fn(|_| ViewHistory { key: None, used: 0, classifier: ShadowClassifier::default() }), clock: 0 }
+    }
+}
+
+impl ViewClassifiers {
+    pub fn reset(&mut self) { *self = Self::default(); }
+
+    pub fn get(&mut self, key: ViewHistoryKey) -> &mut ShadowClassifier {
+        self.clock = self.clock.saturating_add(1);
+        let i = self.entries.iter().position(|e| e.key == Some(key))
+            .or_else(|| self.entries.iter().position(|e| e.key.is_none()))
+            .unwrap_or_else(|| self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).unwrap().0);
+        let entry = &mut self.entries[i];
+        if entry.key != Some(key) {
+            entry.key = Some(key);
+            entry.classifier.reset();
+        }
+        entry.used = self.clock;
+        &mut entry.classifier
+    }
+}
+
 impl ShadowClassifier {
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -502,6 +547,22 @@ mod tests {
             classifier.classify(frame(false), &changed).paths[2],
             ShadowPath::Polar
         );
+    }
+
+    #[test]
+    fn overlay_rejection_cannot_reset_primary_hysteresis() {
+        let mut histories = ViewClassifiers::default();
+        let primary = ViewHistoryKey { scene: Uuid::from_u128(10), camera: Some(Uuid::from_u128(11)), size: [1280,720], clip: [0,0,1280,720] };
+        let overlay = ViewHistoryKey { camera: Some(Uuid::from_u128(12)), size: [320,180], clip: [0,0,320,180], ..primary };
+        let lights: [LightInput; 8] = std::array::from_fn(|i| simple(i as u128 + 1));
+        let unsupported = FrameInput { supported: false, ..frame(false) };
+        for i in 0..3 {
+            assert_eq!(histories.get(primary).classify(frame(false), &lights).needs_field, i == 2);
+            assert!(!histories.get(overlay).classify(unsupported, &lights).needs_field);
+        }
+        assert!(histories.get(primary).classify(frame(false), &lights).needs_field);
+        histories.reset();
+        assert!(!histories.get(primary).classify(frame(false), &lights).needs_field);
     }
 
     #[test]

@@ -323,6 +323,13 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
         println!("    timestamped distance passes={distance_passes}, radiance passes={radiance_passes}, polar/jfa/refined/rows built/cache hits/eligible jfa/eligible refined={path_totals:?}");
         if status.timestamps_supported && status.submissions_dropped == 0 && status.readbacks_failed == 0 {
             if shadow == DistanceShadowMode::Polar { assert_eq!(distance_passes, 0, "polar path must not build a field"); }
+            if require_candidates && shadow == DistanceShadowMode::LegacyCombined {
+                assert!(distance_passes > 0, "legacy field must actually dispatch");
+            }
+            if require_candidates && shadow == DistanceShadowMode::DistanceField {
+                assert!(distance_passes > 0 && path_totals[1] + path_totals[2] > 0,
+                    "forced JFA candidate did not execute; fallback-only run is not certified");
+            }
             assert_eq!(radiance_passes > 0, quality.is_some(), "radiance path execution");
         } else if require_candidates {
             panic!("candidate pass execution could not be verified through GPU profiling");

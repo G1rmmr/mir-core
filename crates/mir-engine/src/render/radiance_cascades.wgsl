@@ -42,7 +42,7 @@ fn trace_interval(origin: vec2<i32>, dir: vec2<f32>, start: u32, end: u32) -> ve
         let hit = cell(origin + vec2<i32>(round(dir * f32(i))));
         if hit.a == 0. || hit.a == receiver { continue; }
         let t = clamp(1. - f32(i) * params.interval.z / 3.25, 0., 1.);
-        return vec4<f32>(clamp(hit.rgb * t * t * (3. - 2. * t), vec3<f32>(0.), vec3<f32>(1.)), 1.);
+        return vec4<f32>(max(hit.rgb * t * t * (3. - 2. * t), vec3<f32>(0.)), 1.);
     }
     return vec4<f32>(0.);
 }

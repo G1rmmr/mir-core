@@ -314,7 +314,7 @@ impl DrawList {
             } else {
                 visual
                     .material
-                    .map(|surface| surface.maps())
+                    .map(|surface| surface.all_maps())
                     .filter(|maps| maps.iter().any(Option::is_some) && resources.mapped(visual.texture, *maps, scene.smooth_sprites))
                     .map(|maps| TextureSource::Mapped(visual.texture, maps))
                     .or_else(|| visual.texture.map(|id| asset_source(id, info)))
