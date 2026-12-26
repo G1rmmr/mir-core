@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
@@ -1183,9 +1184,16 @@ unsafe fn public_window_callback_inner(
 ) -> LRESULT {
     let mut result = ProcResult::DefWindowProc(wparam);
 
-    // Finish a previous composition before processing fresh keyboard input.
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_IME_STARTCOMPOSITION) {
-        userdata.event_loop_runner.flush_ime_result(None);
+        // Microsoft Korean IME can send RESULT and END while retrieving Escape.
+        // Let the field handle Escape first (KeyboardInput can wait for WM_CHAR).
+        // Disabling IME drops this window's result. Otherwise the pump drains it.
+        let pending_escape = msg == WM_KEYDOWN
+            && wparam == VK_ESCAPE as WPARAM
+            && userdata.window_state_lock().pending_ime_result.is_some();
+        if !pending_escape {
+            userdata.event_loop_runner.flush_ime_result(None);
+        }
     }
 
     // Send new modifiers before sending key events.

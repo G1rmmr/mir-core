@@ -44,6 +44,15 @@ queue drains. Disabling IME drops the result even if the same click focuses
 a new field. A continuing syllable flushes the previous result before its
 preedit. Enter still commits once, before the next key is processed.
 
+The same synchronous result and end can precede an Escape keydown. In that
+window, leave the result pending through keyboard dispatch so the field can
+cancel it by disabling IME. If the application keeps IME enabled, the normal
+queue drain delivers the result. To check this on Windows with Microsoft
+Korean IME, record a text field, confirm 한 and 글 separately with Enter,
+then compose 다 and press Escape. The field must lose focus and the recording
+must contain only 한글. Refocus and repeat cancellation by clicking outside
+the field. Also check consecutive syllables without an intervening Enter.
+
 The macOS backend also ports the narrowly scoped first-key Korean IME retry
 from [winit#4744](https://github.com/rust-windowing/winit/pull/4744)
 (kijoong-kim, revision `5c5c4db9`). When Apple Korean returns one matching raw
