@@ -195,9 +195,9 @@ impl Quad {
 }
 
 mod primitive_shader;
-use primitive_shader::{
-    DEFAULT_MATERIAL, SpriteViews, WATER_SHADER, primitive_source, primitive_source_with_water,
-};
+use primitive_shader::{DEFAULT_MATERIAL, SpriteViews, primitive_source};
+#[cfg(not(target_arch = "wasm32"))]
+use primitive_shader::{WATER_SHADER, primitive_source_with_water};
 #[cfg(test)]
 use primitive_shader::primitive_source_with_inputs;
 #[cfg(all(test, feature = "post-fx"))]
