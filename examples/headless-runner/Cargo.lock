@@ -1310,6 +1310,7 @@ dependencies = [
  "hecs",
  "hex",
  "libm",
+ "mir-fxc",
  "naga",
  "png",
  "pollster",
@@ -1319,6 +1320,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "ttf-parser",
  "uuid",
  "wasmi",
  "wasmtime",
@@ -1326,6 +1328,10 @@ dependencies = [
  "web-time",
  "wgpu",
 ]
+
+[[package]]
+name = "mir-fxc"
+version = "0.8.8"
 
 [[package]]
 name = "mir-headless-runner"

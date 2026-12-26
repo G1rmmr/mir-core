@@ -30,6 +30,12 @@ pub(super) fn compile_fxc(
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
     }
 
+    if let Some(blob) = super::fxc_cache::precompiled(
+        source, source_name, raw_ep, full_stage, compile_flags,
+    ) {
+        return Ok(super::CompiledShader::Fxc(blob));
+    }
+
     let entry = device.fxc_cache.as_ref().and_then(|cache| {
         cache.entry(source, source_name, raw_ep, full_stage, compile_flags)
     });

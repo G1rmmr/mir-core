@@ -2089,6 +2089,7 @@ dependencies = [
  "hecs",
  "hex",
  "libm",
+ "mir-fxc",
  "mir-native-io",
  "naga",
  "oddio",
@@ -2110,6 +2111,16 @@ dependencies = [
  "web-sys",
  "web-time",
  "wgpu",
+]
+
+[[package]]
+name = "mir-fxc"
+version = "0.8.8"
+dependencies = [
+ "naga",
+ "sha2 0.11.3",
+ "wgpu-hal",
+ "windows 0.58.0",
 ]
 
 [[package]]

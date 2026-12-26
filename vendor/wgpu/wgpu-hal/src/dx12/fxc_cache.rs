@@ -36,6 +36,74 @@ fn hash(data: &[u8]) -> Option<Digest> {
     Some(out)
 }
 
+// The binary and its input digest travel together inside the executable.
+// Do not accept external cache records or project assets through this API.
+type Baked = (Digest, &'static str, &'static str, &'static [u8]);
+static BUILTINS: OnceLock<(&'static [Baked], bool)> = OnceLock::new();
+
+/// Install a process-wide immutable table of built-in MIR shaders once.
+///
+/// # Safety
+/// Every entry must contain trusted FXC output from the exact HLSL whose
+/// SHA-256 is supplied, with the given entry point, profile, source name
+/// "MIR primitive shader" and only D3DCOMPILE_ENABLE_STRICTNESS enabled.
+/// Supplying arbitrary bytecode would bypass the validation of the shader.
+pub unsafe fn install_fxc_shaders(shaders: &'static [Baked]) {
+    BUILTINS.get_or_init(|| {
+        let disabled = std::env::var_os("MIR_FXC_PRECOMPILED").as_deref() == Some("0".as_ref());
+        let trace = std::env::var_os("MIR_FXC_CACHE").as_deref() == Some("trace".as_ref());
+        (if disabled { &[] } else { shaders }, trace)
+    });
+}
+
+fn lookup(
+    shaders: &[Baked],
+    source: &str,
+    name: Option<&CStr>,
+    entry: &str,
+    profile: &str,
+    flags: u32,
+) -> Option<&'static [u8]> {
+    if shaders.is_empty()
+        || flags != Fxc::D3DCOMPILE_ENABLE_STRICTNESS
+        || name?.to_bytes() != b"MIR primitive shader"
+    {
+        return None;
+    }
+    // Use the final HLSL, including register allocation and linked VS outputs.
+    let digest = hash(source.as_bytes())?;
+    let &(_, _, _, bytes) = shaders
+        .iter()
+        .find(|&&(id, ep, stage, _)| id == digest && ep == entry && stage == profile)?;
+    Some(bytes)
+}
+
+pub(super) fn precompiled(
+    source: &str,
+    name: Option<&CStr>,
+    entry: &str,
+    profile: &str,
+    flags: u32,
+) -> Option<ID3DBlob> {
+    let &(shaders, trace) = BUILTINS.get()?;
+    let bytes = lookup(shaders, source, name, entry, profile, flags)?;
+    let blob = make_blob(bytes)?;
+    if trace {
+        let _ = writeln!(std::io::stderr(), "MIR FXC baked {entry} {profile}");
+    }
+    Some(blob)
+}
+
+fn make_blob(bytes: &[u8]) -> Option<ID3DBlob> {
+    // SAFETY: the fresh, exclusively owned blob is exactly bytes.len() bytes.
+    // It retains the same lifetime through PSO creation as a compiler result.
+    unsafe {
+        let blob = Fxc::D3DCreateBlob(bytes.len()).ok()?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), blob.GetBufferPointer().cast(), bytes.len());
+        Some(blob)
+    }
+}
+
 fn compiler_id() -> Option<Digest> {
     // Hash the DLL used by the existing static import once per process.
     // Never search for or load another compiler to satisfy a cache lookup.
@@ -198,17 +266,7 @@ impl Entry<'_> {
             return None;
         }
         let bytes = decode(&self.key, &mut record)?;
-        // SAFETY: the fresh, exclusively owned blob is exactly bytes.len() bytes.
-        // It retains the same lifetime through PSO creation as a compiler result.
-        unsafe {
-            let blob = Fxc::D3DCreateBlob(bytes.len()).ok()?;
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                blob.GetBufferPointer().cast(),
-                bytes.len(),
-            );
-            Some(blob)
-        }
+        make_blob(bytes)
     }
 
     pub(super) fn store(&self, blob: &ID3DBlob) {
@@ -239,6 +297,36 @@ impl Entry<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtins_require_an_exact_release_match() {
+        let name = CStr::from_bytes_with_nul(b"MIR primitive shader\0").unwrap();
+        let flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
+        let source = "primitive";
+        let entries: &[Baked] = &[(
+            hash(source.as_bytes()).unwrap(),
+            "main",
+            "ps_5_1",
+            b"expected",
+        )];
+        let find = |s, n, ep, stage, f| lookup(entries, s, n, ep, stage, f);
+        assert_eq!(
+            find(source, Some(name), "main", "ps_5_1", flags),
+            Some(&b"expected"[..])
+        );
+        assert!(find("changed", Some(name), "main", "ps_5_1", flags).is_none());
+        assert!(find(source, None, "main", "ps_5_1", flags).is_none());
+        assert!(find(source, Some(name), "other", "ps_5_1", flags).is_none());
+        assert!(find(source, Some(name), "main", "vs_5_1", flags).is_none());
+        assert!(find(
+            source,
+            Some(name),
+            "main",
+            "ps_5_1",
+            flags | Fxc::D3DCOMPILE_DEBUG
+        )
+        .is_none());
+    }
 
     #[test]
     fn compiler_inputs_are_distinct() {

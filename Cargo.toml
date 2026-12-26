@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mir-compiler", "crates/mir-project", "crates/mir-mcp-core", "crates/mir-engine", "crates/mir-native-io", "crates/mir-editor-core", "crates/mir-script", "apps/mir-cli", "apps/mir-web-runtime", "apps/mir-player", "apps/mir-server"]
+members = ["crates/mir-compiler", "crates/mir-project", "crates/mir-mcp-core", "crates/mir-engine", "crates/mir-fxc", "crates/mir-native-io", "crates/mir-editor-core", "crates/mir-script", "apps/mir-cli", "apps/mir-web-runtime", "apps/mir-player", "apps/mir-server"]
 exclude = ["examples/headless-runner", "vendor/cpal", "vendor/wgpu/wgpu", "vendor/wgpu/wgpu-core", "vendor/wgpu/wgpu-hal", "vendor/rapier2d", "vendor/parry2d", "vendor/rayon-core", "vendor/winit"]
 resolver = "2"
 

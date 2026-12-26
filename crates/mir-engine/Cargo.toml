@@ -11,16 +11,16 @@ publish = false
 
 [features]
 default = ["post-fx", "zero-alloc"]
-post-fx = []
+post-fx = ["mir-fxc?/post-fx"]
 render-allocation-audit = ["render", "zero-alloc", "wgpu/resource-audit"]
 render-profiling = ["render", "dep:tracy-client"]
 shader-hot-reload = ["render", "dep:mir-native-io"]
 # Calls the allocation-reserving entry points that MIR adds to its vendored wgpu and
 # Rapier (vendor/). Requires the workspace's [patch.crates-io]; without it the engine
 # builds against the crates.io releases and may allocate during the first frames.
-zero-alloc = []
+zero-alloc = ["mir-fxc?/vendored"]
 native-audio = ["dep:rodio", "dep:oddio"]
-render = ["dep:arrayvec", "dep:wgpu", "dep:bytemuck", "dep:pollster", "ui-raster"]
+render = ["dep:mir-fxc", "dep:arrayvec", "dep:wgpu", "dep:bytemuck", "dep:pollster", "ui-raster"]
 ui-raster = ["dep:cosmic-text", "dep:web-sys"]
 
 [dependencies]
@@ -58,6 +58,9 @@ wasmtime = { version = "51.0.2", default-features = false, features = ["std", "r
 pollster = { version = "0.4", optional = true }
 tracy-client = { version = "0.19.1", optional = true, default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 rodio = { version = "0.20.1", optional=true, default-features = false, features = ["symphonia-wav", "symphonia-flac", "symphonia-mp3", "vorbis"] }
+
+[target.'cfg(windows)'.dependencies]
+mir-fxc = { path = "../mir-fxc", optional = true }
 
 [dev-dependencies]
 wat = "1"

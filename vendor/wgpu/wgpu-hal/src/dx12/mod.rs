@@ -38,12 +38,14 @@ mod command;
 mod conv;
 mod descriptor;
 mod device;
-mod instance;
 mod fxc_cache;
+mod instance;
 mod shader_compilation;
 mod suballocation;
 mod types;
 mod view;
+
+pub use fxc_cache::install_fxc_shaders;
 
 use std::{ffi, fmt, mem, num::NonZeroU32, ops::Deref, sync::Arc};
 
