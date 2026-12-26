@@ -84,6 +84,7 @@ export class Viewport {
      * Reload the font database from the ordered project paths and encoded package assets.
      */
     set_ui_fonts(paths: string, assets: string): void;
+    set_ui_msdf(pages: string): void;
 }
 
 /**

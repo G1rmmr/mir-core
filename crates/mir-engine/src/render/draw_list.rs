@@ -72,6 +72,7 @@ pub(super) trait Resources {
     fn material_slot(&self, program: &crate::material::MaterialProgram) -> Option<usize>;
     /// Prepares the texture of a game control drawn with the clip transform `clip`.
     fn prepare_control(&mut self, id: Uuid, ui: &crate::UiControl, color: [f32; 4], clip: Mat4);
+    fn control_is_msdf(&self, _id: Uuid) -> bool { false }
     /// Appends the first `count` light quads and their batch.
     fn lights(&mut self, list: &mut DrawList, count: usize);
 }
@@ -307,7 +308,7 @@ impl DrawList {
                 Some(if entity.ui.is_some() { TextureSource::ViewportControl(id) } else { TextureSource::Viewport(id) })
             } else if let Some(ui) = &entity.ui {
                 resources.prepare_control(entity.id, ui, color, pass.projection * matrix);
-                color = [1., 1., 1., color[3]];
+                if !resources.control_is_msdf(entity.id) { color = [1., 1., 1., color[3]]; }
                 Some(TextureSource::Control(entity.id))
             } else if crate::runtime::debug::is_wire(entity.id) {
                 Some(TextureSource::DebugWire)
@@ -476,6 +477,14 @@ impl DrawList {
             if let Some(disc) = disc {
                 for vertex in quads.iter_mut() {
                     vertex.disc = disc;
+                }
+            }
+            if matches!(texture, Some(TextureSource::Control(_))) && resources.control_is_msdf(entity.id) {
+                let outline = entity.ui.as_ref().and_then(|ui| ui.outline);
+                let [r,g,b] = outline.map_or([0.;3], |o| o.color.map(|v| f32::from(v)/255.));
+                for vertex in quads.iter_mut() {
+                    vertex.disc = if disc == Some(1.) { -0.375 } else { -0.25 };
+                    vertex.user_parameters = [outline.map_or(0., |o| f32::from(o.width_px.min(3))),r,g,b];
                 }
             }
             let texture = if !game_control && entity.water.is_some() {

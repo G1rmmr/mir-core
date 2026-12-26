@@ -965,6 +965,14 @@ impl UiKind {
     }
 }
 
+/// Optional MSDF title outline in screen pixels, with an sRGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiOutline {
+    pub width_px: u8,
+    pub color: [u8; 3],
+}
+
 /// UI control drawn as an untextured sprite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -986,6 +994,9 @@ pub struct UiControl {
     pub toggle_effect: Option<crate::effects::GraphicsEffect>,
     /// Kind of control.
     pub kind: UiKind,
+    /// Outline for distance-field labels. Raster fallback does not add an outline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<UiOutline>,
     /// Default caption, a single line of at most 256 characters.
     pub caption: String,
 }
@@ -1121,6 +1132,7 @@ impl Entity {
             settings_button: false,
             pinned_gear: None,
             toggle_effect: None,
+            outline: None,
             kind,
             caption: if kind == UiKind::TextField { String::new() } else { name.into() },
         });
@@ -3490,6 +3502,7 @@ impl Project {
             if let Some(ui) = &e.ui
                 && (ui.caption.chars().count() > 256
                     || ui.caption.chars().any(char::is_control)
+                    || ui.outline.is_some_and(|o| ui.kind != UiKind::Label || o.width_px > 3)
                     || e.visual
                         .as_ref()
                         .is_none_or(|v| v.shape != Shape::Sprite || v.texture.is_some()))

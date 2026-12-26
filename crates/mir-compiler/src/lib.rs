@@ -520,6 +520,11 @@ impl<'a> PackagePlan<'a> {
             let bytes = inputs.font(path, limit as u64)?;
             remaining_fonts = remaining_fonts.checked_sub(bytes.len()).ok_or("Packaged UI fonts exceed 24 MiB")?;
             mir_engine::ui_font::validate_bytes(&bytes).map_err(|error| format!("{path}: {error}"))?;
+            let chars = game.project.scenes().flat_map(|s| &s.entities)
+                .chain(game.project.prefabs.values().flat_map(|p| &p.entities))
+                .filter_map(|e| e.ui.as_ref())
+                .flat_map(|ui| ui.caption.chars().chain(ui.english.as_deref().unwrap_or("").chars()));
+            game.ui_msdf.push(mir_engine::ui_msdf::build(&bytes, chars).ok().filter(|page| !page.glyphs.is_empty()));
             game.ui_fonts.insert(path.clone(), STANDARD.encode(bytes));
         }
         let (atlas, atlas_cache) = if self.target.atlas {

@@ -15,7 +15,107 @@ pub(crate) fn prepare_fonts() {
     FONTS.with(|_| {});
 }
 
-pub(crate) struct GameFonts(FontSystem, SwashCache);
+struct FontPage {
+    id: fontdb::ID,
+    atlas: crate::ui_msdf::Atlas,
+    pixels: Vec<u8>,
+}
+
+pub(crate) struct GameFonts(FontSystem, SwashCache, Vec<fontdb::ID>, Vec<FontPage>);
+
+pub(crate) struct DistanceCaption {
+    pub pixels: DecodedTexture,
+    pub minimum_height: u32,
+}
+
+/// Large labels share one resolution tier while zooming. Preserve the control aspect.
+pub(crate) fn distance_dimensions(size: [u32; 2]) -> [u32; 2] {
+    dimensions(size[0] as f32 * (96. / size[1].max(1) as f32), 96.)
+}
+
+impl GameFonts {
+    pub(crate) fn has_msdf(&self) -> bool { !self.3.is_empty() }
+
+    pub(crate) fn msdf_bytes(&self) -> u64 { self.3.iter().map(|p| p.pixels.len() as u64).sum() }
+
+    pub(crate) fn set_pages(&mut self, pages: &[Option<crate::ui_msdf::Atlas>]) -> Result<(), String> {
+        crate::ui_msdf::validate_pages(pages, self.2.len())?;
+        let mut decoded = Vec::new();
+        for (&id, page) in self.2.iter().zip(pages) {
+            if let Some(atlas) = page {
+                let pixels = atlas.decode()?;
+                let metadata = crate::ui_msdf::Atlas { glyphs: atlas.glyphs.clone(), rgba: String::new() };
+                decoded.push(FontPage { id, atlas: metadata, pixels });
+            }
+        }
+        self.3 = decoded;
+        Ok(())
+    }
+
+    /// Preserve the original shaper and layout. An unsupported cluster makes the whole
+    /// label use the original raster path rather than altering spacing or dropping ink.
+    pub(crate) fn distance_caption(&mut self, ui: &UiControl, size: [u32; 2], left_align: bool) -> Option<DistanceCaption> {
+        if ui.kind != UiKind::Label || self.3.is_empty() || size[1] < 48 || ui.caption.trim().is_empty() {
+            return None;
+        }
+        let screen_height = size[1];
+        let size = distance_dimensions(size);
+        let [width,height] = size;
+        let (buffer,left,top) = layout_caption(ui,size,left_align,&mut self.0);
+        let mut minimum_height = 48;
+        let mut any = false;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let cluster = run.text.get(glyph.start..glyph.end)?;
+                if cluster.chars().all(char::is_whitespace) { continue; }
+                let minimum_px = if cluster.chars().any(is_hangul) { 40. } else { 24. };
+                minimum_height = minimum_height.max((minimum_px * height as f32 / glyph.font_size).ceil() as u32);
+                if screen_height < minimum_height { return None; }
+                self.3.iter().find(|page| page.id == glyph.font_id)?.atlas.glyph(glyph.glyph_id)?;
+                any = true;
+            }
+        }
+        if !any { return None; }
+        let mut rgba = vec![0; (width*height*4) as usize];
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let cluster = run.text.get(glyph.start..glyph.end)?;
+                if cluster.chars().all(char::is_whitespace) { continue; }
+                let page = self.3.iter().find(|page| page.id == glyph.font_id)?;
+                let (slot, origin) = page.atlas.glyph(glyph.glyph_id)?;
+                let scale = glyph.font_size / crate::ui_msdf::EM;
+                let x = left as f32 + glyph.x + glyph.font_size*glyph.x_offset + f32::from(slot.left)*scale;
+                let y = top as f32 + run.line_y + glyph.y - glyph.font_size*glyph.y_offset + f32::from(slot.top)*scale;
+                let [page_width,_] = page.atlas.dimensions();
+                let right = x + f32::from(slot.width)*scale;
+                let bottom = y + f32::from(slot.height)*scale;
+                for py in (y.floor() as i32).max(0)..(bottom.ceil() as i32).min(height as i32) {
+                    for px in (x.floor() as i32).max(0)..(right.ceil() as i32).min(width as i32) {
+                        let local_x = ((px as f32+0.5-x)/scale-0.5).clamp(0., f32::from(slot.width)-1.);
+                        let local_y = ((py as f32+0.5-y)/scale-0.5).clamp(0., f32::from(slot.height)-1.);
+                        let (ix,iy) = (local_x.floor() as u32,local_y.floor() as u32);
+                        let (jx,jy) = ((ix+1).min(u32::from(slot.width)-1),(iy+1).min(u32::from(slot.height)-1));
+                        let (fx,fy) = (local_x.fract(),local_y.fract());
+                        let out = ((py as u32*width+px as u32)*4) as usize;
+                        for c in 0..4 {
+                            let sample = |sx,sy| f32::from(page.pixels[(((origin[1]+sy)*page_width+origin[0]+sx)*4) as usize+c]);
+                            let a=sample(ix,iy)*(1.-fx)+sample(jx,iy)*fx;
+                            let b=sample(ix,jy)*(1.-fx)+sample(jx,jy)*fx;
+                            // Convert the source em's distance to the caption texture's pixel range.
+                            let distance=((a*(1.-fy)+b*fy)-127.5)*scale+127.5;
+                            rgba[out+c]=rgba[out+c].max(distance.clamp(0.,255.).round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+        Some(DistanceCaption { pixels: DecodedTexture { width,height,rgba }, minimum_height })
+    }
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff)
+}
 
 impl GameFonts {
     pub(crate) fn new(fonts: Vec<Vec<u8>>) -> Result<Option<Self>, String> {
@@ -23,6 +123,7 @@ impl GameFonts {
             return Ok(None);
         }
         let mut combined = fontdb::Database::new();
+        let mut ids = Vec::with_capacity(fonts.len());
         for (index, bytes) in fonts.into_iter().enumerate() {
             let mut file = fontdb::Database::new();
             file.load_font_data(bytes);
@@ -33,12 +134,14 @@ impl GameFonts {
             // Use the same family identifiers and locale on native and web.
             face.families.truncate(1);
             face.families[0].0 = format!("MIR packaged UI font {index}");
-            combined.push_face_info(face);
+            ids.push(combined.push_face_info(face));
         }
         combined.set_sans_serif_family("MIR packaged UI font 0");
         Ok(Some(Self(
             FontSystem::new_with_locale_and_db("en-US".into(), combined),
             SwashCache::new(),
+            ids,
+            Vec::new(),
         )))
     }
 }
@@ -142,7 +245,7 @@ fn rasterize_control(
     }
     let size = size.map(|v| v.clamp(1, 2048));
     match fonts {
-        Some(GameFonts(fonts, cache)) => draw_shaped_caption(ui, tint, size, left_align, fonts, cache),
+        Some(GameFonts(fonts, cache, ..)) => draw_shaped_caption(ui, tint, size, left_align, fonts, cache),
         None => draw_caption(ui, tint, size, left_align),
     }
 }
@@ -182,6 +285,46 @@ fn draw_shaped_caption(
         [255; 3]
     };
     {
+        let (buffer, left, top) = layout_caption(ui, [width, height], left_align, fonts);
+        buffer.draw(
+            fonts,
+            cache,
+            Color::rgb(ink[0], ink[1], ink[2]),
+            |x, y, w, h, color| {
+                for dy in 0..h as i32 {
+                    for dx in 0..w as i32 {
+                        let (x, y) = (left + x + dx, top + y + dy);
+                        if !(0..width as i32).contains(&x) || !(0..height as i32).contains(&y) {
+                            continue;
+                        }
+                        let i = (y as usize * width as usize + x as usize) * 4;
+                        let alpha = u16::from(color.a());
+                        for (channel, value) in
+                            [color.r(), color.g(), color.b()].into_iter().enumerate()
+                        {
+                            rgba[i + channel] = if button {
+                                ((u16::from(value) * alpha
+                                    + u16::from(background[channel]) * (255 - alpha))
+                                    / 255) as u8
+                            } else {
+                                value
+                            };
+                        }
+                        rgba[i + 3] = if button { 255 } else { color.a() };
+                    }
+                }
+            },
+        );
+    }
+    DecodedTexture {
+        width,
+        height,
+        rgba,
+    }
+}
+
+// One shared layout for both raster and distance-field output.
+fn layout_caption(ui: &UiControl, [width,height]: [u32;2], left_align: bool, fonts: &mut FontSystem) -> (Buffer,i32,i32) {
         let font_size = height as f32 * 0.62;
         let line_height = height as f32 * 0.83;
         let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
@@ -226,41 +369,7 @@ fn draw_shaped_caption(
             .last()
             .map_or(0., |run| run.line_top + run.line_height);
         let top = ((height as f32 - text_height) * 0.5).round() as i32;
-        buffer.draw(
-            fonts,
-            cache,
-            Color::rgb(ink[0], ink[1], ink[2]),
-            |x, y, w, h, color| {
-                for dy in 0..h as i32 {
-                    for dx in 0..w as i32 {
-                        let (x, y) = (left + x + dx, top + y + dy);
-                        if !(0..width as i32).contains(&x) || !(0..height as i32).contains(&y) {
-                            continue;
-                        }
-                        let i = (y as usize * width as usize + x as usize) * 4;
-                        let alpha = u16::from(color.a());
-                        for (channel, value) in
-                            [color.r(), color.g(), color.b()].into_iter().enumerate()
-                        {
-                            rgba[i + channel] = if button {
-                                ((u16::from(value) * alpha
-                                    + u16::from(background[channel]) * (255 - alpha))
-                                    / 255) as u8
-                            } else {
-                                value
-                            };
-                        }
-                        rgba[i + 3] = if button { 255 } else { color.a() };
-                    }
-                }
-            },
-        );
-    }
-    DecodedTexture {
-        width,
-        height,
-        rgba,
-    }
+    (buffer,left,top)
 }
 
 /// Browser players use the browser font fallback, including system CJK fonts.
@@ -367,6 +476,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn msdf_uses_shaped_glyphs_and_preserves_fallbacks() {
+        let latin = include_bytes!("../tests/fixtures/ui-fonts/latin.ttf");
+        let hangul = include_bytes!("../tests/fixtures/ui-fonts/hangul.ttf");
+        let mut fonts = GameFonts::new(vec![latin.to_vec(), hangul.to_vec()]).unwrap().unwrap();
+        fonts.set_pages(&[
+            Some(crate::ui_msdf::build(latin, []).unwrap()),
+            Some(crate::ui_msdf::build(hangul, ['한', '글']).unwrap()),
+        ]).unwrap();
+        let mut label = crate::Entity::ui_control(UiKind::Label, [0.; 3]).ui.unwrap();
+        label.caption = "A 한글".into();
+        assert!(fonts.distance_caption(&label, [192,48], false).is_none());
+        for size in [[384,96], [512,128], [1024,256]] {
+            let texture = fonts.distance_caption(&label, size, false).unwrap();
+            assert!(texture.pixels.rgba.chunks_exact(4).any(|p| p[3] > 128));
+            assert!(texture.pixels.rgba.chunks_exact(4).any(|p| p[3] < 128));
+        }
+        label.caption = "A ☃".into();
+        assert!(fonts.distance_caption(&label, [256,128], false).is_none());
+        label.caption = "A".into();
+        label.kind = UiKind::TextField;
+        assert!(fonts.distance_caption(&label, [256,128], true).is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn narrow_native_caption_wraps_a_long_translation_inside_the_button() {
@@ -430,6 +563,7 @@ mod tests {
                 settings_button: false,
                 pinned_gear: None,
                 toggle_effect: None,
+                outline: None,
                 kind,
                 caption: "MIR 버튼".into(),
             };

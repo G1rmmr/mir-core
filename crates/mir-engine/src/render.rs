@@ -357,6 +357,23 @@ fn emitter_intensity(in: Output) -> f32 {
     if (in.receiver_surface_flags >> 8u) > 1u && (in.receiver_surface_flags & 144u) != 0u { return 0.; }
     return bitcast<f32>(in.emission_or_relief);
 }
+// The atlas stores distance in linear bytes, centered at 0.5 with a four-texel range.
+fn msdf_median(v: vec3<f32>) -> f32 {
+    return max(min(v.r, v.g), min(max(v.r, v.g), v.b));
+}
+fn msdf_srgb(v: vec3<f32>) -> vec3<f32> {
+    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+fn msdf_label(in: Output, texel: vec4<f32>, uv_width: vec2<f32>) -> vec4<f32> {
+    let texels_per_pixel = max(uv_width * vec2<f32>(textureDimensions(sprite_texture)), vec2<f32>(0.0001));
+    let screen_range = max(0.5 * dot(vec2<f32>(8.0), 1.0 / texels_per_pixel), 1.0);
+    let sd = msdf_median(texel.rgb) - 0.5;
+    let distance = sd * screen_range;
+    let fill = clamp(distance + 0.5, 0.0, 1.0);
+    let outer = clamp(distance + 0.5 + min(in.user_parameters.x, screen_range * 0.45), 0.0, 1.0);
+    let rgb = mix(msdf_srgb(in.user_parameters.yzw), msdf_srgb(in.color.rgb), fill / max(outer, 0.0001));
+    return vec4<f32>(rgb, outer * in.color.a);
+}
 fn shade(in: Output) -> vec4<f32> {
     let sheet = unpack_sheet(in.packed_sheet);
     let surface_flags = in.receiver_surface_flags & 255u;
@@ -394,6 +411,13 @@ fn shade(in: Output) -> vec4<f32> {
     // Derivatives of the unwrapped material coordinate avoid a discontinuity at repeated seams.
     let map_dx = dpdx(local_uv); let map_dy = dpdy(local_uv);
     let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
+    let label_width = fwidth(in.uv);
+    if in.disc == -0.25 || in.disc == -0.375 {
+        if in.disc == -0.375 && distance(in.uv, vec2<f32>(0.5)) > 0.5 { discard; }
+        let label = msdf_label(in, texel, label_width);
+        if label.a <= 0.001 { discard; }
+        return label;
+    }
     let sampled=texel*in.color;
     if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
     let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
@@ -586,7 +610,15 @@ struct WaterMask { @location(0) unused: vec4<f32>, @builtin(frag_depth) depth: f
         uv = clamp(uv, (sheet.xy + vec2<f32>(0.5)) / size,
             (sheet.xy + sheet.zw - vec2<f32>(0.5)) / size);
     }
-    let color = textureSample(sprite_texture, sprite_sampler, uv) * in.color;
+    let sample = textureSample(sprite_texture, sprite_sampler, uv);
+    let label_width = fwidth(in.uv);
+    if in.disc == -0.25 || in.disc == -0.375 {
+        if in.disc == -0.375 && distance(in.uv, vec2<f32>(0.5)) > 0.5 { discard; }
+        let label = msdf_label(in, sample, label_width);
+        if label.a <= 0.001 { discard; }
+        return label;
+    }
+    let color = sample * in.color;
     if color.a <= 0.001 || (in.disc > 0.5 && distance(in.uv, vec2<f32>(0.5)) > 0.5) {
         discard;
     }
@@ -1013,6 +1045,14 @@ impl FrameImage {
     }
 }
 
+/// Caption-cache counters since the last font/page replacement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiMsdfStats {
+    pub atlas_bytes: u64,
+    pub caption_texture_bytes: u64,
+    pub caption_uploads: u64,
+}
+
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
 pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1110,6 +1150,7 @@ pub struct Renderer {
     tile_stream: Option<tile_stream::TileStream>,
     silhouettes: crate::effects::Silhouettes,
     controls: BTreeMap<Uuid, control_texture::ControlTextures>,
+    msdf_uploads: u64,
     ui_fonts: Option<crate::ui_raster::GameFonts>,
     draw: DrawList,
     frame_stats: FrameStats,
@@ -1933,6 +1974,7 @@ impl Renderer {
             tile_stream: None,
             silhouettes: Default::default(),
             controls: BTreeMap::new(),
+            msdf_uploads: 0,
             ui_fonts: None,
             draw: DrawList {
                 quads: Vec::with_capacity(capacity),
@@ -1987,6 +2029,16 @@ impl Renderer {
         [width, height]: [u32; 2],
         rgba: &[u8],
     ) -> GpuTexture {
+        Self::upload_control_or_sprite(device, queue, layout, views, sampler, smooth_sampler,
+            [width, height], rgba, false)
+    }
+
+    fn upload_control_or_sprite(
+        device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout,
+        views: SpriteViews, sampler: &wgpu::Sampler, smooth_sampler: Option<&wgpu::Sampler>,
+        [width, height]: [u32; 2], rgba: &[u8], msdf: bool,
+    ) -> GpuTexture {
+        let views = if msdf { SpriteViews::SrgbOnly } else { views };
         let size = wgpu::Extent3d {
             width,
             height,
@@ -1998,7 +2050,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: if msdf { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: views.formats(),
         });
@@ -2370,8 +2422,30 @@ impl Renderer {
     /// An empty list restores the platform font stack used by legacy projects.
     pub fn set_ui_fonts(&mut self, fonts: Vec<Vec<u8>>) -> Result<(), String> {
         self.ui_fonts = crate::ui_raster::GameFonts::new(fonts)?;
+        self.msdf_uploads = 0;
         self.controls.clear();
         Ok(())
+    }
+
+    /// Install the optional build-time atlas pages in the current packaged font order.
+    pub fn set_ui_msdf(&mut self, pages: &[Option<crate::ui_msdf::Atlas>]) -> Result<(), String> {
+        if let Some(fonts) = self.ui_fonts.as_mut() {
+            fonts.set_pages(pages)?;
+        } else if !pages.is_empty() {
+            return Err("MSDF pages require packaged fonts".into());
+        }
+        self.controls.clear();
+        self.msdf_uploads = 0;
+        Ok(())
+    }
+
+    /// Cache memory and uploads of distance-field captions; base game bitmap captions excluded.
+    pub fn ui_msdf_stats(&self) -> UiMsdfStats {
+        UiMsdfStats {
+            atlas_bytes: self.ui_fonts.as_ref().map_or(0, crate::ui_raster::GameFonts::msdf_bytes),
+            caption_texture_bytes: self.controls.values().map(control_texture::ControlTextures::msdf_bytes).sum(),
+            caption_uploads: self.msdf_uploads,
+        }
     }
 
     /// Stage a development package on the existing presentation device and commit
@@ -2509,6 +2583,7 @@ impl Renderer {
     ) -> Result<(), String> {
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
+        self.set_ui_msdf(&game.ui_msdf)?;
         #[cfg(feature = "post-fx")]
         if crate::package::uses_camera_effects(&game.project) {
             self.prepare_camera_effects();
@@ -2721,7 +2796,7 @@ impl Renderer {
                 * Mat4::from_translation(visual.pivot_offset())
                 * Mat4::from_scale(Vec3::from(visual.size));
             let size = self.control_size(ui, projection * matrix);
-            let bytes = (size[0] * size[1] * 4) as usize;
+            let bytes = self.control_texture_budget(ui, size);
             if bytes <= *remaining {
                 // A goal label is absent from the runtime transforms until the goal is
                 // reached. Transient textures would be pruned on the first hidden frame.
@@ -2940,7 +3015,7 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                let bytes = size[0] as usize * size[1] as usize * 4;
+                let bytes = self.control_texture_budget(ui, size);
                 let focused = ui.kind.focusable()
                     .then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
                 for color in std::iter::once(visual.color).chain(focused) {
@@ -3547,6 +3622,15 @@ impl Renderer {
         crate::ui_raster::dimensions(extent(Vec3::X), extent(Vec3::Y))
     }
 
+    fn control_texture_budget(&self, ui: &crate::UiControl, size: [u32; 2]) -> usize {
+        let bytes = (size[0] * size[1] * 4) as usize;
+        if ui.kind == crate::UiKind::Label && size[1] >= 48
+            && self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf) {
+            let [w,h] = crate::ui_raster::distance_dimensions(size);
+            bytes.max((w*h*4) as usize)
+        } else { bytes }
+    }
+
     fn prepare_control_texture(
         &mut self,
         id: Uuid,
@@ -3561,18 +3645,21 @@ impl Renderer {
         if self.controls.get_mut(&id).is_some_and(|entry| entry.select(ui, color, size, pin)) {
             return;
         }
-        let pixels = crate::ui_raster::rasterize_entity(id, ui, color, size, self.ui_fonts.as_mut());
-        let texture = Self::upload_texture(
-            &self.device,
-            &self.queue,
-            &self.texture_layout,
-            self.sprite_views,
-            &self.transport_sampler,
-            None,
-            [pixels.width, pixels.height],
-            &pixels.rgba,
+        let distance = self.ui_fonts.as_mut().and_then(|fonts| fonts.distance_caption(
+            ui, size, crate::runtime::debug::is_overlay(id)));
+        let msdf = distance.is_some();
+        let (pixels, minimum_height) = if let Some(distance) = distance {
+            self.msdf_uploads = self.msdf_uploads.saturating_add(1);
+            (distance.pixels, distance.minimum_height)
+        } else {
+            (crate::ui_raster::rasterize_entity(id, ui, color, size, self.ui_fonts.as_mut()), 0)
+        };
+        let size = if msdf { [pixels.width, pixels.height] } else { size };
+        let texture = Self::upload_control_or_sprite(
+            &self.device, &self.queue, &self.texture_layout, self.sprite_views,
+            &self.transport_sampler, None, [pixels.width, pixels.height], &pixels.rgba, msdf,
         );
-        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size }, pin);
+        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size, msdf, minimum_height }, pin);
     }
 
     fn render_scene(
@@ -4770,6 +4857,7 @@ impl draw_list::Resources for Renderer {
         let size = self.control_size(ui, clip);
         self.prepare_control_texture(id, ui, color, size);
     }
+    fn control_is_msdf(&self, id: Uuid) -> bool { self.controls.get(&id).is_some_and(control_texture::ControlTextures::is_msdf) }
     fn lights(&mut self, list: &mut DrawList, count: usize) {
         self.draw_lights(list, count);
     }
@@ -5470,6 +5558,39 @@ mod tests {
         view.effects = CameraEffects::default();
         gpu.render(&scene, &view, None).unwrap();
         assert_eq!(gpu.pixels().unwrap(), sharp);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn msdf_gpu_outline_and_cache() {
+        use crate::{Entity, UiKind, UiOutline};
+        let font = include_bytes!("../tests/fixtures/ui-fonts/latin.ttf");
+        let mut gpu = pollster::block_on(Renderer::offscreen(512, 256)).unwrap();
+        gpu.set_ui_fonts(vec![font.to_vec()]).unwrap();
+        gpu.set_ui_msdf(&[Some(crate::ui_msdf::build(font, []).unwrap())]).unwrap();
+        let mut scene = crate::Project::new("MSDF probe".into(), "empty").unwrap().scene;
+        let mut title = Entity::ui_control(UiKind::Label, [0.;3]);
+        title.ui.as_mut().unwrap().caption = "A".into();
+        let id = title.id;
+        scene.entities.push(title);
+        let view = View { zoom: 0.8, grid: false, ..Default::default() };
+        gpu.render(&scene, &view, None).unwrap();
+        let original = gpu.pixels().unwrap();
+        assert!(gpu.controls[&id].is_msdf());
+        let before = gpu.ui_msdf_stats();
+        assert_eq!(before.caption_uploads, 1);
+        scene.entities[0].ui.as_mut().unwrap().outline = Some(UiOutline { width_px: 3, color: [255,0,0] });
+        gpu.render(&scene, &view, None).unwrap();
+        let outlined = gpu.pixels().unwrap();
+        assert_ne!(outlined, original);
+        assert!(outlined.chunks_exact(4).any(|p| p[0] > 150 && p[1] < 100 && p[2] < 100));
+        assert_eq!(before, gpu.ui_msdf_stats(), "outline changes must not upload again");
+        for zoom in [0.8, 0.65, 0.5] {
+            gpu.render(&scene, &View { zoom, ..view.clone() }, None).unwrap();
+        }
+        assert_eq!(before, gpu.ui_msdf_stats());
+        println!("MSDF backend {:?}, atlas {} B, caption {} B, uploads {}",gpu.adapter_backend,before.atlas_bytes,before.caption_texture_bytes,before.caption_uploads);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -41,6 +41,7 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
   let now = 0, tick!: () => void, draw!: () => void, ready: unknown;
   const calls: Call[] = [], pads: any[] = [];
   const fontLoads: unknown[] = [];
+  const msdfLoads: unknown[] = [];
   const published: any[] = [];
   const rendered: Call[] = [];
   let requests: string | undefined, camera: string | undefined, particleDraws: string | undefined;
@@ -109,9 +110,10 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
     ...(!legacy ? {render_with_particles(scene: string, view: string, particles: string) { rendered.push(["particles", scene, view, particles]); }} : {}),
     pick: () => null,
     set_ui_fonts(paths: string, assets: string) { fontLoads.push([JSON.parse(paths), JSON.parse(assets)]); },
+    set_ui_msdf(pages: string) { msdfLoads.push(JSON.parse(pages)); },
   })});
   worker.onmessage!({data: ready});
-  return {canvas, window, document, calls, pads, preview, fontLoads, published, rendered,
+  return {canvas, window, document, calls, pads, preview, fontLoads, msdfLoads, published, rendered,
     frameData(nextCamera?: string, nextParticles?: string) { camera = nextCamera; particleDraws = nextParticles; },
     deliverFrame() { worker.onmessage!({data: published.at(-1)}); },
     send(data: unknown) { self.onmessage!({data}); },
@@ -122,11 +124,15 @@ async function browser(legacy = false, packageData: object = {scene: {entities: 
 test("the renderer receives packaged fonts in project order", async () => {
   const paths = ["assets/ui.ttf", "assets/hangul.otf"];
   const assets = {"assets/hangul.otf": "dHdv", "assets/ui.ttf": "b25l"};
-  const {fontLoads} = await browser(false, {
+  const pages = [{glyphs: [], rgba: "AA=="}, null];
+  const {fontLoads, msdfLoads} = await browser(false, {
     project: {scene: {entities: []}, settings: {ui_fonts: paths}},
     ui_fonts: assets,
+    ui_msdf: pages,
   });
   assert.deepEqual(fontLoads, [[paths, assets]]);
+  assert.deepEqual(msdfLoads, [pages]);
+  assert.deepEqual((await browser()).msdfLoads, [[]]);
 });
 
 test("worker transfers particle sidecars and camera cuts clear optional view fields", async () => {

@@ -350,6 +350,9 @@ pub struct GamePackage {
     /// Base64 font bytes indexed by their project-relative asset paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ui_fonts: BTreeMap<String, String>,
+    /// Build-time linear glyph pages, in project font order. Legacy packages omit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_msdf: Vec<Option<crate::ui_msdf::Atlas>>,
     /// Atlas pages holding the textures that are neither inline PNGs nor archived.
     #[serde(default, skip_serializing_if = "TextureAtlas::is_empty")]
     pub atlas: TextureAtlas,
@@ -437,6 +440,7 @@ impl GamePackage {
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
             ui_fonts: BTreeMap::new(),
+            ui_msdf: Vec::new(),
             atlas: TextureAtlas::default(),
             archive: None,
         }
@@ -529,6 +533,7 @@ impl GamePackage {
         }
         self.project.validate()?;
         self.ui_font_bytes()?;
+        crate::ui_msdf::validate_pages(&self.ui_msdf, self.project.settings.ui_fonts.len())?;
         for path in self.project.scripts.keys().filter(|p| p.ends_with(".rs")) {
             if !self.project.rust_modules.contains_key(path) {
                 return Err(format!("Missing compiled Rust script: {path}"));

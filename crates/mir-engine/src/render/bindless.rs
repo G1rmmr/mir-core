@@ -52,7 +52,7 @@ fn source(views: SpriteViews) -> String {
             "@group(1) @binding(6) var sprite_table: binding_array<texture_2d<f32>>;\nfn shade(in: Output)",
             1,
         )
-        .replacen("textureDimensions(sprite_texture)", "textureDimensions(sprite_table[u32(in.user_parameters.w)])", 1)
+        .replacen("let size = vec2<f32>(textureDimensions(sprite_texture));", "let size = vec2<f32>(textureDimensions(sprite_table[u32(in.user_parameters.w)]));", 1)
         .replacen(
             "textureSample(sprite_texture, sprite_sampler, sample_uv)",
             "textureSample(sprite_table[u32(in.user_parameters.w)], sprite_sampler, sample_uv)",
