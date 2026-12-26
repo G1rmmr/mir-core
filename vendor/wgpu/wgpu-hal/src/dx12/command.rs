@@ -1234,7 +1234,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .layout
             .special_constants
             .as_ref()
-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+            .and_then(|sc| sc.indirect_dispatch.as_ref())
             .is_some()
         {
             self.update_root_elements();
@@ -1242,14 +1242,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.prepare_dispatch([0; 3]);
         }
 
-        let cmd_signature = &self
+        let cmd_signature = self
             .pass
             .layout
             .special_constants
             .as_ref()
-            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
-            .unwrap_or_else(|| &self.shared.cmd_signatures)
-            .dispatch;
+            .and_then(|sc| sc.indirect_dispatch.as_ref())
+            .unwrap_or(&self.shared.cmd_signatures.dispatch);
         unsafe {
             self.list.as_ref().unwrap().ExecuteIndirect(
                 cmd_signature,

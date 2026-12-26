@@ -26,7 +26,7 @@ type Digest = [u8; 32];
 const HEADER: usize = 32;
 const MAX_BYTECODE: usize = 4 * 1024 * 1024;
 
-fn hash(data: &[u8]) -> Option<Digest> {
+pub(super) fn hash(data: &[u8]) -> Option<Digest> {
     let mut out = [0; 32];
     // BCryptHash takes a 32-bit byte count. All pointers are borrowed for this call.
     u32::try_from(data.len()).ok()?;

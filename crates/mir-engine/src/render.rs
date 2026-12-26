@@ -1,6 +1,8 @@
 //! The same renderer is used by the browser viewport and winit player.
 mod draw_bundle;
 mod draw_list;
+mod startup;
+use startup::{LightingPipelines, PipelineNeeds};
 mod visibility;
 mod bindless;
 mod control_texture;
@@ -269,22 +271,15 @@ impl MaterialPipelines {
         format: wgpu::TextureFormat,
         modes: u8,
     ) -> Self {
-        let mut pipelines = Self {
-            shader,
-            msdf: false,
-            color: Default::default(),
-            #[cfg(feature = "post-fx")]
-            bloom: Default::default(),
-        };
+        let mut pipelines = Self::empty(shader, false);
         pipelines.ensure(device, layout, format, modes | blend_bit(crate::BlendMode::Alpha));
         pipelines
     }
 
-    /// Distance fields are optional; build their independent pipelines only when used.
-    fn new_msdf(shader: wgpu::ShaderModule) -> Self {
+    fn empty(shader: wgpu::ShaderModule, msdf: bool) -> Self {
         Self {
             shader,
-            msdf: true,
+            msdf,
             color: Default::default(),
             #[cfg(feature = "post-fx")]
             bloom: Default::default(),
@@ -299,6 +294,17 @@ impl MaterialPipelines {
         format: wgpu::TextureFormat,
         modes: u8,
     ) {
+        self.ensure_builtin(device, layout, format, modes, false);
+    }
+
+    fn ensure_builtin(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+        modes: u8,
+        parallel: bool,
+    ) {
         use crate::BlendMode::*;
         for (index, mode) in BLEND_MODES.into_iter().enumerate() {
             if modes & blend_bit(mode) == 0 || self.color[index].is_some() {
@@ -310,9 +316,14 @@ impl MaterialPipelines {
                 (true, Alpha | Additive) => "fs_msdf_main",
                 (true, Multiply | Screen) => "fs_msdf_premultiplied",
             };
-            self.color[index] = Some(primitive_pipeline(
+            let color = || primitive_pipeline(
                 device, layout, &self.shader, format, fragment, false, mode, false,
-            ));
+            );
+            #[cfg(not(feature = "post-fx"))]
+            {
+                let _ = parallel;
+                self.color[index] = Some(color());
+            }
             #[cfg(feature = "post-fx")]
             {
                 let fragment = match (self.msdf, mode) {
@@ -323,9 +334,12 @@ impl MaterialPipelines {
                     (true, Multiply) => "fs_msdf_lit_multiply",
                     (true, Screen) => "fs_msdf_lit_screen",
                 };
-                self.bloom[index] = Some(primitive_pipeline(
+                let bloom = || primitive_pipeline(
                     device, layout, &self.shader, format, fragment, false, mode, true,
-                ));
+                );
+                let (color, bloom) = startup::pair(parallel, color, bloom);
+                self.color[index] = Some(color);
+                self.bloom[index] = Some(bloom);
             }
         }
     }
@@ -346,10 +360,8 @@ struct PrimitivePipelines {
     sprites: MaterialPipelines,
     msdf: MaterialPipelines,
     game_hud_pipeline: wgpu::RenderPipeline,
-    direct_light: wgpu::RenderPipeline,
-    #[cfg(feature = "post-fx")]
-    emissive_light: wgpu::RenderPipeline,
-    water_capture_mask: wgpu::RenderPipeline,
+    lighting: Option<LightingPipelines>,
+    water_capture_mask: Option<wgpu::RenderPipeline>,
 }
 
 impl PrimitivePipelines {
@@ -358,27 +370,18 @@ impl PrimitivePipelines {
         pipeline_layout: &wgpu::PipelineLayout,
         game_hud_layout: &wgpu::PipelineLayout,
         format: wgpu::TextureFormat,
-        modes: u8,
+        eager_modes: Option<u8>,
         source: String,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MIR primitive shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let primitives = |fragment, direct, with_emission| {
-            primitive_pipeline(
-                device,
-                pipeline_layout,
-                &shader,
-                format,
-                fragment,
-                direct,
-                crate::BlendMode::Alpha,
-                with_emission,
-            )
+        let sprites = match eager_modes {
+            Some(modes) => MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes),
+            None => MaterialPipelines::empty(shader.clone(), false),
         };
-        let sprites = MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes);
-        let msdf = MaterialPipelines::new_msdf(shader.clone());
+        let msdf = MaterialPipelines::empty(shader.clone(), true);
         let game_hud_pipeline = primitive_pipeline(
             device,
             game_hud_layout,
@@ -389,19 +392,13 @@ impl PrimitivePipelines {
             crate::BlendMode::Alpha,
             false,
         );
-        let direct_light = primitives("fs_light", true, false);
-        #[cfg(feature = "post-fx")]
-        let emissive_light = primitives("fs_light_lit", true, true);
-        let water_capture_mask = primitives("fs_water_mask", false, false);
-        Self {
-            sprites,
-            msdf,
-            game_hud_pipeline,
-            direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
+        let mut pipelines = Self {
+            sprites, msdf, game_hud_pipeline, lighting: None, water_capture_mask: None,
+        };
+        if eager_modes.is_some() {
+            pipelines.prepare_world(device, pipeline_layout, format, PipelineNeeds::ALL, false);
         }
+        pipelines
     }
 }
 
@@ -585,22 +582,15 @@ pub struct Renderer {
     // itself is configured with its required base UNORM format and an sRGB view.
     config: wgpu::SurfaceConfiguration,
     canvas_config: Option<wgpu::SurfaceConfiguration>,
-    sprites: MaterialPipelines,
-    msdf: MaterialPipelines,
+    primitives: PrimitivePipelines,
+    overlays: Option<OverlayPipelines>,
+    parallel_pipelines: bool,
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
-    game_hud_pipeline: wgpu::RenderPipeline,
-    hud_depth_reset: Option<wgpu::RenderPipeline>,
     primitive_layout: wgpu::PipelineLayout,
     bindless: Option<bindless::Bindless>,
     material_pipelines: Vec<MaterialSlot>,
     material_programs_enabled: bool,
-    direct_light: wgpu::RenderPipeline,
-    #[cfg(feature = "post-fx")]
-    emissive_light: wgpu::RenderPipeline,
-    water_capture_mask: wgpu::RenderPipeline,
-    post: wgpu::RenderPipeline,
-    grain: wgpu::RenderPipeline,
     reflection: Option<reflection::Reflection>,
     lamp_data: wgpu::Buffer,
     last_lamps: Option<[[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]>,
@@ -1324,17 +1314,15 @@ impl Renderer {
         } else {
             None
         };
-        let PrimitivePipelines {
-            sprites, msdf, game_hud_pipeline, direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
-        } = PrimitivePipelines::new(
-            &device, &pipeline_layout, &game_hud_layout, format, 0,
+        let selective = adapter_backend == wgpu::Backend::Dx12;
+        let parallel_pipelines = selective && startup::parallel_enabled();
+        let primitives = PrimitivePipelines::new(
+            &device, &pipeline_layout, &game_hud_layout, format, (!selective).then_some(0),
             primitive_source(DEFAULT_MATERIAL, sprite_views),
         );
-        let OverlayPipelines { post, grain, hud_depth_reset } =
-            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None);
+        let overlays = (!selective).then(|| {
+            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None)
+        });
         let capacity = 1;
         let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let visibility = if enable_visibility {
@@ -1393,11 +1381,10 @@ impl Renderer {
             queue,
             config,
             canvas_config,
-            sprites,
-            msdf,
+            primitives,
+            overlays,
+            parallel_pipelines,
             blend_modes: 0,
-            game_hud_pipeline,
-            hud_depth_reset,
             primitive_layout: pipeline_layout,
             bindless,
             #[cfg(feature = "render-allocation-audit")]
@@ -1414,12 +1401,6 @@ impl Renderer {
             game_submissions: None,
             material_pipelines: Vec::new(),
             material_programs_enabled: true,
-            direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
-            post,
-            grain,
             reflection: None,
             last_lamps: None,
             last_camera: None,
@@ -1911,8 +1892,8 @@ impl Renderer {
     pub fn set_ui_msdf(&mut self, pages: &[Option<crate::ui_msdf::Atlas>]) -> Result<(), String> {
         if let Some(fonts) = self.ui_fonts.as_mut() {
             fonts.set_pages(pages)?;
-            if fonts.has_msdf() {
-                self.msdf.ensure(&self.device, &self.primitive_layout, self.config.format,
+            if fonts.has_msdf() && self.adapter_backend != wgpu::Backend::Dx12 {
+                self.primitives.msdf.ensure(&self.device, &self.primitive_layout, self.config.format,
                     self.blend_modes | blend_bit(crate::BlendMode::Alpha));
             }
         } else if !pages.is_empty() {
@@ -2112,9 +2093,21 @@ impl Renderer {
             self.blend_modes |= blend_bit(visual.blend);
             false
         });
-        self.sprites.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
-        if self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf) {
-            self.msdf.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
+        let needs = PipelineNeeds::package(&game.project);
+        self.primitives.prepare_world(
+            &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
+        );
+        if needs.overlays {
+            self.overlays.get_or_insert_with(|| OverlayPipelines::new(
+                &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
+            ));
+        }
+        // Packaged captions go through fs_game_hud. Editor previews may also
+        // draw them into the world and prepare their own mode on demand.
+        if self.adapter_backend != wgpu::Backend::Dx12
+            && self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf)
+        {
+            self.primitives.msdf.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
         }
         let per_entity = if crate::package::any_visual(&game.project, crate::Visual::is_sliced) {
             9
@@ -3575,25 +3568,48 @@ impl Renderer {
                 bindless.merge(&mut self.draw);
             }
         }
-        // A blend mode the loaded game did not declare (an editor scene) is built here.
+        // Offscreen callers and the editor can submit scenes without loading a package.
+        // Resolve their actual batches before encoding. Do not build world pipelines
+        // for the HUD, bindless draws or light discs.
+        let mut needs = PipelineNeeds::default();
         for (_, style) in &self.draw.batches {
-            let pipelines = if style.msdf {
-                &mut self.msdf
-            } else {
-                match style.material {
-                    Some(slot) => match &mut self.material_pipelines[slot].pipeline {
-                        Ok(pipelines) => pipelines,
-                        Err(_) => &mut self.sprites,
-                    },
-                    None => &mut self.sprites,
+            if !draw_list::is_world(style, false, hud) {
+                if !game {
+                    if style.msdf {
+                        needs.msdf |= blend_bit(crate::BlendMode::Alpha);
+                    } else {
+                        needs.sprites |= blend_bit(crate::BlendMode::Alpha);
+                    }
                 }
-            };
-            pipelines.ensure(
-                &self.device,
-                &self.primitive_layout,
-                self.config.format,
-                blend_bit(style.blend),
-            );
+                continue;
+            }
+            match style.texture {
+                Some(TextureSource::Bindless) => continue,
+                Some(TextureSource::LightDepth) => {
+                    needs.lighting = true;
+                    continue;
+                }
+                Some(TextureSource::Reflection) => needs.water = true,
+                _ => {}
+            }
+            let mode = blend_bit(style.blend);
+            if style.msdf {
+                needs.msdf |= mode;
+            } else if let Some(slot) = style.material
+                && let Ok(pipelines) = &mut self.material_pipelines[slot].pipeline
+            {
+                pipelines.ensure(&self.device, &self.primitive_layout, self.config.format, mode);
+            } else {
+                needs.sprites |= mode;
+            }
+        }
+        self.primitives.prepare_world(
+            &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
+        );
+        if scan || grain {
+            self.overlays.get_or_insert_with(|| OverlayPipelines::new(
+                &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
+            ));
         }
         let quads = self.draw.quads.len() as u32;
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -3783,7 +3799,7 @@ impl Renderer {
             self.transport.as_ref().map_or(&self.white.bind_group, |field| &field.group)
         };
         let has_controls = hud && has_hud_draws;
-        let hud_depth_reset = self.hud_depth_reset.as_ref().filter(|_| {
+        let hud_depth_reset = self.overlays.as_ref().and_then(|p| p.hud_depth_reset.as_ref()).filter(|_| {
             game && has_controls && !scan && !grain && !filter
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -3829,11 +3845,11 @@ impl Renderer {
         if has_controls {
             for (range, style) in draw_list::hud_batches(&self.draw.batches) {
                 let pipeline = if game {
-                    &self.game_hud_pipeline
+                    &self.primitives.game_hud_pipeline
                 } else if style.msdf {
-                    self.msdf.color[0].as_ref().expect("MSDF alpha pipeline prepared with font pages")
+                    self.primitives.msdf.color[0].as_ref().expect("MSDF alpha pipeline prepared with font pages")
                 } else {
-                    self.sprites.color[0].as_ref().unwrap()
+                    self.primitives.sprites.color[0].as_ref().unwrap()
                 };
                 let group = match &style.texture {
                     Some(TextureSource::DebugWire) => &self.white.bind_group,
@@ -3969,7 +3985,7 @@ impl Renderer {
                             Some(TextureSource::DebugWire) => unreachable!("debug wires draw in the controls pass"),
                             Some(TextureSource::LightDepth) => &self.white.bind_group,
                             Some(TextureSource::Reflection) if reflect_pass => {
-                                draws.push_with_args(&self.water_capture_mask, &self.white.bind_group, range.clone(), args);
+                                draws.push_with_args(self.primitives.water_capture_mask.as_ref().expect("reflection mask prepared"), &self.white.bind_group, range.clone(), args);
                                 continue;
                             }
                             Some(TextureSource::Reflection) => &self.reflection.as_ref().unwrap().sampled,
@@ -4001,15 +4017,15 @@ impl Renderer {
                             self.frame_stats.bindless_draws += 1;
                             &table.pipelines
                         } else if style.msdf {
-                            &self.msdf
+                            &self.primitives.msdf
                         } else {
                             style.material.and_then(|slot| self.material_pipelines[slot].pipeline.as_ref().ok())
-                                .unwrap_or(&self.sprites)
+                                .unwrap_or(&self.primitives.sprites)
                         };
                         let mode = style.blend as usize;
                         let built = "blend pipelines are built after the entity pass";
                         let pipeline = if direct {
-                                &self.direct_light
+                                &self.primitives.lighting.as_ref().expect(built).direct
                             } else {
                                 sprites.color[mode].as_ref().expect(built)
                             };
@@ -4017,7 +4033,7 @@ impl Renderer {
                         let pipeline = if mask.is_none() {
                                 pipeline
                             } else if direct {
-                                &self.emissive_light
+                                &self.primitives.lighting.as_ref().expect(built).emissive
                             } else {
                                 sprites.bloom[mode].as_ref().expect(built)
                             };
@@ -4081,11 +4097,11 @@ impl Renderer {
                         pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
                     }
                     if scan {
-                        pass.set_pipeline(&self.post);
+                        pass.set_pipeline(&self.overlays.as_ref().expect("overlay prepared").post);
                         pass.draw(0..3, 0..1);
                     }
                     if grain {
-                        pass.set_pipeline(&self.grain);
+                        pass.set_pipeline(&self.overlays.as_ref().expect("overlay prepared").grain);
                         let seed = (self.presented_frames.saturating_add(self.retained_solid_frames) % 65521) as u32;
                         pass.draw(0..3, seed..seed + 1);
                     }

@@ -630,7 +630,7 @@ impl Renderer {
                     &self.primitive_layout,
                     &self.game_hud_layout,
                     self.config.format,
-                    0b1111,
+                    Some(0b1111),
                     code,
                 )
             })?)
@@ -785,19 +785,14 @@ impl Renderer {
         };
 
         if let Some(pipelines) = builtins {
-            self.sprites = pipelines.sprites;
-            self.game_hud_pipeline = pipelines.game_hud_pipeline;
-            self.direct_light = pipelines.direct_light;
-            #[cfg(feature = "post-fx")]
-            {
-                self.emissive_light = pipelines.emissive_light;
-            }
-            self.water_capture_mask = pipelines.water_capture_mask;
+            // MSDF has its own shader and may already have resident modes.
+            self.primitives.sprites = pipelines.sprites;
+            self.primitives.game_hud_pipeline = pipelines.game_hud_pipeline;
+            self.primitives.lighting = pipelines.lighting;
+            self.primitives.water_capture_mask = pipelines.water_capture_mask;
         }
         if let Some(pipelines) = overlays {
-            self.post = pipelines.post;
-            self.grain = pipelines.grain;
-            self.hud_depth_reset = pipelines.hud_depth_reset;
+            self.overlays = Some(pipelines);
         }
         if let Some(pipeline) = composition {
             self.replace_composition_pipeline(pipeline);
