@@ -73,7 +73,18 @@ blur samples to its image. For runtime changes use
 recording inputs for replay also records `Action::SetCameraEffects`.
 Native and web export require a compatible player profile for authored
 camera effects. Hosts dynamically enabling effects should prepare resources
-before frame processing.
+before frame processing. Incompatible player templates identify the first
+scene, prefab, or compiled script that requires the capability.
+
+Effects belong to the selected camera entity, not its follow target.
+Selecting another authored camera uses that camera's own settings, even
+when both follow the same target. A scripted follow changes the tracked
+entity without transferring camera effects to the new target. Director-sequence camera cuts use a temporary neutral view without
+authored camera effects or secondary overlays; when the cut ends, the
+authored view and its effects resume. If no authored camera can be resolved
+(for example, its target is missing), the next eligible primary or first
+available camera is selected. Legacy or default views without an authored
+camera use neutral effects.
 
 ## Perspective cameras in a future renderer
 
