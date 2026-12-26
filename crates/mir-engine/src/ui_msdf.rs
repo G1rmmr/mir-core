@@ -4,13 +4,26 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
+use skrifa::{
+    FontRef, MetadataProvider,
+    instance::Size,
+    outline::{
+        DrawSettings, OutlinePen,
+        pen::{ControlBoundsPen, PathStyle},
+    },
+    raw::TableProvider,
+};
 use std::collections::BTreeSet;
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
+/// Pixels per em at the baked atlas scale.
 pub const EM: f32 = 32.;
+/// Signed distance in atlas pixels from the contour to either encoding limit.
 pub const RANGE: f32 = 4.;
+/// Side length in pixels of one square glyph tile.
 pub const CELL: u32 = 48;
+/// Number of glyph tiles in an atlas row.
 pub const COLUMNS: u32 = 16;
+/// Maximum number of unique glyphs baked into a font page.
 pub const MAX_GLYPHS: usize = 192;
 const MAX_EDGES: usize = 256;
 const CHANNELS: [u8; 3] = [0b110, 0b101, 0b011];
@@ -20,10 +33,15 @@ const CHANNELS: [u8; 3] = [0b110, 0b101, 0b011];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Glyph {
+    /// Glyph index in the packaged font, independent of the Unicode code point.
     pub id: u16,
+    /// Horizontal offset from the glyph origin to the padded left edge.
     pub left: i16,
+    /// Vertical offset from the baseline to the padded top edge, positive downward.
     pub top: i16,
+    /// Width in pixels of the populated tile region, including padding.
     pub width: u8,
+    /// Height in pixels of the populated tile region, including padding.
     pub height: u8,
 }
 
@@ -31,12 +49,14 @@ pub struct Glyph {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Atlas {
+    /// Glyphs in ascending ID order, one per tile in row-major order.
     pub glyphs: Vec<Glyph>,
     /// Raw linear RGBA8 in row-major order, encoded as base64 for JSON.
     pub rgba: String,
 }
 
 impl Atlas {
+    /// Returns the page width and height in pixels, with at least one tile row.
     pub fn dimensions(&self) -> [u32; 2] {
         [
             CELL * COLUMNS,
@@ -44,6 +64,7 @@ impl Atlas {
         ]
     }
 
+    /// Validates the glyph metadata and decodes the linear RGBA8 page.
     pub fn decode(&self) -> Result<Vec<u8>, String> {
         if self.glyphs.len() > MAX_GLYPHS
             || self.glyphs.windows(2).any(|g| g[0].id >= g[1].id)
@@ -73,6 +94,7 @@ impl Atlas {
         Ok(pixels)
     }
 
+    /// Returns the glyph and the pixel coordinates of its tile origin, if present.
     pub fn glyph(&self, id: u16) -> Option<(Glyph, [u32; 2])> {
         let i = self.glyphs.binary_search_by_key(&id, |g| g.id).ok()?;
         Some((
@@ -104,6 +126,7 @@ struct Edge {
 struct Outline {
     edges: Vec<Edge>,
     contours: Vec<usize>,
+    bounds: ControlBoundsPen,
     first: Vec2,
     last: Vec2,
     scale: f32,
@@ -205,23 +228,27 @@ impl Outline {
         }
     }
 }
-impl OutlineBuilder for Outline {
+impl OutlinePen for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         if self.contours.len() >= MAX_EDGES {
             self.overflow = true;
             return;
         }
+        self.bounds.move_to(x, y);
         self.contours.push(self.edges.len());
         self.first = self.point(x, y);
         self.last = self.first;
     }
     fn line_to(&mut self, x: f32, y: f32) {
+        self.bounds.line_to(x, y);
         self.line(self.point(x, y));
     }
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.bounds.quad_to(x1, y1, x, y);
         self.quadratic(self.last, self.point(x1, y1), self.point(x, y), 0);
     }
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.bounds.curve_to(x1, y1, x2, y2, x, y);
         self.cubic(
             self.last,
             self.point(x1, y1),
@@ -279,22 +306,27 @@ fn field(edges: &[Edge], p: Vec2) -> [u8; 4] {
 /// Build a page from Latin/number/punctuation plus explicitly requested glyphs.
 /// Glyphs outside the bounded cell/outline budget are intentionally omitted.
 pub fn build(font: &[u8], extra: impl IntoIterator<Item = char>) -> Result<Atlas, String> {
-    let mut face = Face::parse(font, 0).map_err(|_| "Cannot parse font for MSDF atlas")?;
+    const INVALID_FONT: &str = "Cannot parse font for MSDF atlas";
+    let face = FontRef::from_index(font, 0).map_err(|_| INVALID_FONT)?;
+    let units = face.head().map_err(|_| INVALID_FONT)?.units_per_em();
+    let count = face.maxp().map_err(|_| INVALID_FONT)?.num_glyphs();
+    if !(16..=16384).contains(&units) || count == 0 || face.hhea().is_err() {
+        return Err(INVALID_FONT.into());
+    }
     // UI captions use cosmic-text Attrs::new() (Weight::NORMAL). Swash applies
     // that value to the variable wght axis, rather than using the font's default
     // instance. Bake the same instance so switching tiers does not change weight.
-    let weight_tag = ttf_parser::Tag::from_bytes(b"wght");
-    if let Some(axis) = face.variation_axes().into_iter().find(|axis| axis.tag == weight_tag) {
-        let weight = 400_f32.clamp(axis.min_value, axis.max_value);
-        face.set_variation(weight_tag, weight)
-            .ok_or("Cannot select normal weight for MSDF atlas")?;
-    }
+    // Skrifa clamps to the axis range and ignores axes absent from static fonts.
+    let location = face.axes().location([("wght", 400.)]);
+    let charmap = face.charmap();
+    let outlines = face.outline_glyphs();
     let mut ids = BTreeSet::new();
     for ch in ('!'..='~').chain(extra) {
-        if let Some(id) = face.glyph_index(ch)
-            && id.0 != 0
+        if let Some(glyph) = charmap.map(ch)
+            && let Ok(id) = u16::try_from(glyph.to_u32())
+            && (1..count).contains(&id)
         {
-            ids.insert(id.0);
+            ids.insert(id);
         }
         if ids.len() >= MAX_GLYPHS {
             break;
@@ -303,21 +335,37 @@ pub fn build(font: &[u8], extra: impl IntoIterator<Item = char>) -> Result<Atlas
     let mut glyphs = Vec::new();
     let mut tiles = Vec::new();
     for id in ids {
+        let Some(glyph) = outlines.get(id.into()) else {
+            continue;
+        };
         let mut outline = Outline {
-            scale: EM / f32::from(face.units_per_em()),
+            scale: EM / f32::from(units),
             ..Default::default()
         };
-        let Some(bounds) = face.outline_glyph(GlyphId(id), &mut outline) else {
-            continue;
-        };
-        if outline.overflow || outline.edges.is_empty() {
+        // Preserve contour start order when a TrueType contour begins off-curve.
+        let settings = DrawSettings::unhinted(Size::unscaled(), &location)
+            .with_path_style(PathStyle::HarfBuzz);
+        if glyph.draw(settings, &mut outline).is_err()
+            || outline.overflow
+            || outline.edges.is_empty()
+        {
             continue;
         }
+        let Some(bounds) = outline.bounds.bounding_box() else {
+            continue;
+        };
+        // Atlas v1 uses integral control bounds in font units before scaling.
+        let coords = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max].map(f32::trunc);
+        let valid = f32::from(i16::MIN)..=f32::from(i16::MAX);
+        if !coords.iter().all(|v| valid.contains(v)) {
+            continue;
+        }
+        let [x_min, y_min, x_max, y_max] = coords;
         let pad = RANGE + 1.;
-        let left = (f32::from(bounds.x_min) * outline.scale - pad).floor();
-        let top = (-f32::from(bounds.y_max) * outline.scale - pad).floor();
-        let right = (f32::from(bounds.x_max) * outline.scale + pad).ceil();
-        let bottom = (-f32::from(bounds.y_min) * outline.scale + pad).ceil();
+        let left = (x_min * outline.scale - pad).floor();
+        let top = (-y_max * outline.scale - pad).floor();
+        let right = (x_max * outline.scale + pad).ceil();
+        let bottom = (-y_min * outline.scale + pad).ceil();
         let (w, h) = ((right - left) as u32, (bottom - top) as u32);
         if w == 0 || h == 0 || w > CELL || h > CELL || left.abs() > 256. || top.abs() > 256. {
             continue;
@@ -384,12 +432,21 @@ mod tests {
         // 70-unit stem; normal weight has a 330-unit stem.
         let variable = include_bytes!("../tests/fixtures/ui-fonts/weight-variable.ttf");
         let regular = include_bytes!("../tests/fixtures/ui-fonts/weight-regular.ttf");
-        let original = Face::parse(variable, 0).unwrap();
-        let id = original.glyph_index('A').unwrap();
-        let default_bounds = original.glyph_bounding_box(id).unwrap();
-        let expected = Face::parse(regular, 0).unwrap().glyph_bounding_box(id).unwrap();
-        assert_ne!(default_bounds, expected, "fixture must have a non-normal default");
-        assert_eq!(build(variable, []).unwrap(), build(regular, []).unwrap());
+        let default_bounds = |font: &[u8]| {
+            let face = FontRef::new(font).unwrap();
+            let id = face.charmap().map('A').unwrap();
+            face.glyph_metrics(Size::unscaled(), skrifa::instance::LocationRef::default())
+                .bounds(id)
+                .unwrap()
+        };
+        assert_ne!(
+            default_bounds(variable),
+            default_bounds(regular),
+            "fixture must have a non-normal default"
+        );
+        let baked = build(variable, []).unwrap();
+        assert!(!baked.glyphs.is_empty());
+        assert_eq!(baked, build(regular, []).unwrap());
     }
 
     #[test]

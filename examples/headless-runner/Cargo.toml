@@ -18,3 +18,8 @@ mir-engine = { path = "../../crates/mir-engine", default-features = false }
 render = ["mir-engine/render"]
 
 [workspace]
+
+# Only the fontdb compatibility adapter is needed here. This runner still
+# exercises upstream wgpu and physics without MIR's runtime patches.
+[patch.crates-io]
+fontdb = { path = "../../compat/fontdb" }

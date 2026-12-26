@@ -969,7 +969,9 @@ impl UiKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiOutline {
+    /// Outline thickness in screen pixels, from zero through three.
     pub width_px: u8,
+    /// Outline color in red, green and blue sRGB channel order.
     pub color: [u8; 3],
 }
 

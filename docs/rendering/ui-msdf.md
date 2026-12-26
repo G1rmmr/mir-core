@@ -6,6 +6,12 @@ Unicode code point. Latin printable ASCII is considered first, then characters
 in authored captions and their English alternatives. Unsupported outlines,
 large glyphs and glyphs above the page budget are omitted.
 
+Skrifa reads unhinted outlines in font units. Existing packages keep their
+serialized pages. Rebuilding may change individual distance samples because
+font parsers can interpolate curves differently. The workspace and standalone
+runner forward cosmic-text's fontdb 0.23 API to 0.24 through `compat/fontdb`.
+Remove the adapter and both Cargo patches when cosmic-text accepts 0.24.
+
 The v1 representation is 32 pixels per em, four texels of signed distance on
 either side of the contour, 48×48 cells, and up to 192 glyphs per font. RGB
 contains the three corner-colored distance channels; alpha contains the true

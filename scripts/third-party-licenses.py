@@ -74,6 +74,10 @@ def dependency_closure(packages):
                 relative = location.relative_to(root).as_posix()
             except ValueError:
                 relative = None
+            # MIR's forwarding crate contains no third-party source. The
+            # upstream fontdb release stays in the closure and notices.
+            if (name, relative) == ("fontdb", "compat/fontdb"):
+                continue
             if relative is None or not relative.startswith("vendor/"):
                 if name in PUBLIC:
                     continue

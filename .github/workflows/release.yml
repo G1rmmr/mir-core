@@ -141,7 +141,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype6-dev
       # Separate builds: one `cargo build -p mir-cli -p mir-player` would unify features and
       # link the player's render and native-audio engine features into the mir command.
       - name: Build the player template and the mir command

@@ -549,8 +549,11 @@ impl FrameImage {
 /// Caption-cache counters since the last font/page replacement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UiMsdfStats {
+    /// Decoded MSDF page bytes held by the loaded UI fonts.
     pub atlas_bytes: u64,
+    /// Texture bytes held by cached MSDF captions.
     pub caption_texture_bytes: u64,
+    /// MSDF caption texture uploads since the font cache was reset.
     pub caption_uploads: u64,
 }
 

@@ -1,0 +1,18 @@
+# cosmic-text 0.15 requests fontdb 0.23. Forward the API it uses to the
+# maintained release until cosmic-text supports fontdb 0.24 directly.
+[package]
+name = "fontdb"
+version = "0.23.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["std", "fs", "memmap", "fontconfig"]
+std = ["upstream/std"]
+fs = ["upstream/fs"]
+memmap = ["upstream/memmap"]
+fontconfig = ["upstream/fontconfig"]
+
+[dependencies]
+upstream = { package = "fontdb", version = "0.24", default-features = false }
