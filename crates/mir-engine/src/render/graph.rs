@@ -382,7 +382,9 @@ impl ViewKey {
         if self.hud {
             [color, _] = graph.add(Hud, &[color, history], [output, Storage::Depth]);
         }
-        if self.distance_debug && let Some(field) = distance_field {
+        if self.distance_debug
+            && let Some(field) = distance_field
+        {
             color = graph.write(DistanceDebug, &[color, field], output);
         }
         if self.copy_to_output {

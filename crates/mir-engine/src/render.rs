@@ -331,9 +331,17 @@ impl MaterialPipelines {
                 (true, Alpha | Additive) => "fs_msdf_main",
                 (true, Multiply | Screen) => "fs_msdf_premultiplied",
             };
-            let color = || primitive_pipeline(
-                device, layout, &self.shader, format, fragment, PrimitiveBlend::Sprite(mode), false,
-            );
+            let color = || {
+                primitive_pipeline(
+                    device,
+                    layout,
+                    &self.shader,
+                    format,
+                    fragment,
+                    PrimitiveBlend::Sprite(mode),
+                    false,
+                )
+            };
             #[cfg(not(feature = "post-fx"))]
             {
                 let _ = parallel;
@@ -349,9 +357,17 @@ impl MaterialPipelines {
                     (true, Multiply) => "fs_msdf_lit_multiply",
                     (true, Screen) => "fs_msdf_lit_screen",
                 };
-                let bloom = || primitive_pipeline(
-                    device, layout, &self.shader, format, fragment, PrimitiveBlend::Sprite(mode), true,
-                );
+                let bloom = || {
+                    primitive_pipeline(
+                        device,
+                        layout,
+                        &self.shader,
+                        format,
+                        fragment,
+                        PrimitiveBlend::Sprite(mode),
+                        true,
+                    )
+                };
                 let (color, bloom) = startup::pair(parallel, color, bloom);
                 self.color[index] = Some(color);
                 self.bloom[index] = Some(bloom);
@@ -1112,14 +1128,25 @@ impl Renderer {
             }
         }
         Self::from_device(
-            RenderSurface { surface, config, canvas_config }, device, queue, device_lost,
+            RenderSurface {
+                surface,
+                config,
+                canvas_config,
+            },
+            device,
+            queue,
+            device_lost,
             (adapter_name, adapter_backend, sprite_views),
             DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
         ).await
     }
 
     async fn from_device(
-        RenderSurface { surface, config, canvas_config }: RenderSurface,
+        RenderSurface {
+            surface,
+            config,
+            canvas_config,
+        }: RenderSurface,
         device: wgpu::Device,
         queue: wgpu::Queue,
         device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1235,9 +1262,17 @@ impl Renderer {
             ..Default::default()
         });
         let white = Self::upload_texture(
-            &device, &queue,
-            TextureBinding { layout: &texture_layout, views: sprite_views, sampler: &sampler, smooth_sampler: None },
-            [1, 1], &[255; 4], false,
+            &device,
+            &queue,
+            TextureBinding {
+                layout: &texture_layout,
+                views: sprite_views,
+                sampler: &sampler,
+                smooth_sampler: None,
+            },
+            [1, 1],
+            &[255; 4],
+            false,
         );
         let light_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Polar blocker depths and owners"),
@@ -1502,19 +1537,29 @@ impl Renderer {
     }
     fn upload_sprite(&self, image: &crate::texture::DecodedTexture) -> GpuTexture {
         Self::upload_texture(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
             TextureBinding {
-                layout: &self.texture_layout, views: self.sprite_views,
-                sampler: &self.sampler, smooth_sampler: Some(&self.transport_sampler),
+                layout: &self.texture_layout,
+                views: self.sprite_views,
+                sampler: &self.sampler,
+                smooth_sampler: Some(&self.transport_sampler),
             },
-            [image.width, image.height], &image.rgba, false,
+            [image.width, image.height],
+            &image.rgba,
+            false,
         )
     }
 
     fn upload_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        TextureBinding { layout, views, sampler, smooth_sampler }: TextureBinding<'_>,
+        TextureBinding {
+            layout,
+            views,
+            sampler,
+            smooth_sampler,
+        }: TextureBinding<'_>,
         [width, height]: [u32; 2],
         rgba: &[u8],
         msdf: bool,
@@ -1640,10 +1685,7 @@ impl Renderer {
             id,
             crate::effects::alpha_outline(decoded.width, decoded.height, &decoded.rgba),
         );
-        self.textures.insert(
-            id,
-            self.upload_sprite(&decoded),
-        );
+        self.textures.insert(id, self.upload_sprite(&decoded));
         Ok(())
     }
     /// Textures and atlas pages resident on the GPU.
@@ -2329,12 +2371,17 @@ impl Renderer {
             let silhouette =
                 crate::effects::alpha_outline(decoded.width, decoded.height, &decoded.rgba);
             let texture = Self::upload_texture(
-                &self.device, &self.queue,
+                &self.device,
+                &self.queue,
                 TextureBinding {
-                    layout: &self.texture_layout, views: self.sprite_views,
-                    sampler: &self.sampler, smooth_sampler: Some(&self.transport_sampler),
+                    layout: &self.texture_layout,
+                    views: self.sprite_views,
+                    sampler: &self.sampler,
+                    smooth_sampler: Some(&self.transport_sampler),
                 },
-                [decoded.width, decoded.height], &decoded.rgba, false,
+                [decoded.width, decoded.height],
+                &decoded.rgba,
+                false,
             );
             staged.push((id, texture, silhouette));
         }
@@ -3140,12 +3187,17 @@ impl Renderer {
         };
         let size = if msdf { [pixels.width, pixels.height] } else { size };
         let texture = Self::upload_texture(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
             TextureBinding {
-                layout: &self.texture_layout, views: self.sprite_views,
-                sampler: &self.transport_sampler, smooth_sampler: None,
+                layout: &self.texture_layout,
+                views: self.sprite_views,
+                sampler: &self.transport_sampler,
+                smooth_sampler: None,
             },
-            [pixels.width, pixels.height], &pixels.rgba, msdf,
+            [pixels.width, pixels.height],
+            &pixels.rgba,
+            msdf,
         );
         self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size, msdf, minimum_height }, pin);
     }
@@ -3448,7 +3500,9 @@ impl Renderer {
                     rows,
                     projection: framing_active.then_some(projection),
                 },
-                flags, walls, lights,
+                flags,
+                walls,
+                lights,
             );
             if self
                 .transport
@@ -3685,9 +3739,15 @@ impl Renderer {
                     None
                 };
                 visibility.prepare(
-                    &self.device, &self.queue, &self.camera, quad_buffer,
+                    &self.device,
+                    &self.queue,
+                    &self.camera,
+                    quad_buffer,
                     visibility::FrameInput {
-                        batches, quads, occluder, inputs_changed: camera_changed || quads_changed,
+                        batches,
+                        quads,
+                        occluder,
+                        inputs_changed: camera_changed || quads_changed,
                     },
                 )
             } else {
@@ -4081,8 +4141,14 @@ impl Renderer {
                 #[cfg(feature = "post-fx")]
                 graph::PassKind::Filter(effect) => {
                     self.filters.as_ref().unwrap().encode(
-                        step, effect, &mut encoder,
-                        filters::FilterView { output: target, authored: custom_passes, clip },
+                        step,
+                        effect,
+                        &mut encoder,
+                        filters::FilterView {
+                            output: target,
+                            authored: custom_passes,
+                            clip,
+                        },
                         #[cfg(not(target_arch = "wasm32"))]
                         self.camera_effect_timer.as_ref(),
                         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]

@@ -356,7 +356,11 @@ impl Filters {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         pass_batch: Option<&super::profiling::PassBatch>,
     ) {
-        let FilterView { output, authored, clip } = view;
+        let FilterView {
+            output,
+            authored,
+            clip,
+        } = view;
         let (name, pipeline) = match effect {
             Effect::BloomExtract => ("Downsample visible emitters", &self.extract),
             Effect::BloomHorizontal => ("Horizontal blur", &self.horizontal),

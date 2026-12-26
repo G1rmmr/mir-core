@@ -27,9 +27,13 @@ use wasmtime::{
 // Wasmtime's native Val is Copy. Wasmi on the web only implements Clone.
 fn global_value(value: &Val) -> Val {
     #[cfg(not(target_arch = "wasm32"))]
-    { *value }
+    {
+        *value
+    }
     #[cfg(target_arch = "wasm32")]
-    { value.clone() }
+    {
+        value.clone()
+    }
 }
 
 fn host_error(message: impl Into<String>) -> Error {
@@ -2585,13 +2589,7 @@ fn schema_field<'a>(
 }
 
 /// Entity, component and field names of a cross-entity field call.
-fn foreign_field(
-    memory: &[u8],
-    c: u32,
-    n: u32,
-    f: u32,
-    m: u32,
-) -> Result<(&str, &str), Error> {
+fn foreign_field(memory: &[u8], c: u32, n: u32, f: u32, m: u32) -> Result<(&str, &str), Error> {
     field_names(memory, c, n, f, m)
 }
 

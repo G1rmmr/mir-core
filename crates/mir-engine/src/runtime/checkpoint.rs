@@ -49,9 +49,8 @@ pub enum Action {
 }
 
 // Keep the inline action within one frame plus an aligned discriminant.
-const _: () = assert!(
-    size_of::<Action>() <= size_of::<crate::input::InputFrame>() + align_of::<Action>()
-);
+const _: () =
+    assert!(size_of::<Action>() <= size_of::<crate::input::InputFrame>() + align_of::<Action>());
 
 impl Action {
     fn valid_load(&self) -> bool {

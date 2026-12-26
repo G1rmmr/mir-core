@@ -215,7 +215,12 @@ impl Visibility {
         source: &Buffer,
         input: FrameInput<'_>,
     ) -> Option<Dispatch> {
-        let FrameInput { batches, quads, occluder, inputs_changed } = input;
+        let FrameInput {
+            batches,
+            quads,
+            occluder,
+            inputs_changed,
+        } = input;
         let current = std::mem::take(&mut self.current);
         if quads < LANES || batches.is_empty() {
             return None;

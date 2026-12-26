@@ -1772,7 +1772,9 @@ impl Runtime {
         self.authored_camera = selected;
         self.authored_camera_id = owner_id;
         self.refresh_secondary_cameras();
-        if self.camera_follow_scripted && let Some((_, state)) = &mut self.followed {
+        if self.camera_follow_scripted
+            && let Some((_, state)) = &mut self.followed
+        {
             state.framing = framing;
             return;
         }

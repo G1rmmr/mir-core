@@ -242,7 +242,17 @@ impl TransportScratch {
         walls: &[Wall],
         lights: &[ShadowMap],
     ) -> (u32, u32, &[u8]) {
-        self.gather_projected(GridView { view, aspect, rows, projection: None }, flags, walls, lights)
+        self.gather_projected(
+            GridView {
+                view,
+                aspect,
+                rows,
+                projection: None,
+            },
+            flags,
+            walls,
+            lights,
+        )
     }
 
     pub(super) fn gather_projected(
@@ -267,7 +277,12 @@ impl TransportScratch {
         walls: &[Wall],
         lights: &[ShadowMap],
     ) -> (u32, u32, &[u8]) {
-        let GridView { view, aspect, rows, projection } = grid_view;
+        let GridView {
+            view,
+            aspect,
+            rows,
+            projection,
+        } = grid_view;
         let grid = rasterize(
             &mut self.cells,
             view,

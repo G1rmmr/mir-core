@@ -817,8 +817,12 @@ impl GameOptions {
         if let Some(api) = graphics_api {
             let title = self.language.text("그래픽 API: 현재", "Graphics API: Active", "グラフィックスAPI：現在");
             scene.entities.push(screen.control(
-                Self::id(14), UiKind::Label, format!("{title} {}", api.current),
-                [0., -2.41, 902.], [inner, 0.42], ink,
+                Self::id(14),
+                UiKind::Label,
+                format!("{title} {}", api.current),
+                [0., -2.41, 902.],
+                [inner, 0.42],
+                ink,
             ));
             let step = inner / columns as f32;
             for (index, (id, label)) in api.choices.into_iter().flatten().enumerate() {
@@ -833,8 +837,12 @@ impl GameOptions {
                     [0.16, 0.19, 0.22, 0.96]
                 };
                 scene.entities.push(screen.control(
-                    id, UiKind::Button, caption, [x * step, -3.03 - row as f32 * 0.66, 902.],
-                    [step * 0.96, 0.60], color,
+                    id,
+                    UiKind::Button,
+                    caption,
+                    [x * step, -3.03 - row as f32 * 0.66, 902.],
+                    [step * 0.96, 0.60],
+                    color,
                 ));
             }
             let (status, color) = if api.save_failed {
@@ -848,7 +856,12 @@ impl GameOptions {
                 (format!("{caption}: {}", api.next_launch), ink)
             };
             scene.entities.push(screen.control(
-                Self::id(15), UiKind::Label, status, [0., status_y, 902.], [inner, 0.45], color,
+                Self::id(15),
+                UiKind::Label,
+                status,
+                [0., status_y, 902.],
+                [inner, 0.45],
+                color,
             ));
         }
     }

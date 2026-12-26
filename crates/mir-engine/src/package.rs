@@ -990,9 +990,16 @@ pub fn check_web_player_features(
         return Err(format!("Camera framing requires {PLAYER_CAMERA_FRAMING}. Rebuild the browser player with matching JavaScript and Wasm files."));
     }
     if let Some((kind, name)) = camera_effects_source(project)
-        && !web_profile(wasm, javascript, PLAYER_CAMERA_EFFECTS, "camera_effects_profile")
+        && !web_profile(
+            wasm,
+            javascript,
+            PLAYER_CAMERA_EFFECTS,
+            "camera_effects_profile",
+        )
     {
-        return Err(format!("{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."));
+        return Err(format!(
+            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."
+        ));
     }
     if any_visual(project, |visual| matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. })))
         || project.settings.materials.values().any(|asset| matches!(asset.program, Some(crate::material::MaterialProgram::WgslV2 { .. }))) {
@@ -1235,7 +1242,9 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     if let Some((kind, name)) = camera_effects_source(project)
         && !includes(PLAYER_CAMERA_EFFECTS)
     {
-        return Err(format!("{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."));
+        return Err(format!(
+            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."
+        ));
     }
     if any_visual(project, |visual| visual.viewport_texture.is_some()) && !includes(PLAYER_VIEWPORT_TEXTURE) {
         return Err(format!("Rebuild the player template for live viewport textures ({PLAYER_VIEWPORT_TEXTURE})"));
