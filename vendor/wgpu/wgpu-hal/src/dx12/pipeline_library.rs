@@ -5,6 +5,7 @@ use super::fxc_cache::hash;
 use std::{
     hash::{Hash, Hasher},
     io::Write,
+    mem::size_of_val,
 };
 use windows::{
     core::{w, Interface, GUID},
@@ -48,8 +49,8 @@ impl Cache {
         unsafe {
             raw.CheckFeatureSupport(
                 D3D12_FEATURE_SHADER_CACHE,
-                (&mut info as *mut D3D12_FEATURE_DATA_SHADER_CACHE).cast(),
-                std::mem::size_of_val(&info) as u32,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
             )
         }
         .ok()?;
