@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PASSES: usize = 32;
+// GPU lighting graph nodes can encode several physical passes.
+const MAX_PASSES: usize = 48;
 const IN_FLIGHT: usize = 8;
 const BYTES_PER_PASS: u64 = 16;
 const CULL_OFFSET: u64 = MAX_PASSES as u64 * BYTES_PER_PASS;

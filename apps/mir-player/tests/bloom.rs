@@ -80,6 +80,7 @@ fn bloom_falls_off_smoothly_from_a_visible_one_pixel_light() {
                 scene.entities[0].light = Some(mir_engine::effects::Light2D {
                     parallel_width: None,
                     beam_angle: 0.,
+                    height: 1.,
                     radius: 0.1,
                     color: [0., 0., 0., 1.],
                 });
@@ -139,6 +140,7 @@ fn bloom_ignores_white_sprites_and_fully_hidden_light_sources() {
     lamp.light = Some(mir_engine::effects::Light2D {
         parallel_width: None,
         beam_angle: 0.,
+        height: 1.,
         radius: 1.,
         color: [1., 0.7, 0.3, 1.],
     });
@@ -300,6 +302,7 @@ fn hooded_lamp_colors_receivers_and_moves_the_shadow_across_the_deck() {
     let light = Light2D {
         parallel_width: None,
         beam_angle: 90.,
+        height: 1.,
         radius: 7.,
         color: [1., 0.48, 0.09, 0.8],
     };

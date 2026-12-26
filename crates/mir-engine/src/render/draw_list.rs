@@ -16,7 +16,7 @@ pub(super) enum TextureSource {
     Page(u16),
     /// Consecutive ordinary sprites using the immutable texture table.
     Bindless,
-    Mapped(Option<Uuid>, [Option<Uuid>; 3]),
+    Mapped(Option<Uuid>, [Option<Uuid>; 4]),
     Control(Uuid),
     /// Latest available capture for a scene camera, sampled by a world sprite.
     Viewport(Uuid),
@@ -67,7 +67,7 @@ pub(super) trait Resources {
     /// Pixel extent and normalized crop of the previous completed camera capture.
     fn viewport(&self, _id: Uuid) -> Option<(TextureInfo, [f32; 4])> { None }
     /// Whether a bind group combines `base` with the material parameter map `map`.
-    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 3], smooth: bool) -> bool;
+    fn mapped(&self, base: Option<Uuid>, maps: [Option<Uuid>; 4], smooth: bool) -> bool;
     /// The material pipeline slot of a custom 2D material program, if enabled.
     fn material_slot(&self, program: &crate::material::MaterialProgram) -> Option<usize>;
     /// Prepares the texture of a game control drawn with the clip transform `clip`.
@@ -314,7 +314,7 @@ impl DrawList {
             } else {
                 visual
                     .material
-                    .map(|surface| surface.maps())
+                    .map(|surface| surface.all_maps())
                     .filter(|maps| maps.iter().any(Option::is_some) && resources.mapped(visual.texture, *maps, scene.smooth_sprites))
                     .map(|maps| TextureSource::Mapped(visual.texture, maps))
                     .or_else(|| visual.texture.map(|id| asset_source(id, info)))
@@ -393,10 +393,12 @@ impl DrawList {
                 // The shader reads the kind modulo 4. Parameter maps on sRGB-only
                 // devices also need the filter mode to interpolate the raw bytes.
                 let kind = match texture {
-                    Some(TextureSource::Mapped(_, [parameters, normal, extra])) => {
+                    Some(TextureSource::Mapped(_, [parameters, normal, extra, height])) => {
                         let parameter_flag = if parameters.is_some() { if scene.smooth_sprites { 8. } else { 4. } } else { 0. };
-                        let normal_flag = if normal.is_some() { if scene.smooth_sprites { 48. } else { 16. } } else { 0. };
-                        kind + parameter_flag + normal_flag + if extra.is_some() { 64. } else { 0. }
+                        let normal_flag = if normal.is_some() { 16. } else { 0. };
+                        let height_flag = if height.is_some() { 128. } else { 0. };
+                        let smooth_flag = if scene.smooth_sprites && (normal.is_some() || height.is_some()) { 32. } else { 0. };
+                        kind + parameter_flag + normal_flag + height_flag + smooth_flag + if extra.is_some() { 64. } else { 0. }
                     }
                     _ => kind,
                 };
@@ -446,7 +448,17 @@ impl DrawList {
             }
             if let Some(light) = &entity.light {
                 for vertex in quads.iter_mut() {
-                    vertex.emission = light.color[3];
+                    vertex.emission_or_relief = light.color[3].to_bits();
+                }
+            } else if let Some(surface) = visual.material {
+                // A lit sprite never carries emitter intensity. Reuse its word with exact
+                // zero/one and a 1/8192 world-unit or strength step, without larger quads.
+                for vertex in quads.iter_mut() {
+                    if vertex.receives_light > 0. && (vertex.surface[0] as u32 & 144) != 0 {
+                        let normal = (surface.normal_strength * 8192.).round() as u32;
+                        let height = (surface.height_strength * 8192.).round() as u32;
+                        vertex.emission_or_relief = normal | (height << 16);
+                    }
                 }
             }
             let game_control = pass.game && entity.ui.is_some();
@@ -788,7 +800,7 @@ mod tests {
         fn viewport(&self, _: Uuid) -> Option<(TextureInfo, [f32; 4])> {
             Some((TextureInfo { size: [32, 16], placed: None }, [0.25, 0.5, 0.75, 1.]))
         }
-            fn mapped(&self, _: Option<Uuid>, _: [Option<Uuid>; 3], _: bool) -> bool {
+            fn mapped(&self, _: Option<Uuid>, _: [Option<Uuid>; 4], _: bool) -> bool {
             false
         }
         fn material_slot(&self, _: &crate::material::MaterialProgram) -> Option<usize> {

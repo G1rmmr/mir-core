@@ -112,7 +112,7 @@ pub fn collect_entity_textures(
                 if let Some(surface) = visual.material.or_else(|| {
                     Some(project.settings.materials.get(&visual.material_asset?)?.surface)
                 }) {
-                    used.extend(surface.maps().into_iter().flatten());
+                    used.extend(surface.all_maps().into_iter().flatten());
                 }
                 if let Some(clip) = &visual.animation {
                     used.extend(clip.textures());

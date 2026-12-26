@@ -9,20 +9,34 @@ player reads this setting when preparing the package, and editor hosts can call
 `Renderer::set_light_limit` when opening a project. The browser player applies
 the same value when loading the project.
 
-A sprite's surface (`material`, or a shared material asset) can reference three
+A sprite's surface (`material`, or a shared material asset) can reference four
 optional texture assets:
 
 - `parameter_map` contains raw RGB multipliers for roughness, metallic and emission.
 - `normal_map` contains raw RGB tangent-space normals. Red points toward image right,
   green toward image up, blue toward the camera. The normal follows sprite rotation,
   scaling and mirroring. Standard and Toon surfaces use it for direct illumination.
+- `height_map` contains raw linear red-channel relief (black = 0, white = maximum
+  height). `height_strength` is that maximum in world units; `normal_strength`
+  scales the XY components of the normal map. Both strengths default to 1, accept
+  0–4, and zero disables their respective map's influence. They are represented
+  by 16-bit fixed-point values in the existing quad attributes (step 1/8192).
 - `extra_texture` is an additional sRGB color image that WGSL v2 reads in the
   original sprite image's UV coordinates. Its default sample is opaque white.
 
-Map inputs remain standalone textures in a package so atlas packing does not
-alter them. Normal maps use raw UNORM channels, including on hardware that
+Map inputs and the color images of mapped sprites remain standalone textures in a
+package so atlas packing does not alter them. Normal, parameter and height maps
+use raw UNORM channels, including on hardware that
 cannot create both linear and sRGB views of a PNG. Parameter and normal maps
-follow the sprite's material sampling mode. Four optional `user_parameters`
+and height maps follow the sprite's material sampling mode. The height gradient
+uses central differences on the map's local UV grid scaled by its world-space
+size; rotation and mirroring transform the gradient along with the normal map.
+Relief offsets the lighting surface along +Z, without moving sprite geometry,
+colliders, or planar shadow footprints. `Light2D.height` is the emitter height
+above the zero-height surface, defaults to 1 world unit, and accepts 0.01–64.
+Lights at or below the relief surface do not contribute direct Standard/Toon
+illumination. Non-material sprites, shadows, indirect transport and Unlit keep
+their existing lighting paths. Four optional `user_parameters`
 are finite scalar values between -1024 and 1024 and default to zero.
 
 ## Custom native material program
@@ -55,4 +69,15 @@ maps and the light budget are available through the browser renderer.
 
 Native and browser export require a compatible player profile when these
 extensions are authored. Defaults are omitted from project serialization to
-preserve legacy game identity.
+preserve legacy game identity. Relief and non-default emitter/normal/height
+strength require `MIR_PLAYER_PBR_RELIEF_1`; older templates remain valid for
+projects using only the previous extended inputs.
+
+### Rust source migration for relief inputs
+
+Saved scenes retain neutral defaults when the new fields are absent. Rust code
+using exhaustive public struct literals must supply `Light2D::height` (legacy
+value `1.0`) and the relief fields on `Material2D`, or construct using
+`..Default::default()`. The three-slot `Material2D::maps()` accessor
+retains its previous signature; use `all_maps()` when collecting height maps.
+Repeating relief textures wrap the gradient and interpolation taps across seams.

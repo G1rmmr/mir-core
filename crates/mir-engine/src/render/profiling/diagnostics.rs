@@ -152,9 +152,18 @@ impl RenderView {
         if readback.instances_after.is_some() {
             self.instances_after = readback.instances_after;
         }
+        // A graph node (e.g. directional radiance cascades) may contain multiple
+        // physical GPU passes. Sum valid intervals; an invalid interval invalidates
+        // the aggregate rather than silently reporting a partial duration.
+        let mut seen = [false; 64];
         for (step, time) in readback.timings {
-            if let Some(pass) = self.passes.get_mut(step) {
-                pass.gpu_ms = time;
+            if let (Some(pass), Some(seen)) = (self.passes.get_mut(step), seen.get_mut(step)) {
+                pass.gpu_ms = if *seen {
+                    pass.gpu_ms.zip(time).map(|(a, b)| a + b)
+                } else {
+                    time
+                };
+                *seen = true;
             }
         }
     }
@@ -167,6 +176,9 @@ fn pass_name(kind: PassKind) -> String {
         PassKind::Filter(Effect::Authored(index)) => format!("Post effect {}", index + 1),
         PassKind::Filter(effect) => format!("{effect:?}"),
         PassKind::Visibility => "Visibility".into(),
+        PassKind::DistanceField => "JFA distance field".into(),
+        PassKind::DistanceDebug => "JFA debug view".into(),
+        PassKind::RadianceCascades => "Radiance cascades".into(),
         PassKind::Reflection => "Reflection source".into(),
         PassKind::World => "World".into(),
         PassKind::Overlay => "Scanlines and grain".into(),

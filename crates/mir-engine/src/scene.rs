@@ -172,7 +172,7 @@ pub struct Visual {
     /// Custom material program for a regular sprite; replaces the shared material's program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_program: Option<crate::material::MaterialProgram>,
-    /// Per-entity surface parameters: roughness and metallic 0 to 1, emission 0 to 8, and an optional parameter map texture.
+    /// Per-entity surface parameters, normal/height maps, and optional custom material inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<crate::authoring::Material2D>,
     /// Frame clip that swaps the sprite texture over time.
@@ -2817,7 +2817,7 @@ impl Project {
                 || !(0.0..=8.).contains(&asset.surface.emission)
                 || asset.texture.is_some_and(|id| !self.textures.contains_key(&id))
                 || !asset.surface.valid_parameters()
-                || asset.surface.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id))
+                || asset.surface.all_maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id))
             {
                 return Err(format!("Invalid shared material {}", asset.name));
             }
@@ -3030,12 +3030,12 @@ impl Project {
                         || !(0.0..=1.).contains(&m.metallic)
                         || !(0.0..=8.).contains(&m.emission)
                         || !m.valid_parameters()
-                        || m.maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id)))
+                        || m.all_maps().into_iter().flatten().any(|id| !self.textures.contains_key(&id)))
                 {
                     return Err("Invalid material parameters".into());
                 }
                 if v.material.or(shared.map(|asset| asset.surface))
-                    .is_some_and(|surface| surface.maps().into_iter().any(|m| m.is_some()) || surface.uses_extended_inputs())
+                    .is_some_and(|surface| surface.all_maps().into_iter().any(|m| m.is_some()) || surface.uses_extended_inputs())
                     && (v.shape != Shape::Sprite || entity.ui.is_some() || entity.water.is_some())
                 {
                     return Err("Material maps and user parameters require a regular world sprite".into());
@@ -3128,6 +3128,7 @@ impl Project {
             if e.light.as_ref().is_some_and(|l| {
                 l.parallel_width.is_some_and(|w| !(0.05..=64.).contains(&w))
                     || !(0.1..=64.).contains(&l.radius)
+                    || !(0.01..=64.).contains(&l.height)
                     || (l.beam_angle != 0. && !(5.0..=175.).contains(&l.beam_angle))
                     || l.color.iter().any(|c| !(0.0..=1.).contains(c))
             }) {

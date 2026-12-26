@@ -18,7 +18,7 @@ fn bindless_capabilities_reserve_room_for_other_bindings() {
     assert_eq!(capacity(FEATURES, &limits), None);
     limits.max_sampled_textures_per_shader_stage = OTHER_TEXTURES + 12;
     assert_eq!(capacity(FEATURES, &limits), Some(12));
-    limits.max_bindings_per_bind_group = 5;
+    limits.max_bindings_per_bind_group = 6;
     assert_eq!(capacity(FEATURES, &limits), None);
 }
 

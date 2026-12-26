@@ -3431,6 +3431,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (false, false, false);
     #[cfg(feature = "render")]
     let mut require_zero_render = false;
+    #[cfg(feature = "render")]
+    let mut require_dynamic_shadow = false;
     let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
     for option in &options {
         match option.to_str() {
@@ -3441,6 +3443,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--profile-render") if cfg!(all(feature = "render-profiling", not(target_arch = "wasm32"))) => {}
             #[cfg(feature = "render")]
             Some("--require-zero-render") => require_zero_render = true,
+            #[cfg(feature = "render")]
+            Some("--require-dynamic-shadow") => require_dynamic_shadow = true,
             Some("--audio") if cfg!(feature = "native-audio") => {}
             Some("--require-zero-simulation") => require_zero_simulation = true,
             Some("--require-zero-display") => require_zero_display = true,
@@ -3502,8 +3506,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "render")]
     let trace_render = std::env::var_os("MIR_TRACE_RENDER_ALLOCATIONS").is_some();
     #[cfg(feature = "render")]
-    if require_zero_render && !render_requested {
-        return Err("--require-zero-render requires --render".into());
+    if (require_zero_render || require_dynamic_shadow) && !render_requested {
+        return Err("Render allocation/shadow checks require --render".into());
     }
     #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
     let mut profile_report = if options.iter().any(|arg| arg == "--profile-render") {
@@ -3537,6 +3541,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "render")]
     let (mut submission, mut completion, mut timings) =
         (Sample::default(), Sample::default(), Vec::new());
+    #[cfg(feature = "render")]
+    let mut shadow_paths = [0u64; 5];
     let mut cameras = Sample::default();
     let (mut ticks, mut first, mut warm, mut owned) = (
         Sample::default(),
@@ -3756,7 +3762,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             scene_frames += 1;
-            let view = cameras.record(|| world.play_camera().unwrap_or_default());
+            let view = cameras.record(|| {
+                let view = world.play_camera().unwrap_or_default();
+                #[cfg(feature = "render")]
+                if require_dynamic_shadow {
+                    // Change only the presentation camera; simulation/replay state is untouched.
+                    let mut moving = view;
+                    moving.center[0] += ((scene_frames % 30) as f32 - 15.) * 0.025;
+                    return moving;
+                }
+                view
+            });
             owned.record(|| world.presentation_snapshot_for(&view));
             let mut sample = Sample::default();
             let scene = sample.record(|| frame.update(&world, &view));
@@ -3850,6 +3866,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     renderer.render(scene, &view, None)?;
                     if scene_frames > 30 {
                         report.frame(renderer, started.elapsed());
+                        let paths = renderer.shadow_stats();
+                        for (total,value) in shadow_paths.iter_mut().zip([paths.polar_lights, paths.distance_lights,
+                            paths.refined_lights, u32::from(paths.field_built), u32::from(paths.field_reused)]) {
+                            *total += u64::from(value);
+                        }
                     }
                     report.poll(renderer, false);
                     continue;
@@ -3861,6 +3882,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let result = submission.record(|| renderer.render(scene, &view, None));
                     TRACE_TICK.store(0, Ordering::Relaxed);
                     result?;
+                    let paths = renderer.shadow_stats();
+                    for (total,value) in shadow_paths.iter_mut().zip([paths.polar_lights, paths.distance_lights,
+                        paths.refined_lights, u32::from(paths.field_built), u32::from(paths.field_reused)]) {
+                        *total += u64::from(value);
+                    }
                     completion.record(|| renderer.wait_for_gpu());
                     timings.push(started.elapsed());
                 } else {
@@ -3874,6 +3900,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(mut report), Some(renderer)) = (profile_report, renderer.as_mut()) {
         report.poll(renderer, true);
         report.print();
+    }
+    #[cfg(feature = "render")]
+    if renderer.is_some() {
+        println!("Measured shadow routes polar/jfa/refined/field builds/reuses: {shadow_paths:?}");
+        if require_dynamic_shadow && (shadow_paths[1] + shadow_paths[2] == 0 || shadow_paths[3] < 2) {
+            return Err("Dynamic shadow verification did not execute multiple actual field rebuilds".into());
+        }
     }
     #[cfg(feature = "native-audio")]
     let after_workers = other_threads();

@@ -31,6 +31,11 @@ pub const SHADER_STAGE_COUNT: usize = hal::MAX_CONCURRENT_SHADER_STAGES;
 // Should be large enough for the largest possible texture row. This
 // value is enough for a 16k texture with float4 format.
 pub(crate) const ZERO_BUFFER_SIZE: BufferAddress = 512 << 10;
+// Each upload slot is one write per frame. A reservation must fit all
+// simultaneously in-flight frames, not just one frame's writes.
+pub(crate) const MAX_RESERVED_FRAMES: usize = 4;
+pub(crate) const MAX_FRAME_UPLOADS: usize = 16;
+pub(crate) const MAX_UPLOAD_POOL: usize = MAX_RESERVED_FRAMES * MAX_FRAME_UPLOADS;
 
 // If a submission is not completed within this time, we go off into UB land.
 // See https://github.com/gfx-rs/wgpu/issues/4589. 60s to reduce the chances of this.
