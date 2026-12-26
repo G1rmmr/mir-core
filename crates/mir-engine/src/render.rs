@@ -3827,6 +3827,7 @@ impl Renderer {
                     framing_active.then_some(projection), quality,
                 ))
             });
+        let radiance_build = radiance_active && self.radiance_cascades.as_ref().unwrap().needs_update();
         if transport && !radiance_active && clip[2] > 0 && clip[3] > 0 {
             #[cfg(test)]
             let rows = self.transport_rows;
@@ -4185,7 +4186,8 @@ impl Renderer {
             distance_field: distance_build,
             distance_cached: distance_active && !distance_build,
             distance_debug: distance_active && self.distance_mode == DistanceShadowMode::Debug,
-            radiance_cascades: radiance_active,
+            radiance_cascades: radiance_build,
+            radiance_cached: radiance_active && !radiance_build,
             reflection_levels: if reflect { self.reflection.as_ref().unwrap().levels.len() as u8 } else { 0 },
             bloom: flags.bloom,
             fxaa: flags.aa,
@@ -4561,6 +4563,9 @@ impl Renderer {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         let submit = profile_region!(self, "MIR submit render commands");
         let submission = self.submit_frame(encoder);
+        if radiance_build {
+            self.radiance_cascades.as_mut().unwrap().mark_submitted();
+        }
         if distance_build {
             self.distance_field.as_mut().unwrap().mark_submitted();
             self.field_cache_hint = Some((revision, projection));
@@ -6040,6 +6045,8 @@ mod tests {
         let caster = add(&mut project, image(5, 4, 4));
         let mapped = add(&mut project, image(2, 2, 5));
         let map = add(&mut project, image(2, 2, 6));
+        let normal = add(&mut project, image(2, 2, 7));
+        let height = add(&mut project, image(2, 2, 8));
         let sprite = |name, x: f32, y: f32, texture| {
             let mut entity = crate::Entity::sprite(name, [x, y, 0.], [0.7, 0.45, 1.], [1.; 4]);
             entity.visual.as_mut().unwrap().texture = Some(texture);
@@ -6064,6 +6071,10 @@ mod tests {
         let mut e = sprite("Mapped", -0.2, -0.6, mapped);
         e.visual.as_mut().unwrap().material = Some(crate::authoring::Material2D {
             parameter_map: Some(map),
+            normal_map: Some(normal),
+            height_map: Some(height),
+            normal_strength: 0.75,
+            height_strength: 0.4,
             emission: 1.,
             ..Default::default()
         });

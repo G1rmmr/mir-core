@@ -143,7 +143,10 @@ tile polygons, not pixel-exact alpha holes. The unsigned distance field is at
 most 1024 texels along its longer dimension. GPU GI retains the CPU rasterized
 surface input and computes directional interval radiance and hierarchical
 merging on the GPU. The JFA field uses screen-space coordinates; the radiance
-grid is padded beyond the view to account for external surfaces. Sharing the
+grid is padded beyond the view to account for external surfaces. An unchanged rasterized
+surface and unchanged cascade/resolve uniforms reuse the previous submitted GPU
+field, skipping all cascade passes; changes, resource recreation, or a not-yet-submitted
+resolve invalidate reuse. Sharing the
 JFA field is not enabled without comparative quality and performance evidence.
 
 `gpu_lighting_reserved_bytes` reports logical GPU resource bytes, not measured
@@ -156,7 +159,14 @@ For real-device comparison, run the ignored
 `MIR_RADIANCE_GAME` package and `WGPU_BACKEND` for all modes. It prints waited
 frame median/p95, complete GPU timing p95 when available, logical peak resource
 bytes, sampled pixel errors, and compares deterministic replay state at every
-tick. Run the thin-wall distance regression and relief tests separately.
+tick. Run `radiance_cache_preserves_dynamic_door_and_camera_pixels` for
+door/light/camera changes and cache-versus-fresh pixel equality, and the thin-wall
+distance and relief/atlas regressions separately. For the dense fixture exported
+by `adaptive_shadow_density_benchmark` (`MIR_ADAPTIVE_STRESS_PACKAGE`), pass
+`--require-dynamic-shadow` to `runtime_allocations` with `--render` and the
+strict zero-allocation flags. It moves only the presentation camera and fails
+unless the measured frames include actual JFA/refined use and multiple field
+rebuilds; unchanged simulation hashes remain directly comparable.
 These are candidate paths; no default adoption is justified until physical
 Windows/macOS and actual browser quality, timings, and warmed zero-allocation
 results meet the project's acceptance criteria.

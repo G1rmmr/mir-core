@@ -294,6 +294,7 @@ pub(super) struct ViewKey {
     pub distance_cached: bool,
     pub distance_debug: bool,
     pub radiance_cascades: bool,
+    pub radiance_cached: bool,
     pub reflection_levels: u8,
     pub bloom: bool,
     pub fxaa: bool,
@@ -323,6 +324,8 @@ impl ViewKey {
         if let Some(field) = distance_field { world_inputs.push(field); }
         if self.radiance_cascades {
             world_inputs.push(graph.write(RadianceCascades, &[scene], Storage::RadianceField));
+        } else if self.radiance_cached {
+            world_inputs.push(graph.import(Storage::RadianceField));
         }
         if self.reflection_levels > 0 {
             let [mut mip, _] = graph.add(
@@ -475,6 +478,7 @@ mod tests {
             distance_cached: false,
             distance_debug: false,
             radiance_cascades: false,
+            radiance_cached: false,
             bloom: false,
             fxaa: false,
             camera: CameraFilter::Neutral,
@@ -507,6 +511,15 @@ mod tests {
         assert!(!plan.steps.iter().any(|p| p.kind == PassKind::DistanceField));
         for kind in [PassKind::World, PassKind::DistanceDebug] {
             assert!(plan.steps.iter().find(|p| p.kind == kind).unwrap().reads.contains(&Attachment::Fixed(Storage::DistanceField)));
+        }
+    }
+
+    #[test]
+    fn cached_radiance_is_imported_for_world_and_reflection() {
+        let plan = ViewKey { radiance_cached: true, reflection_levels: 1, ..view_key() }.compile().unwrap();
+        assert!(!plan.steps.iter().any(|p| p.kind == PassKind::RadianceCascades));
+        for kind in [PassKind::World, PassKind::Reflection] {
+            assert!(plan.steps.iter().find(|p| p.kind == kind).unwrap().reads.contains(&Attachment::Fixed(Storage::RadianceField)));
         }
     }
 
@@ -571,6 +584,7 @@ mod tests {
             distance_cached: false,
             distance_debug: false,
             radiance_cascades: false,
+            radiance_cached: false,
             bloom: true,
             fxaa: true,
             camera: CameraFilter::Blur,
@@ -616,6 +630,7 @@ mod tests {
             distance_cached: false,
             distance_debug: true,
             radiance_cascades: true,
+            radiance_cached: false,
             reflection_levels: 7,
             bloom: true,
             fxaa: true,

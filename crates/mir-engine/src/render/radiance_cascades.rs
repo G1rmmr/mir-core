@@ -121,6 +121,7 @@ pub(super) struct RadianceCascades {
     last_upload: Vec<[f32; 4]>,
     uploaded_bytes: u64,
     gi_enabled: bool,
+    output_valid: bool,
 }
 
 fn texture(
@@ -248,6 +249,7 @@ impl RadianceCascades {
             last_upload: Vec::with_capacity(MAX_CELLS),
             uploaded_bytes: 0,
             gi_enabled: false,
+            output_valid: false,
         }
     }
 
@@ -320,6 +322,7 @@ impl RadianceCascades {
                 surface_size,
             ));
             self.last_upload.clear();
+            self.output_valid = false;
         }
         let r = self.resources.as_mut().unwrap();
         self.upload.clear();
@@ -381,7 +384,26 @@ impl RadianceCascades {
                 interval: [0., 0., grid.step.y, f32::from(settings)],
             },
         );
+        // A matching surface grid and every shader parameter imply exactly the
+        // same resolve, even if world geometry is drawn again. Do not mark the
+        // output valid until the producing command buffer has been submitted.
+        if self.uploaded_bytes != 0 {
+            self.output_valid = false;
+        }
         true
+    }
+
+    pub(super) fn needs_update(&self) -> bool {
+        !self.output_valid
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_output(&mut self) {
+        self.output_valid = false;
+    }
+
+    pub(super) fn mark_submitted(&mut self) {
+        self.output_valid = true;
     }
 
     pub(super) fn group(&self) -> &BindGroup {

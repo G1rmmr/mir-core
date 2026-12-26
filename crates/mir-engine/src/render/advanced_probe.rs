@@ -330,6 +330,59 @@ fn gpu_lighting_candidates_on_nightwatch_harbour() {
     }
 }
 
+/// Compare cached versus freshly resolved GI through door, light and camera changes.
+#[test]
+#[ignore = "requires a native GPU for radiance cache and dynamic occlusion pixels"]
+fn radiance_cache_preserves_dynamic_door_and_camera_pixels() {
+    use super::RadianceCascadeQuality;
+    use crate::{Entity, effects::Light2D, tilemap::{Layer, Tile}};
+    let mut project = Project::new("Radiance cache door".into(), "empty").unwrap();
+    project.scene.graphics.gi = true;
+    project.scene.graphics.ao = true;
+    project.scene.tiles = vec![Tile { cell: [-2, 0], layer: Layer::Ground, texture: None, region: None }];
+    let door = Tile { cell: [0, 0], layer: Layer::Ground, texture: None, region: None };
+    project.scene.tiles.push(door.clone());
+    let mut lamp = Entity::empty("Moving lamp", [-1., 1.5, 0.]);
+    lamp.light = Some(Light2D { radius: 5., color: [1.,0.3,0.1,1.], ..Default::default() });
+    project.scene.entities = vec![lamp];
+    let mut view = View { zoom: 4., grid: false, ..Default::default() };
+    let mut gpu = pollster::block_on(Renderer::offscreen(160,90)).unwrap();
+    for quality in [RadianceCascadeQuality::Low, RadianceCascadeQuality::High] {
+        assert!(gpu.set_radiance_cascade_quality(Some(quality)));
+        view.center = [0.; 3];
+        project.scene.tiles.truncate(1);
+        project.scene.tiles.push(door.clone());
+        project.scene.entities[0].transform.position = [-1., 1.5, 0.];
+        let mut previous = None;
+        for stage in 0..5 {
+            match stage {
+                1 => { project.scene.tiles.pop(); },
+                2 => { project.scene.entities[0].transform.position[0] += 1.5; },
+                3 => { view.center[0] += 0.65; },
+                4 => { project.scene.tiles.push(door.clone()); },
+                _ => {},
+            }
+            gpu.render(&project.scene, &view, None).unwrap();
+            assert!(gpu.gpu_radiance_upload_bytes() > 0, "{quality:?} stage {stage} must dirty inputs");
+            let changed = gpu.pixels().unwrap();
+            if let Some(previous) = &previous { assert_ne!(&changed, previous, "stage {stage} must change rendered pixels"); }
+            gpu.render(&project.scene, &view, None).unwrap();
+            assert_eq!(gpu.gpu_radiance_upload_bytes(), 0);
+            assert_eq!(gpu.pixels().unwrap(), changed, "warm cached pixels, stage {stage}");
+            // Force only the field to rebuild, leaving the same resources and inputs.
+            gpu.radiance_cascades.as_mut().unwrap().invalidate_output();
+            gpu.render(&project.scene, &view, None).unwrap();
+            assert_eq!(gpu.pixels().unwrap(), changed, "fresh solve pixels, stage {stage}");
+            previous = Some(changed);
+        }
+        // Compare the final closed-door state against the existing deterministic CPU transport.
+        let candidate = previous.unwrap();
+        assert!(gpu.set_radiance_cascade_quality(None));
+        let cpu = frame(&mut gpu, &project.scene, &view);
+        println!("Radiance {quality:?}: door/light/camera cache parity; final CPU RGB mean/p99/max={:?}", super::rgb_error(&cpu, &candidate));
+    }
+}
+
 /// A tile-only light certifies the owner-independent path. A camera cut,
 /// geometry removal, and the legacy route must never read a stale field or map.
 #[test]
