@@ -55,6 +55,12 @@ pub fn ui_fonts_profile() -> String {
     mir_engine::package::PLAYER_UI_FONTS.into()
 }
 
+/// Capability advertised for linear distance atlas pages and label outlines.
+#[wasm_bindgen]
+pub fn ui_msdf_profile() -> String {
+    mir_engine::package::PLAYER_UI_MSDF.into()
+}
+
 /// Advertises extended sprite maps and the configurable light budget.
 #[wasm_bindgen]
 pub fn extended_materials_profile() -> String {

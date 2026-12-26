@@ -183,6 +183,7 @@ export function touch_input_profile(): string;
  * Capability advertised to the exporter for packages with UI fonts.
  */
 export function ui_fonts_profile(): string;
+export function ui_msdf_profile(): string;
 
 /**
  * Capability for scripts looking up user events by a former name.

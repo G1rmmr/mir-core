@@ -2020,6 +2020,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_GAMEPLAY_RULES,
                 mir_engine::package::PLAYER_SAVE_SLOTS,
                 mir_engine::package::PLAYER_UI_FONTS,
+                mir_engine::package::PLAYER_UI_MSDF,
                 mir_engine::package::PLAYER_TEXT_FIELDS,
                 mir_engine::package::PLAYER_LOGIC_GRAPHS,
                 mir_engine::package::PLAYER_PRODUCTION_2D,

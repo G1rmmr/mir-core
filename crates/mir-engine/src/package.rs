@@ -277,6 +277,8 @@ pub const PLAYER_GAMEPLAY_RULES: &str = "MIR_PLAYER_GAMEPLAY_RULES_1";
 pub const PLAYER_SAVE_SLOTS: &str = "MIR_PLAYER_SAVE_SLOTS_1";
 /// Player capability for project-owned UI fonts.
 pub const PLAYER_UI_FONTS: &str = "MIR_PLAYER_UI_FONTS_1";
+/// Player marker for baked linear MSDF font pages and optional label outlines.
+pub const PLAYER_UI_MSDF: &str = "MIR_PLAYER_UI_MSDF_1";
 /// Native player capability for focusable UI text fields.
 pub const PLAYER_TEXT_FIELDS: &str = "MIR_PLAYER_TEXT_FIELDS_1";
 /// Player marker for structured state tables, logic graphs and runtime compositions, including Rust scripts that import game state.
@@ -958,6 +960,15 @@ fn uses_camera_framing(project: &Project) -> bool {
         entity.camera.as_ref().is_some_and(|camera| !camera.framing.is_neutral())))
 }
 
+/// Current builds with packaged fonts may contain optional distance-field pages.
+/// An outline also changes the project schema even without a packaged font.
+fn uses_ui_msdf(project: &Project) -> bool {
+    !project.settings.ui_fonts.is_empty()
+        || project.scenes().flat_map(|s| &s.entities)
+            .chain(project.prefabs.values().flat_map(|p| &p.entities))
+            .any(|e| e.ui.as_ref().is_some_and(|ui| ui.outline.is_some()))
+}
+
 /// Checks the WebAssembly player and generated bindings for all features the
 /// exported game requires, including games that have no Rust scripts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1032,6 +1043,12 @@ pub fn check_web_player_features(
         && !web_profile(wasm, javascript, PLAYER_UI_FONTS, "ui_fonts_profile")
     {
         return Err("Packaged UI fonts require a browser player with ui_fonts_profile. Rebuild the browser player.".into());
+    }
+    if uses_ui_msdf(project)
+        && (!web_profile(wasm, javascript, PLAYER_UI_MSDF, "ui_msdf_profile")
+            || !javascript.windows(b"set_ui_msdf(".len()).any(|s| s == b"set_ui_msdf("))
+    {
+        return Err("MSDF UI fonts or outlines require a browser player with ui_msdf_profile and set_ui_msdf. Rebuild the browser player.".into());
     }
     if uses_authored_events(project)
         && !web_profile(wasm, javascript, PLAYER_AUTHORED_EVENTS, "authored_events_profile")
@@ -1376,6 +1393,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             !project.settings.ui_fonts.is_empty(),
             PLAYER_UI_FONTS,
             "packaged UI fonts",
+        ),
+        (
+            uses_ui_msdf(project),
+            PLAYER_UI_MSDF,
+            "MSDF UI font pages and outlines",
         ),
         (
             project.scenes().flat_map(|scene| &scene.entities)
@@ -1954,6 +1976,24 @@ mod tests {
         project.settings.max_entities = 1024;
         check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project).unwrap();
     }
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn msdf_exports_reject_stale_player_templates() {
+        let mut project = Project::new("MSDF capabilities".into(), "empty").unwrap();
+        project.settings.ui_fonts = vec!["assets/font.ttf".into()];
+        let old = format!("{PLAYER_UI_FONTS}");
+        let current = format!("{old} {PLAYER_UI_MSDF}");
+        assert!(check_player_features(&v4(old.as_bytes()), &project).unwrap_err().contains("MSDF"));
+        check_player_features(&v4(current.as_bytes()), &project).unwrap();
+        let old_wasm = wat::parse_str(format!(r#"(module (memory 1) (data (i32.const 0) "{old}") (func (export "ui_fonts_profile")))"#)).unwrap();
+        let current_wasm = wat::parse_str(format!(r#"(module (memory 1) (data (i32.const 0) "{current}") (func (export "ui_fonts_profile")) (func (export "ui_msdf_profile")))"#)).unwrap();
+        let old_glue = b"function ui_fonts_profile() {}";
+        assert!(check_web_player_features(&project, &old_wasm, old_glue).unwrap_err().contains("MSDF"));
+        let glue = b"function ui_fonts_profile() {} function ui_msdf_profile() {} set_ui_msdf(";
+        check_web_player_features(&project, &current_wasm, glue).unwrap();
+        assert!(check_web_player_features(&project, &current_wasm, b"function ui_fonts_profile() {} function ui_msdf_profile() {}").is_err());
+    }
+
     #[test]
     fn custom_controls_and_large_worlds_require_compatible_player_templates() {
         let mut project = Project::new("Controls".into(), "empty").unwrap();

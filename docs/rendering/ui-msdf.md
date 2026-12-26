@@ -38,7 +38,10 @@ A label can optionally specify an outline:
 Width is 0–3 screen pixels; color is sRGB. The effective width is limited by the
 available distance range. Raster fallback does not add the outline. Changing
 the outline does not invalidate the caption texture. Old project/package
-files omit the field and retain their previous behavior.
+files omit the field and retain their previous behavior. Exporting a project
+with packaged fonts or an outline requires a player advertising the new
+MSDF capability, rather than silently generating a package the old player
+cannot read.
 
 `Renderer::ui_msdf_stats()` reports decoded atlas pixel bytes, current cached
 caption GPU pixel bytes, and cumulative distance-caption uploads since the font
