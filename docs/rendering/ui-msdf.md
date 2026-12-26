@@ -27,7 +27,9 @@ instances and changing the draw-capacity contract.
 Text fields, buttons, system-font captions, small captions, unsupported
 clusters, and small Hangul remain on their original raster path. A mixed label
 with any missing glyph falls back as a whole so its shaping and spacing do not
-change. IME and text editing do not enter the distance-field path.
+change. IME and text editing do not enter the distance-field path. Variable-font pages
+select the same normal (400) weight as the raster shaper, clamped to the
+font's weight axis range; static font outlines are unchanged.
 
 A label can optionally specify an outline:
 

@@ -281,7 +281,16 @@ fn field(edges: &[Edge], p: Vec2) -> [u8; 4] {
 /// Build a page from Latin/number/punctuation plus explicitly requested glyphs.
 /// Glyphs outside the bounded cell/outline budget are intentionally omitted.
 pub fn build(font: &[u8], extra: impl IntoIterator<Item = char>) -> Result<Atlas, String> {
-    let face = Face::parse(font, 0).map_err(|_| "Cannot parse font for MSDF atlas")?;
+    let mut face = Face::parse(font, 0).map_err(|_| "Cannot parse font for MSDF atlas")?;
+    // UI captions use cosmic-text Attrs::new() (Weight::NORMAL). Swash applies
+    // that value to the variable wght axis, rather than using the font's default
+    // instance. Bake the same instance so switching tiers does not change weight.
+    let weight_tag = ttf_parser::Tag::from_bytes(b"wght");
+    if let Some(axis) = face.variation_axes().into_iter().find(|axis| axis.tag == weight_tag) {
+        let weight = 400_f32.clamp(axis.min_value, axis.max_value);
+        face.set_variation(weight_tag, weight)
+            .ok_or("Cannot select normal weight for MSDF atlas")?;
+    }
     let mut ids = BTreeSet::new();
     for ch in ('!'..='~').chain(extra) {
         if let Some(id) = face.glyph_index(ch)
@@ -371,6 +380,20 @@ mod tests {
         bad.rgba.pop();
         assert!(bad.decode().is_err());
     }
+    #[test]
+    fn variable_weight_matches_normal_static_instance() {
+        // Original geometric fixture: the variable font defaults to a thin
+        // 70-unit stem; normal weight has a 330-unit stem.
+        let variable = include_bytes!("../tests/fixtures/ui-fonts/weight-variable.ttf");
+        let regular = include_bytes!("../tests/fixtures/ui-fonts/weight-regular.ttf");
+        let original = Face::parse(variable, 0).unwrap();
+        let id = original.glyph_index('A').unwrap();
+        let default_bounds = original.glyph_bounding_box(id).unwrap();
+        let expected = Face::parse(regular, 0).unwrap().glyph_bounding_box(id).unwrap();
+        assert_ne!(default_bounds, expected, "fixture must have a non-normal default");
+        assert_eq!(build(variable, []).unwrap(), build(regular, []).unwrap());
+    }
+
     #[test]
     fn winding_handles_holes() {
         let mut path = Outline {
