@@ -78,7 +78,7 @@ fn jfa_grid_visibility(start: vec2<f32>, end: vec2<f32>, radius_pixel: f32, exte
     return -1.0;
 }
 
-fn jfa_shadow_impl(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32, receiver: f32, independent: bool) -> f32 {
+fn jfa_shadow(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32, receiver: f32, independent: bool) -> f32 {
     if lights.count.z < 0.5 || receiver > 1.0 { return -1.0; }
     let extent = vec2<f32>(textureDimensions(distance_field));
     let start = field_pixel(world);
@@ -123,12 +123,4 @@ fn jfa_shadow_impl(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32
         return jfa_grid_visibility(start, end, radius_pixel, extent);
     }
     return -1.0;
-}
-
-fn jfa_shadow(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32, receiver: f32) -> f32 {
-    return jfa_shadow_impl(world, center, source_radius_world, receiver, false);
-}
-
-fn jfa_shadow_in_field(world: vec2<f32>, center: vec2<f32>, source_radius_world: f32, receiver: f32) -> f32 {
-    return jfa_shadow_impl(world, center, source_radius_world, receiver, true);
 }

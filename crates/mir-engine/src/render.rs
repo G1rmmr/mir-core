@@ -195,6 +195,9 @@ impl Quad {
 }
 
 const WATER_SHADER: &str = include_str!("water.wgsl");
+// The signed angular bin wraps in shadow_depth with a bit mask.
+const _: () = assert!(SHADOW_SAMPLES.is_power_of_two());
+
 const PRIMITIVE_SHADER: &str = r#"
 struct Camera { view_proj: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -252,7 +255,8 @@ fn unpack_sheet(packed: vec2<u32>) -> vec4<f32> {
 }
 fn shadow_depth(index:i32,row:i32,receiver:f32)->f32 {
     let n=i32(textureDimensions(depth_map).x);
-    let hit=textureLoad(depth_map,vec2<i32>(((index%n)+n)%n,row),0);
+    // The power-of-two mask wraps negative angles without two signed remainders.
+    let hit=textureLoad(depth_map,vec2<i32>(index & (n-1),row),0);
     return select(hit.x,hit.y,receiver>1. && hit.z==receiver);
 }
 fn polar_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
@@ -279,24 +283,23 @@ fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f
     let lamp=lights.lamps[row];
     let path=u32(abs(lamp.position_radius.w))-1u;
     if path==3u { return 1.; }
-    if path==0u || lights.count.z<0.5 { return polar_visibility(ray,r,row,source_radius,receiver); }
+    // Keep one distance traversal in the compiled shader. Legacy needs its
+    // polar early-out; independent lights have no polar row to sample.
+    let field = lights.count.z >= 0.5 && path != 0u;
+    let independent = path == 1u;
+    let legacy = path >= 4u;
+    var polar = 1.;
+    if !field || legacy {
+        polar = polar_visibility(ray,r,row,source_radius,receiver);
+        if !field || polar<=0. || receiver>1. { return polar; }
+    }
     let world=lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z;
     let radius=source_radius*lamp.position_radius.z;
-    if path==1u {
-        // The classifier excludes owner-sensitive blockers and certifies this light's
-        // full support lies within the field. Never read an unbuilt polar row.
-        let jfa=jfa_shadow_in_field(world,lamp.position_radius.xy,radius,0.);
-        return clamp(jfa,0.,1.);
-    }
-    if path==2u {
-        let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
-        if jfa>=0. { return jfa; }
-        return polar_visibility(ray,r,row,source_radius,receiver);
-    }
-    let polar=polar_visibility(ray,r,row,source_radius,receiver);
-    if polar<=0. || receiver>1. { return polar; }
-    let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
-    return select(polar,min(polar,jfa),jfa>=0.);
+    let jfa=jfa_shadow(world, lamp.position_radius.xy, radius, select(receiver, 0., independent), independent);
+    if independent { return clamp(jfa,0.,1.); }
+    if legacy { return select(polar,min(polar,jfa),jfa>=0.); }
+    if jfa>=0. { return jfa; }
+    return polar_visibility(ray,r,row,source_radius,receiver);
 }
 fn beam_envelope(lamp:Lamp,ray:vec2<f32>,r:f32)->f32 {
     let down=dot(ray,lamp.cone.xy);
@@ -311,10 +314,15 @@ fn spotlight(world:vec2<f32>, row:i32, bias:f32, receiver:f32)->f32 {
     let lamp=lights.lamps[row];
     let ray=(world-lamp.position_radius.xy)/lamp.position_radius.z;
     let r=length(ray);
-    if lamp.position_radius.w<0. && r>=1. {return 0.;}
-    if lamp.position_radius.w<0. {return exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,max(0.,r-bias/lamp.position_radius.z),row,0.105,receiver);}
-    let power=beam_envelope(lamp,ray,r);
-    if lamp.cone.z<0. {
+    let point = lamp.position_radius.w<0.;
+    var power = 0.;
+    if point {
+        if r>=1. { return 0.; }
+        power=exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r));
+    } else {
+        power=beam_envelope(lamp,ray,r);
+    }
+    if !point && lamp.cone.z<0. {
         let n=i32(textureDimensions(depth_map).x);
         let u=clamp((dot(ray,vec2<f32>(-lamp.cone.y,lamp.cone.x))/(-lamp.cone.z)*0.5+0.5)*f32(n)-0.5,0.,f32(n-1));
         let d=dot(ray,lamp.cone.xy)-bias/lamp.position_radius.z;
@@ -322,17 +330,8 @@ fn spotlight(world:vec2<f32>, row:i32, bias:f32, receiver:f32)->f32 {
         let b=clamp((shadow_depth(i32(ceil(u)),row,receiver)-d)/0.012+0.5,0.,1.);
         return power*mix(a,b,fract(u));}
     if power<=0. {return 0.;}
-    return power*shadow_visibility(ray,max(0.,r-bias/lamp.position_radius.z),row,0.043,receiver);
-}
-fn incident_light(world:vec2<f32>,bias:f32,receiver:f32)->vec3<f32> {
-    var irradiance=vec3<f32>(0.);
-    for(var i=0;i<i32(lights.count.x);i++){
-        let lamp=lights.lamps[i];
-        if lamp.position_radius.w>0. {
-            irradiance+=lamp.color.rgb*lamp.color.a*spotlight(world,i,bias,receiver);
-        }
-    }
-    return irradiance;
+    let radius = select(0.043, 0.105, point);
+    return power * shadow_visibility(ray, max(0., r-bias/lamp.position_radius.z), row, radius, receiver);
 }
 const LAMP_EXPOSURE:f32=16.;
 // Each transport texel traces one of four interleaved angular phases.
@@ -415,27 +414,37 @@ fn shade(in: Output) -> vec4<f32> {
     if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
     let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
     let color=vec4<f32>(material(authored.rgb,emitter_intensity(in)>0.),authored.a);
-    if in.disc < -0.5 {
-        let ray=(in.uv*2.-1.)*vec2<f32>(1.,-1.);
-        let r=length(ray);
-        if r>=1.{discard;}
-        let row=i32(-in.disc-1.);
-        var power=0.;
-        if lights.lamps[row].position_radius.w>0. {
-            // The background haze belongs to the lamp. Silhouettes cast onto receiving surfaces.
-            power=0.16*exp(-9.*r)*beam_envelope(lights.lamps[row],ray,r);
-        } else {
-            power=exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,r,row,0.105,0.);
+    let water = in.disc >= 4.;
+    if !water {
+        if in.disc > 1.5 {
+            let r=length((local_uv-vec2<f32>(0.5))*2.);
+            let core=exp(-8.*r*r);
+            let glow=exp(-3.*r*r)*(1.-smoothstep(0.75,1.,r));
+            if glow<0.002 {discard;}
+            return vec4<f32>(mix(color.rgb, vec3<f32>(1.),core*0.75),color.a*glow);
         }
-        if power<0.00001{discard;}
-        let energy=in.color.a*power;
-        return vec4<f32>(in.color.rgb*energy,energy);
+        if (in.disc > 0.5 && distance(local_uv, vec2<f32>(0.5)) > 0.5) || color.a <= 0.001 { discard; }
+        if receiver <= 0. { return color; }
     }
-    if in.disc >= 4.0 {
+
+    let surface = !water && surface_flags > 0u;
+    let mapped = (surface_flags & 144u) != 0u;
+    let kind = f32(surface_flags & 3u);
+    let base = color.rgb;
+    var eye: vec3<f32>;
+    var shore_y: f32;
+    var depth: f32;
+    var normal = vec3<f32>(0., 0., 1.);
+    var relief = 0.;
+    var metal: f32;
+    var rough: f32;
+    var water_color: vec3<f32>;
+    var sum = vec3<f32>(0.);
+    if water {
         let slopes = water_slopes(in.uv, in.disc-4.);
-        let normal = normalize(vec3<f32>(-slopes.x,1.,-slopes.y));
+        normal = normalize(vec3<f32>(-slopes.x,1.,-slopes.y));
         let dimensions=vec2<f32>(textureDimensions(sprite_texture));
-        let eye=water_eye(in.position.y/dimensions.y);
+        eye=water_eye(in.position.y/dimensions.y);
         let ci=clamp(dot(normal,eye),0.,1.);
         let bent=refract(-eye,normal,1./1.333);
         let ct=clamp(-dot(normal,bent),0.,1.);
@@ -466,38 +475,11 @@ fn shade(in: Output) -> vec4<f32> {
         let body=bottom*transmission*(0.96+0.06*slopes.z)+scatter*(1.-transmission);
         let reflected=mix(tint,sky,coverage);
         let world_v=(du.x*ddy_world-dv.x*ddx_world)/determinant;
-        let shore=in.world-world_v*in.uv.y;
-        let depth=length(world_v)*in.uv.y;
-        var glints=vec3<f32>(0.);
-        for(var i=0;i<i32(lights.count.x);i++){
-            let lamp=lights.lamps[i];
-            if lamp.position_radius.w<=0. {continue;}
-            let lit=spotlight(in.world,i,0.015,0.);
-            if lit<=0. {continue;}
-            let to_lamp=normalize(vec3<f32>(lamp.position_radius.x-in.world.x,
-                max(0.02,lamp.position_radius.y-shore.y),-0.25-2.6*depth));
-            let half_ray=normalize(eye+to_lamp);
-            let mismatch=(half_ray.xz/max(0.05,half_ray.y)-normal.xz/normal.y)/vec2<f32>(0.19,0.33);
-            let slope_error=dot(mismatch,mismatch);
-            // Long swells give a tight highlight; short ripples spread part of its energy into a wider sheen.
-            let lobe=2.45*exp(-slope_error)+0.35*exp(-0.22*slope_error);
-            let cosine=clamp(dot(eye,half_ray),0.,1.);
-            let facet_fresnel=dielectric_reflectance(cosine,sqrt(1.-(1.-cosine*cosine)/(1.333*1.333)));
-            glints+=lamp.color.rgb*lamp.color.a*lit*(0.020+facet_fresnel*lobe);
-        }
-        return vec4<f32>(mix(body,reflected,fresnel)+glints,in.color.a);
-    }
-    if in.disc > 1.5 {
-        let r=length((local_uv-vec2<f32>(0.5))*2.);
-        let core=exp(-8.*r*r);
-        let glow=exp(-3.*r*r)*(1.-smoothstep(0.75,1.,r));
-        if glow<0.002 {discard;}
-        return vec4<f32>(mix(color.rgb, vec3<f32>(1.),core*0.75),color.a*glow);
-    }
-    if (in.disc > 0.5 && distance(local_uv, vec2<f32>(0.5)) > 0.5) || color.a <= 0.001 { discard; }
-    // Orthographic 2D microfacet response. Height zero and emitter height one reproduce the legacy surface.
-    if surface_flags>0u && receiver>0. {
-        let kind = f32(surface_flags & 3u);
+        shore_y=(in.world-world_v*in.uv.y).y;
+        depth=length(world_v)*in.uv.y;
+        water_color=mix(body,reflected,fresnel);
+    } else if surface {
+        // Orthographic 2D microfacet response. Relief only changes the light vector.
         var parameters = vec3<f32>(1.0);
         let flags = surface_flags;
         if (flags & 12u) != 0u {
@@ -505,11 +487,8 @@ fn shade(in: Output) -> vec4<f32> {
         }
         // Convert a tangent-space normal to world axes using the sprite's UV mapping.
         // Texture V grows down the image, while the encoded +Y points upward.
-        var normal = vec3<f32>(0., 0., 1.);
-        var relief = 0.;
         let normal_strength = f32(in.emission_or_relief & 65535u) / 8192.;
         let height_strength = f32(in.emission_or_relief >> 16u) / 8192.;
-        let mapped = (flags & 144u) != 0u;
         if mapped {
             let linear_filter = (flags & 32u) != 0u;
             var raw = vec3<f32>(0., 0., 1.);
@@ -547,44 +526,84 @@ fn shade(in: Output) -> vec4<f32> {
                 }
             }
         }
-        let base=color.rgb; let metal=in.surface.y * parameters.g;
-        let rough=max(0.12,in.surface.x * parameters.r);
+        metal=in.surface.y * parameters.g;
+        rough=max(0.12,in.surface.x * parameters.r);
         let emission = in.surface.z * parameters.b;
         if kind>2.5 {return vec4<f32>(base*(1.+emission),color.a);}
         let field=transport_at(in.position.xy);
-        var sum=base*(1.-field.a+emission)+material(texel.rgb*in.bounce_albedo,false)*field.rgb;
-        for(var i=0;i<i32(lights.count.x);i++){
-            let lamp=lights.lamps[i]; if lamp.position_radius.w==0. {continue;}
-            // The existing polar footprint remains planar. Relief only changes the PBR light vector.
+        sum=base*(1.-field.a+emission)+material(texel.rgb*in.bounce_albedo,false)*field.rgb;
+    }
+
+    // FXC inlines shadow traversal at each call site. Share the light loop
+    // across water, material surfaces and ordinary receivers.
+    let bias = select(0.14, 0.015, water);
+    let owner = select(receiver, 0., water);
+    if water || surface || lights.mode.y>0. {
+        for (var i=0; i<i32(lights.count.x); i++) {
+            let lamp = lights.lamps[i];
+            if lamp.position_radius.w==0. || (!surface && lamp.position_radius.w<0.) { continue; }
             let z = lamp.cone.w - relief;
-            if z <= 0. { continue; }
-            let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,z));
-            let h=normalize(l+vec3<f32>(0.,0.,1.));
-            var nl = l.z;
-            var nh = h.z;
-            if mapped {
-                nl = clamp(dot(normal, l), 0., 1.);
-                nh = clamp(dot(normal, h), 0., 1.);
+            if surface && z<=0. { continue; }
+            var power = spotlight(in.world, i, bias, owner);
+            if water {
+                if power<=0. { continue; }
+                let to_lamp=normalize(vec3<f32>(lamp.position_radius.x-in.world.x,
+                    max(0.02,lamp.position_radius.y-shore_y),-0.25-2.6*depth));
+                let half_ray=normalize(eye+to_lamp);
+                let mismatch=(half_ray.xz/max(0.05,half_ray.y)-normal.xz/normal.y)/vec2<f32>(0.19,0.33);
+                let slope_error=dot(mismatch,mismatch);
+                // Long swells give a tight highlight; short ripples spread part of its energy into a wider sheen.
+                let lobe=2.45*exp(-slope_error)+0.35*exp(-0.22*slope_error);
+                let cosine=clamp(dot(eye,half_ray),0.,1.);
+                let facet_fresnel=dielectric_reflectance(cosine,sqrt(1.-(1.-cosine*cosine)/(1.333*1.333)));
+                sum+=lamp.color.rgb*lamp.color.a*power*(0.020+facet_fresnel*lobe);
+            } else if surface {
+                let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,z));
+                let h=normalize(l+vec3<f32>(0.,0.,1.));
+                var nl = l.z;
+                var nh = h.z;
+                if mapped {
+                    nl = clamp(dot(normal, l), 0., 1.);
+                    nh = clamp(dot(normal, h), 0., 1.);
+                }
+                let a2=rough*rough*rough*rough;let denom=nh*nh*(a2-1.)+1.;
+                let d=a2/(3.14159*denom*denom);
+                let k=(rough+1.)*(rough+1.)/8.;let g=nl/(nl*(1.-k)+k);
+                let f0=mix(vec3<f32>(0.04),base,metal);let f=f0+(1.-f0)*pow(1.-h.z,5.);
+                if kind>1.5 {power=floor(clamp(power,0.,1.)*4.)/4.;}
+                sum+=lamp.color.rgb*lamp.color.a*power*LAMP_EXPOSURE*((1.-f)*(1.-metal)*base*nl/3.14159+d*g*f*0.25);
+            } else {
+                sum+=lamp.color.rgb*lamp.color.a*power;
             }
-            let a2=rough*rough*rough*rough;let denom=nh*nh*(a2-1.)+1.;
-            let d=a2/(3.14159*denom*denom);
-            let k=(rough+1.)*(rough+1.)/8.;let g=nl/(nl*(1.-k)+k);
-            let f0=mix(vec3<f32>(0.04),base,metal);let f=f0+(1.-f0)*pow(1.-h.z,5.);
-            var power=spotlight(in.world,i,0.14,receiver);
-            if kind>1.5 {power=floor(clamp(power,0.,1.)*4.)/4.;}
-            sum+=lamp.color.rgb*lamp.color.a*power*LAMP_EXPOSURE*((1.-f)*(1.-metal)*base*nl/3.14159+d*g*f*0.25);
         }
-        return vec4<f32>(sum,color.a);
     }
-    if receiver>0. {
-        let field=transport_at(in.position.xy);
-        var lighting=vec3<f32>(1.-field.a);
-        if lights.mode.y>0. {lighting+=LAMP_EXPOSURE*incident_light(in.world,0.14,receiver);}
-        let bounce=material(texel.rgb*in.bounce_albedo,false)*field.rgb;
-        return vec4<f32>(color.rgb*lighting+bounce,color.a);
-    }
-    return color;
+    if water {return vec4<f32>(water_color+sum,in.color.a);}
+    if surface {return vec4<f32>(sum,color.a);}
+    let field=transport_at(in.position.xy);
+    let lighting=vec3<f32>(1.-field.a)+LAMP_EXPOSURE*sum;
+    let bounce=material(texel.rgb*in.bounce_albedo,false)*field.rgb;
+    return vec4<f32>(color.rgb*lighting+bounce,color.a);
 }
+
+// LightDepth batches use their own pipelines. Compiling the full sprite
+// material here duplicates all surface lighting for each output profile.
+fn shade_light(in: Output) -> vec4<f32> {
+    let ray=(in.uv*2.-1.)*vec2<f32>(1.,-1.);
+    let r=length(ray);
+    if r>=1.{discard;}
+    let row=i32(-in.disc-1.);
+    var power=0.;
+    if lights.lamps[row].position_radius.w>0. {
+        // The background haze belongs to the lamp. Silhouettes cast onto receiving surfaces.
+        power=0.16*exp(-9.*r)*beam_envelope(lights.lamps[row],ray,r);
+    } else {
+        power=exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,r,row,0.105,0.);
+    }
+    if power<0.00001{discard;}
+    let energy=in.color.a*power;
+    return vec4<f32>(in.color.rgb*energy,energy);
+}
+@fragment fn fs_light(in:Output) -> @location(0) vec4<f32> { return shade_light(in); }
 // Freeze the already-drawn seabed in the water capture. Foreground sprites remain
 // available to reflections above the shoreline and are drawn once in the main pass.
 struct WaterMask { @location(0) unused: vec4<f32>, @builtin(frag_depth) depth: f32 };
@@ -641,13 +660,14 @@ struct LitPixel { @location(0) scene:vec4<f32>, @location(1) emission:vec4<f32> 
 @fragment fn fs_lit(in:Output)->LitPixel { return lit_pixel(in); }
 fn lit_pixel(in:Output)->LitPixel {
     let c=shade(in);
-    var radiance=c.rgb*emitter_intensity(in);
-    if in.disc < -0.5 {
-        let r=length(in.uv*2.-1.);
-        radiance=c.rgb*(1.-smoothstep(0.,0.055,r));
-    }
+    let radiance=c.rgb*emitter_intensity(in);
     // Foreground coverage attenuates the visible emitter in the same draw order.
     return LitPixel(c,vec4<f32>(radiance,c.a));
+}
+@fragment fn fs_light_lit(in:Output)->LitPixel {
+    let c=shade_light(in);
+    let r=length(in.uv*2.-1.);
+    return LitPixel(c,vec4<f32>(c.rgb*(1.-smoothstep(0.,0.055,r)),c.a));
 }
 // Multiply darkens the glow behind it as much as the scene, and adds none of its own.
 @fragment fn fs_lit_multiply(in:Output)->LitPixel {
@@ -959,9 +979,9 @@ impl PrimitivePipelines {
             crate::BlendMode::Alpha,
             false,
         );
-        let direct_light = primitives("fs_main", true, false);
+        let direct_light = primitives("fs_light", true, false);
         #[cfg(feature = "post-fx")]
-        let emissive_light = primitives("fs_lit", true, true);
+        let emissive_light = primitives("fs_light_lit", true, true);
         let water_capture_mask = primitives("fs_water_mask", false, false);
         Self {
             sprites,
@@ -5455,6 +5475,34 @@ mod tests {
     }
 
     #[test]
+    fn fragment_profiles_do_not_duplicate_shadow_traversal() {
+        use wgpu::naga::{Expression, Function, Module, front::wgsl};
+
+        // FXC inlines calls even in mutually exclusive branches. Count static
+        // paths in the parsed shader so this regression is visible on any OS.
+        fn traversals(module: &Module, function: &Function) -> usize {
+            if function.name.as_deref() == Some("jfa_shadow") {
+                return 1;
+            }
+            function.expressions.iter().map(|(_, expr)| match expr {
+                Expression::CallResult(handle) => traversals(module, &module.functions[*handle]),
+                _ => 0,
+            }).sum()
+        }
+
+        let source = primitive_source(DEFAULT_MATERIAL, SpriteViews::SrgbAndLinear);
+        let module = wgsl::parse_str(&source).unwrap();
+        for entry in &module.entry_points {
+            let expected = match entry.name.as_str() {
+                "fs_light" | "fs_main" | "fs_premultiplied" | "fs_light_lit"
+                | "fs_lit" | "fs_lit_multiply" | "fs_lit_screen" => 1,
+                _ => 0,
+            };
+            assert_eq!(traversals(&module, &entry.function), expected, "{}", entry.name);
+        }
+    }
+
+    #[test]
     fn player_profiles_validate_their_wgsl_entry_points() {
         use wgpu::naga::{
             front::wgsl,
@@ -5481,7 +5529,7 @@ mod tests {
                     let src = src.strip_suffix(BLOOM_OUTPUT_SHADER).unwrap().to_owned();
                     src
                 },
-                &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied",
+                &["vs_main", "fs_light", "fs_water_mask", "fs_main", "fs_premultiplied",
                     "fs_msdf_main", "fs_msdf_premultiplied", "fs_game_hud"],
             );
         }
@@ -5502,6 +5550,7 @@ mod tests {
                 &primitive_source(DEFAULT_MATERIAL, SpriteViews::SrgbAndLinear),
                 &[
                     "vs_main",
+                    "fs_light",
                     "fs_water_mask",
                     "fs_main",
                     "fs_premultiplied",
@@ -5509,6 +5558,7 @@ mod tests {
                     "fs_msdf_premultiplied",
                     "fs_game_hud",
                     "fs_lit",
+                    "fs_light_lit",
                     "fs_lit_multiply",
                     "fs_lit_screen",
                     "fs_msdf_lit",
