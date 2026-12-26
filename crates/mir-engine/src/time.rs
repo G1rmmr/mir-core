@@ -638,9 +638,9 @@ pub(crate) fn validate_timers(project: &Project) -> Result<(), String> {
 /// every platform (std's versions call the platform's math library). Accurate to a few
 /// ULP for `|x|` up to about 10⁵.
 pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
-    const FRAC_PI_2_HI: f64 = 1.570_796_326_794_896_558;
+    const FRAC_PI_2_HI: f64 = std::f64::consts::FRAC_PI_2;
     const FRAC_PI_2_LO: f64 = 6.123_233_995_736_766e-17;
-    let k = (x / std::f64::consts::FRAC_PI_2).round();
+    let k = (x / FRAC_PI_2_HI).round();
     let r = (x - k * FRAC_PI_2_HI) - k * FRAC_PI_2_LO;
     let r2 = r * r;
     // Taylor series on |r| <= π/4; the terms past these are below 1e-17.
