@@ -20,6 +20,14 @@ pub struct Target {
     pub group: BindGroup,
     texture: Texture,
 }
+
+#[cfg(feature = "post-fx")]
+pub(super) struct FilterView<'a> {
+    pub output: &'a TextureView,
+    pub authored: &'a [PostEffect],
+    pub clip: [u32; 4],
+}
+
 #[cfg(feature = "post-fx")]
 pub(crate) struct Filters {
     sampler: Sampler,
@@ -342,14 +350,13 @@ impl Filters {
         step: &Step,
         effect: Effect,
         encoder: &mut CommandEncoder,
-        output: &TextureView,
-        authored: &[PostEffect],
-        clip: [u32; 4],
+        view: FilterView<'_>,
         #[cfg(not(target_arch = "wasm32"))]
         camera_timer: Option<&super::timing::ViewportTimer>,
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         pass_batch: Option<&super::profiling::PassBatch>,
     ) {
+        let FilterView { output, authored, clip } = view;
         let (name, pipeline) = match effect {
             Effect::BloomExtract => ("Downsample visible emitters", &self.extract),
             Effect::BloomHorizontal => ("Horizontal blur", &self.horizontal),

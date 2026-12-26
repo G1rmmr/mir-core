@@ -422,15 +422,15 @@ impl Collider2D {
                     angle,
                 } => {
                     let half = (height * 0.5 - radius).max(0.);
-                    for i in 0..=12 {
+                    for (i, point) in points[..13].iter_mut().enumerate() {
                         let direction = Vec2::from_angle(i as f32 * std::f32::consts::PI / 12.);
-                        points[i] = place(*offset, *angle, Vec2::Y * half + direction * *radius);
+                        *point = place(*offset, *angle, Vec2::Y * half + direction * *radius);
                     }
-                    for i in 0..=12 {
+                    for (i, point) in points[13..26].iter_mut().enumerate() {
                         let direction = Vec2::from_angle(
                             std::f32::consts::PI + i as f32 * std::f32::consts::PI / 12.,
                         );
-                        points[13 + i] = place(*offset, *angle, -Vec2::Y * half + direction * *radius);
+                        *point = place(*offset, *angle, -Vec2::Y * half + direction * *radius);
                     }
                     (26, true)
                 }

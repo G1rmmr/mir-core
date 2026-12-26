@@ -252,10 +252,13 @@ impl Serialize for Bindings {
 }
 impl<'de> Deserialize<'de> for Bindings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        fn legacy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Bindings, D::Error> {
+            LegacyKeys::deserialize(d).map(Bindings::from_legacy)
+        }
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Layout {
-            Legacy(LegacyKeys),
+            Legacy(#[serde(deserialize_with = "legacy")] Bindings),
             Named(Vec<BindingAction>),
         }
         let layout = Layout::deserialize(deserializer).map_err(|_| {
@@ -266,7 +269,7 @@ impl<'de> Deserialize<'de> for Bindings {
             )
         })?;
         Ok(match layout {
-            Layout::Legacy(keys) => Self::from_legacy(keys),
+            Layout::Legacy(bindings) => bindings,
             Layout::Named(rows) => Self(rows),
         })
     }

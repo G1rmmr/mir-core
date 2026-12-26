@@ -82,18 +82,27 @@ pub(crate) struct MotionState {
     pub(crate) left: bool,
 }
 
+/// Motion observed after one physics step, used to choose and advance a clip.
+#[derive(Default)]
+pub(crate) struct MotionInput {
+    pub dx: f32,
+    pub facing: f32,
+    pub grounded: bool,
+    pub vertical_ratio: f32,
+    pub dash: Option<f32>,
+    pub pushing: bool,
+}
+
 impl MotionState {
-    pub(crate) fn advance(
-        &mut self,
-        clips: &MotionClips,
-        dt: f32,
-        dx: f32,
-        facing: f32,
-        grounded: bool,
-        vertical_ratio: f32,
-        dash: Option<f32>,
-        pushing: bool,
-    ) {
+    pub(crate) fn advance(&mut self, clips: &MotionClips, dt: f32, input: MotionInput) {
+        let MotionInput {
+            dx,
+            facing,
+            grounded,
+            vertical_ratio,
+            dash,
+            pushing,
+        } = input;
         let facing = if facing.abs() > 0.001 {
             facing
         } else {

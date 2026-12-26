@@ -54,6 +54,13 @@ pub(super) struct TransportScratch {
     pixels: Vec<u8>,
 }
 
+pub(super) struct GridView<'a> {
+    pub view: &'a View,
+    pub aspect: f32,
+    pub rows: usize,
+    pub projection: Option<Mat4>,
+}
+
 /// Geometry and lighting shared by the CPU baseline and GPU cascade candidate.
 pub(super) struct SurfaceGrid {
     pub w: usize,
@@ -235,39 +242,32 @@ impl TransportScratch {
         walls: &[Wall],
         lights: &[ShadowMap],
     ) -> (u32, u32, &[u8]) {
-        self.gather_projected(view, aspect, rows, flags, walls, lights, None)
+        self.gather_projected(GridView { view, aspect, rows, projection: None }, flags, walls, lights)
     }
 
     pub(super) fn gather_projected(
         &mut self,
-        view: &View,
-        aspect: f32,
-        rows: usize,
+        grid_view: GridView<'_>,
         flags: Graphics2D,
         walls: &[Wall],
         lights: &[ShadowMap],
-        projection: Option<Mat4>,
     ) -> (u32, u32, &[u8]) {
         #[cfg(test)]
-        if rows == CANDIDATE_ROWS {
+        if grid_view.rows == CANDIDATE_ROWS {
             // The four neighbouring phases still interleave directions across the grid.
-            return self.gather_rays::<CANDIDATE_RAYS>(
-                view, aspect, rows, flags, walls, lights, projection,
-            );
+            return self.gather_rays::<CANDIDATE_RAYS>(grid_view, flags, walls, lights);
         }
-        self.gather_rays::<AUTHORED_RAYS>(view, aspect, rows, flags, walls, lights, projection)
+        self.gather_rays::<AUTHORED_RAYS>(grid_view, flags, walls, lights)
     }
 
     fn gather_rays<const RAYS: usize>(
         &mut self,
-        view: &View,
-        aspect: f32,
-        rows: usize,
+        grid_view: GridView<'_>,
         flags: Graphics2D,
         walls: &[Wall],
         lights: &[ShadowMap],
-        projection: Option<Mat4>,
     ) -> (u32, u32, &[u8]) {
+        let GridView { view, aspect, rows, projection } = grid_view;
         let grid = rasterize(
             &mut self.cells,
             view,

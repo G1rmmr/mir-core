@@ -22,11 +22,11 @@ fn mask<T>(slots: &[Option<T>]) -> u8 {
 
 fn write(out: &mut &mut [u8], frame: &InputFrame) -> std::io::Result<()> {
     let device = &frame.device;
-    let flags = u8::from(frame.jump) * JUMP
-        | u8::from(frame.dash) * DASH
-        | u8::from(frame.clicked_button.is_some()) * CLICK
-        | u8::from(device.pointer.is_some()) * POINTER
-        | u8::from(device.viewport.is_some()) * VIEWPORT;
+    let flags = (u8::from(frame.jump) * JUMP)
+        | (u8::from(frame.dash) * DASH)
+        | (u8::from(frame.clicked_button.is_some()) * CLICK)
+        | (u8::from(device.pointer.is_some()) * POINTER)
+        | (u8::from(device.viewport.is_some()) * VIEWPORT);
     out.write_all(&[flags])?;
     out.write_all(&frame.move_x.to_le_bytes())?;
     out.write_all(&frame.move_y.to_le_bytes())?;

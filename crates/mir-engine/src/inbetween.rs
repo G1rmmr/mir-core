@@ -62,13 +62,10 @@ pub fn check_adjustment(
     if !same_canvas(proposed, candidate) || !editable.within(dimensions) {
         return Err("Adjusted frame must have the proposal's original canvas".into());
     }
-    let palette: BTreeSet<_> = proposed.rgba.chunks_exact(4).collect();
-    for (index, (before, after)) in proposed
-        .rgba
-        .chunks_exact(4)
-        .zip(candidate.rgba.chunks_exact(4))
-        .enumerate()
-    {
+    let (original, _) = proposed.rgba.as_chunks::<4>();
+    let (adjusted, _) = candidate.rgba.as_chunks::<4>();
+    let palette: BTreeSet<_> = original.iter().collect();
+    for (index, (before, after)) in original.iter().zip(adjusted).enumerate() {
         if before == after {
             continue;
         }

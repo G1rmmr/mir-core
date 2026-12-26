@@ -555,7 +555,7 @@ impl GameOptions {
             .map(Self::id)
     }
     fn id(index: u8) -> Uuid {
-        Uuid::from_u128(0xa55e_5182_a385_45c3_a741_000000000000 + u128::from(index))
+        Uuid::from_u128(0xa55e_5182_a385_45c3_a741_0000_0000_0000 + u128::from(index))
     }
     pub(crate) fn activate(
         &mut self,
@@ -680,9 +680,8 @@ impl GameOptions {
                 Self::id(index),
                 kind,
                 caption,
-                [x, y],
+                [x, y, layer],
                 [w, h],
-                layer,
                 color,
             ));
         };
@@ -819,7 +818,7 @@ impl GameOptions {
             let title = self.language.text("그래픽 API: 현재", "Graphics API: Active", "グラフィックスAPI：現在");
             scene.entities.push(screen.control(
                 Self::id(14), UiKind::Label, format!("{title} {}", api.current),
-                [0., -2.41], [inner, 0.42], 902., ink,
+                [0., -2.41, 902.], [inner, 0.42], ink,
             ));
             let step = inner / columns as f32;
             for (index, (id, label)) in api.choices.into_iter().flatten().enumerate() {
@@ -834,8 +833,8 @@ impl GameOptions {
                     [0.16, 0.19, 0.22, 0.96]
                 };
                 scene.entities.push(screen.control(
-                    id, UiKind::Button, caption, [x * step, -3.03 - row as f32 * 0.66],
-                    [step * 0.96, 0.60], 902., color,
+                    id, UiKind::Button, caption, [x * step, -3.03 - row as f32 * 0.66, 902.],
+                    [step * 0.96, 0.60], color,
                 ));
             }
             let (status, color) = if api.save_failed {
@@ -849,7 +848,7 @@ impl GameOptions {
                 (format!("{caption}: {}", api.next_launch), ink)
             };
             scene.entities.push(screen.control(
-                Self::id(15), UiKind::Label, status, [0., status_y], [inner, 0.45], 902., color,
+                Self::id(15), UiKind::Label, status, [0., status_y, 902.], [inner, 0.45], color,
             ));
         }
     }

@@ -122,6 +122,11 @@ pub(super) struct SensorIndex {
     crossings: Vec<(Uuid, Uuid)>,
 }
 
+enum SensorTarget<'a> {
+    Row { slot: usize, entity: &'a Entity },
+    Sprite { id: Uuid, template: &'a Entity },
+}
+
 impl SensorIndex {
     /// A complete passage between samples has no persistent overlap. Publish
     /// its paired edges on the same tick and never split a pair at the budget.
@@ -153,13 +158,15 @@ impl SensorIndex {
     fn sample(
         &mut self,
         physics: &PhysicsV2,
-        slot: Option<usize>,
+        target: SensorTarget<'_>,
         world: Mat4,
-        entity: &Entity,
-        id: Uuid,
         travel: Option<Vector>,
         pairs: &mut Vec<(Uuid, Uuid)>,
     ) {
+        let (slot, entity, id) = match target {
+            SensorTarget::Row { slot, entity } => (Some(slot), entity, entity.id),
+            SensorTarget::Sprite { id, template } => (None, template, id),
+        };
         let size = entity.visual.as_ref().map_or([0.; 3], |v| v.size);
         let half = collider_size(world, size).map(|v| v * 0.5);
         let target = (slot, world, half);
@@ -290,10 +297,11 @@ impl Runtime {
             };
             sensors.sample(
                 physics,
-                Some(handle.slot()),
+                SensorTarget::Row {
+                    slot: handle.slot(),
+                    entity,
+                },
                 world,
-                entity,
-                entity.id,
                 travel,
                 pairs,
             );
@@ -303,7 +311,16 @@ impl Runtime {
                 break;
             }
             let travel = stepped.then(|| Vector::from_array(delta));
-            sensors.sample(physics, None, world, &part.template, id, travel, pairs);
+            sensors.sample(
+                physics,
+                SensorTarget::Sprite {
+                    id,
+                    template: &part.template,
+                },
+                world,
+                travel,
+                pairs,
+            );
         }
         self.gameplay.sensors = Some(sensors);
     }

@@ -1,6 +1,6 @@
 //! Built-in pipeline preparation. Packaged games reserve all reachable variants
 //! before play. Standalone/editor rendering can additionally fill missing slots.
-use super::{PrimitivePipelines, blend_bit, primitive_pipeline};
+use super::{PrimitiveBlend, PrimitivePipelines, blend_bit, primitive_pipeline};
 use crate::{BlendMode, Project};
 
 #[derive(Default, Clone, Copy)]
@@ -119,22 +119,23 @@ impl PrimitivePipelines {
             self.msdf
                 .ensure_builtin(device, layout, format, needs.msdf, parallel);
         }
-        let build = |entry, direct, emission| {
+        let build = |entry, blend, emission| {
             primitive_pipeline(
                 device,
                 layout,
                 &self.sprites.shader,
                 format,
                 entry,
-                direct,
-                BlendMode::Alpha,
+                blend,
                 emission,
             )
         };
         if needs.lighting && self.lighting.is_none() {
-            let direct = || build("fs_light", true, false);
+            let direct = || build("fs_light", PrimitiveBlend::DirectLight, false);
             #[cfg(feature = "post-fx")]
-            let (direct, emissive) = pair(parallel, direct, || build("fs_light_lit", true, true));
+            let (direct, emissive) = pair(parallel, direct, || {
+                build("fs_light_lit", PrimitiveBlend::DirectLight, true)
+            });
             #[cfg(not(feature = "post-fx"))]
             let direct = direct();
             self.lighting = Some(LightingPipelines {
@@ -144,7 +145,11 @@ impl PrimitivePipelines {
             });
         }
         if needs.water && self.water_capture_mask.is_none() {
-            self.water_capture_mask = Some(build("fs_water_mask", false, false));
+            self.water_capture_mask = Some(build(
+                "fs_water_mask",
+                PrimitiveBlend::Sprite(BlendMode::Alpha),
+                false,
+            ));
         }
     }
 }

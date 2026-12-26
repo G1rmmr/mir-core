@@ -283,12 +283,11 @@ impl Navigation {
             };
             let name = &scene.entities[agent.handle.slot()].name;
             scene.entities.push(screen.control(
-                Uuid::from_u128(agent.id.as_u128() ^ 0xb5a3_c01e_f4c1_48c6_8c44_831a30b3db16),
+                Uuid::from_u128(agent.id.as_u128() ^ 0xb5a3_c01e_f4c1_48c6_8c44_831a_30b3_db16),
                 crate::UiKind::Label,
                 format!("{name}: {reason}"),
-                [0., -4.2 + index as f32 * 0.45],
+                [0., -4.2 + index as f32 * 0.45, 896.],
                 [(screen.aspect * 7.).min(6.4), 0.38],
-                896.,
                 [1.; 4],
             ));
         }

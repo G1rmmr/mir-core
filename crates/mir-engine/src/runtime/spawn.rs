@@ -587,7 +587,7 @@ impl Spawner {
         let end = PREFAB_SPAWN_PREFIX | u128::from(last);
         let at = self.authored_ids.partition_point(|&id| id < start);
         let overlapping = self.index.last().is_some_and(|&(previous, slot)| {
-            serial <= previous + u64::from(self.slots[slot as usize].rows) - 1
+            serial.saturating_sub(previous) < u64::from(self.slots[slot as usize].rows)
         });
         if overlapping || self.authored_ids.get(at).is_some_and(|&id| id <= end) {
             return Err("Saved prefab IDs overlap".into());

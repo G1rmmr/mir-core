@@ -157,7 +157,7 @@ impl ShadowMap {
             let forward = (down / 0.035 + 1.).clamp(0., 1.);
             if spread < 0. {
                 let edge = (1. - side.abs() / (-spread)).clamp(0., 1.);
-                return if down >= 0. && down < 1. {
+                return if (0.0..1.0).contains(&down) {
                     edge * edge * (3. - 2. * edge) * (1. - down * down)
                 } else {
                     0.
@@ -350,7 +350,7 @@ impl RegionOutlines {
     #[cfg(any(feature = "render", test))]
     pub fn upload(&mut self, id: uuid::Uuid, width: u32, height: u32, rgba: &[u8]) {
         let mut mask = vec![0u64; (width as usize * height as usize).div_ceil(64)];
-        for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+        for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
             if pixel[3] >= 128 {
                 mask[i / 64] |= 1 << (i % 64);
             }

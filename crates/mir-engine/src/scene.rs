@@ -1665,7 +1665,7 @@ impl ScriptLimits {
             u64::from(default.memory_bytes),
             u64::from(MAX_SCRIPT_MEMORY),
         )?;
-        if self.memory_bytes % (64 * 1024) != 0 {
+        if !self.memory_bytes.is_multiple_of(64 * 1024) {
             return Err("script_limits.memory_bytes must be a multiple of 65536".into());
         }
         check(
@@ -3117,13 +3117,12 @@ impl Project {
             {
                 return Err("Graphics toggles require UI buttons".into());
             }
-            if let Some(id) = e.animation_asset {
-                if e.animation_set.is_some()
+            if let Some(id) = e.animation_asset
+                && (e.animation_set.is_some()
                     || !self.animation_assets.contains_key(&id)
-                    || !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite)
-                {
-                    return Err("Invalid sprite animation asset reference".into());
-                }
+                    || !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite))
+            {
+                return Err("Invalid sprite animation asset reference".into());
             }
             if let Some(set) = &e.animation_set {
                 if !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite) {
@@ -3651,15 +3650,14 @@ impl Project {
                     return Err("Hierarchy is too deep".into());
                 }
                 let group = parents.get(&id).ok_or("Missing parent")?;
-                if e.body.is_some() {
-                    if !group.group
+                if e.body.is_some()
+                    && (!group.group
                         || group.body.is_some()
                         || group.transform.rotation[..2]
                             .iter()
-                            .any(|v| v.abs() > 0.0001)
-                    {
-                        return Err("2D bodies require planar group ancestors".into());
-                    }
+                            .any(|v| v.abs() > 0.0001))
+                {
+                    return Err("2D bodies require planar group ancestors".into());
                 }
                 cursor = group.parent;
             }

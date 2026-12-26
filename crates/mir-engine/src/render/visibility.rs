@@ -59,6 +59,13 @@ struct Buffers {
     group: wgpu::BindGroup,
 }
 
+pub(super) struct FrameInput<'a> {
+    pub batches: &'a [(Range<u32>, DrawStyle)],
+    pub quads: u32,
+    pub occluder: Option<(u32, u32)>,
+    pub inputs_changed: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch {
     chunks: u32,
@@ -206,11 +213,9 @@ impl Visibility {
         queue: &wgpu::Queue,
         camera: &Buffer,
         source: &Buffer,
-        batches: &[(Range<u32>, DrawStyle)],
-        quads: u32,
-        occluder: Option<(u32, u32)>,
-        inputs_changed: bool,
+        input: FrameInput<'_>,
     ) -> Option<Dispatch> {
+        let FrameInput { batches, quads, occluder, inputs_changed } = input;
         let current = std::mem::take(&mut self.current);
         if quads < LANES || batches.is_empty() {
             return None;

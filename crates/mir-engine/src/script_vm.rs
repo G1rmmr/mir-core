@@ -24,6 +24,14 @@ use wasmtime::{
     Store, StoreLimits, StoreLimitsBuilder, TypedFunc, Val,
 };
 
+// Wasmtime's native Val is Copy. Wasmi on the web only implements Clone.
+fn global_value(value: &Val) -> Val {
+    #[cfg(not(target_arch = "wasm32"))]
+    { *value }
+    #[cfg(target_arch = "wasm32")]
+    { value.clone() }
+}
+
 fn host_error(message: impl Into<String>) -> Error {
     #[cfg(target_arch = "wasm32")]
     { Error::new(message.into()) }
@@ -1120,7 +1128,7 @@ impl ScriptVm {
         }
         for (global, value) in self.globals.iter().zip(&image.globals) {
             global
-                .set(&mut self.store, value.clone())
+                .set(&mut self.store, global_value(value))
                 .map_err(|e| format!("{e:#}"))?;
         }
         self.state = [0.; 32];
@@ -1190,7 +1198,7 @@ impl ScriptVm {
         }
         for (global, value) in self.globals.iter().zip(&carried.globals) {
             global
-                .set(&mut self.store, value.clone())
+                .set(&mut self.store, global_value(value))
                 .map_err(|e| format!("{e:#}"))?;
         }
         self.state = carried.state;
@@ -1264,7 +1272,7 @@ impl ScriptVm {
             self.discard_commands();
             if let Some((global, saved)) = &self.stack_pointer {
                 global
-                    .set(&mut self.store, saved.clone())
+                    .set(&mut self.store, global_value(saved))
                     .map_err(|e| format!("{e:#}"))?;
             }
             return Err(format!("{error:#}"));
@@ -2577,13 +2585,13 @@ fn schema_field<'a>(
 }
 
 /// Entity, component and field names of a cross-entity field call.
-fn foreign_field<'a>(
-    memory: &'a [u8],
+fn foreign_field(
+    memory: &[u8],
     c: u32,
     n: u32,
     f: u32,
     m: u32,
-) -> Result<(&'a str, &'a str), Error> {
+) -> Result<(&str, &str), Error> {
     field_names(memory, c, n, f, m)
 }
 
@@ -3066,7 +3074,7 @@ fn physics_output(memory: &mut [u8], ptr: u32, bytes: usize) -> Result<&mut [u8]
 
 fn write_geometry(output: &mut [u8], point: [f32; 2], normal: [f32; 2], value: f32) {
     let fields = [point[0], point[1], normal[0], normal[1], value];
-    for (word, number) in output.chunks_exact_mut(4).zip(fields) {
+    for (word, number) in output.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         word.copy_from_slice(&number.to_le_bytes());
     }
 }

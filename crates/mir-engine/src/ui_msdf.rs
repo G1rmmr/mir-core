@@ -257,11 +257,9 @@ fn field(edges: &[Edge], p: Vec2) -> [u8; 4] {
             distance
         };
         for (c, dst) in best[..3].iter_mut().enumerate() {
-            if edge.mask & (1 << c) != 0 {
-                if distance < *dst {
-                    *dst = distance;
-                    corrected[c] = pseudo;
-                }
+            if edge.mask & (1 << c) != 0 && distance < *dst {
+                *dst = distance;
+                corrected[c] = pseudo;
             }
         }
         if (edge.a.y <= p.y && p.y < edge.b.y) || (edge.b.y <= p.y && p.y < edge.a.y) {

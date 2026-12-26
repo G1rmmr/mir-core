@@ -12,7 +12,7 @@ pub(super) fn parent_matrix(
     }
     result
 }
-use crate::fields::collider_size;
+use crate::{fields::collider_size, motion::MotionInput};
 
 /// Ages advance in simulated seconds. A paused tick never reaches this code.
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
@@ -225,7 +225,14 @@ impl Runtime {
                     drive = [0.; 2];
                 } else if goal_reached {
                     if let Some(clips) = &state.animation {
-                        state.motion.advance(clips, dt, 0., 0., true, 0., None, false);
+                        state.motion.advance(
+                            clips,
+                            dt,
+                            MotionInput {
+                                grounded: true,
+                                ..Default::default()
+                            },
+                        );
                     }
                     continue;
                 }
@@ -513,19 +520,21 @@ impl Runtime {
             }
             transform.position = parent.inverse().transform_point3(position).to_array();
             let mut echo = None;
-            if let Some(state) = platformer.as_deref_mut()
+            if let Some(state) = platformer
                 && let Some(clips) = &state.animation
             {
                 let progress = dash.as_deref().and_then(|d| d.progress(dt));
                 state.motion.advance(
                     clips,
                     dt,
-                    position.x - before.x,
-                    drive[0],
-                    state.grounded,
-                    velocity[1] / state.jump_speed,
-                    progress,
-                    pushing,
+                    MotionInput {
+                        dx: position.x - before.x,
+                        facing: drive[0],
+                        grounded: state.grounded,
+                        vertical_ratio: velocity[1] / state.jump_speed,
+                        dash: progress,
+                        pushing,
+                    },
                 );
                 let flip_x = state.motion.left ^ moving.flip_x;
                 let world = parent * transform.matrix();
