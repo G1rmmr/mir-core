@@ -17,6 +17,7 @@ import sys
 PUBLIC = {
     "mir-script",
     "mir-engine",
+    "mir-fxc",
     "mir-native-io",
     "mir-editor-core",
     "mir-compiler",

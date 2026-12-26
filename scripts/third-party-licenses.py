@@ -28,6 +28,7 @@ import sys
 PUBLIC = {
     "mir-script",
     "mir-engine",
+    "mir-fxc",
     "mir-native-io",
     "mir-editor-core",
     "mir-compiler",
@@ -93,7 +94,7 @@ summary = collections.Counter(row[2] for row in rows)
 lines = [
     "# Third-party licenses",
     "",
-    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-native-io`,",
+    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-fxc`, `mir-native-io`,",
     "`mir-editor-core`, `mir-compiler`, `mir-project`, `mir-mcp-core`, `mir-cli`, `mir-player`,",
     "`mir-server`, `mir-web-runtime`) as normal or build dependencies on any target platform.",
     "Generated from `Cargo.lock` by `scripts/third-party-licenses.py`; do not edit by hand.",
