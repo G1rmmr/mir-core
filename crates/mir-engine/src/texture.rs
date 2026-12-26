@@ -276,8 +276,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedTexture, String> {
     match frame.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(source),
         png::ColorType::Rgb => {
-            for pixel in source.chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            for &[r, g, b] in source.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
             }
         }
         png::ColorType::Grayscale => {
@@ -286,8 +286,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedTexture, String> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for pixel in source.chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            for &[gray, alpha] in source.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
             }
         }
         png::ColorType::Indexed => return Err("PNG palette was not expanded".into()),

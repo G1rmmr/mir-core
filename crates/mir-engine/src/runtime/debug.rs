@@ -242,9 +242,8 @@ impl Telemetry {
                     window.id(slot),
                     kind,
                     caption,
-                    [x + cx, y - cy],
+                    [x + cx, y - cy, z + layer],
                     [w, h],
-                    z + layer,
                     color,
                 ))
             };

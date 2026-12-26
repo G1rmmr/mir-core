@@ -1,6 +1,8 @@
 //! The same renderer is used by the browser viewport and winit player.
 mod draw_bundle;
 mod draw_list;
+mod startup;
+use startup::{LightingPipelines, PipelineNeeds};
 mod visibility;
 mod bindless;
 mod control_texture;
@@ -133,6 +135,12 @@ enum TimingMode {
     Inspectable,
 }
 
+struct RenderSurface {
+    surface: Option<wgpu::Surface<'static>>,
+    config: wgpu::SurfaceConfiguration,
+    canvas_config: Option<wgpu::SurfaceConfiguration>,
+}
+
 struct DeviceRenderOptions {
     timing: TimingMode,
     enable_visibility: bool,
@@ -194,439 +202,17 @@ impl Quad {
     }
 }
 
-const WATER_SHADER: &str = include_str!("water.wgsl");
-const PRIMITIVE_SHADER: &str = r#"
-struct Camera { view_proj: mat4x4<f32> };
-@group(0) @binding(0) var<uniform> camera: Camera;
-struct Lamp { position_radius:vec4<f32>, cone:vec4<f32>, color:vec4<f32> };
-struct LightData { lamps:array<Lamp,16>, mode:vec4<f32>, count:vec4<f32> };
-@group(3) @binding(0) var transport_map:texture_2d<f32>;
-@group(3) @binding(1) var transport_sampler:sampler;
-@group(2) @binding(0) var depth_map:texture_2d<f32>;
-@group(2) @binding(1) var<uniform> lights:LightData;
-@group(1) @binding(0) var sprite_texture: texture_2d<f32>;
-@group(1) @binding(1) var sprite_sampler: sampler;
-@group(1) @binding(2) var material_parameters: texture_2d<f32>;
-@group(1) @binding(3) var material_normal_map: texture_2d<f32>;
-@group(1) @binding(4) var material_extra: texture_2d<f32>;
-@group(1) @binding(5) var material_height_map: texture_2d<f32>;
-struct Output { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32>, @location(1) uv: vec2<f32>, @location(2) disc: f32, @location(3) @interpolate(flat) emission_or_relief:u32, @location(4) world:vec2<f32>, @location(5) @interpolate(flat) receiver_surface_flags:u32, @location(6) bounce_albedo:vec3<f32>, @location(7) surface:vec3<f32>, @location(8) @interpolate(flat) protected_uv:vec4<f32>, @location(9) @interpolate(flat) packed_sheet:vec2<u32>, @location(10) image_uv:vec2<f32>, @location(11) local:vec2<f32>, @location(12) @interpolate(flat) user_parameters:vec4<f32> };
-// A quad's corner coordinates: `rect` holds [u, v] at 0 and [u, v] at 1.
-fn corner_uv(rect: vec4<f32>, high: vec2<bool>) -> vec2<f32> {
-    return vec2<f32>(select(rect.x, rect.z, high.x), select(rect.y, rect.w, high.y));
-}
-@vertex fn vs_main(@builtin(vertex_index) index: u32, @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, @location(2) c2: vec4<f32>, @location(3) color: vec4<f32>, @location(4) uv_rect: vec4<f32>, @location(5) disc: f32, @location(6) emission_or_relief:u32, @location(7) receives_light:f32, @location(8) bounce_albedo:vec3<f32>,@location(9) surface:vec4<f32>, @location(10) protected_uv:vec4<f32>, @location(11) sheet:vec4<u32>, @location(12) image_rect:vec4<f32>, @location(13) local_rect:vec4<f32>, @location(14) user_parameters:vec4<f32>) -> Output {
-    var order = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
-    let corner = order[index];
-    var corners = array<vec3<f32>, 4>(c0.xyz, vec3<f32>(c0.w, c1.xy), vec3<f32>(c1.zw, c2.x), c2.yzw);
-    let position = corners[corner];
-    // Corners 1 and 2 have u = 1 on the canvas, corners 0 and 1 have v = 1.
-    let high = vec2<bool>(corner == 1u || corner == 2u, corner < 2u);
-    var out: Output;
-    out.position = camera.view_proj * vec4<f32>(position, 1.0);
-    out.color = color;
-    out.uv = corner_uv(uv_rect, high);
-    out.disc = disc;
-    out.emission_or_relief = emission_or_relief;
-    out.world = position.xy;
-    // The receiver is an integer owner row (or -1 for debug overlays), and
-    // the material kind and map flags use eight bits. Keep both values exact
-    // in one flat varying to satisfy the portable 31-component stage limit.
-    out.receiver_surface_flags = (u32(i32(receives_light) + 1) << 8u) | u32(surface.x);
-    out.surface=surface.yzw;
-    out.bounce_albedo = bounce_albedo;
-    out.protected_uv = protected_uv;
-    // Preserve all four 16-bit sheet values, including both flag bits, even
-    // for viewport textures with coordinates larger than authored PNGs.
-    out.packed_sheet = vec2<u32>(sheet.x | (sheet.y << 16u), sheet.z | (sheet.w << 16u));
-    out.image_uv = corner_uv(image_rect, high);
-    out.local = corner_uv(local_rect, high);
-    out.user_parameters = user_parameters;
-    return out;
-}
-fn unpack_sheet(packed: vec2<u32>) -> vec4<f32> {
-    let sheet = vec4<u32>(packed.x & 0xffffu, packed.x >> 16u, packed.y & 0xffffu, packed.y >> 16u);
-    // Negative width marks repeat, negative height marks slot-relative linear filtering.
-    let extent = vec2<f32>(sheet.zw & vec2<u32>(0x7fffu));
-    return vec4<f32>(vec2<f32>(sheet.xy), select(extent, -extent, sheet.zw >= vec2<u32>(0x8000u)));
-}
-fn shadow_depth(index:i32,row:i32,receiver:f32)->f32 {
-    let n=i32(textureDimensions(depth_map).x);
-    let hit=textureLoad(depth_map,vec2<i32>(((index%n)+n)%n,row),0);
-    return select(hit.x,hit.y,receiver>1. && hit.z==receiver);
-}
-fn polar_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
-        let n=i32(textureDimensions(depth_map).x);
-        let bins_per_radian=f32(n)/6.2831853;
-        let angle=atan2(ray.y,ray.x)*bins_per_radian;
-        var blocker=r;
-        for(var i=0;i<7;i++){
-            var offsets=array<i32,7>(-8,-4,-1,0,1,4,8);
-            blocker=min(blocker,shadow_depth(i32(round(angle))+offsets[i]*(n/256),row,receiver));
-        }
-        let width=0.65+clamp(source_radius*(1./max(blocker,0.04)-1./max(r,0.04)),0.,0.55)*bins_per_radian;
-        var visible=0.;
-        for(var j=-5;j<=5;j++){
-            let a=angle+width*f32(j)/5.;let base=i32(floor(a));
-            let d=vec2<f32>(shadow_depth(base,row,receiver),shadow_depth(base+1,row,receiver));
-            let v=clamp((d-r)/0.012+0.5,vec2<f32>(0.),vec2<f32>(1.));
-            let continuous=clamp((mix(d.x,d.y,fract(a))-r)/0.012+0.5,0.,1.);
-            visible+=select(mix(v.x,v.y,fract(a)),continuous,abs(d.x-d.y)<0.025);
-        }
-    return visible/11.;
-}
-fn shadow_visibility(ray:vec2<f32>, r:f32, row:i32, source_radius:f32,receiver:f32)->f32 {
-    let lamp=lights.lamps[row];
-    let path=u32(abs(lamp.position_radius.w))-1u;
-    if path==3u { return 1.; }
-    if path==0u || lights.count.z<0.5 { return polar_visibility(ray,r,row,source_radius,receiver); }
-    let world=lamp.position_radius.xy+ray/max(length(ray),0.00001)*r*lamp.position_radius.z;
-    let radius=source_radius*lamp.position_radius.z;
-    if path==1u {
-        // The classifier excludes owner-sensitive blockers and certifies this light's
-        // full support lies within the field. Never read an unbuilt polar row.
-        let jfa=jfa_shadow_in_field(world,lamp.position_radius.xy,radius,0.);
-        return clamp(jfa,0.,1.);
-    }
-    if path==2u {
-        let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
-        if jfa>=0. { return jfa; }
-        return polar_visibility(ray,r,row,source_radius,receiver);
-    }
-    let polar=polar_visibility(ray,r,row,source_radius,receiver);
-    if polar<=0. || receiver>1. { return polar; }
-    let jfa=jfa_shadow(world,lamp.position_radius.xy,radius,receiver);
-    return select(polar,min(polar,jfa),jfa>=0.);
-}
-fn beam_envelope(lamp:Lamp,ray:vec2<f32>,r:f32)->f32 {
-    let down=dot(ray,lamp.cone.xy);
-    let side=dot(ray,vec2<f32>(-lamp.cone.y,lamp.cone.x));
-    if lamp.cone.z<0. {return select(0.,smoothstep(0.,1.,1.-abs(side)/(-lamp.cone.z))*(1.-down*down),down>=0. && down<1.);}
-    if r>=1. {return 0.;}
-    let sigma=0.022+max(down,0.)*(0.51+0.30*max(down,0.))*lamp.cone.z;
-    let profile=exp(-0.5*(side/sigma)*(side/sigma));
-    return smoothstep(-0.035,0.,down)*profile*(1.-smoothstep(0.34,1.,r))/(1.+4.5*r*r);
-}
-fn spotlight(world:vec2<f32>, row:i32, bias:f32, receiver:f32)->f32 {
-    let lamp=lights.lamps[row];
-    let ray=(world-lamp.position_radius.xy)/lamp.position_radius.z;
-    let r=length(ray);
-    if lamp.position_radius.w<0. && r>=1. {return 0.;}
-    if lamp.position_radius.w<0. {return exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,max(0.,r-bias/lamp.position_radius.z),row,0.105,receiver);}
-    let power=beam_envelope(lamp,ray,r);
-    if lamp.cone.z<0. {
-        let n=i32(textureDimensions(depth_map).x);
-        let u=clamp((dot(ray,vec2<f32>(-lamp.cone.y,lamp.cone.x))/(-lamp.cone.z)*0.5+0.5)*f32(n)-0.5,0.,f32(n-1));
-        let d=dot(ray,lamp.cone.xy)-bias/lamp.position_radius.z;
-        let a=clamp((shadow_depth(i32(floor(u)),row,receiver)-d)/0.012+0.5,0.,1.);
-        let b=clamp((shadow_depth(i32(ceil(u)),row,receiver)-d)/0.012+0.5,0.,1.);
-        return power*mix(a,b,fract(u));}
-    if power<=0. {return 0.;}
-    return power*shadow_visibility(ray,max(0.,r-bias/lamp.position_radius.z),row,0.043,receiver);
-}
-fn incident_light(world:vec2<f32>,bias:f32,receiver:f32)->vec3<f32> {
-    var irradiance=vec3<f32>(0.);
-    for(var i=0;i<i32(lights.count.x);i++){
-        let lamp=lights.lamps[i];
-        if lamp.position_radius.w>0. {
-            irradiance+=lamp.color.rgb*lamp.color.a*spotlight(world,i,bias,receiver);
-        }
-    }
-    return irradiance;
-}
-const LAMP_EXPOSURE:f32=16.;
-// Each transport texel traces one of four interleaved angular phases.
-fn diffuse_transport(uv:vec2<f32>,offset:vec2<f32>)->vec4<f32> {
-    let sample=textureSampleLevel(transport_map,transport_sampler,uv+offset,0.);
-    return vec4<f32>(sample.rgb*sample.rgb,sample.a);
-}
-fn transport_at(pixel:vec2<f32>)->vec4<f32> {
-    if lights.mode.z==0. {return vec4<f32>(0.);}
-    let uv=pixel*lights.mode.zw;
-    let half_texel=0.5/vec2<f32>(textureDimensions(transport_map));
-    let cross=vec2<f32>(half_texel.x,-half_texel.y);
-    let field=0.25*(diffuse_transport(uv,half_texel)+diffuse_transport(uv,-half_texel)
-                   +diffuse_transport(uv,cross)+diffuse_transport(uv,-cross));
-    return vec4<f32>(LAMP_EXPOSURE*field.rgb,field.a);
-}
-fn material(rgb:vec3<f32>, emitting:bool)->vec3<f32> {
-    return select(rgb,vec3<f32>(dot(rgb,vec3<f32>(0.2126,0.7152,0.0722))),lights.mode.x>0.5 && !emitting);
-}
-fn emitter_intensity(in: Output) -> f32 {
-    // Lit mapped materials repurpose the otherwise-zero emitter word.
-    if (in.receiver_surface_flags >> 8u) > 1u && (in.receiver_surface_flags & 144u) != 0u { return 0.; }
-    return bitcast<f32>(in.emission_or_relief);
-}
-fn shade(in: Output) -> vec4<f32> {
-    let sheet = unpack_sheet(in.packed_sheet);
-    let surface_flags = in.receiver_surface_flags & 255u;
-    let receiver = f32(i32(in.receiver_surface_flags >> 8u) - 1);
-    let du=dpdx(in.uv); let dv=dpdy(in.uv);
-    let ddx_world=dpdx(in.world); let ddy_world=dpdy(in.world);
-    // Geometry effects and standalone parameter maps cover the logical sprite.
-    // Sample the sheet at pixel centres only at the borders. Insetting the quad
-    // itself would stretch the two outer texels and distort nearest sampling.
-    var local_uv = in.uv;
-    var sample_uv = in.uv;
-    let repeat = sheet.z < 0.;
-    if sheet.z != 0. {
-        let size = vec2<f32>(textureDimensions(sprite_texture));
-        let rect = vec4<f32>(sheet.xy, abs(sheet.zw));
-        if sheet.w < 0. {
-            // Snap the filter weights before translating to the page. Interpolating
-            // normalized page UVs can put the same pixel on opposite rounding ties.
-            let p = select(in.uv, fract(in.local) * rect.zw, repeat);
-            let texels = round(p * 256.) / 256.;
-            sample_uv = (rect.xy + clamp(texels, vec2<f32>(0.5), rect.zw - 0.5)) / size;
-        } else {
-            local_uv = (in.uv * size - rect.xy) / rect.zw;
-            if repeat { sample_uv = (rect.xy + fract(local_uv) * rect.zw) / size; }
-            sample_uv = clamp(sample_uv, (rect.xy + vec2<f32>(0.5)) / size, (rect.xy + rect.zw - vec2<f32>(0.5)) / size);
-        }
-    }
-    // Carried values rather than ones derived from the page, so that a packed image's
-    // disc edge, protection and user material match the same image drawn on its own.
-    if in.local.x > -0.5 { local_uv = in.local; }
-    // A repeating sprite's material sees one copy: its parameter map and user material
-    // take the wrapped coordinates, while its disc edge and glow cover the whole sprite.
-    let copy_uv = select(local_uv, fract(local_uv), repeat);
-    let image_uv = select(select(in.uv, in.image_uv, in.image_uv.x > -0.5), copy_uv, repeat);
-    // Derivatives of the unwrapped material coordinate avoid a discontinuity at repeated seams.
-    let map_dx = dpdx(local_uv); let map_dy = dpdy(local_uv);
-    let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
-    let sampled=texel*in.color;
-    if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
-    let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);
-    let color=vec4<f32>(material(authored.rgb,emitter_intensity(in)>0.),authored.a);
-    if in.disc < -0.5 {
-        let ray=(in.uv*2.-1.)*vec2<f32>(1.,-1.);
-        let r=length(ray);
-        if r>=1.{discard;}
-        let row=i32(-in.disc-1.);
-        var power=0.;
-        if lights.lamps[row].position_radius.w>0. {
-            // The background haze belongs to the lamp. Silhouettes cast onto receiving surfaces.
-            power=0.16*exp(-9.*r)*beam_envelope(lights.lamps[row],ray,r);
-        } else {
-            power=exp(-4.8*r*r)*(1.-smoothstep(0.34,1.,r))*shadow_visibility(ray,r,row,0.105,0.);
-        }
-        if power<0.00001{discard;}
-        let energy=in.color.a*power;
-        return vec4<f32>(in.color.rgb*energy,energy);
-    }
-    if in.disc >= 4.0 {
-        let slopes = water_slopes(in.uv, in.disc-4.);
-        let normal = normalize(vec3<f32>(-slopes.x,1.,-slopes.y));
-        let dimensions=vec2<f32>(textureDimensions(sprite_texture));
-        let eye=water_eye(in.position.y/dimensions.y);
-        let ci=clamp(dot(normal,eye),0.,1.);
-        let bent=refract(-eye,normal,1./1.333);
-        let ct=clamp(-dot(normal,bent),0.,1.);
-        let fresnel=dielectric_reflectance(ci,ct);
-        let determinant=du.x*dv.y-dv.x*du.y;
-        let along_u=vec2<f32>(dv.y,-du.y)/determinant;
-        let along_v=vec2<f32>(-dv.x,du.x)/determinant;
-        let shore_distance=length(along_v)*in.uv.y;
-        let ray=reflect(-eye,normal);
-        let flat_ray=reflect(-eye,vec3<f32>(0.,1.,0.));
-        let shift=(ray.xy-flat_ray.xy)*vec2<f32>(1.,-1.)*shore_distance*0.36;
-        let reflected_uv=(in.position.xy-2.*along_v*in.uv.y+shift)/dimensions;
-        let lod=log2(1.+shore_distance*0.18);
-        let sky=textureSampleLevel(sprite_texture,sprite_sampler,reflected_uv,lod).rgb;
-        let edge=min(reflected_uv,vec2<f32>(1.)-reflected_uv);
-        let coverage=smoothstep(0.,0.016,min(edge.x,edge.y));
-        let flat=refract(-eye,vec3<f32>(0.,1.,0.),1./1.333);
-        let offset=(bent.xz/max(0.18,-bent.y)-flat.xz/max(0.18,-flat.y))*vec2<f32>(0.055,0.135);
-        let under_uv=(in.position.xy+along_u*offset.x+along_v*max(offset.y,-in.uv.y))/dimensions;
-        let bottom=textureSampleLevel(sprite_texture,sprite_sampler,under_uv,0.).rgb;
-        let travel=0.72/max(0.2,-bent.y);
-        let extinction=select(vec3<f32>(0.58,0.26,0.17),vec3<f32>(0.28),lights.mode.x>0.5);
-        let transmission=exp(-extinction*travel);
-        let tint=material(in.color.rgb,false);
-        // Refracted surfaces already carry their own indirect light. Only the body tint receives it here.
-        let field=transport_at(in.position.xy);
-        let scatter=tint*(1.-field.a)+material(in.bounce_albedo,false)*field.rgb;
-        let body=bottom*transmission*(0.96+0.06*slopes.z)+scatter*(1.-transmission);
-        let reflected=mix(tint,sky,coverage);
-        let world_v=(du.x*ddy_world-dv.x*ddx_world)/determinant;
-        let shore=in.world-world_v*in.uv.y;
-        let depth=length(world_v)*in.uv.y;
-        var glints=vec3<f32>(0.);
-        for(var i=0;i<i32(lights.count.x);i++){
-            let lamp=lights.lamps[i];
-            if lamp.position_radius.w<=0. {continue;}
-            let lit=spotlight(in.world,i,0.015,0.);
-            if lit<=0. {continue;}
-            let to_lamp=normalize(vec3<f32>(lamp.position_radius.x-in.world.x,
-                max(0.02,lamp.position_radius.y-shore.y),-0.25-2.6*depth));
-            let half_ray=normalize(eye+to_lamp);
-            let mismatch=(half_ray.xz/max(0.05,half_ray.y)-normal.xz/normal.y)/vec2<f32>(0.19,0.33);
-            let slope_error=dot(mismatch,mismatch);
-            // Long swells give a tight highlight; short ripples spread part of its energy into a wider sheen.
-            let lobe=2.45*exp(-slope_error)+0.35*exp(-0.22*slope_error);
-            let cosine=clamp(dot(eye,half_ray),0.,1.);
-            let facet_fresnel=dielectric_reflectance(cosine,sqrt(1.-(1.-cosine*cosine)/(1.333*1.333)));
-            glints+=lamp.color.rgb*lamp.color.a*lit*(0.020+facet_fresnel*lobe);
-        }
-        return vec4<f32>(mix(body,reflected,fresnel)+glints,in.color.a);
-    }
-    if in.disc > 1.5 {
-        let r=length((local_uv-vec2<f32>(0.5))*2.);
-        let core=exp(-8.*r*r);
-        let glow=exp(-3.*r*r)*(1.-smoothstep(0.75,1.,r));
-        if glow<0.002 {discard;}
-        return vec4<f32>(mix(color.rgb, vec3<f32>(1.),core*0.75),color.a*glow);
-    }
-    if (in.disc > 0.5 && distance(local_uv, vec2<f32>(0.5)) > 0.5) || color.a <= 0.001 { discard; }
-    // Orthographic 2D microfacet response. Height zero and emitter height one reproduce the legacy surface.
-    if surface_flags>0u && receiver>0. {
-        let kind = f32(surface_flags & 3u);
-        var parameters = vec3<f32>(1.0);
-        let flags = surface_flags;
-        if (flags & 12u) != 0u {
-            parameters = sample_map(material_parameters, copy_uv, (flags & 8u) != 0u);
-        }
-        // Convert a tangent-space normal to world axes using the sprite's UV mapping.
-        // Texture V grows down the image, while the encoded +Y points upward.
-        var normal = vec3<f32>(0., 0., 1.);
-        var relief = 0.;
-        let normal_strength = f32(in.emission_or_relief & 65535u) / 8192.;
-        let height_strength = f32(in.emission_or_relief >> 16u) / 8192.;
-        let mapped = (flags & 144u) != 0u;
-        if mapped {
-            let linear_filter = (flags & 32u) != 0u;
-            var raw = vec3<f32>(0., 0., 1.);
-            if (flags & 16u) != 0u {
-                raw = sample_map(material_normal_map, copy_uv, linear_filter) * 2. - 1.;
-                raw = vec3<f32>(raw.xy * normal_strength, max(0.001, raw.z));
-            }
-            if (flags & 128u) != 0u && height_strength > 0. {
-                relief = sample_height(material_height_map, copy_uv, linear_filter, repeat) * height_strength;
-            }
-            let determinant = du.x * dv.y - du.y * dv.x;
-            if abs(determinant) > 1e-12 {
-                let right = (dv.y * ddx_world - du.y * ddy_world) / determinant;
-                let up = (dv.x * ddx_world - du.x * ddy_world) / determinant;
-                if dot(right, right) > 1e-12 && dot(up, up) > 1e-12 {
-                    var gradient = vec2<f32>(0.);
-                    if (flags & 128u) != 0u && height_strength > 0. {
-                        let map_det = map_dx.x * map_dy.y - map_dx.y * map_dy.x;
-                        if abs(map_det) > 1e-12 {
-                            let map_right = (map_dy.y * ddx_world - map_dx.y * ddy_world) / map_det;
-                            let map_up = (map_dy.x * ddx_world - map_dx.x * ddy_world) / map_det;
-                            let texel_step = 1. / vec2<f32>(textureDimensions(material_height_map));
-                            let x = vec2<f32>(texel_step.x, 0.);
-                            let y = vec2<f32>(0., texel_step.y);
-                            let hx = sample_height(material_height_map, copy_uv+x, linear_filter, repeat)
-                                   - sample_height(material_height_map, copy_uv-x, linear_filter, repeat);
-                            let hy = sample_height(material_height_map, copy_uv-y, linear_filter, repeat)
-                                   - sample_height(material_height_map, copy_uv+y, linear_filter, repeat);
-                            gradient = vec2<f32>(hx, hy) * height_strength /
-                                max(vec2<f32>(1e-6), 2. * texel_step * vec2<f32>(length(map_right), length(map_up)));
-                        }
-                    }
-                    let tangent = raw.xy - gradient * raw.z;
-                    normal = normalize(vec3<f32>(normalize(right)*tangent.x + normalize(up)*tangent.y, raw.z));
-                }
-            }
-        }
-        let base=color.rgb; let metal=in.surface.y * parameters.g;
-        let rough=max(0.12,in.surface.x * parameters.r);
-        let emission = in.surface.z * parameters.b;
-        if kind>2.5 {return vec4<f32>(base*(1.+emission),color.a);}
-        let field=transport_at(in.position.xy);
-        var sum=base*(1.-field.a+emission)+material(texel.rgb*in.bounce_albedo,false)*field.rgb;
-        for(var i=0;i<i32(lights.count.x);i++){
-            let lamp=lights.lamps[i]; if lamp.position_radius.w==0. {continue;}
-            // The existing polar footprint remains planar. Relief only changes the PBR light vector.
-            let z = lamp.cone.w - relief;
-            if z <= 0. { continue; }
-            let l=normalize(vec3<f32>(lamp.position_radius.xy-in.world,z));
-            let h=normalize(l+vec3<f32>(0.,0.,1.));
-            var nl = l.z;
-            var nh = h.z;
-            if mapped {
-                nl = clamp(dot(normal, l), 0., 1.);
-                nh = clamp(dot(normal, h), 0., 1.);
-            }
-            let a2=rough*rough*rough*rough;let denom=nh*nh*(a2-1.)+1.;
-            let d=a2/(3.14159*denom*denom);
-            let k=(rough+1.)*(rough+1.)/8.;let g=nl/(nl*(1.-k)+k);
-            let f0=mix(vec3<f32>(0.04),base,metal);let f=f0+(1.-f0)*pow(1.-h.z,5.);
-            var power=spotlight(in.world,i,0.14,receiver);
-            if kind>1.5 {power=floor(clamp(power,0.,1.)*4.)/4.;}
-            sum+=lamp.color.rgb*lamp.color.a*power*LAMP_EXPOSURE*((1.-f)*(1.-metal)*base*nl/3.14159+d*g*f*0.25);
-        }
-        return vec4<f32>(sum,color.a);
-    }
-    if receiver>0. {
-        let field=transport_at(in.position.xy);
-        var lighting=vec3<f32>(1.-field.a);
-        if lights.mode.y>0. {lighting+=LAMP_EXPOSURE*incident_light(in.world,0.14,receiver);}
-        let bounce=material(texel.rgb*in.bounce_albedo,false)*field.rgb;
-        return vec4<f32>(color.rgb*lighting+bounce,color.a);
-    }
-    return color;
-}
-// Freeze the already-drawn seabed in the water capture. Foreground sprites remain
-// available to reflections above the shoreline and are drawn once in the main pass.
-struct WaterMask { @location(0) unused: vec4<f32>, @builtin(frag_depth) depth: f32 };
-@fragment fn fs_water_mask() -> WaterMask { return WaterMask(vec4<f32>(0.), 0.); }
-@fragment fn fs_main(in: Output) -> @location(0) vec4<f32> { return shade(in); }
-// Multiply and screen blending need the colour premultiplied by its alpha.
-@fragment fn fs_premultiplied(in: Output) -> @location(0) vec4<f32> {
-    let c = shade(in);
-    return vec4<f32>(c.rgb * c.a, c.a);
-}
-@fragment fn fs_game_hud(in: Output) -> @location(0) vec4<f32> {
-    let sheet = unpack_sheet(in.packed_sheet);
-    var uv = in.uv;
-    if sheet.z > 0. && sheet.w > 0. {
-        let size = vec2<f32>(textureDimensions(sprite_texture));
-        uv = clamp(uv, (sheet.xy + vec2<f32>(0.5)) / size,
-            (sheet.xy + sheet.zw - vec2<f32>(0.5)) / size);
-    }
-    let color = textureSample(sprite_texture, sprite_sampler, uv) * in.color;
-    if color.a <= 0.001 || (in.disc > 0.5 && distance(in.uv, vec2<f32>(0.5)) > 0.5) {
-        discard;
-    }
-    return color;
-}
-"#;
+mod primitive_shader;
+use primitive_shader::{DEFAULT_MATERIAL, SpriteViews, primitive_source};
+#[cfg(not(target_arch = "wasm32"))]
+use primitive_shader::{WATER_SHADER, primitive_source_with_water};
+#[cfg(test)]
+use primitive_shader::primitive_source_with_inputs;
+#[cfg(all(test, feature = "post-fx"))]
+use primitive_shader::BLOOM_OUTPUT_SHADER;
 
-#[cfg(feature = "post-fx")]
-const BLOOM_OUTPUT_SHADER: &str = r#"
-struct LitPixel { @location(0) scene:vec4<f32>, @location(1) emission:vec4<f32> };
-@fragment fn fs_lit(in:Output)->LitPixel { return lit_pixel(in); }
-fn lit_pixel(in:Output)->LitPixel {
-    let c=shade(in);
-    var radiance=c.rgb*emitter_intensity(in);
-    if in.disc < -0.5 {
-        let r=length(in.uv*2.-1.);
-        radiance=c.rgb*(1.-smoothstep(0.,0.055,r));
-    }
-    // Foreground coverage attenuates the visible emitter in the same draw order.
-    return LitPixel(c,vec4<f32>(radiance,c.a));
-}
-// Multiply darkens the glow behind it as much as the scene, and adds none of its own.
-@fragment fn fs_lit_multiply(in:Output)->LitPixel {
-    let c=lit_pixel(in).scene;
-    let tint=vec4<f32>(c.rgb*c.a,c.a);
-    return LitPixel(tint,tint);
-}
-@fragment fn fs_lit_screen(in:Output)->LitPixel {
-    let lit=lit_pixel(in);
-    return LitPixel(vec4<f32>(lit.scene.rgb*lit.scene.a,lit.scene.a),vec4<f32>(lit.emission.rgb*lit.emission.a,lit.emission.a));
-}
-"#;
-
-// A PNG can be used as both sprite colour and an uncorrected parameter map.
-// The texture descriptor, its parameter view and the shader must agree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpriteViews {
-    SrgbAndLinear,
-    SrgbOnly,
-}
+// The signed angular bin wraps in shadow_depth with a bit mask.
+const _: () = assert!(SHADOW_SAMPLES.is_power_of_two());
 
 impl SpriteViews {
     fn for_adapter(flags: wgpu::DownlevelFlags) -> Self {
@@ -643,69 +229,15 @@ impl SpriteViews {
             Self::SrgbOnly => &[],
         }
     }
+}
 
-    fn parameter_shader(self) -> &'static str {
-        match self {
-            Self::SrgbAndLinear => r#"
-fn height_tap(map: texture_2d<f32>, p: vec2<f32>, size: vec2<f32>) -> f32 {
-    return sample_map(map, fract((p + 0.5) / size), false).r;
-}
-fn sample_height(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool, repeat: bool) -> f32 {
-    if !repeat { return sample_map(map, uv, linear_filter).r; }
-    let size = vec2<f32>(textureDimensions(map));
-    let p = uv * size;
-    if !linear_filter { return height_tap(map, floor(p), size); }
-    let base = floor(p - 0.5);
-    let f = fract(p - 0.5);
-    let a = mix(height_tap(map, base, size), height_tap(map, base + vec2<f32>(1.,0.), size), f.x);
-    let b = mix(height_tap(map, base + vec2<f32>(0.,1.), size), height_tap(map, base + vec2<f32>(1.,1.), size), f.x);
-    return mix(a,b,f.y);
-}
-fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
-    return textureSampleLevel(map, sprite_sampler, uv, 0.0).rgb;
-}
-"#,
-            Self::SrgbOnly => r#"
-// Recover the original UNORM bytes before filtering. Encoding the filtered
-// colour instead would change the roughness, metalness and emission at edges.
-fn parameter_texel(map: texture_2d<f32>, p: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
-    let pos = clamp(p, vec2<i32>(0), size - vec2<i32>(1));
-    let rgb = textureLoad(map, pos, 0).rgb;
-    let encoded = select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
-                         12.92 * rgb, rgb <= vec3<f32>(0.0031308));
-    return round(encoded * 255.0) / 255.0;
-}
-fn height_tap(map: texture_2d<f32>, p: vec2<f32>, size: vec2<f32>) -> f32 {
-    return sample_map(map, fract((p + 0.5) / size), false).r;
-}
-fn sample_height(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool, repeat: bool) -> f32 {
-    if !repeat { return sample_map(map, uv, linear_filter).r; }
-    let size = vec2<f32>(textureDimensions(map));
-    let p = uv * size;
-    if !linear_filter { return height_tap(map, floor(p), size); }
-    let base = floor(p - 0.5);
-    let f = fract(p - 0.5);
-    let a = mix(height_tap(map, base, size), height_tap(map, base + vec2<f32>(1.,0.), size), f.x);
-    let b = mix(height_tap(map, base + vec2<f32>(0.,1.), size), height_tap(map, base + vec2<f32>(1.,1.), size), f.x);
-    return mix(a,b,f.y);
-}
-fn sample_map(map: texture_2d<f32>, uv: vec2<f32>, linear_filter: bool) -> vec3<f32> {
-    let size = vec2<i32>(textureDimensions(map));
-    let p = uv * vec2<f32>(size);
-    if !linear_filter {
-        return parameter_texel(map, vec2<i32>(floor(p)), size);
-    }
-    let corner = vec2<i32>(floor(p - 0.5));
-    let w = fract(p - 0.5);
-    let top = mix(parameter_texel(map, corner, size),
-                  parameter_texel(map, corner + vec2<i32>(1, 0), size), w.x);
-    let bottom = mix(parameter_texel(map, corner + vec2<i32>(0, 1), size),
-                     parameter_texel(map, corner + vec2<i32>(1, 1), size), w.x);
-    return mix(top, bottom, w.y);
-}
-"#,
-        }
-    }
+type MaterialMapKey = (Option<Uuid>, [Option<Uuid>; 4], bool);
+
+struct TextureBinding<'a> {
+    layout: &'a wgpu::BindGroupLayout,
+    views: SpriteViews,
+    sampler: &'a wgpu::Sampler,
+    smooth_sampler: Option<&'a wgpu::Sampler>,
 }
 
 struct GpuTexture {
@@ -728,6 +260,7 @@ struct MaterialSlot {
 /// built; another mode is built when a loaded game uses it, or at its first draw.
 struct MaterialPipelines {
     shader: wgpu::ShaderModule,
+    msdf: bool,
     color: [Option<wgpu::RenderPipeline>; 4],
     #[cfg(feature = "post-fx")]
     bloom: [Option<wgpu::RenderPipeline>; 4],
@@ -753,14 +286,19 @@ impl MaterialPipelines {
         format: wgpu::TextureFormat,
         modes: u8,
     ) -> Self {
-        let mut pipelines = Self {
+        let mut pipelines = Self::empty(shader, false);
+        pipelines.ensure(device, layout, format, modes | blend_bit(crate::BlendMode::Alpha));
+        pipelines
+    }
+
+    fn empty(shader: wgpu::ShaderModule, msdf: bool) -> Self {
+        Self {
             shader,
+            msdf,
             color: Default::default(),
             #[cfg(feature = "post-fx")]
             bloom: Default::default(),
-        };
-        pipelines.ensure(device, layout, format, modes | blend_bit(crate::BlendMode::Alpha));
-        pipelines
+        }
     }
 
     /// Builds the pipelines of the modes in `modes` that are not built yet.
@@ -771,61 +309,71 @@ impl MaterialPipelines {
         format: wgpu::TextureFormat,
         modes: u8,
     ) {
+        self.ensure_builtin(device, layout, format, modes, false);
+    }
+
+    fn ensure_builtin(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+        modes: u8,
+        parallel: bool,
+    ) {
         use crate::BlendMode::*;
         for (index, mode) in BLEND_MODES.into_iter().enumerate() {
             if modes & blend_bit(mode) == 0 || self.color[index].is_some() {
                 continue;
             }
-            let fragment = match mode {
-                Alpha | Additive => "fs_main",
-                Multiply | Screen => "fs_premultiplied",
+            let fragment = match (self.msdf, mode) {
+                (false, Alpha | Additive) => "fs_main",
+                (false, Multiply | Screen) => "fs_premultiplied",
+                (true, Alpha | Additive) => "fs_msdf_main",
+                (true, Multiply | Screen) => "fs_msdf_premultiplied",
             };
-            self.color[index] = Some(primitive_pipeline(
-                device, layout, &self.shader, format, fragment, false, mode, false,
-            ));
+            let color = || {
+                primitive_pipeline(
+                    device,
+                    layout,
+                    &self.shader,
+                    format,
+                    fragment,
+                    PrimitiveBlend::Sprite(mode),
+                    false,
+                )
+            };
+            #[cfg(not(feature = "post-fx"))]
+            {
+                let _ = parallel;
+                self.color[index] = Some(color());
+            }
             #[cfg(feature = "post-fx")]
             {
-                let fragment = match mode {
-                    Alpha | Additive => "fs_lit",
-                    Multiply => "fs_lit_multiply",
-                    Screen => "fs_lit_screen",
+                let fragment = match (self.msdf, mode) {
+                    (false, Alpha | Additive) => "fs_lit",
+                    (false, Multiply) => "fs_lit_multiply",
+                    (false, Screen) => "fs_lit_screen",
+                    (true, Alpha | Additive) => "fs_msdf_lit",
+                    (true, Multiply) => "fs_msdf_lit_multiply",
+                    (true, Screen) => "fs_msdf_lit_screen",
                 };
-                self.bloom[index] = Some(primitive_pipeline(
-                    device, layout, &self.shader, format, fragment, false, mode, true,
-                ));
+                let bloom = || {
+                    primitive_pipeline(
+                        device,
+                        layout,
+                        &self.shader,
+                        format,
+                        fragment,
+                        PrimitiveBlend::Sprite(mode),
+                        true,
+                    )
+                };
+                let (color, bloom) = startup::pair(parallel, color, bloom);
+                self.color[index] = Some(color);
+                self.bloom[index] = Some(bloom);
             }
         }
     }
-}
-
-const DEFAULT_MATERIAL: &str =
-    "fn user_material(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return rgb; }\n";
-
-fn primitive_source(material: &str, views: SpriteViews) -> String {
-    primitive_source_with_inputs(material, views, false)
-}
-
-fn primitive_source_with_inputs(material: &str, views: SpriteViews, extended: bool) -> String {
-    primitive_source_with_water(material, views, extended, WATER_SHADER)
-}
-
-fn primitive_source_with_water(material: &str, views: SpriteViews, extended: bool, water: &str) -> String {
-    let wrapper = if extended {
-        r#"fn apply_user_material(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, has_extra: bool) -> vec4<f32> {
-            var extra = vec4<f32>(1.0);
-            if has_extra { extra = textureSampleLevel(material_extra, sprite_sampler, uv, 0.0); }
-            return clamp(user_material_v2(rgba, uv, time, parameters, extra), vec4<f32>(0.), vec4<f32>(1.));
-        }"#
-    } else {
-        r#"fn apply_user_material(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, has_extra: bool) -> vec4<f32> {
-            return vec4<f32>(user_material(rgba.rgb, uv), rgba.a);
-        }"#
-    };
-    #[cfg(feature = "post-fx")]
-    let bloom = BLOOM_OUTPUT_SHADER;
-    #[cfg(not(feature = "post-fx"))]
-    let bloom = "";
-    format!("{material}\n{water}\n{PRIMITIVE_SHADER}{wrapper}{}\n{}{bloom}", views.parameter_shader(), include_str!("render/distance_shadow.wgsl"))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -841,11 +389,10 @@ const SCANLINES_SHADER: &str = include_str!("scanlines.wgsl");
 
 struct PrimitivePipelines {
     sprites: MaterialPipelines,
+    msdf: MaterialPipelines,
     game_hud_pipeline: wgpu::RenderPipeline,
-    direct_light: wgpu::RenderPipeline,
-    #[cfg(feature = "post-fx")]
-    emissive_light: wgpu::RenderPipeline,
-    water_capture_mask: wgpu::RenderPipeline,
+    lighting: Option<LightingPipelines>,
+    water_capture_mask: Option<wgpu::RenderPipeline>,
 }
 
 impl PrimitivePipelines {
@@ -854,48 +401,34 @@ impl PrimitivePipelines {
         pipeline_layout: &wgpu::PipelineLayout,
         game_hud_layout: &wgpu::PipelineLayout,
         format: wgpu::TextureFormat,
-        modes: u8,
+        eager_modes: Option<u8>,
         source: String,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MIR primitive shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let primitives = |fragment, direct, with_emission| {
-            primitive_pipeline(
-                device,
-                pipeline_layout,
-                &shader,
-                format,
-                fragment,
-                direct,
-                crate::BlendMode::Alpha,
-                with_emission,
-            )
+        let sprites = match eager_modes {
+            Some(modes) => MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes),
+            None => MaterialPipelines::empty(shader.clone(), false),
         };
-        let sprites = MaterialPipelines::new(device, pipeline_layout, shader.clone(), format, modes);
+        let msdf = MaterialPipelines::empty(shader.clone(), true);
         let game_hud_pipeline = primitive_pipeline(
             device,
             game_hud_layout,
             &shader,
             format,
             "fs_game_hud",
-            false,
-            crate::BlendMode::Alpha,
+            PrimitiveBlend::Sprite(crate::BlendMode::Alpha),
             false,
         );
-        let direct_light = primitives("fs_main", true, false);
-        #[cfg(feature = "post-fx")]
-        let emissive_light = primitives("fs_lit", true, true);
-        let water_capture_mask = primitives("fs_water_mask", false, false);
-        Self {
-            sprites,
-            game_hud_pipeline,
-            direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
+        let mut pipelines = Self {
+            sprites, msdf, game_hud_pipeline, lighting: None, water_capture_mask: None,
+        };
+        if eager_modes.is_some() {
+            pipelines.prepare_world(device, pipeline_layout, format, PipelineNeeds::ALL, false);
         }
+        pipelines
     }
 }
 
@@ -1013,6 +546,17 @@ impl FrameImage {
     }
 }
 
+/// Caption-cache counters since the last font/page replacement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiMsdfStats {
+    /// Decoded MSDF page bytes held by the loaded UI fonts.
+    pub atlas_bytes: u64,
+    /// Texture bytes held by cached MSDF captions.
+    pub caption_texture_bytes: u64,
+    /// MSDF caption texture uploads since the font cache was reset.
+    pub caption_uploads: u64,
+}
+
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
 pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1071,21 +615,15 @@ pub struct Renderer {
     // itself is configured with its required base UNORM format and an sRGB view.
     config: wgpu::SurfaceConfiguration,
     canvas_config: Option<wgpu::SurfaceConfiguration>,
-    sprites: MaterialPipelines,
+    primitives: PrimitivePipelines,
+    overlays: Option<OverlayPipelines>,
+    parallel_pipelines: bool,
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
-    game_hud_pipeline: wgpu::RenderPipeline,
-    hud_depth_reset: Option<wgpu::RenderPipeline>,
     primitive_layout: wgpu::PipelineLayout,
     bindless: Option<bindless::Bindless>,
     material_pipelines: Vec<MaterialSlot>,
     material_programs_enabled: bool,
-    direct_light: wgpu::RenderPipeline,
-    #[cfg(feature = "post-fx")]
-    emissive_light: wgpu::RenderPipeline,
-    water_capture_mask: wgpu::RenderPipeline,
-    post: wgpu::RenderPipeline,
-    grain: wgpu::RenderPipeline,
     reflection: Option<reflection::Reflection>,
     lamp_data: wgpu::Buffer,
     last_lamps: Option<[[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]>,
@@ -1098,7 +636,7 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     sprite_views: SpriteViews,
-    material_maps: BTreeMap<(Option<Uuid>, [Option<Uuid>; 4], bool), wgpu::BindGroup>,
+    material_maps: BTreeMap<MaterialMapKey, wgpu::BindGroup>,
     sampler: wgpu::Sampler,
     white: GpuTexture,
     light_depth: wgpu::Texture,
@@ -1110,6 +648,7 @@ pub struct Renderer {
     tile_stream: Option<tile_stream::TileStream>,
     silhouettes: crate::effects::Silhouettes,
     controls: BTreeMap<Uuid, control_texture::ControlTextures>,
+    msdf_uploads: u64,
     ui_fonts: Option<crate::ui_raster::GameFonts>,
     draw: DrawList,
     frame_stats: FrameStats,
@@ -1138,14 +677,19 @@ pub struct Renderer {
     pub presented_frames: u64,
 }
 
+#[derive(Clone, Copy)]
+enum PrimitiveBlend {
+    Sprite(crate::BlendMode),
+    DirectLight,
+}
+
 fn primitive_pipeline(
     device: &wgpu::Device,
     pipeline_layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     fragment: &str,
-    direct: bool,
-    mode: crate::BlendMode,
+    blend: PrimitiveBlend,
     with_emission: bool,
 ) -> wgpu::RenderPipeline {
     use wgpu::{BlendComponent, BlendFactor as F};
@@ -1157,12 +701,13 @@ fn primitive_pipeline(
     // (premultiplied by their fragment entry points). The emission target blends the same
     // way, since WebGL2 cannot blend its targets independently. Every sprite mode writes
     // depth like alpha sprites do, so depth-tested draws behind it stay hidden.
-    let blend = match (direct, mode) {
-        (true, _) => color(F::One, F::One),
-        (false, crate::BlendMode::Alpha) => wgpu::BlendState::ALPHA_BLENDING,
-        (false, crate::BlendMode::Additive) => color(F::SrcAlpha, F::One),
-        (false, crate::BlendMode::Multiply) => color(F::Dst, F::OneMinusSrcAlpha),
-        (false, crate::BlendMode::Screen) => color(F::One, F::OneMinusSrc),
+    let write_depth = !matches!(blend, PrimitiveBlend::DirectLight);
+    let blend = match blend {
+        PrimitiveBlend::DirectLight => color(F::One, F::One),
+        PrimitiveBlend::Sprite(crate::BlendMode::Alpha) => wgpu::BlendState::ALPHA_BLENDING,
+        PrimitiveBlend::Sprite(crate::BlendMode::Additive) => color(F::SrcAlpha, F::One),
+        PrimitiveBlend::Sprite(crate::BlendMode::Multiply) => color(F::Dst, F::OneMinusSrcAlpha),
+        PrimitiveBlend::Sprite(crate::BlendMode::Screen) => color(F::One, F::OneMinusSrc),
     };
     let attachment = Some(wgpu::ColorTargetState {
         format,
@@ -1175,7 +720,7 @@ fn primitive_pipeline(
     });
     let attachments = [attachment.clone(), attachment];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("MIR primitives"),
+            label: Some(fragment),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
@@ -1194,7 +739,7 @@ fn primitive_pipeline(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: !direct,
+                depth_write_enabled: write_depth,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -1586,16 +1131,25 @@ impl Renderer {
             }
         }
         Self::from_device(
-            surface, config, canvas_config, device, queue, device_lost,
+            RenderSurface {
+                surface,
+                config,
+                canvas_config,
+            },
+            device,
+            queue,
+            device_lost,
             (adapter_name, adapter_backend, sprite_views),
             DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
         ).await
     }
 
     async fn from_device(
-        surface: Option<wgpu::Surface<'static>>,
-        config: wgpu::SurfaceConfiguration,
-        canvas_config: Option<wgpu::SurfaceConfiguration>,
+        RenderSurface {
+            surface,
+            config,
+            canvas_config,
+        }: RenderSurface,
         device: wgpu::Device,
         queue: wgpu::Queue,
         device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1604,6 +1158,10 @@ impl Renderer {
     ) -> Result<Self, String> {
         let DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
         let _ = (timing, bindless_requested);
+        #[cfg(all(windows, feature = "zero-alloc"))]
+        if adapter_backend == wgpu::Backend::Dx12 {
+            mir_fxc::install();
+        }
         let format = config.format;
         let required_features = device.features();
         let offscreen = surface
@@ -1707,7 +1265,17 @@ impl Renderer {
             ..Default::default()
         });
         let white = Self::upload_texture(
-            &device, &queue, &texture_layout, sprite_views, &sampler, None, [1, 1], &[255; 4],
+            &device,
+            &queue,
+            TextureBinding {
+                layout: &texture_layout,
+                views: sprite_views,
+                sampler: &sampler,
+                smooth_sampler: None,
+            },
+            [1, 1],
+            &[255; 4],
+            false,
         );
         let light_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Polar blocker depths and owners"),
@@ -1804,17 +1372,15 @@ impl Renderer {
         } else {
             None
         };
-        let PrimitivePipelines {
-            sprites, game_hud_pipeline, direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
-        } = PrimitivePipelines::new(
-            &device, &pipeline_layout, &game_hud_layout, format, 0,
+        let selective = adapter_backend == wgpu::Backend::Dx12;
+        let parallel_pipelines = selective && startup::parallel_enabled(&device);
+        let primitives = PrimitivePipelines::new(
+            &device, &pipeline_layout, &game_hud_layout, format, (!selective).then_some(0),
             primitive_source(DEFAULT_MATERIAL, sprite_views),
         );
-        let OverlayPipelines { post, grain, hud_depth_reset } =
-            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None);
+        let overlays = (!selective).then(|| {
+            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None)
+        });
         let capacity = 1;
         let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let visibility = if enable_visibility {
@@ -1873,10 +1439,10 @@ impl Renderer {
             queue,
             config,
             canvas_config,
-            sprites,
+            primitives,
+            overlays,
+            parallel_pipelines,
             blend_modes: 0,
-            game_hud_pipeline,
-            hud_depth_reset,
             primitive_layout: pipeline_layout,
             bindless,
             #[cfg(feature = "render-allocation-audit")]
@@ -1893,12 +1459,6 @@ impl Renderer {
             game_submissions: None,
             material_pipelines: Vec::new(),
             material_programs_enabled: true,
-            direct_light,
-            #[cfg(feature = "post-fx")]
-            emissive_light,
-            water_capture_mask,
-            post,
-            grain,
             reflection: None,
             last_lamps: None,
             last_camera: None,
@@ -1933,6 +1493,7 @@ impl Renderer {
             tile_stream: None,
             silhouettes: Default::default(),
             controls: BTreeMap::new(),
+            msdf_uploads: 0,
             ui_fonts: None,
             draw: DrawList {
                 quads: Vec::with_capacity(capacity),
@@ -1977,16 +1538,36 @@ impl Renderer {
         }
         Ok(renderer)
     }
+    fn upload_sprite(&self, image: &crate::texture::DecodedTexture) -> GpuTexture {
+        Self::upload_texture(
+            &self.device,
+            &self.queue,
+            TextureBinding {
+                layout: &self.texture_layout,
+                views: self.sprite_views,
+                sampler: &self.sampler,
+                smooth_sampler: Some(&self.transport_sampler),
+            },
+            [image.width, image.height],
+            &image.rgba,
+            false,
+        )
+    }
+
     fn upload_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        views: SpriteViews,
-        sampler: &wgpu::Sampler,
-        smooth_sampler: Option<&wgpu::Sampler>,
+        TextureBinding {
+            layout,
+            views,
+            sampler,
+            smooth_sampler,
+        }: TextureBinding<'_>,
         [width, height]: [u32; 2],
         rgba: &[u8],
+        msdf: bool,
     ) -> GpuTexture {
+        let views = if msdf { SpriteViews::SrgbOnly } else { views };
         let size = wgpu::Extent3d {
             width,
             height,
@@ -1998,7 +1579,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: if msdf { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: views.formats(),
         });
@@ -2107,19 +1688,7 @@ impl Renderer {
             id,
             crate::effects::alpha_outline(decoded.width, decoded.height, &decoded.rgba),
         );
-        self.textures.insert(
-            id,
-            Self::upload_texture(
-                &self.device,
-                &self.queue,
-                &self.texture_layout,
-                self.sprite_views,
-                &self.sampler,
-                Some(&self.transport_sampler),
-                [decoded.width, decoded.height],
-                &decoded.rgba,
-            ),
-        );
+        self.textures.insert(id, self.upload_sprite(&decoded));
         Ok(())
     }
     /// Textures and atlas pages resident on the GPU.
@@ -2157,16 +1726,7 @@ impl Renderer {
             {
                 return Err("GPU texture budget exceeded by atlas pages".into());
             }
-            self.pages.push(Self::upload_texture(
-                &self.device,
-                &self.queue,
-                &self.texture_layout,
-                self.sprite_views,
-                &self.sampler,
-                Some(&self.transport_sampler),
-                [image.width, image.height],
-                &image.rgba,
-            ));
+            self.pages.push(self.upload_sprite(&image));
             decoded.push(image);
         }
         for (&id, placement) in &atlas.placements {
@@ -2370,8 +1930,34 @@ impl Renderer {
     /// An empty list restores the platform font stack used by legacy projects.
     pub fn set_ui_fonts(&mut self, fonts: Vec<Vec<u8>>) -> Result<(), String> {
         self.ui_fonts = crate::ui_raster::GameFonts::new(fonts)?;
+        self.msdf_uploads = 0;
         self.controls.clear();
         Ok(())
+    }
+
+    /// Install the optional build-time atlas pages in the current packaged font order.
+    pub fn set_ui_msdf(&mut self, pages: &[Option<crate::ui_msdf::Atlas>]) -> Result<(), String> {
+        if let Some(fonts) = self.ui_fonts.as_mut() {
+            fonts.set_pages(pages)?;
+            if fonts.has_msdf() && self.adapter_backend != wgpu::Backend::Dx12 {
+                self.primitives.msdf.ensure(&self.device, &self.primitive_layout, self.config.format,
+                    self.blend_modes | blend_bit(crate::BlendMode::Alpha));
+            }
+        } else if !pages.is_empty() {
+            return Err("MSDF pages require packaged fonts".into());
+        }
+        self.controls.clear();
+        self.msdf_uploads = 0;
+        Ok(())
+    }
+
+    /// Cache memory and uploads of distance-field captions; base game bitmap captions excluded.
+    pub fn ui_msdf_stats(&self) -> UiMsdfStats {
+        UiMsdfStats {
+            atlas_bytes: self.ui_fonts.as_ref().map_or(0, crate::ui_raster::GameFonts::msdf_bytes),
+            caption_texture_bytes: self.controls.values().map(control_texture::ControlTextures::msdf_bytes).sum(),
+            caption_uploads: self.msdf_uploads,
+        }
     }
 
     /// Stage a development package on the existing presentation device and commit
@@ -2393,7 +1979,11 @@ impl Renderer {
         #[cfg(not(feature = "render-profiling"))]
         let bindless_requested = self.bindless.is_some();
         let mut staged = pollster::block_on(Self::from_device(
-            None, self.config.clone(), self.canvas_config.clone(),
+            RenderSurface {
+                surface: None,
+                config: self.config.clone(),
+                canvas_config: self.canvas_config.clone(),
+            },
             self.device.clone(), self.queue.clone(), self.device_lost.clone(),
             (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
             DeviceRenderOptions {
@@ -2509,6 +2099,7 @@ impl Renderer {
     ) -> Result<(), String> {
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
+        self.set_ui_msdf(&game.ui_msdf)?;
         #[cfg(feature = "post-fx")]
         if crate::package::uses_camera_effects(&game.project) {
             self.prepare_camera_effects();
@@ -2553,7 +2144,22 @@ impl Renderer {
             self.blend_modes |= blend_bit(visual.blend);
             false
         });
-        self.sprites.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
+        let needs = PipelineNeeds::package(&game.project);
+        self.primitives.prepare_world(
+            &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
+        );
+        if needs.overlays {
+            self.overlays.get_or_insert_with(|| OverlayPipelines::new(
+                &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
+            ));
+        }
+        // Packaged captions go through fs_game_hud. Editor previews may also
+        // draw them into the world and prepare their own mode on demand.
+        if self.adapter_backend != wgpu::Backend::Dx12
+            && self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf)
+        {
+            self.primitives.msdf.ensure(&self.device, &self.primitive_layout, self.config.format, self.blend_modes);
+        }
         let per_entity = if crate::package::any_visual(&game.project, crate::Visual::is_sliced) {
             9
         } else {
@@ -2721,7 +2327,7 @@ impl Renderer {
                 * Mat4::from_translation(visual.pivot_offset())
                 * Mat4::from_scale(Vec3::from(visual.size));
             let size = self.control_size(ui, projection * matrix);
-            let bytes = (size[0] * size[1] * 4) as usize;
+            let bytes = self.control_texture_budget(ui, size);
             if bytes <= *remaining {
                 // A goal label is absent from the runtime transforms until the goal is
                 // reached. Transient textures would be pruned on the first hidden frame.
@@ -2770,12 +2376,15 @@ impl Renderer {
             let texture = Self::upload_texture(
                 &self.device,
                 &self.queue,
-                &self.texture_layout,
-                self.sprite_views,
-                &self.sampler,
-                Some(&self.transport_sampler),
+                TextureBinding {
+                    layout: &self.texture_layout,
+                    views: self.sprite_views,
+                    sampler: &self.sampler,
+                    smooth_sampler: Some(&self.transport_sampler),
+                },
                 [decoded.width, decoded.height],
                 &decoded.rgba,
+                false,
             );
             staged.push((id, texture, silhouette));
         }
@@ -2940,7 +2549,7 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                let bytes = size[0] as usize * size[1] as usize * 4;
+                let bytes = self.control_texture_budget(ui, size);
                 let focused = ui.kind.focusable()
                     .then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
                 for color in std::iter::once(visual.color).chain(focused) {
@@ -3547,6 +3156,15 @@ impl Renderer {
         crate::ui_raster::dimensions(extent(Vec3::X), extent(Vec3::Y))
     }
 
+    fn control_texture_budget(&self, ui: &crate::UiControl, size: [u32; 2]) -> usize {
+        let bytes = (size[0] * size[1] * 4) as usize;
+        if ui.kind == crate::UiKind::Label && size[1] >= 48
+            && self.ui_fonts.as_ref().is_some_and(crate::ui_raster::GameFonts::has_msdf) {
+            let [w,h] = crate::ui_raster::distance_dimensions(size);
+            bytes.max((w*h*4) as usize)
+        } else { bytes }
+    }
+
     fn prepare_control_texture(
         &mut self,
         id: Uuid,
@@ -3561,18 +3179,30 @@ impl Renderer {
         if self.controls.get_mut(&id).is_some_and(|entry| entry.select(ui, color, size, pin)) {
             return;
         }
-        let pixels = crate::ui_raster::rasterize_entity(id, ui, color, size, self.ui_fonts.as_mut());
+        let distance = self.ui_fonts.as_mut().and_then(|fonts| fonts.distance_caption(
+            ui, size, crate::runtime::debug::is_overlay(id)));
+        let msdf = distance.is_some();
+        let (pixels, minimum_height) = if let Some(distance) = distance {
+            self.msdf_uploads = self.msdf_uploads.saturating_add(1);
+            (distance.pixels, distance.minimum_height)
+        } else {
+            (crate::ui_raster::rasterize_entity(id, ui, color, size, self.ui_fonts.as_mut()), 0)
+        };
+        let size = if msdf { [pixels.width, pixels.height] } else { size };
         let texture = Self::upload_texture(
             &self.device,
             &self.queue,
-            &self.texture_layout,
-            self.sprite_views,
-            &self.transport_sampler,
-            None,
+            TextureBinding {
+                layout: &self.texture_layout,
+                views: self.sprite_views,
+                sampler: &self.transport_sampler,
+                smooth_sampler: None,
+            },
             [pixels.width, pixels.height],
             &pixels.rgba,
+            msdf,
         );
-        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size }, pin);
+        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size, msdf, minimum_height }, pin);
     }
 
     fn render_scene(
@@ -3867,13 +3497,15 @@ impl Renderer {
             #[cfg(not(test))]
             let rows = transport::AUTHORED_ROWS;
             let (w, h, map) = self.transport_scratch.gather_projected(
-                view,
-                self.config.width as f32 / self.config.height as f32,
-                rows,
+                transport::GridView {
+                    view,
+                    aspect: self.config.width as f32 / self.config.height as f32,
+                    rows,
+                    projection: framing_active.then_some(projection),
+                },
                 flags,
                 walls,
                 lights,
-                framing_active.then_some(projection),
             );
             if self
                 .transport
@@ -4001,21 +3633,48 @@ impl Renderer {
                 bindless.merge(&mut self.draw);
             }
         }
-        // A blend mode the loaded game did not declare (an editor scene) is built here.
+        // Offscreen callers and the editor can submit scenes without loading a package.
+        // Resolve their actual batches before encoding. Do not build world pipelines
+        // for the HUD, bindless draws or light discs.
+        let mut needs = PipelineNeeds::default();
         for (_, style) in &self.draw.batches {
-            let pipelines = match style.material {
-                Some(slot) => match &mut self.material_pipelines[slot].pipeline {
-                    Ok(pipelines) => pipelines,
-                    Err(_) => &mut self.sprites,
-                },
-                None => &mut self.sprites,
-            };
-            pipelines.ensure(
-                &self.device,
-                &self.primitive_layout,
-                self.config.format,
-                blend_bit(style.blend),
-            );
+            if !draw_list::is_world(style, false, hud) {
+                if !game {
+                    if style.msdf {
+                        needs.msdf |= blend_bit(crate::BlendMode::Alpha);
+                    } else {
+                        needs.sprites |= blend_bit(crate::BlendMode::Alpha);
+                    }
+                }
+                continue;
+            }
+            match style.texture {
+                Some(TextureSource::Bindless) => continue,
+                Some(TextureSource::LightDepth) => {
+                    needs.lighting = true;
+                    continue;
+                }
+                Some(TextureSource::Reflection) => needs.water = true,
+                _ => {}
+            }
+            let mode = blend_bit(style.blend);
+            if style.msdf {
+                needs.msdf |= mode;
+            } else if let Some(slot) = style.material
+                && let Ok(pipelines) = &mut self.material_pipelines[slot].pipeline
+            {
+                pipelines.ensure(&self.device, &self.primitive_layout, self.config.format, mode);
+            } else {
+                needs.sprites |= mode;
+            }
+        }
+        self.primitives.prepare_world(
+            &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
+        );
+        if scan || grain {
+            self.overlays.get_or_insert_with(|| OverlayPipelines::new(
+                &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
+            ));
         }
         let quads = self.draw.quads.len() as u32;
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -4083,8 +3742,16 @@ impl Renderer {
                     None
                 };
                 visibility.prepare(
-                    &self.device, &self.queue, &self.camera, quad_buffer, batches, quads,
-                    occluder, camera_changed || quads_changed,
+                    &self.device,
+                    &self.queue,
+                    &self.camera,
+                    quad_buffer,
+                    visibility::FrameInput {
+                        batches,
+                        quads,
+                        occluder,
+                        inputs_changed: camera_changed || quads_changed,
+                    },
                 )
             } else {
                 visibility.invalidate();
@@ -4205,7 +3872,7 @@ impl Renderer {
             self.transport.as_ref().map_or(&self.white.bind_group, |field| &field.group)
         };
         let has_controls = hud && has_hud_draws;
-        let hud_depth_reset = self.hud_depth_reset.as_ref().filter(|_| {
+        let hud_depth_reset = self.overlays.as_ref().and_then(|p| p.hud_depth_reset.as_ref()).filter(|_| {
             game && has_controls && !scan && !grain && !filter
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -4249,12 +3916,14 @@ impl Renderer {
             filters.prepare_camera(&self.queue, view.effects, clip);
         }
         if has_controls {
-            let pipeline = if game {
-                &self.game_hud_pipeline
-            } else {
-                self.sprites.color[0].as_ref().unwrap()
-            };
             for (range, style) in draw_list::hud_batches(&self.draw.batches) {
+                let pipeline = if game {
+                    &self.primitives.game_hud_pipeline
+                } else if style.msdf {
+                    self.primitives.msdf.color[0].as_ref().expect("MSDF alpha pipeline prepared with font pages")
+                } else {
+                    self.primitives.sprites.color[0].as_ref().unwrap()
+                };
                 let group = match &style.texture {
                     Some(TextureSource::DebugWire) => &self.white.bind_group,
                     Some(TextureSource::Control(id)) => &self.controls[id].active().bind_group,
@@ -4389,7 +4058,7 @@ impl Renderer {
                             Some(TextureSource::DebugWire) => unreachable!("debug wires draw in the controls pass"),
                             Some(TextureSource::LightDepth) => &self.white.bind_group,
                             Some(TextureSource::Reflection) if reflect_pass => {
-                                draws.push_with_args(&self.water_capture_mask, &self.white.bind_group, range.clone(), args);
+                                draws.push_with_args(self.primitives.water_capture_mask.as_ref().expect("reflection mask prepared"), &self.white.bind_group, range.clone(), args);
                                 continue;
                             }
                             Some(TextureSource::Reflection) => &self.reflection.as_ref().unwrap().sampled,
@@ -4420,14 +4089,16 @@ impl Renderer {
                         let sprites = if let Some(table) = table {
                             self.frame_stats.bindless_draws += 1;
                             &table.pipelines
+                        } else if style.msdf {
+                            &self.primitives.msdf
                         } else {
                             style.material.and_then(|slot| self.material_pipelines[slot].pipeline.as_ref().ok())
-                                .unwrap_or(&self.sprites)
+                                .unwrap_or(&self.primitives.sprites)
                         };
                         let mode = style.blend as usize;
                         let built = "blend pipelines are built after the entity pass";
                         let pipeline = if direct {
-                                &self.direct_light
+                                &self.primitives.lighting.as_ref().expect(built).direct
                             } else {
                                 sprites.color[mode].as_ref().expect(built)
                             };
@@ -4435,7 +4106,7 @@ impl Renderer {
                         let pipeline = if mask.is_none() {
                                 pipeline
                             } else if direct {
-                                &self.emissive_light
+                                &self.primitives.lighting.as_ref().expect(built).emissive
                             } else {
                                 sprites.bloom[mode].as_ref().expect(built)
                             };
@@ -4473,7 +4144,14 @@ impl Renderer {
                 #[cfg(feature = "post-fx")]
                 graph::PassKind::Filter(effect) => {
                     self.filters.as_ref().unwrap().encode(
-                        step, effect, &mut encoder, target, custom_passes, clip,
+                        step,
+                        effect,
+                        &mut encoder,
+                        filters::FilterView {
+                            output: target,
+                            authored: custom_passes,
+                            clip,
+                        },
                         #[cfg(not(target_arch = "wasm32"))]
                         self.camera_effect_timer.as_ref(),
                         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -4499,11 +4177,11 @@ impl Renderer {
                         pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
                     }
                     if scan {
-                        pass.set_pipeline(&self.post);
+                        pass.set_pipeline(&self.overlays.as_ref().expect("overlay prepared").post);
                         pass.draw(0..3, 0..1);
                     }
                     if grain {
-                        pass.set_pipeline(&self.grain);
+                        pass.set_pipeline(&self.overlays.as_ref().expect("overlay prepared").grain);
                         let seed = (self.presented_frames.saturating_add(self.retained_solid_frames) % 65521) as u32;
                         pass.draw(0..3, seed..seed + 1);
                     }
@@ -4682,7 +4360,7 @@ impl Renderer {
         }
         buffer.unmap();
         if bgra != output_bgra {
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }
@@ -4770,6 +4448,7 @@ impl draw_list::Resources for Renderer {
         let size = self.control_size(ui, clip);
         self.prepare_control_texture(id, ui, color, size);
     }
+    fn control_is_msdf(&self, id: Uuid) -> bool { self.controls.get(&id).is_some_and(control_texture::ControlTextures::is_msdf) }
     fn lights(&mut self, list: &mut DrawList, count: usize) {
         self.draw_lights(list, count);
     }
@@ -5306,6 +4985,34 @@ mod tests {
     }
 
     #[test]
+    fn fragment_profiles_do_not_duplicate_shadow_traversal() {
+        use wgpu::naga::{Expression, Function, Module, front::wgsl};
+
+        // FXC inlines calls even in mutually exclusive branches. Count static
+        // paths in the parsed shader so this regression is visible on any OS.
+        fn traversals(module: &Module, function: &Function) -> usize {
+            if function.name.as_deref() == Some("jfa_shadow") {
+                return 1;
+            }
+            function.expressions.iter().map(|(_, expr)| match expr {
+                Expression::CallResult(handle) => traversals(module, &module.functions[*handle]),
+                _ => 0,
+            }).sum()
+        }
+
+        let source = primitive_source(DEFAULT_MATERIAL, SpriteViews::SrgbAndLinear);
+        let module = wgsl::parse_str(&source).unwrap();
+        for entry in &module.entry_points {
+            let expected = match entry.name.as_str() {
+                "fs_light" | "fs_main" | "fs_premultiplied" | "fs_light_lit"
+                | "fs_lit" | "fs_lit_multiply" | "fs_lit_screen" => 1,
+                _ => 0,
+            };
+            assert_eq!(traversals(&module, &entry.function), expected, "{}", entry.name);
+        }
+    }
+
+    #[test]
     fn player_profiles_validate_their_wgsl_entry_points() {
         use wgpu::naga::{
             front::wgsl,
@@ -5332,7 +5039,8 @@ mod tests {
                     let src = src.strip_suffix(BLOOM_OUTPUT_SHADER).unwrap().to_owned();
                     src
                 },
-                &["vs_main", "fs_water_mask", "fs_main", "fs_premultiplied", "fs_game_hud"],
+                &["vs_main", "fs_light", "fs_water_mask", "fs_main", "fs_premultiplied",
+                    "fs_msdf_main", "fs_msdf_premultiplied", "fs_game_hud"],
             );
         }
         check(reflection::DOWNSAMPLE_SHADER, &["vs", "downsample"]);
@@ -5352,13 +5060,20 @@ mod tests {
                 &primitive_source(DEFAULT_MATERIAL, SpriteViews::SrgbAndLinear),
                 &[
                     "vs_main",
+                    "fs_light",
                     "fs_water_mask",
                     "fs_main",
                     "fs_premultiplied",
+                    "fs_msdf_main",
+                    "fs_msdf_premultiplied",
                     "fs_game_hud",
                     "fs_lit",
+                    "fs_light_lit",
                     "fs_lit_multiply",
                     "fs_lit_screen",
+                    "fs_msdf_lit",
+                    "fs_msdf_lit_multiply",
+                    "fs_msdf_lit_screen",
                 ],
             );
             check(
@@ -5470,6 +5185,39 @@ mod tests {
         view.effects = CameraEffects::default();
         gpu.render(&scene, &view, None).unwrap();
         assert_eq!(gpu.pixels().unwrap(), sharp);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn msdf_gpu_outline_and_cache() {
+        use crate::{Entity, UiKind, UiOutline};
+        let font = include_bytes!("../tests/fixtures/ui-fonts/latin.ttf");
+        let mut gpu = pollster::block_on(Renderer::offscreen(512, 256)).unwrap();
+        gpu.set_ui_fonts(vec![font.to_vec()]).unwrap();
+        gpu.set_ui_msdf(&[Some(crate::ui_msdf::build(font, []).unwrap())]).unwrap();
+        let mut scene = crate::Project::new("MSDF probe".into(), "empty").unwrap().scene;
+        let mut title = Entity::ui_control(UiKind::Label, [0.;3]);
+        title.ui.as_mut().unwrap().caption = "A".into();
+        let id = title.id;
+        scene.entities.push(title);
+        let view = View { zoom: 0.8, grid: false, ..Default::default() };
+        gpu.render(&scene, &view, None).unwrap();
+        let original = gpu.pixels().unwrap();
+        assert!(gpu.controls[&id].is_msdf());
+        let before = gpu.ui_msdf_stats();
+        assert_eq!(before.caption_uploads, 1);
+        scene.entities[0].ui.as_mut().unwrap().outline = Some(UiOutline { width_px: 3, color: [255,0,0] });
+        gpu.render(&scene, &view, None).unwrap();
+        let outlined = gpu.pixels().unwrap();
+        assert_ne!(outlined, original);
+        assert!(outlined.chunks_exact(4).any(|p| p[0] > 150 && p[1] < 100 && p[2] < 100));
+        assert_eq!(before, gpu.ui_msdf_stats(), "outline changes must not upload again");
+        for zoom in [0.8, 0.65, 0.5] {
+            gpu.render(&scene, &View { zoom, ..view.clone() }, None).unwrap();
+        }
+        assert_eq!(before, gpu.ui_msdf_stats());
+        println!("MSDF backend {:?}, atlas {} B, caption {} B, uploads {}",gpu.adapter_backend,before.atlas_bytes,before.caption_texture_bytes,before.caption_uploads);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

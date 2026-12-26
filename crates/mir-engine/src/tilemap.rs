@@ -403,7 +403,7 @@ pub fn slice_png(bytes: &[u8], cell: u16) -> Result<Vec<(u32, u32, Vec<u8>)>, St
                 let start = (((size * y + dy) * image.width + size * x) * 4) as usize;
                 pixels.extend_from_slice(&image.rgba[start..start + size as usize * 4]);
             }
-            if pixels.chunks_exact(4).all(|p| p[3] == 0) {
+            if pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
                 continue;
             }
             if tiles.len() == crate::texture::MAX_TEXTURES {

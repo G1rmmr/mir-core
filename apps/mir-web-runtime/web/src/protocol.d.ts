@@ -147,5 +147,6 @@ export interface GameFile {
   textures?: Record<string, string>;
   sounds?: Record<string, string>;
   ui_fonts?: Record<string, string>;
+  ui_msdf?: unknown[];
   atlas?: Atlas | null;
 }

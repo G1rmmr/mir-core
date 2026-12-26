@@ -169,6 +169,15 @@ impl Inputs for MemoryInputs {
         self.legacy.sound_bytes(path)
     }
 
+    fn font(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let bytes = match path {
+            "assets/latin.ttf" => include_bytes!("../../mir-engine/tests/fixtures/ui-fonts/latin.ttf").as_slice(),
+            _ => return Err("Unknown fixture font".into()),
+        };
+        if bytes.len() as u64 > max_bytes { return Err("Fixture exceeds limit".into()); }
+        Ok(bytes.to_vec())
+    }
+
     fn rust_modules(
         &self,
         sources: &BTreeMap<String, String>,
@@ -189,6 +198,27 @@ impl MemoryInputs {
             cancel_on_png: None,
         }
     }
+}
+
+#[test]
+fn build_embeds_deterministic_msdf_pages_and_reopens_package() {
+    let inputs = MemoryInputs::load();
+    let mut project = Project::new("MSDF package".into(), "empty").unwrap();
+    project.settings.ui_fonts = vec!["assets/latin.ttf".into()];
+    let mut title = mir_engine::Entity::ui_control(mir_engine::UiKind::Label, [0.;3]);
+    title.ui.as_mut().unwrap().caption = "A".into();
+    project.scene.entities.push(title);
+    let build = || PackagePlan::new(&project, Target::portable(Entry::Export)).unwrap()
+        .build(&inputs, &PackageCache::default(), &Cancellation::default()).unwrap().0;
+    let game = build();
+    assert!(!game.ui_msdf[0].as_ref().unwrap().glyphs.is_empty());
+    let bytes = game.to_json().unwrap();
+    assert_eq!(bytes, build().to_json().unwrap());
+    let reopened = GamePackage::from_json(&bytes).unwrap();
+    assert_eq!(reopened.ui_msdf, game.ui_msdf);
+    let mut invalid = reopened;
+    invalid.ui_msdf.push(None);
+    assert!(invalid.validate().is_err());
 }
 
 #[test]

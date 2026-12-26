@@ -84,6 +84,10 @@ export class Viewport {
      * Reload the font database from the ordered project paths and encoded package assets.
      */
     set_ui_fonts(paths: string, assets: string): void;
+    /**
+     * Install optional build-time MSDF pages after loading the packaged fonts.
+     */
+    set_ui_msdf(pages: string): void;
 }
 
 /**
@@ -182,6 +186,11 @@ export function touch_input_profile(): string;
  * Capability advertised to the exporter for packages with UI fonts.
  */
 export function ui_fonts_profile(): string;
+
+/**
+ * Capability advertised for linear distance atlas pages and label outlines.
+ */
+export function ui_msdf_profile(): string;
 
 /**
  * Capability for scripts looking up user events by a former name.

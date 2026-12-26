@@ -276,7 +276,7 @@ struct HiddenPresentation {
 pub const FOCUSED_BUTTON_COLOR: [f32; 4] = [0.15, 0.32, 0.64, 1.];
 
 /// ID of the restart button the runtime shows after a pressure plate room is won.
-pub const ROOM_RESTART_CONTROL: Uuid = Uuid::from_u128(0xa55e_5182_a385_45c3_a741_000000020000);
+pub const ROOM_RESTART_CONTROL: Uuid = Uuid::from_u128(0xa55e_5182_a385_45c3_a741_0000_0002_0000);
 
 /// Reuses the authored scene and the transient particle buffer across presented frames.
 #[derive(Default)]
@@ -1772,8 +1772,9 @@ impl Runtime {
         self.authored_camera = selected;
         self.authored_camera_id = owner_id;
         self.refresh_secondary_cameras();
-        if self.camera_follow_scripted && self.followed.is_some() {
-            let (_, state) = self.followed.as_mut().unwrap();
+        if self.camera_follow_scripted
+            && let Some((_, state)) = &mut self.followed
+        {
             state.framing = framing;
             return;
         }

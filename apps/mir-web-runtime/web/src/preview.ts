@@ -481,6 +481,7 @@ function start(
   sounds: Record<string, string> = {},
   atlas: Atlas | null = null,
   fonts: Record<string, string> = {},
+  msdf: unknown[] = [],
 ) {
   const lightLimit = project.settings?.light_limit ?? 4;
   if (typeof viewport.set_light_limit === "function") viewport.set_light_limit(lightLimit);
@@ -491,6 +492,7 @@ function start(
   } else if (fontPaths.length) {
     throw new Error("This player cannot load the game's packaged UI fonts.");
   }
+  if (typeof viewport.set_ui_msdf === "function") viewport.set_ui_msdf(JSON.stringify(msdf));
   clearGameInput();
   releasePads();
   gameSounds = sounds; audioGeneration = null;
@@ -691,7 +693,7 @@ try {
         "game.json을 불러오지 못했습니다. HTTP(S) 서버로 실행하세요.",
       );
     const game: GameFile & Project = await response.json();
-    start(game.project || game, game.project ? game.textures : {}, game.sounds, game.atlas, game.ui_fonts);
+    start(game.project || game, game.project ? game.textures : {}, game.sounds, game.atlas, game.ui_fonts, game.ui_msdf);
   } else if (expectedParent)
     parent.postMessage({ type: "preview-ready" }, expectedParent);
 } catch (error) {
@@ -725,7 +727,7 @@ window.addEventListener("message", ({ source, origin, data }: MessageEvent) => {
   fallbackViewJson = JSON.stringify({ ...defaultView, ...data.view, grid: false });
   viewJson = fallbackViewJson;
   try {
-    start(data.project, data.textures, data.sounds, data.atlas, data.ui_fonts);
+    start(data.project, data.textures, data.sounds, data.atlas, data.ui_fonts, data.ui_msdf);
   } catch (error) {
     status.textContent = String(error);
     notify({ type: "error", message: String(error) });

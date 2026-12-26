@@ -25,6 +25,10 @@ const SAVE_VERSION: u32 = 6;
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Frame is recorded every tick into preallocated runs. Boxing it would allocate per input."
+)]
 pub enum Action {
     /// Advances one fixed 1/60 s tick with this input; replay requires both move axes in `-1..=1`.
     Tick(Input),
@@ -43,6 +47,10 @@ pub enum Action {
     /// A host camera effect change through [`Runtime::set_camera_effects`].
     SetCameraEffects(Uuid, crate::camera::CameraEffects),
 }
+
+// Keep the inline action within one frame plus an aligned discriminant.
+const _: () =
+    assert!(size_of::<Action>() <= size_of::<crate::input::InputFrame>() + align_of::<Action>());
 
 impl Action {
     fn valid_load(&self) -> bool {
@@ -159,10 +167,7 @@ impl Trace {
                         .ok_or("Checkpoint tick count is invalid")?;
                 }
                 Action::ToggleSettings | Action::ToggleDebug | Action::PausedControl(_)
-                    if run.repeat == 1 =>
-                {
-                    ()
-                }
+                    if run.repeat == 1 => {}
                 action if run.repeat == 1 && action.valid_load() => (),
                 _ => return Err("Checkpoint contains an invalid input run".into()),
             }

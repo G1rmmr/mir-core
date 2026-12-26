@@ -1,0 +1,21 @@
+[package]
+name = "mir-fxc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Build-time DXBC for the built-in MIR primitive shaders"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+post-fx = []
+vendored = ["dep:wgpu-hal", "dep:naga", "dep:sha2", "dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+wgpu-hal = { version = "24.0.4", default-features = false, features = ["dx12"], optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+naga = { version = "24.0.0", features = ["wgsl-in", "hlsl-out"], optional = true }
+sha2 = { version = "0.11", optional = true }
+windows = { version = "0.58", default-features = false, features = ["Win32_Graphics_Direct3D_Fxc"], optional = true }

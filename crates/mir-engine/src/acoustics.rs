@@ -149,10 +149,10 @@ impl Acoustics {
                 .inside
                 .replace(inside)
                 .unwrap_or_else(|| field.contains(inverse, before, 0.));
-            if inside != previous {
-                if let Some(sound) = if inside { field.enter } else { field.exit } {
-                    mix.cues.push(SoundCue { sound, gain: 1. });
-                }
+            if inside != previous
+                && let Some(sound) = if inside { field.enter } else { field.exit }
+            {
+                mix.cues.push(SoundCue { sound, gain: 1. });
             }
             if inside {
                 saturation = saturation.max(field.drying_seconds);

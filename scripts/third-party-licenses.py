@@ -28,6 +28,7 @@ import sys
 PUBLIC = {
     "mir-script",
     "mir-engine",
+    "mir-fxc",
     "mir-native-io",
     "mir-editor-core",
     "mir-compiler",
@@ -73,6 +74,10 @@ def dependency_closure(packages):
                 relative = location.relative_to(root).as_posix()
             except ValueError:
                 relative = None
+            # MIR's forwarding crate contains no third-party source. The
+            # upstream fontdb release stays in the closure and notices.
+            if (name, relative) == ("fontdb", "compat/fontdb"):
+                continue
             if relative is None or not relative.startswith("vendor/"):
                 if name in PUBLIC:
                     continue
@@ -93,7 +98,7 @@ summary = collections.Counter(row[2] for row in rows)
 lines = [
     "# Third-party licenses",
     "",
-    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-native-io`,",
+    "Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-fxc`, `mir-native-io`,",
     "`mir-editor-core`, `mir-compiler`, `mir-project`, `mir-mcp-core`, `mir-cli`, `mir-player`,",
     "`mir-server`, `mir-web-runtime`) as normal or build dependencies on any target platform.",
     "Generated from `Cargo.lock` by `scripts/third-party-licenses.py`; do not edit by hand.",

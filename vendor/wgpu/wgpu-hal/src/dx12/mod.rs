@@ -38,11 +38,15 @@ mod command;
 mod conv;
 mod descriptor;
 mod device;
+mod fxc_cache;
+mod pipeline_library;
 mod instance;
 mod shader_compilation;
 mod suballocation;
 mod types;
 mod view;
+
+pub use fxc_cache::install_fxc_shaders;
 
 use std::{ffi, fmt, mem, num::NonZeroU32, ops::Deref, sync::Arc};
 
@@ -600,6 +604,9 @@ unsafe impl Send for DeviceShared {}
 unsafe impl Sync for DeviceShared {}
 
 pub struct Device {
+    // Drop the cache session before releasing the device and D3D12 library.
+    fxc_cache: Option<fxc_cache::Cache>,
+    pipeline_library: Option<pipeline_library::Cache>,
     raw: Direct3D12::ID3D12Device,
     present_queue: Direct3D12::ID3D12CommandQueue,
     idler: Idler,
@@ -976,7 +983,8 @@ unsafe impl Sync for PipelineLayoutShared {}
 #[derive(Debug, Clone)]
 struct PipelineLayoutSpecialConstants {
     root_index: RootIndex,
-    indirect_cmd_signatures: Option<CommandSignatures>,
+    // Only validated dispatches carry a root-constant prefix. Draws use DeviceShared.
+    indirect_dispatch: Option<Direct3D12::ID3D12CommandSignature>,
 }
 
 unsafe impl Send for PipelineLayoutSpecialConstants {}
@@ -984,6 +992,7 @@ unsafe impl Sync for PipelineLayoutSpecialConstants {}
 
 #[derive(Debug)]
 pub struct PipelineLayout {
+    root_digest: Option<[u8; 32]>,
     shared: PipelineLayoutShared,
     // Storing for each associated bind group, which tables we created
     // in the root signature. This is required for binding descriptor sets.

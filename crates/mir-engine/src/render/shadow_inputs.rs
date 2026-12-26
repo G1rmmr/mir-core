@@ -94,7 +94,9 @@ pub(super) fn collect(scene: &Scene, walls: &[Wall], lights: &[ShadowMap], proje
         let screen_extent = (visible_hi-visible_lo) / size * screen_size;
         // A beam's envelope rejects most pixels before invoking shadow sampling.
         // Its Gaussian tails aren't hard clipped, so use a conservative half-disc proxy.
-        let beam_fraction = if light.cone.is_some() { 0.5 } else { 0.7854 };
+        // Keep the classifier's four-decimal disc coverage so pixel budgets stay stable.
+        const DISC_COVERAGE: f32 = (std::f32::consts::FRAC_PI_4 * 10_000.0).round() / 10_000.0;
+        let beam_fraction = if light.cone.is_some() { 0.5 } else { DISC_COVERAGE };
         input.affected_pixels = (screen_extent.x * screen_extent.y * beam_fraction).max(0.) as u32;
         input.important = light.color[3] > 0.8 && input.affected_pixels as f32 > screen_size.x * screen_size.y * 0.2;
         input.geometry_safe = true;
@@ -154,6 +156,9 @@ mod tests {
         assert!(!input.covered && input.refined_safe && input.affected_pixels > 0);
         light.cone = Some((Vec2::Y, -1.));
         assert!(!args(&light).refined_safe);
+        // With no cone, the clipped disc uses a 1270 × 1270 pixel bounding box.
+        light.cone = None;
+        assert_eq!(args(&light).affected_pixels, 1_266_771);
         let size = Vec2::splat(512.);
         let sliver = Wall { outline: vec![Vec2::new(-0.8,-0.8), Vec2::new(0.8,0.8), Vec2::new(0.81,0.81), Vec2::new(-0.79,-0.8)], ..Default::default() };
         assert!(!resolved_hull(&sliver, Mat4::IDENTITY, size));

@@ -13,10 +13,11 @@ rustup toolchain install 1.100.1 --profile minimal
 rustup target add wasm32-unknown-unknown --toolchain 1.100.1
 ```
 
-On Ubuntu, install the audio and input headers first:
+Ubuntu builds need audio, input and window-system headers. Wayland window titles use
+FreeType and Fontconfig through the crossfont backend.
 
 ```sh
-sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev
+sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype6-dev
 ```
 
 The commands below are the ones CI runs (`.github/workflows/public-core.yml`):

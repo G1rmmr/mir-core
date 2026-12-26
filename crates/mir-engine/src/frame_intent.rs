@@ -201,8 +201,8 @@ impl FrameIntent {
                 )));
             }
         }
-        if let Some(mask) = &self.protected {
-            if !mask.bounds.within(canvas)
+        if let Some(mask) = &self.protected
+            && (!mask.bounds.within(canvas)
                 || mask.rgba_sha256.len() != 64
                 || !mask
                     .rgba_sha256
@@ -214,13 +214,12 @@ impl FrameIntent {
                     .is_some_and(|trim| !PixelRegion(trim).covers(mask.bounds))
                 || self
                     .delegated
-                    .is_some_and(|allowed| allowed.overlaps(mask.bounds))
-            {
-                return Err(error(&format!(
-                    "protected RGBA region {:?} conflicts with the trim, delegation or digest",
-                    mask.bounds.0
-                )));
-            }
+                    .is_some_and(|allowed| allowed.overlaps(mask.bounds)))
+        {
+            return Err(error(&format!(
+                "protected RGBA region {:?} conflicts with the trim, delegation or digest",
+                mask.bounds.0
+            )));
         }
         if self.markers.len() > 32
             || self

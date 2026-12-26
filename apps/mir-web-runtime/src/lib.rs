@@ -55,6 +55,12 @@ pub fn ui_fonts_profile() -> String {
     mir_engine::package::PLAYER_UI_FONTS.into()
 }
 
+/// Capability advertised for linear distance atlas pages and label outlines.
+#[wasm_bindgen]
+pub fn ui_msdf_profile() -> String {
+    mir_engine::package::PLAYER_UI_MSDF.into()
+}
+
 /// Advertises extended sprite maps and the configurable light budget.
 #[wasm_bindgen]
 pub fn extended_materials_profile() -> String {
@@ -218,6 +224,11 @@ impl Viewport {
         let assets = serde_json::from_str(assets).map_err(js_error)?;
         let fonts = mir_engine::package::decode_ui_fonts(&paths, &assets).map_err(js_error)?;
         self.renderer.set_ui_fonts(fonts).map_err(js_error)
+    }
+    /// Install optional build-time MSDF pages after loading the packaged fonts.
+    pub fn set_ui_msdf(&mut self, pages: &str) -> Result<(), JsValue> {
+        let pages: Vec<Option<mir_engine::ui_msdf::Atlas>> = serde_json::from_str(pages).map_err(js_error)?;
+        self.renderer.set_ui_msdf(&pages).map_err(js_error)
     }
     pub fn is_debug_header(&self, id: &str) -> bool {
         id.parse()

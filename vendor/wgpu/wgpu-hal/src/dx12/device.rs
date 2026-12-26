@@ -1,6 +1,6 @@
 use std::{
     ffi,
-    mem::{self, size_of, size_of_val},
+    mem::{self, size_of},
     num::NonZeroU32,
     ptr, slice,
     sync::Arc,
@@ -173,6 +173,18 @@ impl super::Device {
         };
 
         Ok(super::Device {
+            pipeline_library: if private_caps.instance_flags.contains(wgt::InstanceFlags::DEBUG) {
+                None
+            } else {
+                super::pipeline_library::Cache::open(&raw)
+            },
+            fxc_cache: if dxc_container.is_none()
+                && !private_caps.instance_flags.contains(wgt::InstanceFlags::DEBUG)
+            {
+                super::fxc_cache::Cache::open(&raw)
+            } else {
+                None
+            },
             raw: raw.clone(),
             present_queue,
             idler: super::Idler {
@@ -357,6 +369,11 @@ impl super::Device {
             source
         );
         result
+    }
+
+    /// True when this device compiles shaders with FXC instead of a shared DXC instance.
+    pub fn uses_fxc(&self) -> bool {
+        self.dxc_container.is_none()
     }
 
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
@@ -1136,7 +1153,7 @@ impl crate::Device for super::Device {
         .into_device_result("Root signature creation")?;
 
         let special_constants = if let Some(root_index) = special_constants_root_index {
-            let cmd_signatures = if desc
+            let indirect_dispatch = if desc
                 .flags
                 .contains(crate::PipelineLayoutFlags::INDIRECT_BUILTIN_UPDATE)
             {
@@ -1150,71 +1167,26 @@ impl crate::Device for super::Device {
                         },
                     },
                 };
-                let special_constant_buffer_args_len = {
-                    // Hack: construct a dummy value of the special constants buffer value we need to
-                    // fill, and calculate the size of each member.
-                    let super::RootElement::SpecialConstantBuffer {
-                        first_vertex,
-                        first_instance,
-                        other,
-                    } = (super::RootElement::SpecialConstantBuffer {
-                        first_vertex: 0,
-                        first_instance: 0,
-                        other: 0,
-                    })
-                    else {
-                        unreachable!();
-                    };
-                    size_of_val(&first_vertex) + size_of_val(&first_instance) + size_of_val(&other)
-                };
-                Some(super::CommandSignatures {
-                    draw: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len + size_of::<wgt::DrawIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                    draw_indexed: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len
-                            + size_of::<wgt::DrawIndexedIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                    dispatch: Self::create_command_signature(
-                        &self.raw,
-                        Some(&raw),
-                        special_constant_buffer_args_len + size_of::<wgt::DispatchIndirectArgs>(),
-                        &[
-                            constant_indirect_argument_desc,
-                            Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
-                                Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
-                                ..Default::default()
-                            },
-                        ],
-                        0,
-                    )?,
-                })
+                // Validation writes xyz twice, first for root constants, then for Dispatch.
+                Some(Self::create_command_signature(
+                    &self.raw,
+                    Some(&raw),
+                    size_of::<[u32; 3]>() + size_of::<wgt::DispatchIndirectArgs>(),
+                    &[
+                        constant_indirect_argument_desc,
+                        Direct3D12::D3D12_INDIRECT_ARGUMENT_DESC {
+                            Type: Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                            ..Default::default()
+                        },
+                    ],
+                    0,
+                )?)
             } else {
                 None
             };
             Some(super::PipelineLayoutSpecialConstants {
                 root_index,
-                indirect_cmd_signatures: cmd_signatures,
+                indirect_dispatch,
             })
         } else {
             None
@@ -1228,6 +1200,10 @@ impl crate::Device for super::Device {
         self.counters.pipeline_layouts.add(1);
 
         Ok(super::PipelineLayout {
+            root_digest: self.pipeline_library.as_ref().and_then(|_| {
+                // SAFETY: the serialized root signature blob owns these bytes.
+                super::fxc_cache::hash(unsafe { blob.as_slice() })
+            }),
             shared: super::PipelineLayoutShared {
                 signature: Some(raw),
                 total_root_elements: parameters.len() as super::RootIndex,
@@ -1662,11 +1638,19 @@ impl crate::Device for super::Device {
             Flags: Direct3D12::D3D12_PIPELINE_STATE_FLAG_NONE,
         };
 
-        let raw: Direct3D12::ID3D12PipelineState = {
-            profiling::scope!("ID3D12Device::CreateGraphicsPipelineState");
-            unsafe { self.raw.CreateGraphicsPipelineState(&raw_desc) }
-        }
-        .map_err(|err| crate::PipelineError::Linkage(shader_stages, err.to_string()))?;
+        let entry = self.pipeline_library.as_ref().and_then(|cache| cache.entry(desc, &raw_desc));
+        let raw: Direct3D12::ID3D12PipelineState = match entry.as_ref().and_then(|e| e.load(&raw_desc)) {
+            Some(pipeline) => pipeline,
+            None => {
+                profiling::scope!("ID3D12Device::CreateGraphicsPipelineState");
+                let pipeline = unsafe { self.raw.CreateGraphicsPipelineState(&raw_desc) }
+                    .map_err(|err| crate::PipelineError::Linkage(shader_stages, err.to_string()))?;
+                if let Some(entry) = entry {
+                    entry.store(&pipeline);
+                }
+                pipeline
+            }
+        };
 
         unsafe { blob_vs.destroy() };
         if let Some(blob_fs) = blob_fs {

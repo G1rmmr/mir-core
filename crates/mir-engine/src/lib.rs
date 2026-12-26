@@ -94,6 +94,7 @@ pub mod render;
 pub mod runtime;
 pub mod save;
 pub mod ui_font;
+pub mod ui_msdf;
 pub mod gameplay;
 pub mod game_state;
 pub mod logic_graph;

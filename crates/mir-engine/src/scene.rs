@@ -965,6 +965,16 @@ impl UiKind {
     }
 }
 
+/// Optional MSDF title outline in screen pixels, with an sRGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiOutline {
+    /// Outline thickness in screen pixels, from zero through three.
+    pub width_px: u8,
+    /// Outline color in red, green and blue sRGB channel order.
+    pub color: [u8; 3],
+}
+
 /// UI control drawn as an untextured sprite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -986,6 +996,9 @@ pub struct UiControl {
     pub toggle_effect: Option<crate::effects::GraphicsEffect>,
     /// Kind of control.
     pub kind: UiKind,
+    /// Outline for distance-field labels. Raster fallback does not add an outline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<UiOutline>,
     /// Default caption, a single line of at most 256 characters.
     pub caption: String,
 }
@@ -1121,6 +1134,7 @@ impl Entity {
             settings_button: false,
             pinned_gear: None,
             toggle_effect: None,
+            outline: None,
             kind,
             caption: if kind == UiKind::TextField { String::new() } else { name.into() },
         });
@@ -1653,7 +1667,7 @@ impl ScriptLimits {
             u64::from(default.memory_bytes),
             u64::from(MAX_SCRIPT_MEMORY),
         )?;
-        if self.memory_bytes % (64 * 1024) != 0 {
+        if !self.memory_bytes.is_multiple_of(64 * 1024) {
             return Err("script_limits.memory_bytes must be a multiple of 65536".into());
         }
         check(
@@ -3105,13 +3119,12 @@ impl Project {
             {
                 return Err("Graphics toggles require UI buttons".into());
             }
-            if let Some(id) = e.animation_asset {
-                if e.animation_set.is_some()
+            if let Some(id) = e.animation_asset
+                && (e.animation_set.is_some()
                     || !self.animation_assets.contains_key(&id)
-                    || !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite)
-                {
-                    return Err("Invalid sprite animation asset reference".into());
-                }
+                    || !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite))
+            {
+                return Err("Invalid sprite animation asset reference".into());
             }
             if let Some(set) = &e.animation_set {
                 if !e.visual.as_ref().is_some_and(|v| v.shape == Shape::Sprite) {
@@ -3490,6 +3503,7 @@ impl Project {
             if let Some(ui) = &e.ui
                 && (ui.caption.chars().count() > 256
                     || ui.caption.chars().any(char::is_control)
+                    || ui.outline.is_some_and(|o| ui.kind != UiKind::Label || o.width_px > 3)
                     || e.visual
                         .as_ref()
                         .is_none_or(|v| v.shape != Shape::Sprite || v.texture.is_some()))
@@ -3638,15 +3652,14 @@ impl Project {
                     return Err("Hierarchy is too deep".into());
                 }
                 let group = parents.get(&id).ok_or("Missing parent")?;
-                if e.body.is_some() {
-                    if !group.group
+                if e.body.is_some()
+                    && (!group.group
                         || group.body.is_some()
                         || group.transform.rotation[..2]
                             .iter()
-                            .any(|v| v.abs() > 0.0001)
-                    {
-                        return Err("2D bodies require planar group ancestors".into());
-                    }
+                            .any(|v| v.abs() > 0.0001))
+                {
+                    return Err("2D bodies require planar group ancestors".into());
                 }
                 cursor = group.parent;
             }

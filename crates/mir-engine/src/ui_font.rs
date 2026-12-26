@@ -42,7 +42,7 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
         return Err("Invalid font table directory".into());
     };
     let mut required = [false; 3];
-    for table in directory.chunks_exact(16) {
+    for table in directory.as_chunks::<16>().0 {
         let offset = u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(table[12..16].try_into().unwrap()) as usize;
         if len != 0 && (offset < end || offset.checked_add(len).is_none_or(|limit| limit > bytes.len())) {

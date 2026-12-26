@@ -1,6 +1,6 @@
 # Third-party licenses
 
-Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-native-io`,
+Crates used by the open-source core of MIR Engine (`mir-script`, `mir-engine`, `mir-fxc`, `mir-native-io`,
 `mir-editor-core`, `mir-compiler`, `mir-project`, `mir-mcp-core`, `mir-cli`, `mir-player`,
 `mir-server`, `mir-web-runtime`) as normal or build dependencies on any target platform.
 Generated from `Cargo.lock` by `scripts/third-party-licenses.py`; do not edit by hand.
@@ -11,19 +11,19 @@ texts of these crates. `mir export` writes `THIRD-PARTY-NOTICES.txt` next to eve
 with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 ([generated copy](crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt)).
 
-507 crates.
+514 crates.
 
 | License | Crates |
 | --- | ---: |
 | MIT OR Apache-2.0 | 243 |
-| MIT | 69 |
+| MIT | 73 |
 | Apache-2.0 OR MIT | 29 |
+| MIT/Apache-2.0 | 28 |
 | Apache-2.0 WITH LLVM-exception | 25 |
-| MIT/Apache-2.0 | 24 |
-| Apache-2.0 | 18 |
 | Unicode-3.0 | 18 |
+| Apache-2.0 | 16 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 11 |
-| MPL-2.0 | 10 |
+| MPL-2.0 | 11 |
 | Apache-2.0/MIT | 8 |
 | Zlib OR Apache-2.0 OR MIT | 7 |
 | BSD-3-Clause | 5 |
@@ -50,8 +50,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
-| ab_glyph | 0.2.33 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
-| ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
 | aead | 0.5.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | ahash | 0.8.12 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash |
@@ -108,6 +106,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
 | core-graphics | 0.23.2 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
 | core-graphics-types | 0.1.3 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
+| core-text | 20.1.0 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
 | core_detect | 1.0.0 | MIT/Apache-2.0 | https://github.com/thomcc/core_detect |
 | core_maths | 0.1.1 | MIT | https://github.com/robertbastian/core_maths |
 | coreaudio-rs | 0.11.3 | MIT/Apache-2.0 | https://github.com/RustAudio/coreaudio-rs.git |
@@ -133,8 +132,10 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
+| crossfont | 0.8.1 | Apache-2.0 | https://github.com/alacritty/crossfont.git |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
+| cstr | 0.2.12 | MIT | https://github.com/upsuper/cstr |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/cursor-icon |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 | https://github.com/rustaudio/sample.git |
 | debug-ignore | 1.0.5 | MIT OR Apache-2.0 | https://github.com/sunshowers-code/debug-ignore |
@@ -149,6 +150,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 | https://github.com/marcianx/downcast-rs |
 | downcast-rs | 2.0.2 | MIT OR Apache-2.0 | https://github.com/marcianx/downcast-rs |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | https://github.com/rust-windowing/winit |
+| dwrote | 0.11.5 | MPL-2.0 | https://github.com/servo/dwrote-rs |
 | editpe | 0.2.4 | BSD-2-Clause | https://github.com/Systemcluster/editpe |
 | either | 1.19.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
 | ena | 0.14.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/ena |
@@ -167,11 +169,13 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | font-types | 0.10.1 | MIT OR Apache-2.0 | https://github.com/googlefonts/fontations |
 | font-types | 0.12.7 | MIT OR Apache-2.0 | https://github.com/googlefonts/fontations |
 | fontconfig-parser | 0.5.8 | MIT | https://github.com/Riey/fontconfig-parser |
-| fontdb | 0.23.0 | MIT | https://github.com/RazrFalcon/fontdb |
+| fontdb | 0.24.0 | MIT | https://github.com/RazrFalcon/fontdb |
 | foreign-types | 0.5.0 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | foreign-types-macros | 0.2.4 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | foreign-types-shared | 0.3.1 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |
+| freetype-rs | 0.36.0 | MIT | https://github.com/PistonDevelopers/freetype-rs.git |
+| freetype-sys | 0.20.1 | MIT | https://github.com/PistonDevelopers/freetype-sys.git |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
@@ -298,7 +302,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | orbclient | 0.3.55 | MIT | https://gitlab.redox-os.org/redox-os/orbclient |
 | ordered-float | 4.6.0 | MIT | https://github.com/reem/rust-ordered-float |
 | ordered-float | 5.5.1 | MIT | https://github.com/reem/rust-ordered-float |
-| owned_ttf_parser | 0.25.3 | Apache-2.0 | https://github.com/alexheretic/owned-ttf-parser |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parry2d | 0.31.1 | Apache-2.0 | vendor/parry2d (vendored, modified) |
@@ -434,7 +437,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
 | tracy-client | 0.19.1 | MIT/Apache-2.0 | https://github.com/nagisa/rust_tracy_client |
 | tracy-client-sys | 0.31.0 | (MIT OR Apache-2.0) AND BSD-3-Clause | https://github.com/nagisa/rust_tracy_client |
-| ttf-parser | 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 | https://github.com/servo/unicode-bidi |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
@@ -490,7 +492,10 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | wgpu-hal | 24.0.4 | MIT OR Apache-2.0 | vendor/wgpu/wgpu-hal (vendored, modified) |
 | wgpu-types | 24.0.0 | MIT OR Apache-2.0 | https://github.com/gfx-rs/wgpu |
 | wide | 1.7.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/wide |
+| winapi | 0.3.9 | MIT/Apache-2.0 | https://github.com/retep998/winapi-rs |
+| winapi-i686-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | https://github.com/retep998/winapi-rs |
 | winapi-util | 0.1.11 | Unlicense OR MIT | https://github.com/BurntSushi/winapi-util |
+| winapi-x86_64-pc-windows-gnu | 0.4.0 | MIT/Apache-2.0 | https://github.com/retep998/winapi-rs |
 | windows | 0.54.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows | 0.58.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows | 0.62.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
@@ -535,6 +540,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | winit | 0.30.13 | Apache-2.0 | vendor/winit (vendored, modified) |
 | winnow | 0.7.15 | MIT | https://github.com/winnow-rs/winnow |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
+| wio | 0.2.2 | MIT/Apache-2.0 | https://github.com/retep998/wio-rs |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wit-bindgen |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | x11-dl | 2.21.0 | MIT | https://github.com/AltF02/x11-rs.git |
@@ -545,6 +551,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | xkbcommon-dl | 0.4.2 | MIT | https://github.com/rust-windowing/xkbcommon-dl |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/notgull/xkeysym |
 | yazi | 0.2.2 | Apache-2.0 OR MIT | https://github.com/dfrg/yazi |
+| yeslogic-fontconfig-sys | 5.0.0 | MIT | https://github.com/yeslogic/fontconfig-rs |
 | yoke | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zeno | 0.3.3 | Apache-2.0 OR MIT | https://github.com/dfrg/zeno |

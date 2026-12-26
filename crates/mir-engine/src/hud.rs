@@ -3,7 +3,7 @@ use crate::{Entity, UiKind, camera::View};
 use glam::{Mat4, Quat, Vec3};
 use uuid::Uuid;
 
-pub(crate) const BASE: u128 = 0xa55e_5182_a385_45c3_a741_000000010000;
+pub(crate) const BASE: u128 = 0xa55e_5182_a385_45c3_a741_0000_0001_0000;
 pub(crate) const WINDOW_ELEMENTS: usize = 16;
 pub(crate) const MARGIN: f32 = 0.18;
 pub(crate) const HEADER: f32 = 0.48;
@@ -63,15 +63,14 @@ impl<'a> Screen<'a> {
         id: Uuid,
         kind: UiKind,
         caption: String,
-        center: [f32; 2],
+        [x, y, layer]: [f32; 3],
         size: [f32; 2],
-        layer: f32,
         color: [f32; 4],
     ) -> Entity {
         let mut e = Entity::ui_control_with_id(id, kind, [0.; 3]);
         e.ui.as_mut().unwrap().caption = caption;
         e.visual.as_mut().unwrap().color = color;
-        self.place(&mut e, center, size, layer);
+        self.place(&mut e, [x, y], size, layer);
         e
     }
 }
