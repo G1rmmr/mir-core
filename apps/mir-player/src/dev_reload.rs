@@ -5,25 +5,83 @@ use mir_engine::{
     package::{GamePackage, MAX_PACKAGE_BYTES},
     runtime::{PresentationFrame, Runtime},
 };
-use uuid::Uuid;
 use std::{
     fs,
     io::Read,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 pub(super) struct Session {
     root: PathBuf,
     attempted: u64,
-    active: u64,
+    pub(super) active: u64,
     presented: u64,
     next_poll: Instant,
+    wake: Option<Arc<AtomicBool>>,
+    pub(super) timing: Option<Timing>,
 }
 
 pub(super) enum Update {
     Ended,
     Package(u64, PathBuf),
+}
+
+#[derive(Default)]
+pub(super) struct Timing(Vec<(&'static str, u64)>);
+impl Timing {
+    pub fn mark(&mut self, name: &'static str) {
+        self.0.push((
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+        ));
+    }
+    fn send(
+        &mut self,
+        root: &std::path::Path,
+        n: u64,
+        presented: bool,
+        profile: serde_json::Value,
+    ) {
+        self.mark(if presented { "present" } else { "failed" });
+        let data = serde_json::json!({"marks":self.0,"presented":presented,"profile":profile});
+        self.0.clear();
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(root) {
+            if serde_json::to_writer(&mut tmp, &data).is_ok() {
+                let _ = tmp.persist(root.join(format!("timing-{n}")));
+            }
+        }
+    }
+}
+
+// A byte means "re-read the marker", never a generation number. Lost
+// signals and pipe closure cannot discard a package or terminate a session.
+fn listen(mut reader: impl Read + Send + 'static) -> Option<Arc<AtomicBool>> {
+    let pending = Arc::new(AtomicBool::new(false));
+    let signal = pending.clone();
+    std::thread::Builder::new()
+        .name("mir-dev-wake".into())
+        .spawn(move || {
+            let mut bytes = [0; 128];
+            loop {
+                match reader.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(_) => signal.store(true, Ordering::Release),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok()?;
+    Some(pending)
 }
 
 impl Session {
@@ -34,11 +92,21 @@ impl Session {
             active: 1,
             presented: 0,
             next_poll: Instant::now(),
+            wake: if std::env::var_os("MIR_DEV_WAKE").is_some() {
+                listen(std::io::stdin())
+            } else {
+                None
+            },
+            timing: std::env::var_os("MIR_DEV_TIMING").map(|_| Timing::default()),
         }
     }
     pub(super) fn next(&mut self) -> Option<Update> {
         let now = Instant::now();
-        if now < self.next_poll {
+        let notified = self
+            .wake
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if !notified && now < self.next_poll {
             return None;
         }
         self.next_poll = now + Duration::from_millis(200);
@@ -68,7 +136,10 @@ impl Session {
 /// else uses the existing transactional restart path.
 #[derive(Debug, PartialEq)]
 enum ReloadPlan {
-    Preserve { assets: bool, tuning: Vec<(Uuid, f64)> },
+    Preserve {
+        assets: bool,
+        tuning: Vec<(Uuid, f64)>,
+    },
     Restart(&'static str),
 }
 
@@ -97,7 +168,13 @@ fn plan(old: &GamePackage, new: &GamePackage) -> Result<ReloadPlan, String> {
             if !old.textures.contains_key(id) || !new.textures.contains_key(id) {
                 return Ok(ReloadPlan::Restart("non-inline texture changed"));
             }
-            if old.project.settings.game_icons.values().any(|icon| icon == id) {
+            if old
+                .project
+                .settings
+                .game_icons
+                .values()
+                .any(|icon| icon == id)
+            {
                 return Ok(ReloadPlan::Restart("game icon changed"));
             }
             texture.sha256.clone_from(&previous.sha256);
@@ -115,7 +192,9 @@ fn plan(old: &GamePackage, new: &GamePackage) -> Result<ReloadPlan, String> {
         }
     }
     if game_id(&normalized)? != game_id(&old.project)? {
-        return Ok(ReloadPlan::Restart("structure, script, physics or non-tuning settings changed"));
+        return Ok(ReloadPlan::Restart(
+            "structure, script, physics or non-tuning settings changed",
+        ));
     }
     Ok(ReloadPlan::Preserve {
         assets: old.textures != new.textures || old.ui_fonts != new.ui_fonts,
@@ -127,16 +206,43 @@ impl Player {
     pub(super) fn report_dev_presentation(&mut self) {
         use winit::raw_window_handle::HasWindowHandle;
         let (Some(dev), Some(window), Some(renderer)) =
-            (&mut self.dev, &self.window, &self.renderer) else { return; };
-        if dev.presented == dev.active { return; }
+            (&mut self.dev, &self.window, &self.renderer)
+        else {
+            return;
+        };
+        if dev.presented == dev.active {
+            return;
+        }
         dev.presented = dev.active;
-        eprintln!("mir-player dev: presented generation {} pid={} window={:?} native={:?} backend={:?} frames={}",
-            dev.active, std::process::id(), window.id(),
+        if let Some(t) = &mut dev.timing {
+            #[cfg(feature="render-profiling")]
+            let profile=renderer.cpu_render_profile().map(|p|serde_json::json!({"frame":p.frame,"upload_us":p.upload.as_micros(),"submit_us":p.submit.as_micros(),"bytes":p.instance_upload_bytes})).unwrap_or_default();
+            #[cfg(not(feature = "render-profiling"))]
+            let profile = serde_json::Value::Null;
+            t.send(&dev.root, dev.active, true, profile);
+        }
+        eprintln!(
+            "mir-player dev: presented generation {} pid={} window={:?} native={:?} backend={:?} frames={}",
+            dev.active,
+            std::process::id(),
+            window.id(),
             window.window_handle().map(|handle| handle.as_raw()),
-            renderer.adapter_backend, renderer.presented_frames);
+            renderer.adapter_backend,
+            renderer.presented_frames
+        );
     }
 
     pub(super) fn apply_dev_reload(&mut self, generation: u64, path: PathBuf) {
+        let mut timing = self
+            .dev
+            .as_ref()
+            .unwrap()
+            .timing
+            .as_ref()
+            .map(|_| Timing::default());
+        if let Some(t) = &mut timing {
+            t.mark("read")
+        }
         let result: Result<&str, String> = (|| {
             let mut bytes = Vec::new();
             fs::File::open(path)
@@ -144,9 +250,15 @@ impl Player {
                 .take(MAX_PACKAGE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;
+            if let Some(t) = &mut timing {
+                t.mark("decode")
+            }
             let game = GamePackage::from_json(&bytes)?;
             if game.project.id != self.project.id {
                 return Err("Package belongs to another project".into());
+            }
+            if let Some(t) = &mut timing {
+                t.mark("plan")
             }
             match plan(&self.game, &game)? {
                 ReloadPlan::Preserve { assets, tuning } => {
@@ -154,8 +266,21 @@ impl Player {
                         return Err("Development tuning targets are unavailable".into());
                     }
                     if assets {
-                        self.renderer.as_mut().ok_or("Development renderer unavailable")?
-                            .replace_development_package(&game, &self.runtime, &self.view, self.graphics_baseline)?;
+                        if let Some(t) = &mut timing {
+                            t.mark("upload")
+                        }
+                        self.renderer
+                            .as_mut()
+                            .ok_or("Development renderer unavailable")?
+                            .replace_development_package(
+                                &game,
+                                &self.runtime,
+                                &self.view,
+                                self.graphics_baseline,
+                            )?;
+                    }
+                    if let Some(t) = &mut timing {
+                        t.mark("apply")
                     }
                     // The runtime has not stepped since validation; resource staging only
                     // borrows it. No fallible work remains after changing these values.
@@ -165,17 +290,28 @@ impl Player {
                     self.game = game;
                     self.prepare_scene_frame();
                     self.redraw_dirty = true;
-                    if let Some(window) = &self.window { window.request_redraw(); }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                     Ok("preserved game state")
                 }
                 ReloadPlan::Restart(reason) => {
-                    self.replace_dev_game(game)?;
+                    self.replace_dev_game(game, &mut timing)?;
                     eprintln!("mir-player dev: restart reason: {reason}");
                     Ok("restarted game state, kept window")
                 }
             }
         })();
-        self.dev.as_ref().unwrap().acknowledge(generation);
+        let dev = self.dev.as_mut().unwrap();
+        dev.acknowledge(generation);
+        if let Some(mut t) = timing {
+            if result.is_ok() {
+                t.mark("first frame");
+                dev.timing = Some(t);
+            } else {
+                t.send(&dev.root, generation, false, serde_json::Value::Null);
+            }
+        }
         match result {
             Ok(outcome) => {
                 self.dev.as_mut().unwrap().active = generation;
@@ -187,7 +323,11 @@ impl Player {
         }
     }
 
-    fn replace_dev_game(&mut self, game: GamePackage) -> Result<(), String> {
+    fn replace_dev_game(
+        &mut self,
+        game: GamePackage,
+        timing: &mut Option<Timing>,
+    ) -> Result<(), String> {
         let project = game.project.clone();
         let mut runtime = Runtime::new(&project)?;
         runtime.prepare_deployment()?;
@@ -197,10 +337,18 @@ impl Player {
             .as_ref()
             .ok_or("Development window not available")?
             .clone();
+        if let Some(t) = timing {
+            t.mark("upload")
+        }
         // Keep the exact native surface and device; only game-specific resources
         // change. A rejected package leaves the previous renderer intact.
-        self.renderer.as_mut().ok_or("Development renderer unavailable")?
+        self.renderer
+            .as_mut()
+            .ok_or("Development renderer unavailable")?
             .replace_development_package(&game, &runtime, &self.view, self.graphics_baseline)?;
+        if let Some(t) = timing {
+            t.mark("initialize")
+        }
         let frame_scene = runtime.active_scene().id;
         let mut spare_frames: Vec<_> = project
             .scenes()
@@ -275,39 +423,122 @@ mod tests {
     #[test]
     fn reload_plan_retains_only_compatible_asset_and_tuning_changes() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use mir_engine::{Project, gameplay::Variable, texture::{TextureAsset, DecodedTexture, encode_png}};
+        use mir_engine::{
+            Project,
+            gameplay::Variable,
+            texture::{DecodedTexture, TextureAsset, encode_png},
+        };
         let texture = Uuid::from_u128(1);
         let speed = Uuid::from_u128(2);
         let score = Uuid::from_u128(3);
         let mut project = Project::new("Reload".into(), "starter-2d").unwrap();
-        project.settings.game_variables.insert(speed, Variable { name: "tuning_speed".into(), initial: 4. });
-        project.settings.game_variables.insert(score, Variable { name: "score".into(), initial: 0. });
+        project.settings.game_variables.insert(
+            speed,
+            Variable {
+                name: "tuning_speed".into(),
+                initial: 4.,
+            },
+        );
+        project.settings.game_variables.insert(
+            score,
+            Variable {
+                name: "score".into(),
+                initial: 0.,
+            },
+        );
         project.scene.entities[0].visual.as_mut().unwrap().texture = Some(texture);
         let mut before = GamePackage::new(project);
         let replace = |game: &mut GamePackage, width, color| {
-            let bytes = encode_png(&DecodedTexture { width, height: 1, rgba: vec![color; width as usize * 4] }).unwrap();
-            game.project.textures.insert(texture, TextureAsset::from_png("sprite.png".into(), &bytes).unwrap());
+            let bytes = encode_png(&DecodedTexture {
+                width,
+                height: 1,
+                rgba: vec![color; width as usize * 4],
+            })
+            .unwrap();
+            game.project.textures.insert(
+                texture,
+                TextureAsset::from_png("sprite.png".into(), &bytes).unwrap(),
+            );
             game.textures.insert(texture, STANDARD.encode(bytes));
             game.validate().unwrap();
         };
         replace(&mut before, 1, 255);
         let mut after = before.clone();
         replace(&mut after, 1, 32);
-        after.project.settings.game_variables.get_mut(&speed).unwrap().initial = 8.;
-        assert_eq!(plan(&before, &after).unwrap(), ReloadPlan::Preserve { assets: true, tuning: vec![(speed, 8.)] });
-        after.project.settings.game_variables.get_mut(&score).unwrap().initial = 5.;
-        assert!(matches!(plan(&before, &after).unwrap(), ReloadPlan::Restart(_)));
-        after.project.settings.game_variables.get_mut(&score).unwrap().initial = 0.;
+        after
+            .project
+            .settings
+            .game_variables
+            .get_mut(&speed)
+            .unwrap()
+            .initial = 8.;
+        assert_eq!(
+            plan(&before, &after).unwrap(),
+            ReloadPlan::Preserve {
+                assets: true,
+                tuning: vec![(speed, 8.)]
+            }
+        );
+        after
+            .project
+            .settings
+            .game_variables
+            .get_mut(&score)
+            .unwrap()
+            .initial = 5.;
+        assert!(matches!(
+            plan(&before, &after).unwrap(),
+            ReloadPlan::Restart(_)
+        ));
+        after
+            .project
+            .settings
+            .game_variables
+            .get_mut(&score)
+            .unwrap()
+            .initial = 0.;
         replace(&mut after, 2, 32);
-        assert_eq!(plan(&before, &after).unwrap(), ReloadPlan::Restart("texture dimensions changed"));
+        assert_eq!(
+            plan(&before, &after).unwrap(),
+            ReloadPlan::Restart("texture dimensions changed")
+        );
         let mut changed = before.clone();
         changed.project.name.push_str(" structure");
-        assert!(matches!(plan(&before, &changed).unwrap(), ReloadPlan::Restart(_)));
+        assert!(matches!(
+            plan(&before, &changed).unwrap(),
+            ReloadPlan::Restart(_)
+        ));
         let mut fonts = before.clone();
-        fonts.ui_fonts.insert("assets/test.ttf".into(), "old".into());
+        fonts
+            .ui_fonts
+            .insert("assets/test.ttf".into(), "old".into());
         let mut next = fonts.clone();
         next.ui_fonts.insert("assets/test.ttf".into(), "new".into());
-        assert_eq!(plan(&fonts, &next).unwrap(), ReloadPlan::Preserve { assets: true, tuning: vec![] });
+        assert_eq!(
+            plan(&fonts, &next).unwrap(),
+            ReloadPlan::Preserve {
+                assets: true,
+                tuning: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn wake_reads_latest_atomic_generation_without_waiting_for_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path().to_owned());
+        session.next_poll = Instant::now() + Duration::from_secs(60);
+        fs::write(dir.path().join("generation"), "3").unwrap();
+        assert!(session.next().is_none());
+        let wake = listen(&b"\n\n"[..]).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !wake.load(Ordering::Acquire) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        session.wake = Some(wake);
+        assert!(matches!(session.next(), Some(Update::Package(3, _))));
+        assert!(session.next().is_none());
     }
 
     #[test]
