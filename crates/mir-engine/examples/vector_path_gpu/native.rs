@@ -226,6 +226,16 @@ impl Probe {
         ]
     }
 
+    fn submit_and_wait(&self, encoder: CommandEncoder) {
+        // A render timestamp spans vertex start through fragment completion.
+        // If two passes overlap, the cached interval can include the direct
+        // pass's fragment work. Keep the wait outside the timed GPU commands.
+        let submitted = self.queue.submit([encoder.finish()]);
+        let _ = self
+            .device
+            .poll(Maintain::WaitForSubmissionIndex(submitted));
+    }
+
     fn measure(&self, groups: &[BindGroup; 3], params: Params, rebuild: bool, expected: &[f32]) {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
@@ -234,8 +244,8 @@ impl Probe {
         let queries_used = 2 * (3 - skip) as u32;
         // One warmup, then one timestamp pair per pass and repetition.
         for iteration in 0..=REPEATS {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
             if rebuild {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
                 let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                     label: Some("build tile"),
                     timestamp_writes: self.timing.as_ref().map(|(query_set, _)| {
@@ -249,8 +259,14 @@ impl Probe {
                 pass.set_pipeline(&self.generate);
                 pass.set_bind_group(0, &groups[0], &[]);
                 pass.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
+                drop(pass);
+                self.submit_and_wait(encoder);
             }
-            for (i, pipeline) in self.render.iter().enumerate() {
+            // Alternate submission order while keeping both image offsets and
+            // query indices stable. One tile is shared by all three poses.
+            let order = if iteration % 2 == 0 { [0, 1] } else { [1, 0] };
+            for i in order {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
                 let start = 2 * (1 + i - skip) as u32;
                 let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                     color_attachments: &[Some(RenderPassColorAttachment {
@@ -270,7 +286,7 @@ impl Probe {
                     }),
                     ..Default::default()
                 });
-                pass.set_pipeline(pipeline);
+                pass.set_pipeline(&self.render[i]);
                 pass.set_bind_group(0, &groups[i + 1], &[]);
                 pass.draw(0..3, 0..1);
                 drop(pass);
@@ -286,15 +302,11 @@ impl Probe {
                     },
                     self.target.size(),
                 );
+                self.submit_and_wait(encoder);
             }
-            let submitted = self.queue.submit([encoder.finish()]);
             if let Some((queries, resolve)) = &self.timing {
-                // Like the runtime profiler, never encode a Metal resolve while
-                // its samples are pending (wgpu #9414). The probe already
-                // blocks for readback, so wait outside the measured passes.
-                let _ = self
-                    .device
-                    .poll(Maintain::WaitForSubmissionIndex(submitted));
+                // Metal may resolve stale counters before sampling finishes
+                // (wgpu #9414). All sampling submissions have completed here.
                 let mut copy = self.device.create_command_encoder(&Default::default());
                 copy.resolve_query_set(queries, 0..queries_used, resolve, 0);
                 copy.copy_buffer_to_buffer(
