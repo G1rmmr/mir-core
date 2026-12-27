@@ -7,7 +7,7 @@ use std::{
     process::ChildStdin,
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const SOURCES: [&str; 5] =
@@ -28,10 +28,23 @@ fn relevant(root: &Path, path: &Path) -> bool {
         && !parts.any(|part| part == "target" || part == ".git" || part == ".mir")
 }
 
+// A missing native watcher should not add a full safety interval to every
+// edit in a burst. Back off for idle sessions and costly project scans.
+fn poll_delay(native: bool, idle: Duration, work: Duration) -> Duration {
+    if native || idle >= Duration::from_secs(2) {
+        return FALLBACK;
+    }
+    // Spend at most about one tenth of the cycle scanning, up to the usual
+    // safety interval. Never busy-poll even for a tiny project.
+    work.saturating_mul(9).clamp(SETTLE, FALLBACK)
+}
+
 pub(super) struct Changes {
     pub sender: SyncSender<()>,
     receiver: Receiver<()>,
-    _watcher: Option<RecommendedWatcher>,
+    watcher: Option<RecommendedWatcher>,
+    last_change: Instant,
+    last_wake: Instant,
 }
 
 impl Changes {
@@ -63,19 +76,28 @@ impl Changes {
         Self {
             sender,
             receiver,
-            _watcher: watcher.ok(),
+            watcher: watcher.ok(),
+            last_change: Instant::now(),
+            last_wake: Instant::now(),
         }
     }
 
-    pub fn wait(&self, changed: bool) {
+    pub fn wait(&mut self, changed: bool) {
         if changed {
+            self.last_change = Instant::now();
             // A duplicate notification must never count as a second stable
             // observation. The next full stamp picks up all intervening edits.
             thread::sleep(SETTLE);
             let _ = self.receiver.try_recv();
         } else {
-            let _ = self.receiver.recv_timeout(FALLBACK);
+            let delay = poll_delay(
+                self.watcher.is_some(),
+                self.last_change.elapsed(),
+                self.last_wake.elapsed(),
+            );
+            let _ = self.receiver.recv_timeout(delay);
         }
+        self.last_wake = Instant::now();
     }
 }
 
@@ -120,9 +142,23 @@ mod tests {
         }
     }
     #[test]
+    fn fast_polling_only_applies_to_active_sessions_without_native_events() {
+        let active = Duration::from_millis(300);
+        let cheap = Duration::from_micros(250);
+        assert_eq!(poll_delay(true, active, cheap), FALLBACK);
+        assert_eq!(poll_delay(false, active, cheap), SETTLE);
+        assert_eq!(
+            poll_delay(false, active, Duration::from_millis(8)),
+            Duration::from_millis(72)
+        );
+        assert_eq!(poll_delay(false, active, Duration::MAX), FALLBACK);
+        assert_eq!(poll_delay(false, Duration::from_secs(2), cheap), FALLBACK);
+    }
+
+    #[test]
     fn duplicate_hints_do_not_short_circuit_the_stability_check() {
         let dir = tempfile::tempdir().unwrap();
-        let changes = Changes::new(dir.path());
+        let mut changes = Changes::new(dir.path());
         changes.sender.try_send(()).unwrap();
         assert!(changes.sender.try_send(()).is_err());
         let start = std::time::Instant::now();

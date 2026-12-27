@@ -135,7 +135,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         .unwrap_or_default();
     let session = open(&args.path(0, "project folder")?)?;
     let root = session.root.clone();
-    let changes = wake::Changes::new(&root);
+    let mut changes = wake::Changes::new(&root);
     let shared = Arc::new(Mutex::new(session));
     let finished = Arc::new(AtomicBool::new(false));
     let folder = session_folder::SessionFolder::start()?;

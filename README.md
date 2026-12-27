@@ -188,6 +188,9 @@ Native file notifications wake the coordinator. It verifies two matching
 snapshots 25 ms apart, then signals the player over a private pipe only
 after the complete package and generation marker are published. Both
 processes recheck the filesystem every 200 ms if a notification is lost.
+If the native watcher cannot start, the coordinator polls every 25–200 ms
+for two seconds after a change. Expensive scans lengthen the delay.
+Idle sessions return to the 200 ms interval.
 The detect interval includes the stability wait. The published interval
 ends when the player begins reading the package.
 The player reports package decode, resource preparation where applicable and
