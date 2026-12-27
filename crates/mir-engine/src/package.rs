@@ -320,6 +320,12 @@ pub const PLAYER_TEXTURE_REGIONS: &str = "MIR_TEXTURE_REGIONS_1";
 pub const PLAYER_SPRITE_STYLES: &str = "MIR_SPRITE_STYLES_2";
 /// Player marker for line, polyline, polygon and circle visuals.
 pub const PLAYER_PLANAR_SHAPES: &str = "MIR_PLANAR_SHAPES_1";
+/// Player marker for bounded Bézier fills and strokes.
+pub const PLAYER_VECTOR_PATHS: &str = "MIR_VECTOR_PATHS_1";
+
+fn uses_vector_paths(project: &Project) -> bool {
+    any_visual(project, |v| matches!(v.shape, crate::Shape::VectorPath { .. }))
+}
 /// Browser player marker for package atlas pages. Native players read them with
 /// [`PLAYER_PACKAGE_V4`].
 pub const PLAYER_TEXTURE_ATLAS: &str = "MIR_TEXTURE_ATLAS_1";
@@ -1032,7 +1038,10 @@ pub fn check_web_player_features(
             "Sprite sheets and texture regions require {PLAYER_TEXTURE_REGIONS}. Rebuild the browser player with scripts/build-web.sh and use its matching JavaScript and Wasm files."
         ));
     }
-    if any_visual(project, |v| v.shape.is_planar_primitive())
+    if uses_vector_paths(project) && !web_profile(wasm, javascript, PLAYER_VECTOR_PATHS, "vector_paths_profile") {
+        return Err(format!("Rebuild the browser player for vector paths ({PLAYER_VECTOR_PATHS})"));
+    }
+    if any_visual(project, |v| v.shape.is_planar_primitive() && !matches!(v.shape, crate::Shape::VectorPath { .. }))
         && !web_profile(wasm, javascript, PLAYER_PLANAR_SHAPES, "planar_shapes_profile")
     {
         return Err(format!(
@@ -1254,7 +1263,10 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "Rebuild the player template for sprite sheets and texture regions ({PLAYER_TEXTURE_REGIONS})"
         ));
     }
-    if any_visual(project, |v| v.shape.is_planar_primitive()) && !includes(PLAYER_PLANAR_SHAPES) {
+    if uses_vector_paths(project) && !includes(PLAYER_VECTOR_PATHS) {
+        return Err(format!("Rebuild the player template for vector paths ({PLAYER_VECTOR_PATHS})"));
+    }
+    if any_visual(project, |v| v.shape.is_planar_primitive() && !matches!(v.shape, crate::Shape::VectorPath { .. })) && !includes(PLAYER_PLANAR_SHAPES) {
         return Err(format!("Rebuild the player template for planar shape visuals ({PLAYER_PLANAR_SHAPES})"));
     }
     if uses_sprite_styles(project) && !includes(PLAYER_SPRITE_STYLES) {
@@ -2446,6 +2458,26 @@ mod tests {
         sprite.visual.as_mut().unwrap().sort_order = -3;
         ordered.scene.entities.push(sprite);
         assert!(check_player_features(&old, &ordered).unwrap_err().contains(PLAYER_SPRITE_STYLES));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vector_paths_require_native_and_web_reader_support() {
+        let project = crate::vector_path::tests::artwork();
+        let old = [
+            &template()[..],
+            PLAYER_DRAW_LAYERS.as_bytes(),
+            PLAYER_SPOTLIGHT.as_bytes(),
+            PLAYER_PLANAR_SHAPES.as_bytes(),
+        ].concat();
+        assert!(check_player_features(&old, &project).unwrap_err().contains(PLAYER_VECTOR_PATHS));
+        check_player_features(&[old.as_slice(), PLAYER_VECTOR_PATHS.as_bytes()].concat(), &project).unwrap();
+        check_browser_profile(
+            &project, PLAYER_VECTOR_PATHS,
+            r#"(func (export "vector_paths_profile"))"#,
+            b"export function vector_paths_profile(){}",
+            b"export function old_vector_paths_profile(){}",
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

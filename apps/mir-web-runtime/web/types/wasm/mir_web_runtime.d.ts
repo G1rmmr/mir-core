@@ -203,6 +203,11 @@ export function user_event_aliases_profile(): string;
 export function user_event_lists_profile(): string;
 
 /**
+ * Capability for bounded Bézier fills and strokes.
+ */
+export function vector_paths_profile(): string;
+
+/**
  * Capability advertised to the exporter for live camera viewport textures.
  */
 export function viewport_texture_profile(): string;

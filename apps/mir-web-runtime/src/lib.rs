@@ -31,6 +31,12 @@ pub fn planar_shapes_profile() -> String {
     mir_engine::package::PLAYER_PLANAR_SHAPES.into()
 }
 
+/// Capability for bounded Bézier fills and strokes.
+#[wasm_bindgen]
+pub fn vector_paths_profile() -> String {
+    mir_engine::package::PLAYER_VECTOR_PATHS.into()
+}
+
 /// Capability for transferring the render-only particle sidecar between browser threads.
 #[wasm_bindgen]
 pub fn particle_pools_profile() -> String {
