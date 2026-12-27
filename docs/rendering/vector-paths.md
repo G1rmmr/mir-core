@@ -122,7 +122,10 @@ GPU microseconds are per-pass medians of five repetitions after one warmup.
 The base view forces regeneration each time to isolate the cost of an edit.
 For unchanged geometry compare direct with cached draw time alone. For a
 changed path include generation and consider the separate CPU preparation
-and binding costs. Missing or zero timestamp medians are reported as unknown.
+and binding costs. The probe waits
+for sampling to finish before resolving the GPU counters in a second submission.
+Each median requires five valid intervals. Missing samples, reversed or invalid
+counters and zero medians produce an unknown time.
 The probe synchronizes for readback and allocates diagnostic buffers. It does
 not measure whole-frame latency or certify runtime zero allocation. Strokes
 are rejected. No automatic quality or performance threshold is selected.

@@ -229,7 +229,9 @@ impl Probe {
     fn measure(&self, groups: &[BindGroup; 3], params: Params, rebuild: bool, expected: &[f32]) {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        let mut times = [[0.; REPEATS]; 3];
+        let mut times = [[None; REPEATS]; 3];
+        let skip = usize::from(!rebuild);
+        let queries_used = 2 * (3 - skip) as u32;
         // One warmup, then one timestamp pair per pass and repetition.
         for iteration in 0..=REPEATS {
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -249,7 +251,7 @@ impl Probe {
                 pass.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
             }
             for (i, pipeline) in self.render.iter().enumerate() {
-                let start = 2 + i as u32 * 2;
+                let start = 2 * (1 + i - skip) as u32;
                 let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                     color_attachments: &[Some(RenderPassColorAttachment {
                         view: &self.view,
@@ -285,18 +287,25 @@ impl Probe {
                     self.target.size(),
                 );
             }
-            let first = if rebuild { 0 } else { 2 };
+            let submitted = self.queue.submit([encoder.finish()]);
             if let Some((queries, resolve)) = &self.timing {
-                encoder.resolve_query_set(queries, first..6, resolve, 0);
-                encoder.copy_buffer_to_buffer(
+                // Like the runtime profiler, never encode a Metal resolve while
+                // its samples are pending (wgpu #9414). The probe already
+                // blocks for readback, so wait outside the measured passes.
+                let _ = self
+                    .device
+                    .poll(Maintain::WaitForSubmissionIndex(submitted));
+                let mut copy = self.device.create_command_encoder(&Default::default());
+                copy.resolve_query_set(queries, 0..queries_used, resolve, 0);
+                copy.copy_buffer_to_buffer(
                     resolve,
                     0,
                     &self.readback,
                     BYTES * 2,
-                    (6 - first as u64) * 8,
+                    u64::from(queries_used) * 8,
                 );
+                self.queue.submit([copy.finish()]);
             }
-            self.queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             self.readback
                 .slice(..)
@@ -314,30 +323,23 @@ impl Probe {
             }
             if iteration > 0 && self.timing.is_some() {
                 let counters: &[u64] = bytemuck::cast_slice(&data[(BYTES * 2) as usize..]);
-                for (samples, pair) in times
-                    .iter_mut()
-                    .skip(first as usize / 2)
-                    .zip(counters.as_chunks::<2>().0)
+                for (samples, pair) in times.iter_mut().skip(skip).zip(counters.as_chunks::<2>().0)
                 {
-                    samples[iteration - 1] = pair[1].saturating_sub(pair[0]) as f64
-                        * f64::from(self.queue.get_timestamp_period())
-                        / 1000.;
+                    samples[iteration - 1] = elapsed_us(*pair, self.queue.get_timestamp_period());
                 }
             }
             drop(data);
             self.readback.unmap();
         }
-        for (i, (name, mut values)) in ["generate", "direct", "cached"]
+        for (name, mut values) in ["generate", "direct", "cached"]
             .into_iter()
             .zip(times)
-            .enumerate()
+            .skip(skip)
         {
-            if i == 0 && !rebuild {
-                continue;
-            }
-            values.sort_unstable_by(f64::total_cmp);
-            let median = values[REPEATS / 2];
-            if median > 0. {
+            values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+            let count = values.iter().flatten().count();
+            print!(" {name}_samples={count}");
+            if let Some(median) = values[REPEATS / 2].filter(|&v| count == REPEATS && v > 0.) {
                 print!(" {name}_gpu_us={median:.3}");
             } else {
                 print!(" {name}_gpu_us=unknown");
@@ -345,6 +347,24 @@ impl Probe {
         }
         println!();
     }
+}
+
+fn elapsed_us([start, end]: [u64; 2], period: f32) -> Option<f64> {
+    // Unwritten counters and MTLCounterErrorValue must not become durations.
+    if start == 0 || end == u64::MAX || !period.is_finite() || period <= 0. {
+        return None;
+    }
+    Some(end.checked_sub(start)? as f64 * f64::from(period) / 1000.)
+}
+
+#[test]
+fn timestamps_reject_missing_reversed_and_error_counters() {
+    for pair in [[0, 1], [7, 0], [9, 8], [3, u64::MAX], [u64::MAX, u64::MAX]] {
+        assert_eq!(elapsed_us(pair, 1.), None);
+    }
+    assert_eq!(elapsed_us([3, 4], f32::NAN), None);
+    assert_eq!(elapsed_us([4, 4], 1.), Some(0.));
+    assert_eq!(elapsed_us([4, 504], 2.), Some(1.));
 }
 
 fn check_mask(label: &str, rgba: &[u8], expected: &[f32]) {
