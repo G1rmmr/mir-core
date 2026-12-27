@@ -2253,6 +2253,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.perspective {
         player.view.mode = "3d".into();
     }
+    #[cfg(target_os = "macos")]
+    if !player.capture.is_empty() {
+        graphics::check_capture_adapter(player.graphics_api, player.graphics_preferences.saved())?;
+    }
     let event_result = EventLoop::new()?.run_app(&mut player);
     let allocations = if player.verify_no_allocations {
         if let Some(renderer) = &player.renderer {
