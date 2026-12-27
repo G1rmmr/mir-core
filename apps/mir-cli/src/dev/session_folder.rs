@@ -75,6 +75,12 @@ pub(crate) fn maintain_session_folder() -> Result<()> {
         .prefix(PREFIX)
         .tempdir()
         .map_err(|error| format!("Cannot create development session folder: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let name = folder
         .path()
         .file_name()

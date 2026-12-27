@@ -1594,3 +1594,121 @@ fn replay_diff_shooter_cooldown() {
     assert_eq!(report["completed_ticks"], 40);
     assert_eq!(report["different"], true);
 }
+
+#[test]
+fn scenario_replays_inputs_and_fails_at_the_first_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    ok(&[
+        os("new"),
+        project.as_os_str(),
+        os("--template"),
+        os("empty"),
+    ]);
+    let path = tmp.path().join("test.json");
+    fs::write(
+        tmp.path().join("input.json"),
+        r#"[{"ticks":1,"move_x":0,"move_y":0,"jump":false}]"#,
+    )
+    .unwrap();
+    let args = [os("test"), project.as_os_str(), path.as_os_str()];
+    fs::write(
+        &path,
+        r#"{"inputs":"input.json","checks":[{"tick":3,"entities":0}]}"#,
+    )
+    .unwrap();
+    assert!(ok(&args).contains("headless: passed 3"));
+    fs::write(
+        &path,
+        r#"{"inputs":"input.json","checks":[{"tick":2,"entities":1},{"tick":3,"entities":2}]}"#,
+    )
+    .unwrap();
+    let output = mir(&args);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("tick 2:") && error.contains("Reproduce:"));
+    fs::write(
+        &path,
+        r#"{"inputs":"input.json","checks":[{"tick":1,"baseline":"missing.png"}]}"#,
+    )
+    .unwrap();
+    let missing = mir(&[
+        args[0],
+        args[1],
+        args[2],
+        os("--player"),
+        tmp.path().join("missing-player").as_os_str(),
+        os("--output"),
+        tmp.path().as_os_str(),
+    ]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unverified"));
+    fs::write(
+        &path,
+        r#"{"inputs":"input.json","checks":[{"tick":1,"entities":0}]}"#,
+    )
+    .unwrap();
+    for flag in [
+        "--record-inputs",
+        "--checkpoint-dir",
+        "--import-checkpoint",
+        "--save-slot",
+    ] {
+        assert!(
+            !mir(&[args[0], args[1], args[2], os(flag), os("unsafe")])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn inspect_sends_text_arguments_and_reconnects() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    fs::write(dir.path().join("live"), &id).unwrap();
+    for action in ["inspect", "break"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mir"))
+            .arg("inspect")
+            .arg(dir.path())
+            .args([
+                "--entity",
+                &id,
+                "--action",
+                action,
+                "--event",
+                "sensor",
+                "--revision",
+                "3",
+            ])
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let (path, req) = loop {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            if let Some(pair) = fs::read_dir(dir.path()).unwrap().flatten().find_map(|e| {
+                Some((
+                    e.path(),
+                    e.file_name().to_str()?.strip_prefix("request-")?.to_owned(),
+                ))
+            }) {
+                break pair;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({"action":action,"version":1,"session":id,"entity":id,"revision":3,"event":"sensor"})
+        );
+        fs::rename(path, dir.path().join(format!("reply-{req}"))).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    fs::remove_file(dir.path().join("live")).unwrap();
+    assert!(
+        !mir(&[os("inspect"), dir.path().as_os_str()])
+            .status
+            .success()
+    );
+}

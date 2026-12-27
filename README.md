@@ -124,6 +124,74 @@ lock and revision. An external edit that conflicts with an unsaved recovery
 draft is refused; end the session before resolving such a draft. Normal
 `mir run` and exported games do not watch files.
 
+### Inspect a development player
+
+Build the development tools with `cargo build --locked -p mir-cli -p mir-player --features live-inspect,render-profiling`.
+Use a default player build for distribution. Start `mir dev my-game --inspect` and
+run the printed `mir inspect <session-dir>` command in a second terminal. Add
+`--entity <uuid> --watch` for JSON lines every 200 ms. Each sample includes
+the session UUID, active package generation as `revision`, tick, pause state,
+entity data and up to 256 recent events. A missing UUID returns `removed: true`.
+Reconnect by rerunning the command. A timed-out control may have executed.
+Inspect the current state before sending another command.
+
+Start with `--inspect --control` to enable pause, step, resume and event breaks.
+Pass the observed revision with every control, for example
+`mir inspect <session-dir> --revision 1 --action break --event goal_reached`.
+Step schedules one tick while paused. Inspect again to see the result.
+With `--mcp`, use the `live` tool with the same fields for the native player.
+The `debug` tool has a separate headless world. In inspection mode `--control`
+also enables the regular editing tools. Project saves require the separate
+`--save-project` flag. Existing script, build and run permissions still apply.
+Keep the session directory private.
+
+### Replay a test scenario
+
+Run `mir test my-game checks.json --output results`. Paths in the JSON are
+relative to the scenario file. Use a nonempty MIR input recording. It loops
+until the last check. Checks run after each specified tick in ascending order
+(1–36000). Each check can assert an active entity count, exact game variables
+by UUID, an event on that tick, or a PNG. For example:
+
+```json
+{
+  "inputs": "replay.json",
+  "checks": [
+    {"tick": 1, "entities": 2},
+    {"tick": 15, "baseline": "frame-15.png"},
+    {"tick": 60, "event": "goal_reached", "variables": {"00000000-0000-0000-0000-000000000001": 1}}
+  ],
+  "tolerance": {"macos/Metal": 2, "windows/Dx12": 3}
+}
+```
+
+Logical assertions run headlessly. PNG checks launch a native player with the
+same package and input bytes. Pass `--player <path>` to choose the executable.
+The output directory contains a unique run folder with the renderer, baseline,
+actual and absolute difference PNGs. The maximum RGBA channel error must be
+within the OS/backend tolerance, then the OS fallback, then zero. Missing GPU
+evidence is unverified. Mismatches and unverified runs exit nonzero. Recording
+and checkpoint switches are intentionally unavailable in this command.
+
+### Measure saved changes
+
+Use `mir dev my-game --trace trace.json` with a new file outside watched
+source directories. Open it in Perfetto. Durations use microseconds. The
+timeline starts at the most recent changed file modification time when
+available, otherwise at detection. Native file notifications wake the coordinator. It verifies two matching
+snapshots 25 ms apart, then signals the player over a private pipe only
+after the complete package and generation marker are published. Both
+processes recheck the filesystem every 200 ms if a notification is lost.
+The detect interval includes the stability wait. The published interval
+ends when the player begins reading the package.
+The player reports package decode, resource preparation where applicable and
+the first presented frame. With render profiling enabled, the frame number,
+CPU upload and submit times are attached. These are host timestamps.
+The summary groups successful presentations by file extension, batch,
+startup or edit/deletion. Cache hit rate counts explicit compiler reuse flags.
+A null rate means no reuse decisions were reported. Failed and superseded
+generations are excluded from median and nearest-rank p95.
+
 `mir build --report` lists dependencies and cache reuse alongside actual package
 budgets. Add `--json` for machine-readable output. Authored pixels, packed pixels,
 embedded PNG bytes, the 8 MiB project document, and portable output bytes have

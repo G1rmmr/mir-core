@@ -28,6 +28,8 @@ mod controls;
 #[cfg(windows)]
 mod crash;
 mod debugger;
+#[cfg(feature = "live-inspect")]
+mod live;
 mod dev_reload;
 mod gamepad;
 mod graphics;
@@ -581,6 +583,9 @@ impl Player {
         let mut renderer = player_renderer(window, api, self.graphics_preferences.saved(), exclude_adapter)?;
         self.graphics_preferences.renderer_started(renderer.adapter_backend);
         renderer.set_material_programs_enabled(!self.graphics_baseline);
+        if let Some(t) = self.dev.as_mut().and_then(|d| d.timing.as_mut()) {
+            t.mark("upload")
+        }
         renderer.load_streamed_textures(&self.game)?;
         renderer.prepare_frame_reuse();
         println!("Renderer: {} ({:?}), baseline graphics={}",
@@ -598,6 +603,9 @@ impl Player {
         #[cfg(feature = "allocation-audit")]
         if self.verify_no_allocations {
             renderer.allocation_probe.enable(allocation_audit::thread_sample);
+        }
+        if let Some(t) = self.dev.as_mut().and_then(|d| d.timing.as_mut()) {
+            t.mark("first frame")
         }
         renderer.presented_frames = self.frames;
         Ok(renderer)
@@ -972,7 +980,7 @@ impl ApplicationHandler for Player {
                 self.accumulator += (now - self.last).as_secs_f32().min(0.1);
                 self.last = now;
                 if let Some(debugger) = &mut self.debugger {
-                    debugger.poll(&self.runtime);
+                    debugger.poll(&self.runtime, self.dev.as_ref().map_or(0, |s| s.active));
                 }
                 self.poll_gamepad();
                 for _ in 0..5 {
@@ -1060,7 +1068,7 @@ impl ApplicationHandler for Player {
                         self.controls.clear();
                     }
                     if let (Some(debugger), Some(started)) = (&mut self.debugger, started) {
-                        debugger.advanced(started.elapsed());
+                        debugger.advanced(started.elapsed(), &self.runtime);
                     }
                     if generation != self.runtime.scene_generation {
                         self.gamepad_device.stop_rumble();
@@ -2052,7 +2060,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || options.save_slot.is_some()) {
         return Err("--dev-session is only for an interactive development package without recording or checkpoints".into());
     }
+    #[cfg(not(feature = "live-inspect"))]
+    if options.dev_session.is_some() && std::env::var_os("MIR_LIVE").is_some() {
+        return Err(
+            "Inspection requires a development player built with --features live-inspect".into(),
+        );
+    }
+    let mut dev = options.dev_session.clone().map(dev_reload::Session::new);
+    if let Some(t) = dev.as_mut().and_then(|d| d.timing.as_mut()) {
+        t.mark("decode")
+    }
     let game = load_project(&options)?;
+    if let Some(t) = dev.as_mut().and_then(|d| d.timing.as_mut()) {
+        t.mark("initialize")
+    }
     if let Some(source) = &options.import_checkpoint {
         if options.save_slot.is_some() && game.project.settings.save.is_none() {
             return Err("--save-slot requires a project save schema".into());
@@ -2160,8 +2181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let mut player = Player {
-        dev: options.dev_session.map(dev_reload::Session::new),
-        debugger: debugger::Debugger::connect(),
+        debugger: debugger::Debugger::connect(options.dev_session.as_deref()),
+        dev,
         graphics_preferences: graphics::GraphicsPreferences::load(project.id),
         checkpoint,
         #[cfg(windows)]

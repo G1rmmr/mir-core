@@ -26,3 +26,6 @@ serde_json.workspace = true
 sha2 = "0.11"
 tempfile = "3"
 uuid.workspace = true
+serde.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+notify = "8.2"
