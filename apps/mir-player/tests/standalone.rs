@@ -6,6 +6,26 @@ use mir_engine::{
 };
 use std::{collections::BTreeMap, process::Command};
 
+#[cfg(all(debug_assertions, target_env = "msvc"))]
+#[test]
+fn development_player_reserves_stack_for_window_initialization() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut exe = std::fs::File::open(env!("CARGO_BIN_EXE_mir-player")).unwrap();
+    let mut word = [0; 4];
+    exe.seek(SeekFrom::Start(0x3c)).unwrap();
+    exe.read_exact(&mut word).unwrap();
+    let pe = u64::from(u32::from_le_bytes(word));
+    exe.seek(SeekFrom::Start(pe)).unwrap();
+    exe.read_exact(&mut word).unwrap();
+    assert_eq!(&word, b"PE\0\0");
+    // SizeOfStackReserve starts at byte 72 of both optional header formats.
+    let mut reserve = [0; 4];
+    exe.seek(SeekFrom::Start(pe + 24 + 72)).unwrap();
+    exe.read_exact(&mut reserve).unwrap();
+    assert!(u32::from_le_bytes(reserve) >= 8 * 1024 * 1024);
+}
+
 #[test]
 fn exported_exe_runs_from_an_empty_directory_without_project_files() {
     let mut project = Project::new("Standalone 한국어".into(), "starter-2d").unwrap();
