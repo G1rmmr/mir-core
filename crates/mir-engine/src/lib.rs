@@ -107,6 +107,8 @@ pub mod tilemap;
 pub mod time;
 
 mod shape_geometry;
+/// Bounded authoring and preparation of Bézier vector paths.
+pub mod vector_path;
 pub use scene::*;
 pub use collider::{Collider2D, ColliderShape};
 pub use joint::{Joint2D, JointKind};

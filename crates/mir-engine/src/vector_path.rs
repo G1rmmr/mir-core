@@ -1,0 +1,531 @@
+//! Authoring and bounded preparation of local-space Bézier paths.
+//!
+//! This is the geometry contract for future GPU path rendering, not a new
+//! drawable Shape yet. Preparation may allocate; sampling prepared fill
+//! geometry does not allocate or mutate simulation state.
+
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, SeqAccess, Visitor},
+};
+use std::{fmt, ops::Range, sync::Arc};
+
+/// Maximum number of authored commands in one path, including contour markers.
+pub const MAX_PATH_COMMANDS: usize = 128;
+/// Maximum number of prepared line segments per path.
+pub const MAX_PATH_EDGES: usize = 4096;
+const COORD_LIMIT: f32 = 10_000.0;
+const MIN_SIZE: f32 = 0.0001;
+const MAX_SUBDIVISION_DEPTH: u8 = 16;
+
+/// All points use the same local XY units as planar shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PathCommand {
+    MoveTo([f32; 2]),
+    LineTo([f32; 2]),
+    QuadraticTo {
+        control: [f32; 2],
+        to: [f32; 2],
+    },
+    CubicTo {
+        control1: [f32; 2],
+        control2: [f32; 2],
+        to: [f32; 2],
+    },
+    Close,
+}
+
+/// Interior classification, including holes and self-intersections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeCap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeJoin {
+    /// Miter limit is four half-widths, falling back to a bevel.
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathStroke {
+    pub width: f32,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+}
+
+/// Validated immutable path data. Cloning shares commands instead of copying
+/// their heap storage. Fill and stroke can be enabled independently.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VectorPath {
+    commands: Arc<[PathCommand]>,
+    fill: Option<FillRule>,
+    stroke: Option<PathStroke>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathWire {
+    #[serde(deserialize_with = "bounded_commands")]
+    commands: Vec<PathCommand>,
+    fill: Option<FillRule>,
+    stroke: Option<PathStroke>,
+}
+
+impl<'de> Deserialize<'de> for VectorPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PathWire::deserialize(deserializer)?;
+        Self::new(wire.commands, wire.fill, wire.stroke).map_err(D::Error::custom)
+    }
+}
+
+fn bounded_commands<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<PathCommand>, D::Error> {
+    struct Bounded;
+    impl<'de> Visitor<'de> for Bounded {
+        type Value = Vec<PathCommand>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX_PATH_COMMANDS} path commands")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut commands =
+                Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PATH_COMMANDS));
+            while let Some(cmd) = seq.next_element()? {
+                if commands.len() == MAX_PATH_COMMANDS {
+                    return Err(A::Error::custom("Path command limit exceeded"));
+                }
+                commands.push(cmd);
+            }
+            Ok(commands)
+        }
+    }
+    de.deserialize_seq(Bounded)
+}
+
+impl VectorPath {
+    pub fn new(
+        commands: Vec<PathCommand>,
+        fill: Option<FillRule>,
+        stroke: Option<PathStroke>,
+    ) -> Result<Self, &'static str> {
+        if commands.is_empty() || commands.len() > MAX_PATH_COMMANDS {
+            return Err("Path requires 1..=128 commands");
+        }
+        if fill.is_none() && stroke.is_none() {
+            return Err("Path requires fill or stroke");
+        }
+        if stroke.is_some_and(|s| !(MIN_SIZE..=COORD_LIMIT).contains(&s.width)) {
+            return Err("Path stroke width must be finite and in 0.0001..=10000");
+        }
+
+        let mut current = None;
+        let mut has_segment = false;
+        let mut contours = 0;
+        let valid = |p: [f32; 2]| p.iter().all(|v| (-COORD_LIMIT..=COORD_LIMIT).contains(v));
+        for cmd in &commands {
+            match *cmd {
+                PathCommand::MoveTo(p) => {
+                    if current.is_some() && (!has_segment || fill.is_some()) {
+                        return Err("Empty or unclosed filled path contour");
+                    }
+                    if !valid(p) {
+                        return Err("Invalid path coordinate");
+                    }
+                    contours += 1;
+                    current = Some(p);
+                    has_segment = false;
+                    continue;
+                }
+                PathCommand::Close => {
+                    if current.is_none() || !has_segment {
+                        return Err("Close requires a nonempty contour");
+                    }
+                    current = None;
+                    continue;
+                }
+                _ => {}
+            }
+            let from = current.ok_or("Path segment requires MoveTo")?;
+            let distinct = |p: [f32; 2]| {
+                let x = f64::from(p[0]) - f64::from(from[0]);
+                let y = f64::from(p[1]) - f64::from(from[1]);
+                x * x + y * y >= f64::from(MIN_SIZE).powi(2)
+            };
+            let (points, to) = match *cmd {
+                PathCommand::LineTo(p) => ([p, p, p], p),
+                PathCommand::QuadraticTo { control, to } => ([control, to, to], to),
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => ([control1, control2, to], to),
+                _ => unreachable!(),
+            };
+            if !points.iter().copied().all(valid) {
+                return Err("Invalid path coordinate");
+            }
+            if !points.iter().copied().any(distinct) {
+                return Err("Degenerate path segment");
+            }
+            current = Some(to);
+            has_segment = true;
+        }
+        if contours == 0 || (current.is_some() && (!has_segment || fill.is_some())) {
+            return Err("Empty or unclosed filled path contour");
+        }
+        Ok(Self {
+            commands: commands.into(),
+            fill,
+            stroke,
+        })
+    }
+
+    pub fn commands(&self) -> &[PathCommand] {
+        &self.commands
+    }
+    pub fn fill(&self) -> Option<FillRule> {
+        self.fill
+    }
+    pub fn stroke(&self) -> Option<PathStroke> {
+        self.stroke
+    }
+
+    /// Prepare a bounded polyline approximation in local units, outside the
+    /// frame loop. A failed budget returns no partial geometry.
+    ///
+    /// The control hull must fit within the tolerance of each emitted chord
+    /// (before f32 conversion). Use a tolerance appropriate to projected size;
+    /// this fallback is not resolution independent.
+    pub fn prepare(&self, tolerance: f32) -> Result<PreparedPath, &'static str> {
+        if !(MIN_SIZE..=COORD_LIMIT).contains(&tolerance) {
+            return Err("Invalid path flatness tolerance");
+        }
+        let mut edges = Vec::new();
+        let mut contours = Vec::new();
+        let mut start = [0.; 2];
+        let mut current = start;
+        let mut first = 0;
+        let mut active = false;
+        let to64 = |p: [f32; 2]| p.map(f64::from);
+        let tol2 = f64::from(tolerance).powi(2);
+        for &cmd in self.commands() {
+            match cmd {
+                PathCommand::MoveTo(p) => {
+                    if active {
+                        contours.push(PathContour {
+                            edges: first..edges.len(),
+                            closed: false,
+                        });
+                    }
+                    first = edges.len();
+                    current = p;
+                    start = p;
+                    active = true;
+                }
+                PathCommand::LineTo(to) => {
+                    push_edge(&mut edges, to64(current), to64(to))?;
+                    current = to;
+                }
+                PathCommand::QuadraticTo { control, to } => {
+                    subdivide(
+                        [to64(current), to64(control), to64(to)],
+                        tol2,
+                        0,
+                        &mut edges,
+                    )?;
+                    current = to;
+                }
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    subdivide(
+                        [to64(current), to64(control1), to64(control2), to64(to)],
+                        tol2,
+                        0,
+                        &mut edges,
+                    )?;
+                    current = to;
+                }
+                PathCommand::Close => {
+                    push_edge(&mut edges, to64(current), to64(start))?;
+                    contours.push(PathContour {
+                        edges: first..edges.len(),
+                        closed: true,
+                    });
+                    active = false;
+                }
+            }
+        }
+        if active {
+            contours.push(PathContour {
+                edges: first..edges.len(),
+                closed: false,
+            });
+        }
+        Ok(PreparedPath {
+            edges: edges.into(),
+            contours: contours.into(),
+            fill: self.fill,
+            stroke: self.stroke,
+        })
+    }
+}
+
+/// Directed edge, suitable for packing into a future GPU edge table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathEdge {
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathContour {
+    pub edges: Range<usize>,
+    pub closed: bool,
+}
+#[derive(Debug, Clone)]
+pub struct PreparedPath {
+    edges: Arc<[PathEdge]>,
+    contours: Arc<[PathContour]>,
+    fill: Option<FillRule>,
+    stroke: Option<PathStroke>,
+}
+impl PreparedPath {
+    pub fn edges(&self) -> &[PathEdge] {
+        &self.edges
+    }
+    pub fn contours(&self) -> &[PathContour] {
+        &self.contours
+    }
+    pub fn stroke(&self) -> Option<PathStroke> {
+        self.stroke
+    }
+
+    /// Allocation-free CPU reference for fill membership. The half-open ray
+    /// crossing convention counts shared vertices once. No antialiasing or
+    /// stroke coverage is applied here.
+    pub fn contains_fill(&self, point: [f32; 2]) -> bool {
+        let Some(rule) = self.fill else {
+            return false;
+        };
+        if !point.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let [x, y] = point.map(f64::from);
+        let mut winding = 0i32;
+        for edge in self.edges() {
+            let [ax, ay] = edge.from.map(f64::from);
+            let [bx, by] = edge.to.map(f64::from);
+            let up = ay <= y && y < by;
+            let down = by <= y && y < ay;
+            if (up || down) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+                winding += if up { 1 } else { -1 };
+            }
+        }
+        match rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        }
+    }
+}
+
+fn push_edge(edges: &mut Vec<PathEdge>, from: [f64; 2], to: [f64; 2]) -> Result<(), &'static str> {
+    let from = from.map(|v| v as f32);
+    let to = to.map(|v| v as f32);
+    if from == to {
+        return Ok(());
+    }
+    if edges.len() == MAX_PATH_EDGES {
+        return Err("Path edge budget exceeded");
+    }
+    edges.push(PathEdge { from, to });
+    Ok(())
+}
+
+fn distance_to_chord_sq(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq > 0. {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (p[0] - (a[0] + t * dx)).powi(2) + (p[1] - (a[1] + t * dy)).powi(2)
+}
+
+fn subdivide<const N: usize>(
+    mut points: [[f64; 2]; N],
+    tol2: f64,
+    depth: u8,
+    edges: &mut Vec<PathEdge>,
+) -> Result<(), &'static str> {
+    if points[1..N - 1]
+        .iter()
+        .all(|p| distance_to_chord_sq(*p, points[0], points[N - 1]) <= tol2)
+    {
+        return push_edge(edges, points[0], points[N - 1]);
+    }
+    if depth == MAX_SUBDIVISION_DEPTH {
+        return Err("Path subdivision depth exceeded");
+    }
+    let mut left = [[0.; 2]; N];
+    let mut right = left;
+    left[0] = points[0];
+    right[N - 1] = points[N - 1];
+    for level in 1..N {
+        for i in 0..N - level {
+            points[i] = [
+                (points[i][0] + points[i + 1][0]) * 0.5,
+                (points[i][1] + points[i + 1][1]) * 0.5,
+            ];
+        }
+        left[level] = points[0];
+        right[N - level - 1] = points[N - level - 1];
+    }
+    subdivide(left, tol2, depth + 1, edges)?;
+    subdivide(right, tol2, depth + 1, edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PathCommand::*;
+
+    fn square(min: f32, max: f32) -> [PathCommand; 5] {
+        [
+            MoveTo([min, min]),
+            LineTo([max, min]),
+            LineTo([max, max]),
+            LineTo([min, max]),
+            Close,
+        ]
+    }
+    #[test]
+    fn fill_rules_and_roundtrip() {
+        let commands = [square(-2., 2.), square(-1., 1.)].concat();
+        for (rule, center) in [(FillRule::NonZero, true), (FillRule::EvenOdd, false)] {
+            let path = VectorPath::new(commands.clone(), Some(rule), None).unwrap();
+            let loaded: VectorPath =
+                serde_json::from_str(&serde_json::to_string(&path).unwrap()).unwrap();
+            assert_eq!(loaded, path);
+            let p = loaded.prepare(0.01).unwrap();
+            assert_eq!(p.contains_fill([0., 0.]), center);
+            assert!(p.contains_fill([1.5, 0.]));
+            assert!(!p.contains_fill([3., 0.]));
+            assert_eq!(p.contours().len(), 2);
+        }
+    }
+    #[test]
+    fn self_crossings_and_opposite_winding() {
+        let mut commands = square(-2., 2.).to_vec();
+        commands.extend([
+            MoveTo([-1., -1.]),
+            LineTo([-1., 1.]),
+            LineTo([1., 1.]),
+            LineTo([1., -1.]),
+            Close,
+        ]);
+        let p = VectorPath::new(commands, Some(FillRule::NonZero), None)
+            .unwrap()
+            .prepare(0.01)
+            .unwrap();
+        assert!(!p.contains_fill([0., 0.]));
+        let bow = vec![
+            MoveTo([-2., -2.]),
+            LineTo([2., 2.]),
+            LineTo([-2., 2.]),
+            LineTo([2., -2.]),
+            Close,
+        ];
+        let p = VectorPath::new(bow, Some(FillRule::EvenOdd), None)
+            .unwrap()
+            .prepare(0.01)
+            .unwrap();
+        assert!(p.contains_fill([0., 1.]));
+        assert!(p.contains_fill([0., -1.]));
+        assert!(!p.contains_fill([1.9, 0.]));
+    }
+    #[test]
+    fn bezier_refines_and_is_repeatable() {
+        let commands = vec![
+            MoveTo([0., 0.]),
+            QuadraticTo {
+                control: [1., 2.],
+                to: [2., 0.],
+            },
+            CubicTo {
+                control1: [3., -2.],
+                control2: [-1., -2.],
+                to: [0., 0.],
+            },
+            Close,
+        ];
+        let path = VectorPath::new(commands, Some(FillRule::NonZero), None).unwrap();
+        let coarse = path.prepare(0.1).unwrap();
+        let fine = path.prepare(0.001).unwrap();
+        assert!(fine.edges().len() > coarse.edges().len());
+        assert_eq!(fine.edges(), path.prepare(0.001).unwrap().edges());
+        assert!(fine.contains_fill([1., 0.]));
+        assert!(!fine.contains_fill([1., 2.]));
+        assert!(fine.edges().windows(2).all(|w| w[0].to == w[1].from));
+    }
+    #[test]
+    fn open_strokes_and_invalid_input() {
+        let open = vec![MoveTo([0., 0.]), LineTo([1., 0.])];
+        let stroke = PathStroke {
+            width: 0.2,
+            cap: StrokeCap::Round,
+            join: StrokeJoin::Bevel,
+        };
+        assert!(VectorPath::new(open.clone(), Some(FillRule::EvenOdd), None).is_err());
+        let p = VectorPath::new(open, None, Some(stroke))
+            .unwrap()
+            .prepare(0.01)
+            .unwrap();
+        assert!(!p.contours()[0].closed);
+        assert_eq!(p.stroke(), Some(stroke));
+        assert!(!p.contains_fill([0., 0.]));
+        assert!(
+            VectorPath::new(
+                vec![MoveTo([f32::NAN, 0.]), Close],
+                Some(FillRule::EvenOdd),
+                None
+            )
+            .is_err()
+        );
+        assert!(VectorPath::new(vec![LineTo([1., 0.])], None, Some(stroke)).is_err());
+        let json = serde_json::json!({"commands":vec![MoveTo([0.,0.]); MAX_PATH_COMMANDS+1],"fill":"even_odd"});
+        assert!(serde_json::from_value::<VectorPath>(json).is_err());
+    }
+    #[test]
+    fn over_budget_preparation_fails() {
+        let mut commands = vec![MoveTo([-10000., 0.])];
+        for i in 0..100 {
+            let sign = if i % 2 == 0 { 1. } else { -1. };
+            commands.push(CubicTo {
+                control1: [-10000. * sign, 10000.],
+                control2: [10000. * sign, -10000.],
+                to: [10000. * sign, 0.],
+            });
+        }
+        commands.push(Close);
+        let path = VectorPath::new(commands, Some(FillRule::EvenOdd), None).unwrap();
+        assert!(path.prepare(MIN_SIZE).is_err());
+    }
+}
