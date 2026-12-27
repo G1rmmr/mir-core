@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 pub(super) struct Filtered {
     pub bind: wgpu::BindGroup,
-    pub bounds: [f32; 4],
+    pub bounds: Rects,
 }
 
 /// A path in the group's shared Cartesian coordinates. Colors are straight linear RGBA.
@@ -147,7 +147,7 @@ fn prepare(img: &DecodedTexture) -> (Vec<u8>, Vec<u8>, [f32; 4]) {
     };
     let mut base = vec![0; w * h * 4];
     let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
-    for (i, p) in base.chunks_exact_mut(4).enumerate() {
+    for (i, p) in base.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let src = &img.rgba[i * 4..][..4];
         if src[3] == 0 {
             continue;
@@ -193,6 +193,60 @@ fn prepare(img: &DecodedTexture) -> (Vec<u8>, Vec<u8>, [f32; 4]) {
         [0., 0., 1., 1.]
     };
     (base, half, bounds)
+}
+
+// The smallest existing scene reserve is six quads per entity. Never grow it.
+// Use source-space runs and a conservative halo even at the maximum shader footprint.
+type Rects = arrayvec::ArrayVec<[f32; 4], 6>;
+fn coverage(img: &DecodedTexture, bounds: [f32; 4]) -> Rects {
+    let fallback = || Rects::from_iter([bounds]);
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w < 32 || h < 32 {
+        return fallback();
+    }
+    let mut parts = arrayvec::ArrayVec::<[usize; 4], 6>::new();
+    for y in (0..h).step_by(16) {
+        let mut start = None;
+        for col in 0..=w.div_ceil(16) {
+            let x = col * 16;
+            let used = x < w
+                && (y.saturating_sub(8)..(y + 24).min(h)).any(|row| {
+                    let lo = (row * w + x.saturating_sub(8)) * 4;
+                    let hi = (row * w + (x + 24).min(w)) * 4;
+                    img.rgba[lo + 3..hi].iter().step_by(4).any(|&a| a != 0)
+                });
+            if used {
+                start.get_or_insert(x);
+            } else if let Some(left) = start.take() {
+                let right = x.min(w);
+                let bottom = (y + 16).min(h);
+                if let Some(prev) = parts
+                    .iter_mut()
+                    .find(|r| r[0] == left && r[2] == right && r[3] == y)
+                {
+                    prev[3] = bottom;
+                } else if parts.try_push([left, y, right, bottom]).is_err() {
+                    return fallback();
+                }
+            }
+        }
+    }
+    let pixels: usize = parts.iter().map(|[l, t, r, b]| (r - l) * (b - t)).sum();
+    let area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) * (w * h) as f32;
+    if parts.len() < 2 || pixels as f32 > area * 0.75 {
+        return fallback();
+    }
+    parts
+        .into_iter()
+        .map(|[l, t, r, b]| {
+            [
+                l as f32 / w as f32,
+                t as f32 / h as f32,
+                r as f32 / w as f32,
+                b as f32 / h as f32,
+            ]
+        })
+        .collect()
 }
 
 impl Renderer {
@@ -241,7 +295,7 @@ impl Renderer {
         original.pixels += extra;
         original.quality = Some(Box::new(Filtered {
             bind: derived.bind_group,
-            bounds,
+            bounds: coverage(&img, bounds),
         }));
         Ok(())
     }
@@ -319,9 +373,9 @@ mod tests {
         let id = Uuid::new_v4();
         let mut rgba = vec![0; 256 * 256 * 4];
         for y in 64..192 {
-            for x in 64..192 {
+            for x in 48..208 {
                 let i = (y * 256 + x) * 4;
-                if x % 4 == 0 {
+                if x % 4 == 0 && !(64..192).contains(&x) {
                     rgba[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
                 } else {
                     rgba[i + 1] = 255;
@@ -354,8 +408,8 @@ mod tests {
         for flip in [false, true] {
             scene.entities[0].visual.as_mut().unwrap().flip_x = flip;
             let f = gpu.textures.get_mut(&id).unwrap().quality.as_mut().unwrap();
-            let bounds = f.bounds;
-            assert_ne!(bounds, [0., 0., 1., 1.]);
+            let bounds = f.bounds.clone();
+            assert_eq!(bounds.len(), 2);
             gpu.render(&scene, &view, None).unwrap();
             let cropped = gpu.pixels().unwrap();
             gpu.textures
@@ -364,7 +418,7 @@ mod tests {
                 .quality
                 .as_mut()
                 .unwrap()
-                .bounds = [0., 0., 1., 1.];
+                .bounds = Rects::from_iter([[0., 0., 1., 1.]]);
             gpu.render(&scene, &view, None).unwrap();
             let full = gpu.pixels().unwrap();
             assert!(cropped == full, "crop changed output");

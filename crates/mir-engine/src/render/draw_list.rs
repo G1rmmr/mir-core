@@ -65,7 +65,7 @@ pub(super) fn asset_source(id: Uuid, info: Option<TextureInfo>) -> TextureSource
 /// Renderer state the entity pass consults; the renderer implements it over its GPU
 /// resources and tests over plain sets.
 pub(super) trait Resources {
-    fn filtered(&self, _id: Uuid) -> Option<[f32; 4]> { None }
+    fn filtered(&self, _id: Uuid) -> Option<&[[f32; 4]]> { None }
     fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String>;
     /// A loaded texture, or None when it is missing.
     fn texture(&self, id: Uuid) -> Option<TextureInfo>;
@@ -341,7 +341,6 @@ impl DrawList {
                 resources.filtered(id).map(|bounds| (id, bounds))
             } else { None };
             let texture = filtered.map(|(id, _)| TextureSource::Filtered(id)).or(texture);
-            let trim = filtered.map(|(_, bounds)| bounds).or(trim);
             if pass.selected == Some(entity.id) {
                 for v in color.iter_mut().take(3) {
                     *v = (*v + 0.22).min(1.);
@@ -371,24 +370,31 @@ impl DrawList {
                     }
                 }
             } else if visual.shape == Shape::Sprite {
-                let [mut left, mut top, mut right, mut bottom] = trim.unwrap_or([0., 0., 1., 1.]);
-                if visual.flip_x {
-                    [left, right] = [1. - right, 1. - left];
+                let ordinary = [trim.unwrap_or([0., 0., 1., 1.])];
+                let regions = filtered.map_or(&ordinary[..], |(_, parts)| parts);
+                for &[mut left, mut top, mut right, mut bottom] in regions {
+                    if visual.flip_x {
+                        [left, right] = [1. - right, 1. - left];
+                    }
+                    if visual.flip_y {
+                        [top, bottom] = [1. - bottom, 1. - top];
+                    }
+                    quad(
+                        &mut self.quads,
+                        [
+                            [left - 0.5, 0.5 - bottom, 0.],
+                            [right - 0.5, 0.5 - bottom, 0.],
+                            [right - 0.5, 0.5 - top, 0.],
+                            [left - 0.5, 0.5 - top, 0.],
+                        ],
+                        matrix,
+                        color,
+                    );
+                    if filtered.is_some() {
+                        // Later mirroring maps these positions back into the full image.
+                        self.quads.last_mut().unwrap().uv = [left, top, right, bottom];
+                    }
                 }
-                if visual.flip_y {
-                    [top, bottom] = [1. - bottom, 1. - top];
-                }
-                quad(
-                    &mut self.quads,
-                    [
-                        [left - 0.5, 0.5 - bottom, 0.],
-                        [right - 0.5, 0.5 - bottom, 0.],
-                        [right - 0.5, 0.5 - top, 0.],
-                        [left - 0.5, 0.5 - top, 0.],
-                    ],
-                    matrix,
-                    color,
-                );
             } else if visual.shape.is_planar_primitive() {
                 if !visual.shape.planar_quads(|corners| {
                     quad(&mut self.quads, corners.map(|p| p.extend(0.).to_array()), matrix, color);

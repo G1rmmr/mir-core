@@ -4483,8 +4483,8 @@ impl Renderer {
     }
 }
 impl draw_list::Resources for Renderer {
-    fn filtered(&self, id: Uuid) -> Option<[f32; 4]> {
-        Some(self.textures.get(&id)?.quality.as_ref()?.bounds)
+    fn filtered(&self, id: Uuid) -> Option<&[[f32; 4]]> {
+        Some(&self.textures.get(&id)?.quality.as_ref()?.bounds)
     }
     fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String> {
         self.path_slot(path, direct, blend, clip)
