@@ -78,11 +78,32 @@ fn publish(root: &Path, generation: u64, bytes: &[u8]) -> io::Result<PathBuf> {
     let mut marker = tempfile::NamedTempFile::new_in(root)?;
     write!(marker, "{generation}")?;
     data.persist_noclobber(&package)?;
-    if let Err(error) = marker.persist(root.join("generation")) {
+    if let Err(error) = persist_marker(marker, &root.join("generation")) {
         let _ = std::fs::remove_file(&package);
-        return Err(error.error);
+        return Err(error);
     }
     Ok(package)
+}
+
+fn persist_marker(marker: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    // A Windows reader without FILE_SHARE_DELETE can briefly prevent replacement.
+    // Retry only the rename, keeping the old marker and both packages intact.
+    #[cfg(windows)]
+    let marker = {
+        let mut marker = marker;
+        for delay in [1, 2, 4, 8, 16, 32] {
+            match marker.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32)) && path.is_file() => {
+                    marker = e.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
+        marker
+    };
+    marker.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 impl Drop for SessionFolder {
@@ -125,6 +146,40 @@ pub(crate) fn maintain_session_folder() -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_can_delay_but_never_partially_publish_a_generation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = publish(root, 1, b"first").unwrap();
+        let marker = root.join("generation");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&marker)
+            .unwrap();
+        assert!(publish(root, 2, b"blocked").is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "1");
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let release = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(reader);
+        });
+        started.recv().unwrap();
+        let next = publish(root, 2, b"second").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), "2");
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(next).unwrap(), b"second");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
 
     #[test]
     fn only_complete_packages_advance_the_marker() {
