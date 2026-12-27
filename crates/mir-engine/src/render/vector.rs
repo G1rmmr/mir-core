@@ -15,7 +15,7 @@ const FIELD: &str = concat!(
 
 fn fragment(views: SpriteViews) -> String {
     let base = primitive_source(DEFAULT_MATERIAL, views);
-    let sample = "let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);";
+    let sample = "let texel=sprite_color(sample_uv, map_dx, map_dy);";
     assert!(base.contains(sample));
     let source = base.replacen(
         sample,

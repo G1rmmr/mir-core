@@ -12,6 +12,7 @@ pub(super) enum TextureSource {
     DebugWire,
     LightDepth,
     Asset(Uuid),
+    Filtered(Uuid),
     Vector(usize),
     /// An atlas page; every packed texture on it shares this source and so one draw.
     Page(u16),
@@ -64,6 +65,7 @@ pub(super) fn asset_source(id: Uuid, info: Option<TextureInfo>) -> TextureSource
 /// Renderer state the entity pass consults; the renderer implements it over its GPU
 /// resources and tests over plain sets.
 pub(super) trait Resources {
+    fn filtered(&self, _id: Uuid) -> Option<[f32; 4]> { None }
     fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String>;
     /// A loaded texture, or None when it is missing.
     fn texture(&self, id: Uuid) -> Option<TextureInfo>;
@@ -328,6 +330,18 @@ impl DrawList {
                     .map(|maps| TextureSource::Mapped(visual.texture, maps))
                     .or_else(|| visual.texture.map(|id| asset_source(id, info)))
             };
+            // Derived PMA textures never participate in atlas, material or bindless sampling.
+            let filtered = if scene.smooth_sprites && pass.two_dimensional
+                && visual.shape == Shape::Sprite && visual.blend == crate::BlendMode::Alpha
+                && visual.region.is_none() && visual.material.is_none() && visual.material_program.is_none()
+                && visual.render_protection.is_none() && trim.is_none() && sliced.is_none()
+                && !visual.repeats() && entity.light.is_none()
+                && let Some(TextureSource::Asset(id)) = texture
+            {
+                resources.filtered(id).map(|bounds| (id, bounds))
+            } else { None };
+            let texture = filtered.map(|(id, _)| TextureSource::Filtered(id)).or(texture);
+            let trim = filtered.map(|(_, bounds)| bounds).or(trim);
             if pass.selected == Some(entity.id) {
                 for v in color.iter_mut().take(3) {
                     *v = (*v + 0.22).min(1.);

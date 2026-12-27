@@ -176,6 +176,30 @@ fn msdf_label(in: Output, texel: vec4<f32>, uv_width: vec2<f32>) -> vec4<f32> {
     let rgb = mix(msdf_srgb(in.user_parameters.yzw), msdf_srgb(in.color.rgb), fill / max(outer, 0.0001));
     return vec4<f32>(rgb, outer * in.color.a);
 }
+// Only the opt-in standalone PMA binding exposes two levels.
+fn sprite_color(uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+    if textureNumLevels(sprite_texture) == 1u {
+        return textureSample(sprite_texture, sprite_sampler, uv);
+    }
+    let size = vec2f(textureDimensions(sprite_texture));
+    let span = max(length(dx * size), length(dy * size));
+    var c: vec4f;
+    if span <= 1. {
+        c = textureSampleLevel(sprite_texture,sprite_sampler,uv,0.);
+    } else {
+        // Cap support at four source texels per axis to preserve conservative cropping.
+        let a = clamp(dx * size,vec2f(-4.),vec2f(4.)) * 0.25 / size;
+        let b = clamp(dy * size,vec2f(-4.),vec2f(4.)) * 0.25 / size;
+        let lod = clamp(log2(span)-1.,0.,1.);
+        c = 0.25 * (textureSampleLevel(sprite_texture,sprite_sampler,uv+a+b,lod)
+            + textureSampleLevel(sprite_texture,sprite_sampler,uv+a-b,lod)
+            + textureSampleLevel(sprite_texture,sprite_sampler,uv-a+b,lod)
+            + textureSampleLevel(sprite_texture,sprite_sampler,uv-a-b,lod));
+    }
+    // Existing lighting and blend stages consume straight linear RGB.
+    return vec4f(c.rgb / max(c.a, 0.000001), c.a);
+}
+
 fn shade(in: Output) -> vec4<f32> {
     let sheet = unpack_sheet(in.packed_sheet);
     let surface_flags = in.receiver_surface_flags & 255u;
@@ -212,7 +236,7 @@ fn shade(in: Output) -> vec4<f32> {
     let image_uv = select(select(in.uv, in.image_uv, in.image_uv.x > -0.5), copy_uv, repeat);
     // Derivatives of the unwrapped material coordinate avoid a discontinuity at repeated seams.
     let map_dx = dpdx(local_uv); let map_dy = dpdy(local_uv);
-    let texel=textureSample(sprite_texture, sprite_sampler, sample_uv);
+    let texel=sprite_color(sample_uv, map_dx, map_dy);
     let sampled=texel*in.color;
     if receiver < 0. || (all(image_uv >= in.protected_uv.xy) && all(image_uv < in.protected_uv.zw)) { return sampled; }
     let authored = apply_user_material(sampled, image_uv, lights.count.y, in.user_parameters, (surface_flags & 64u) != 0u);

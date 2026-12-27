@@ -54,7 +54,7 @@ fn source(views: SpriteViews) -> String {
         )
         .replacen("let size = vec2<f32>(textureDimensions(sprite_texture));", "let size = vec2<f32>(textureDimensions(sprite_table[u32(in.user_parameters.w)]));", 1)
         .replacen(
-            "textureSample(sprite_texture, sprite_sampler, sample_uv)",
+            "sprite_color(sample_uv, map_dx, map_dy)",
             "textureSample(sprite_table[u32(in.user_parameters.w)], sprite_sampler, sample_uv)",
             1,
         )
