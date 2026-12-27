@@ -4,6 +4,7 @@ mod draw_list;
 mod startup;
 use startup::{LightingPipelines, PipelineNeeds};
 mod visibility;
+mod vector;
 mod bindless;
 mod control_texture;
 mod solid_frame;
@@ -621,6 +622,8 @@ pub struct Renderer {
     /// Blend modes the loaded game draws, built ahead for every sprite shader.
     blend_modes: u8,
     primitive_layout: wgpu::PipelineLayout,
+    vector_camera_layout: wgpu::BindGroupLayout,
+    vector_cache: Option<vector::Cache>,
     bindless: Option<bindless::Bindless>,
     material_pipelines: Vec<MaterialSlot>,
     material_programs_enabled: bool,
@@ -1444,6 +1447,8 @@ impl Renderer {
             parallel_pipelines,
             blend_modes: 0,
             primitive_layout: pipeline_layout,
+            vector_camera_layout: layout,
+            vector_cache: None,
             bindless,
             #[cfg(feature = "render-allocation-audit")]
             allocation_probe: Default::default(),
@@ -2100,6 +2105,7 @@ impl Renderer {
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
         self.set_ui_msdf(&game.ui_msdf)?;
+        self.preload_paths(&game.project)?;
         #[cfg(feature = "post-fx")]
         if crate::package::uses_camera_effects(&game.project) {
             self.prepare_camera_effects();
@@ -3579,6 +3585,7 @@ impl Renderer {
         let entity_geometry = profile_region!(self, "MIR entity geometry");
         let mut list = std::mem::take(&mut self.draw);
         let transforms = std::mem::take(&mut self.transforms);
+        if let Some(paths) = &mut self.vector_cache { paths.begin_view(); }
         let built = list.entities(scene, &transforms, self, &pass);
         self.transforms = transforms;
         self.draw = list;
@@ -3649,7 +3656,7 @@ impl Renderer {
                 continue;
             }
             match style.texture {
-                Some(TextureSource::Bindless) => continue,
+                Some(TextureSource::Bindless | TextureSource::Vector(_)) => continue,
                 Some(TextureSource::LightDepth) => {
                     needs.lighting = true;
                     continue;
@@ -3830,6 +3837,7 @@ impl Renderer {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         let encode = profile_region!(self, "MIR encode render passes");
         let mut encoder = self.frame_encoder("MIR frame");
+        if let Some(paths) = &self.vector_cache { paths.encode(&mut encoder); }
         let clear = wgpu::Color {
             r: if scene.monochrome_materials { 0.032 } else { 0.026 },
             g: 0.032,
@@ -4054,6 +4062,7 @@ impl Renderer {
                         let table = (style.texture == Some(TextureSource::Bindless))
                             .then(|| self.bindless.as_ref().expect("bindless batch"));
                         let group = match &style.texture {
+                            Some(TextureSource::Vector(slot)) => &self.vector_cache.as_ref().unwrap().entries[*slot].group,
                             Some(TextureSource::Bindless) => table.unwrap().group(scene.smooth_sprites),
                             Some(TextureSource::DebugWire) => unreachable!("debug wires draw in the controls pass"),
                             Some(TextureSource::LightDepth) => &self.white.bind_group,
@@ -4086,7 +4095,9 @@ impl Renderer {
                             None => &self.white.bind_group,
                         };
                         let direct = style.texture == Some(TextureSource::LightDepth);
-                        let sprites = if let Some(table) = table {
+                        let sprites = if matches!(style.texture, Some(TextureSource::Vector(_))) {
+                            &self.vector_cache.as_ref().unwrap().pipelines
+                        } else if let Some(table) = table {
                             self.frame_stats.bindless_draws += 1;
                             &table.pipelines
                         } else if style.msdf {
@@ -4274,6 +4285,7 @@ impl Renderer {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         let submit = profile_region!(self, "MIR submit render commands");
         let submission = self.submit_frame(encoder);
+        if let Some(paths) = &mut self.vector_cache { paths.submitted(); }
         if radiance_build {
             self.radiance_cascades.as_mut().unwrap().mark_submitted();
         }
@@ -4427,6 +4439,9 @@ impl Renderer {
     }
 }
 impl draw_list::Resources for Renderer {
+    fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String> {
+        self.path_slot(path, direct, blend, clip)
+    }
     fn texture(&self, id: Uuid) -> Option<draw_list::TextureInfo> {
         self.texture_info(id)
     }

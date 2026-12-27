@@ -142,6 +142,9 @@ export function physics_teleport_profile(): string;
  */
 export function planar_shapes_profile(): string;
 
+/** Capability for bounded Bézier fills and strokes. */
+export function vector_paths_profile(): string;
+
 /**
  * Capability for layered scene content and cross-scene authored targets.
  */

@@ -2006,6 +2006,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TEXTURE_REGIONS,
                 mir_engine::package::PLAYER_SPRITE_STYLES,
                 mir_engine::package::PLAYER_PLANAR_SHAPES,
+                mir_engine::package::PLAYER_VECTOR_PATHS,
                 mir_engine::package::PLAYER_TILE_ARCHIVE,
                 mir_engine::package::PLAYER_EXPOSURE_TIMING,
                 mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,

@@ -1,5 +1,5 @@
-//! Bounded tessellation and picking of authored planar visuals. Every operation uses
-//! stack storage; the renderer and picker consume the same quad decomposition.
+//! Bounded tessellation and picking of authored planar visuals. Bézier paths use
+//! a conservative drawing quad and immutable prepared contours for picking.
 use crate::Shape;
 use glam::Vec2;
 
@@ -19,6 +19,7 @@ impl Shape {
         let width = |w: f32| (MIN_SIZE..=LIMIT).contains(&w);
         match self {
             Self::Sprite | Self::Cube => Ok(()),
+            Self::VectorPath { path, .. } => path.geometry().map(|_| ()),
             Self::Line { from, to, width: w } => {
                 if !width(*w) {
                     return Err("Line width must be finite and in 0.0001..=10000");
@@ -76,7 +77,7 @@ impl Shape {
     #[cfg(feature = "render")]
     pub(crate) fn planar_quad_count(&self) -> usize {
         match self {
-            Self::Line { .. } | Self::Circle { .. } => 1,
+            Self::Line { .. } | Self::Circle { .. } | Self::VectorPath { .. } => 1,
             Self::Polyline { points, .. } => points.len().saturating_sub(1),
             Self::Polygon { points } => points.len().saturating_sub(2),
             _ => 0,
@@ -104,6 +105,11 @@ impl Shape {
             Self::Polygon { points } => triangulate(points, |[a, b, c]| {
                 emit([a.into(), b.into(), c.into(), c.into()])
             }),
+            Self::VectorPath { path, .. } => {
+                let Ok(geometry) = path.geometry() else { return false };
+                emit(geometry.corners());
+                true
+            }
             Self::Circle { radius } => {
                 let r = *radius;
                 emit([
@@ -120,6 +126,9 @@ impl Shape {
 
     /// Hit-test the same local geometry rendered by the world draw list.
     pub(crate) fn contains_planar_point(&self, p: Vec2) -> bool {
+        if let Self::VectorPath { path, .. } = self {
+            return path.geometry().is_ok_and(|g| g.hit(p.as_dvec2()));
+        }
         if let Self::Circle { radius } = self {
             return p.length_squared() <= radius * radius;
         }

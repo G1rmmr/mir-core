@@ -133,6 +133,14 @@ pub enum Shape {
         /// Between 3 and 32 ordered local points in either winding; do not repeat the first point at the end.
         points: std::sync::Arc<[[f32; 2]]>,
     },
+    /// Bézier artwork in local XY units, sharing immutable geometry with picking.
+    VectorPath {
+        /// Bounded commands with optional fill and stroke.
+        path: crate::vector_path::VectorPath,
+        /// Force direct coverage for precision-sensitive features at every scale.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        direct: bool,
+    },
     /// A filled circle centered on the origin before visual size and entity transform.
     Circle {
         /// Positive radius in local shape units.
@@ -2861,6 +2869,7 @@ impl Project {
         self.validate_flow()?;
         self.validate_events()?;
         crate::time::validate_timers(self)?;
+        crate::vector_path::validate_project(self)?;
         crate::prefab::validate(self)?;
         crate::scene_graph::validate(self)?;
         crate::gameplay::validate_variables(&self.settings.game_variables)?;
@@ -3394,6 +3403,13 @@ impl Project {
                 return Err("Invalid visual size or color".into());
             }
             if let Some(v) = &e.visual {
+                if matches!(v.shape, Shape::VectorPath { .. })
+                    && (e.body.is_some() || e.emitter.is_some() || v.material.is_some()
+                        || v.texture.is_some() || v.viewport_texture.is_some() || e.ui.is_some()
+                        || e.water.is_some() || e.disc_material)
+                {
+                    return Err(format!("{}: vector paths require a plain world visual without a body, emitter or sprite material", e.name));
+                }
                 v.shape.validate_geometry().map_err(|error| format!("{}: {error}", e.name))?;
                 if v.shape.is_planar_primitive() && (v.animation.is_some() || v.region.is_some()
                     || v.flip_x || e.glow || e.light.is_some() || e.dash.is_some()

@@ -12,6 +12,7 @@ pub(super) enum TextureSource {
     DebugWire,
     LightDepth,
     Asset(Uuid),
+    Vector(usize),
     /// An atlas page; every packed texture on it shares this source and so one draw.
     Page(u16),
     /// Consecutive ordinary sprites using the immutable texture table.
@@ -63,6 +64,7 @@ pub(super) fn asset_source(id: Uuid, info: Option<TextureInfo>) -> TextureSource
 /// Renderer state the entity pass consults; the renderer implements it over its GPU
 /// resources and tests over plain sets.
 pub(super) trait Resources {
+    fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String>;
     /// A loaded texture, or None when it is missing.
     fn texture(&self, id: Uuid) -> Option<TextureInfo>;
     /// Pixel extent and normalized crop of the previous completed camera capture.
@@ -300,7 +302,12 @@ impl DrawList {
             }
             let matrix = matrix * Mat4::from_scale(Vec3::from(visual.size));
             let viewport = visual.viewport_texture.and_then(|id| resources.viewport(id));
-            let texture = if let Some(id) = visual.viewport_texture {
+            let mut cached_path = false;
+            let texture = if let Shape::VectorPath { path, direct } = &visual.shape {
+                let (slot, cached) = resources.vector_path(path, *direct, visual.blend, pass.projection * matrix)?;
+                cached_path = cached;
+                Some(TextureSource::Vector(slot))
+            } else if let Some(id) = visual.viewport_texture {
                 if viewport.is_none() {
                     // No completed active producer (editor view, scene switch or zero-sized viewport).
                     // A white dummy binding multiplied by black gives a defined fallback.
@@ -461,6 +468,11 @@ impl DrawList {
                         let height = (surface.height_strength * 8192.).round() as u32;
                         vertex.emission_or_relief = normal | (height << 16);
                     }
+                }
+            }
+            if matches!(texture, Some(TextureSource::Vector(_))) {
+                for vertex in quads.iter_mut() {
+                    vertex.user_parameters[0] = if cached_path { 1. } else { 0. };
                 }
             }
             let game_control = pass.game && entity.ui.is_some();
@@ -802,6 +814,9 @@ mod tests {
     }
 
     impl Resources for TestResources {
+        fn vector_path(&mut self, _: &crate::vector_path::VectorPath, _: bool, _: crate::BlendMode, _: Mat4) -> Result<(usize, bool), String> {
+            Ok((0, false))
+        }
         fn texture(&self, id: Uuid) -> Option<TextureInfo> {
             let size = self.size?;
             let placed = self.packed.then(|| Placed {

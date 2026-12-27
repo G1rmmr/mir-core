@@ -95,7 +95,10 @@ impl Probe {
         ))
         .unwrap();
         let start = Instant::now();
-        let shader = device.create_shader_module(include_wgsl!("path.wgsl"));
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Bézier comparison"),
+            source: ShaderSource::Wgsl(super::SHADER.into()),
+        });
         let generate = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("vector distance field"),
             layout: None,

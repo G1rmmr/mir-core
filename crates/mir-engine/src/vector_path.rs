@@ -1,8 +1,15 @@
 //! Authoring and bounded preparation of local-space Bézier paths.
 //!
-//! This is the geometry contract for future GPU path rendering, not a new
-//! drawable Shape yet. Preparation may allocate; sampling prepared fill
-//! geometry does not allocate or mutate simulation state.
+//! Scene validation prepares immutable fill and stroke geometry once. Clones
+//! share it across picking, presentation snapshots and spawned instances.
+#[doc(hidden)]
+pub mod geometry;
+pub(crate) mod stroke;
+use std::sync::OnceLock;
+
+/// Distinct authored rows are bounded across scenes and prefabs before uploading.
+pub const MAX_SCENE_PATHS: usize = 64;
+pub const MAX_SCENE_EDGES: usize = 16_384;
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -71,11 +78,42 @@ pub struct PathStroke {
 
 /// Validated immutable path data. Cloning shares commands instead of copying
 /// their heap storage. Fill and stroke can be enabled independently.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VectorPath {
     commands: Arc<[PathCommand]>,
     fill: Option<FillRule>,
     stroke: Option<PathStroke>,
+    #[serde(skip)]
+    scene: Arc<OnceLock<Result<geometry::Geometry, &'static str>>>,
+}
+
+impl PartialEq for VectorPath {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.fill == rhs.fill
+            && self.stroke == rhs.stroke
+            && (Arc::ptr_eq(&self.commands, &rhs.commands) || self.commands == rhs.commands)
+    }
+}
+
+pub(crate) fn validate_project(project: &crate::Project) -> Result<(), String> {
+    let mut remaining = MAX_SCENE_EDGES;
+    let paths = project
+        .scenes()
+        .flat_map(|s| &s.entities)
+        .chain(project.prefabs.values().flat_map(|p| &p.entities))
+        .filter_map(|e| match &e.visual.as_ref()?.shape {
+            crate::Shape::VectorPath { path, .. } => Some(path),
+            _ => None,
+        });
+    for (i, path) in paths.enumerate() {
+        if i >= MAX_SCENE_PATHS {
+            return Err("Vector path count exceeds project budget".into());
+        }
+        remaining = remaining
+            .checked_sub(path.geometry()?.edges.len())
+            .ok_or("Vector path edge budget exceeded across scenes and prefabs")?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -189,9 +227,17 @@ impl VectorPath {
         }
         Ok(Self {
             commands: commands.into(),
+            scene: Arc::default(),
             fill,
             stroke,
         })
+    }
+
+    pub(crate) fn geometry(&self) -> Result<&geometry::Geometry, &'static str> {
+        self.scene
+            .get_or_init(|| geometry::Geometry::build(self, 512))
+            .as_ref()
+            .map_err(|e| *e)
     }
 
     pub fn commands(&self) -> &[PathCommand] {
@@ -412,7 +458,7 @@ fn subdivide<const N: usize>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use PathCommand::*;
 
@@ -425,6 +471,188 @@ mod tests {
             Close,
         ]
     }
+    pub(crate) fn ring() -> VectorPath {
+        VectorPath::new(
+            [square(-1., 1.), square(-0.4, 0.4)].concat(),
+            Some(FillRule::EvenOdd),
+            None,
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn artwork() -> crate::Project {
+        let mut project = crate::Project::new("Vector artwork".into(), "empty").unwrap();
+        project.scene.entities.clear();
+        project.scene.graphics = Default::default();
+        let stroke = VectorPath::new(
+            vec![
+                MoveTo([-1., 0.]),
+                QuadraticTo {
+                    control: [0., 2.],
+                    to: [1., 0.],
+                },
+                LineTo([1., -1.]),
+            ],
+            None,
+            Some(PathStroke {
+                width: 0.4,
+                cap: StrokeCap::Round,
+                join: StrokeJoin::Miter,
+            }),
+        )
+        .unwrap();
+        for (i, path) in [ring(), stroke].into_iter().enumerate() {
+            let mut e = crate::Entity::sprite(
+                "Art",
+                [i as f32 * 4. - 2., 0., 0.],
+                [1.; 3],
+                if i == 0 {
+                    [1., 0., 0., 1.]
+                } else {
+                    [0., 1., 0., 1.]
+                },
+            );
+            e.draw_layer = Some(project.scene.layers[0].id);
+            let v = e.visual.as_mut().unwrap();
+            v.unlit = true;
+            v.shape = crate::Shape::VectorPath {
+                path,
+                direct: false,
+            };
+            project.scene.entities.push(e);
+        }
+        project
+    }
+
+    #[test]
+    fn stroke_caps_joins_and_limit() {
+        let make = |cap, join, end| {
+            VectorPath::new(
+                vec![MoveTo([0., 0.]), LineTo([2., 0.]), LineTo(end)],
+                None,
+                Some(PathStroke {
+                    width: 1.,
+                    cap,
+                    join,
+                }),
+            )
+            .unwrap()
+        };
+        let hit = |p: &VectorPath, x, y| p.geometry().unwrap().hit(glam::dvec2(x, y));
+        use StrokeCap::*;
+        use StrokeJoin::{Bevel, Miter};
+        let flat = make(Butt, Bevel, [2., 2.]);
+        let square = make(Square, Miter, [2., 2.]);
+        let round = make(Round, StrokeJoin::Round, [2., 2.]);
+        assert!(!hit(&flat, -0.2, 0.));
+        assert!(hit(&round, -0.2, 0.) && !hit(&round, -0.45, 0.45));
+        assert!(hit(&square, -0.45, 0.45) && hit(&square, 2.4, 2.4));
+        assert!(!hit(&flat, 2.3, -0.3) && hit(&round, 2.3, -0.3));
+        assert!(hit(&square, 2.45, -0.45) && !hit(&round, 2.45, -0.45));
+        assert!(!hit(&make(Butt, Miter, [0., 0.01]), 5., -0.2));
+        let closed = VectorPath::new(
+            self::square(-1., 1.).to_vec(),
+            None,
+            Some(PathStroke {
+                width: 0.4,
+                cap: Butt,
+                join: Miter,
+            }),
+        )
+        .unwrap();
+        assert!(hit(&closed, -1.15, -1.15) && !hit(&closed, 0., 0.));
+    }
+
+    #[test]
+    fn vector_scene_round_trip_picks_transformed_holes_and_open_curves() {
+        let mut p = artwork();
+        p.scene.entities[0].transform.rotation = glam::Quat::from_rotation_z(0.47).to_array();
+        p.scene.entities[0].transform.scale = [-1.25, 0.7, 1.];
+        p.validate().unwrap();
+        let game = crate::package::GamePackage::new(p);
+        let bytes = game.to_json().unwrap();
+        let restored = crate::package::GamePackage::from_json(&bytes).unwrap();
+        assert_eq!(game.project, restored.project);
+        assert_eq!(bytes, restored.to_json().unwrap());
+        let scene = &restored.project.scene;
+        let view = crate::camera::View::default();
+        for (index, x, y, expected) in [
+            (0, 0., 0., false),
+            (0, 0.7, 0., true),
+            (1, 0., 1., true),
+            (1, 0., 0., false),
+            (1, 1., -1.1, true),
+        ] {
+            let entity = &scene.entities[index];
+            let world = entity
+                .transform
+                .matrix()
+                .transform_point3(glam::vec3(x, y, 0.));
+            let clip = view.matrix(1.).project_point3(world);
+            assert_eq!(
+                view.pick(scene, (clip.x + 1.) * 64., (1. - clip.y) * 64., 128., 128.),
+                expected.then(|| entity.id.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn scene_budgets_and_shared_preparation() {
+        let mut p = artwork();
+        let path = ring();
+        assert!(std::ptr::eq(
+            path.geometry().unwrap(),
+            path.clone().geometry().unwrap()
+        ));
+        let mut e = p.scene.entities[0].clone();
+        for _ in 2..MAX_SCENE_PATHS {
+            e.id = uuid::Uuid::new_v4();
+            p.scene.entities.push(e.clone());
+        }
+        validate_project(&p).unwrap();
+        p.scene.entities.push(e);
+        assert!(validate_project(&p).is_err());
+    }
+
+    #[test]
+    fn scene_limits_are_independent_of_the_standalone_reference() {
+        let arches = |count| {
+            let mut commands = Vec::new();
+            for _ in 0..count {
+                commands.extend([
+                    MoveTo([-1., 0.]),
+                    QuadraticTo {
+                        control: [0., 2.],
+                        to: [1., 0.],
+                    },
+                    Close,
+                ]);
+            }
+            VectorPath::new(commands, Some(FillRule::NonZero), None).unwrap()
+        };
+        let per = arches(1).geometry().unwrap().edges.len();
+        let too_many = arches(512 / per + 1);
+        assert!(geometry::Geometry::new(&too_many).unwrap().edges.len() > 512);
+        assert!(too_many.geometry().unwrap_err().contains("512"));
+        let path = arches(512 / per);
+        let limit = MAX_SCENE_EDGES / path.geometry().unwrap().edges.len();
+        assert!(limit < MAX_SCENE_PATHS);
+        let mut project = artwork();
+        let mut artwork = project.scene.entities.remove(0);
+        artwork.visual.as_mut().unwrap().shape = crate::Shape::VectorPath {
+            path,
+            direct: false,
+        };
+        project.scene.entities = vec![artwork.clone(); limit];
+        validate_project(&project).unwrap();
+        project.scene.entities.push(artwork);
+        assert!(
+            validate_project(&project)
+                .unwrap_err()
+                .contains("edge budget")
+        );
+    }
+
     #[test]
     fn fill_rules_and_roundtrip() {
         let commands = [square(-2., 2.), square(-1., 1.)].concat();

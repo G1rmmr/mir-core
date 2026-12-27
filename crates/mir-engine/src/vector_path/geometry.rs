@@ -1,13 +1,16 @@
 //! Pack both alternatives in the same local coordinate system. Keep every
 //! subtraction in f64 until after removing the path's translation.
+use super::{FillRule, PathCommand as Cmd, PreparedPath, VectorPath};
 use glam::DVec2;
-use mir_engine::vector_path::{FillRule, PathCommand as Cmd, PreparedPath, VectorPath};
 
 type Cubic = [DVec2; 4];
 pub type Curve = [[f32; 2]; 4];
 pub type Edge = [[f32; 2]; 2];
 
+#[derive(Debug)]
 pub struct Geometry {
+    pub(crate) stroke: Vec<super::stroke::Piece>,
+    pub(crate) linear: PreparedPath,
     pub curves: Vec<Curve>,
     pub edges: Vec<Edge>,
     pub parity: bool,
@@ -60,6 +63,10 @@ impl Geometry {
         if path.stroke().is_some() {
             return Err("the GPU comparison only supports filled paths without strokes");
         }
+        Self::build(path, super::MAX_PATH_EDGES)
+    }
+
+    pub(super) fn build(path: &VectorPath, edge_limit: usize) -> Result<Self, &'static str> {
         let mut curves = Vec::with_capacity(path.commands().len());
         let mut start = DVec2::ZERO;
         let mut p = start;
@@ -104,25 +111,50 @@ impl Geometry {
             });
         let center = (lo + hi) * 0.5;
         // Leave an exterior border on all sides of the distance tile.
-        let extent = (hi - lo).max_element() * 0.55;
+        let span = (hi - lo).max_element();
+        // Square caps reach sqrt(2) radii. A miter extends up to four radii.
+        let width = path.stroke().map_or(0., |s| f64::from(s.width));
+        let extent = (span + 4. * width) * 0.55;
         let local = |v: DVec2| ((v - center) / extent).as_vec2().to_array();
         let mut pieces = Vec::with_capacity(curves.len());
         for curve in curves {
             monotone(curve, |part| pieces.push(part.map(local)));
         }
-        let linear = path.prepare((extent / 1024.).max(0.0001) as f32)?;
+        let mut tolerance = span * 0.55 / 1024.;
+        if width > 0. {
+            tolerance = tolerance.min(width / 16.);
+        }
+        let linear = path.prepare(tolerance.max(0.0001) as f32)?;
+        if linear.edges().len() > edge_limit {
+            return Err("Scene vector path exceeds 512 prepared edges");
+        }
+        let stroke = super::stroke::outline(&linear);
+        if path.fill().is_none() {
+            pieces.clear();
+        }
         let edges = linear
             .edges()
             .iter()
             .map(|e| [e.from, e.to].map(|p| local(DVec2::from_array(p))))
             .collect();
         Ok(Self {
+            stroke,
+            linear,
             curves: pieces,
             edges,
             parity: path.fill() == Some(FillRule::EvenOdd),
             center,
             extent,
         })
+    }
+
+    pub(crate) fn hit(&self, point: DVec2) -> bool {
+        self.linear.contains_fill_f64(point.to_array()) || self.stroke.iter().any(|s| s.hit(point))
+    }
+
+    pub(crate) fn corners(&self) -> [glam::Vec2; 4] {
+        [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+            .map(|(x, y)| (self.center + DVec2::new(x, y) * self.extent).as_vec2())
     }
 
     pub fn contains(&self, reference: &PreparedPath, p: DVec2) -> bool {

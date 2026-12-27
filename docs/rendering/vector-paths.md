@@ -1,11 +1,25 @@
-# Bézier vector paths (implementation in progress)
+# Bézier vector paths
 
-The rendering 14/18 work extends the [planar shape coordinate
-contract](planar-shapes.md). It is independent of glyph shaping and does not
-change an existing scene, package or replay. The first implementation in
-`mir_engine::vector_path` defines the authoring contract and a reference
-geometry preparation path. It is **not yet** a drawable `Shape`, an exported
-player capability or a runtime GPU renderer. An opt-in example compares two GPU fill methods.
+`Shape::VectorPath` draws world artwork in the [planar shape coordinate
+system](planar-shapes.md). The editor viewport, Play and packaged games share
+the engine renderer. Text continues to use the separate UI MSDF pipeline.
+Set a visual's `shape` to the following object to draw a filled arch.
+
+```json
+{
+  "vector_path": {
+    "path": {
+      "commands": [
+        {"move_to": [-1, 0]},
+        {"quadratic_to": {"control": [0, 2], "to": [1, 0]}},
+        "close"
+      ],
+      "fill": "even_odd"
+    },
+    "direct": false
+  }
+}
+```
 
 ## Authoring contract
 
@@ -25,8 +39,8 @@ A standalone path value is serialized as, for example:
 ```
 
 - Coordinates use the local XY space of basic shapes, before visual size and
-  entity/parent transforms. The future renderer must transform geometry and
-  stroke together, including under nonuniform or negative scale.
+  entity/parent transforms. The renderer transforms the stroke with the
+  curve, including under nonuniform or negative scale.
 - Commands are bounded to 128; coordinates must be finite in
   [-10000,10000]. A contour starts with move-to, contains at least one segment,
   and closes explicitly if fill is enabled. Open stroke-only contours are valid.
@@ -37,22 +51,43 @@ A standalone path value is serialized as, for example:
   basic polygon, the vector path need not describe a simple polygon.
 - Stroke width is finite in [0.0001,10000]. Caps: butt, round, square.
   Joins: miter (four half-width limit with bevel fallback), bevel, round.
-  These are authored parameters; their coverage is not implemented yet.
-- The deserializer bounds the command sequence during reading and validates
-  the same rules as the constructor. Future scene/package integration also
-  needs an aggregate path edge/byte budget across scenes, prefabs and dynamic
-  entities, and a new native/web player capability marker.
+  A stroke and a fill on the same visual use its color and form one union,
+  so a translucent join is blended once. Use separate visuals for two colors.
+- Validation allows 64 authored path visuals and 16,384 prepared edges across
+  all scenes and prefabs, with at most 512 edges per scene path. Exceeding a
+  limit rejects the project. Clones share immutable prepared geometry.
+- Use a plain world visual. Bodies, emitters, UI, sprite textures and materials
+  are unsupported on this shape. A path has no automatic physics or shadow hull.
+  Use a separate entity for a collider.
+- Native packages require the player marker `MIR_VECTOR_PATHS_1`. Web exports
+  also require `vector_paths_profile` in the Wasm module and its JS bindings.
+  Projects without vector artwork do not require this capability.
 
-## Rendering alternatives and planned decision
+## Selection and coverage
 
-| Approach | Work and data | Trade-offs |
-| --- | --- | --- |
-| Direct curve evaluation (Slug family) | Candidate curve table plus spatial bands; fragment work scales with candidate segments and covered pixels | No pre-baked pixel field; preserves curve geometry at high zoom, but needs robust roots, winding and antialiasing. Dense paths or large bounds need a bounded fallback. |
-| GPU-generated SDF | Evaluate distance and inside/outside into a bounded tile, then sample it while drawing | Generation cost and cache memory depend on tile resolution and path edits; sampling is cheap for repeated static geometry. Resolution changes, corners, narrow gaps and nonuniform scale need explicit quality checks. |
-| Prepared linear edges | Bounded subdivision during setup, CPU reference winding over directed edges | Simple reproducible baseline; geometric error depends on tolerance, and per-sample work is linear in edge count. Not a resolution-independent GPU solution. |
-| 12/18 UI MSDF | Packaged glyph distance pages, shaped glyph IDs, cached captions | Retain for text; this path must not require glyph atlases or font shaping for arbitrary scene artwork. |
+Direct fill tests winding at four subpixel positions against monotone cubic
+pieces. The stroke follows the prepared polyline, with convex strips, discs
+and bounded joins. Picking uses the same stroke pieces and prepared winding.
+Both the control hull and the maximum miter extension fit in the drawing quad.
+The direct shader reads an unfiltered float texture with integer coordinates.
+It needs neither fragment storage buffers nor compute.
 
-Direct evaluation is the initial GPU candidate, not a measured winner. The
+For fill-only paths the renderer can preallocate up to 16 independent
+384×384 R32Float distance tiles (9 MiB of texels). An eligible path uses
+direct evaluation for its first three visible uses. On the fourth it generates
+the field before drawing, and subsequent eligible draws reuse it. A tile
+becomes reusable only after submission. Camera and color changes preserve it.
+The threshold is a heuristic based on the isolated M4 comparison below.
+The generation frame pays the setup cost even if the object then disappears.
+
+A conservative bound on affine stretch must keep at least two tile texels
+per projected pixel. Zoom beyond that bound, perspective distortion, a
+stroke, missing compute capabilities or a full tile pool select direct
+evaluation. Set `direct` to true for thin gaps or sharp corners that a
+sampled field could lose. This flag does not change stroke subdivision.
+The path table and bind groups for packaged artwork are prepared at load.
+
+The
 published Slug method treats quadratic contours, winding and screen-space
 coverage together; MIR also accepts cubic curves and needs its own bounded
 cubic treatment. References: Eric Lengyel, [GPU-Centered Font Rendering
@@ -74,8 +109,8 @@ chord. Authored points and their JSON representation stay in f32. The CPU
 reference keeps both endpoints of each `PathEdge` in f64, including after
 subdivision. This costs 32 bytes per edge, up to 128 KiB of edge payload at
 4096 edges. A branch may subdivide at most 16 times. Exhausting either budget
-returns an error without publishing partial geometry. Future GPU packing
-must budget for rounding, for example by using a nearby local origin.
+returns an error without publishing partial geometry. The GPU tables use a local
+origin before conversion to f32 to reduce cancellation at large offsets.
 
 `PreparedPath::contains_fill` accepts f32 inputs. Use `contains_fill_f64` when
 inverse transforms produce sample locations closer together than one f32
@@ -131,23 +166,17 @@ The probe synchronizes for readback and allocates diagnostic buffers. It does
 not measure whole-frame latency or certify runtime zero allocation. Strokes
 are rejected. No automatic quality or performance threshold is selected.
 
-## Integration and acceptance gates
+## Scene verification
 
-1. Compare a direct GPU curve/winding prototype and bounded GPU distance-field
-   generation against the reference on identical authored fixtures. Record
-   output error, setup cost, GPU time, memory and screen coverage for simple,
-   complex, reused and changing paths; choose thresholds only after measuring.
-2. Implement stroke coverage and conservative bounds/culling under size,
-   rotation, scale and parent transforms. Verify holes, cusps, endpoints,
-   intersections, zoom, reflections and unequal-axis scale against independent
-   expected masks. Use a bounded fallback rather than silently dropping paths.
-3. Introduce a scene Shape and player capability only when native and web
-   renderers, picking and package validation are connected. Keep old package
-   and basic-shape serialization unchanged. Reserve all geometry/cache
-   capacities before play and validate dynamic pool exhaustion.
-4. Test old replay/checkpoint hashes and path-bearing replays, zero heap
-   allocations after preparation, and actual Metal, DX12/Vulkan and supported
-   Chrome/Safari output. Linux software/virtual GPU results count separately
-   from physical GPU evidence. Report exact revision and backend for each test.
+```sh
+cargo test --locked -p mir-engine --features render --lib vector
+cargo test --locked -p mir-engine --features render --lib render::vector::gpu_vector_scene -- --ignored --exact --nocapture
+```
 
-Do not mark the rendering feature complete based on the authoring tests alone.
+The second command requires a native adapter. Check its backend and whether
+distance tiles are supported. It compares editor, Play and packaged pixels,
+tests a hole, a quadratic stroke with a round end, cache reuse, zoom and the
+direct override. Verify rendering allocations separately with the
+`runtime_allocations` example and a path-bearing replay. Compare every state
+hash to the headless run. Run native device and browser checks on the same
+revision. Software Vulkan and Wasm compilation have separate coverage.
