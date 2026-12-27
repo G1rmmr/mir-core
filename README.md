@@ -191,6 +191,10 @@ processes recheck the filesystem every 200 ms if a notification is lost.
 If the native watcher cannot start, the coordinator polls every 25–200 ms
 for two seconds after a change. Expensive scans lengthen the delay.
 Idle sessions return to the 200 ms interval.
+On Windows, when native notifications are available, unchanged files are
+checked by metadata on quiet polls to reduce conflicts with atomic saves.
+The coordinator checks contents on every notification, every tenth quiet
+poll, and before publication.
 The detect interval includes the stability wait. The published interval
 ends when the player begins reading the package.
 The player reports package decode, resource preparation where applicable and

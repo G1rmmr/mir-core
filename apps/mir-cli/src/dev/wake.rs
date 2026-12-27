@@ -45,6 +45,8 @@ pub(super) struct Changes {
     watcher: Option<RecommendedWatcher>,
     last_change: Instant,
     last_wake: Instant,
+    #[cfg(windows)]
+    quiet_polls: u8,
 }
 
 impl Changes {
@@ -79,23 +81,48 @@ impl Changes {
             watcher: watcher.ok(),
             last_change: Instant::now(),
             last_wake: Instant::now(),
+            #[cfg(windows)]
+            quiet_polls: 0,
         }
     }
 
+    // Even a shared read can race with replacement of the destination on
+    // Windows. Keep the metadata scan, but avoid reopening every source after
+    // an uneventful timeout. Recheck bytes on every hint and every tenth poll
+    // so dropped notifications plus preserved timestamps still recover.
+    #[cfg(windows)]
+    fn record_poll(&mut self, quiet: bool) {
+        self.quiet_polls = if quiet {
+            (self.quiet_polls + 1) % 10
+        } else {
+            0
+        };
+    }
+
+    #[cfg(windows)]
+    pub fn metadata_only(&self) -> bool {
+        self.quiet_polls != 0
+    }
+
     pub fn wait(&mut self, changed: bool) {
-        if changed {
+        let _quiet = if changed {
             self.last_change = Instant::now();
             // A duplicate notification must never count as a second stable
             // observation. The next full stamp picks up all intervening edits.
             thread::sleep(SETTLE);
             let _ = self.receiver.try_recv();
+            false
         } else {
             let delay = poll_delay(
                 self.watcher.is_some(),
                 self.last_change.elapsed(),
                 self.last_wake.elapsed(),
             );
-            let _ = self.receiver.recv_timeout(delay);
+            self.receiver.recv_timeout(delay).is_err() && self.watcher.is_some()
+        };
+        #[cfg(windows)]
+        {
+            self.record_poll(_quiet);
         }
         self.last_wake = Instant::now();
     }
@@ -153,6 +180,27 @@ mod tests {
         );
         assert_eq!(poll_delay(false, active, Duration::MAX), FALLBACK);
         assert_eq!(poll_delay(false, Duration::from_secs(2), cheap), FALLBACK);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quiet_polls_still_check_contents_periodically_and_on_every_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut changes = Changes::new(dir.path());
+        assert!(!changes.metadata_only());
+        for _ in 1..10 {
+            changes.record_poll(true);
+            assert!(changes.metadata_only());
+        }
+        changes.record_poll(true);
+        assert!(!changes.metadata_only());
+        changes.record_poll(true);
+        changes.sender.try_send(()).unwrap();
+        changes.wait(false);
+        assert!(!changes.metadata_only());
+        changes.record_poll(true);
+        changes.wait(true);
+        assert!(!changes.metadata_only());
     }
 
     #[test]

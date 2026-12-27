@@ -215,7 +215,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     let mut generation = 0_u64;
     let mut publication: Option<std::sync::mpsc::SyncSender<()>> = None;
     let mut cleaned_through = 0;
-    let mut last_attempt = None;
+    let mut last_attempt: Option<(SourceStamp, u64)> = None;
     let mut observed = None;
     let mut last_error = None;
     let mut last_stale = None;
@@ -257,7 +257,20 @@ pub(super) fn run(args: Args) -> Result<()> {
             let mut session = shared
                 .lock()
                 .map_err(|_| "Development session is unavailable")?;
-            match session.refresh_saved_files() {
+            #[cfg(windows)]
+            let unchanged = changes.metadata_only()
+                && last_error.is_none()
+                && last_attempt.as_ref().is_some_and(|(stamp, revision)| {
+                    stamp == &sources && *revision == session.editor.revision
+                });
+            #[cfg(not(windows))]
+            let unchanged = false;
+            let refresh = if unchanged {
+                Ok(false)
+            } else {
+                session.refresh_saved_files()
+            };
+            match refresh {
                 Ok(_) => {
                     last_error = None;
                     Some(session.editor.revision)
