@@ -5,7 +5,7 @@ contract](planar-shapes.md). It is independent of glyph shaping and does not
 change an existing scene, package or replay. The first implementation in
 `mir_engine::vector_path` defines the authoring contract and a reference
 geometry preparation path. It is **not yet** a drawable `Shape`, an exported
-player capability or a GPU renderer.
+player capability or a runtime GPU renderer. An opt-in example compares two GPU fill methods.
 
 ## Authoring contract
 
@@ -82,6 +82,50 @@ inverse transforms produce sample locations closer together than one f32
 step. Both evaluate binary fill membership without allocating. Neither
 computes antialiasing or stroke coverage. Preparation allocates outside the
 frame loop. Clones share immutable geometry and contour ranges.
+
+## Phase 2 offscreen comparison
+
+Run the CPU packing tests and the native probe separately:
+
+```sh
+cargo test --locked -p mir-engine --features render --example vector_path_gpu
+cargo run --locked -p mir-engine --features render --example vector_path_gpu
+```
+
+Set `WGPU_BACKEND` to `metal`, `dx12` or `vulkan` to select a backend.
+Check the reported adapter. A missing adapter fails the run. The example needs
+compute and fragment storage buffers. It adds no shader to game startup.
+
+Both paths use the same local origin and four subpixel locations per pixel in
+a 128×128 RGBA8 mask. The reference uses f64 winding on the original path
+prepared at 0.0001 local units. A small fractional translation keeps sample
+locations off coincident diagonals. The seven fixtures exercise nested
+contours under both rules, a quadratic arch, a self-intersection, a cubic
+with two extrema, a closed loop near 9000 and a 120-edge star. Each runs at
+unit scale, rotated, and reflected with unequal scales and zoom.
+
+- Direct evaluation elevates quadratics to cubics and splits at Y extrema in
+  f64 before packing f32 controls. The fragment shader rejects noncrossing
+  spans, intersects lines directly and bisects monotone curves for 20 steps.
+  This is a winding prototype without Slug's band index or analytic coverage.
+- The compute pass finds the closest prepared segment and signs the distance
+  with winding. It overwrites a 384×384 f32 tile (576 KiB) on geometry changes.
+  Transforms reuse the tile with bilinear sampling. Distance magnitude can
+  include internal or cancelled contours, so use the sign for fill only.
+  Sub-texel gaps and corners remain resolution dependent.
+- Report mean absolute coverage error, changed pixels and maximum error.
+  The probe fails above 0.001 mean error for direct or 0.005 for cached
+  coverage, or if a pixel with a uniform fully inside/outside 3×3 reference
+  neighborhood changes. These are fixture checks, not general quality bounds.
+
+GPU microseconds are per-pass medians of five repetitions after one warmup.
+The base view forces regeneration each time to isolate the cost of an edit.
+For unchanged geometry compare direct with cached draw time alone. For a
+changed path include generation and consider the separate CPU preparation
+and binding costs. Missing or zero timestamp medians are reported as unknown.
+The probe synchronizes for readback and allocates diagnostic buffers. It does
+not measure whole-frame latency or certify runtime zero allocation. Strokes
+are rejected. No automatic quality or performance threshold is selected.
 
 ## Integration and acceptance gates
 

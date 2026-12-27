@@ -73,3 +73,7 @@ required-features = ["render"]
 [[example]]
 name = "audio_device_probe"
 required-features = ["native-audio"]
+
+[[example]]
+name = "vector_path_gpu"
+required-features = ["render"]
