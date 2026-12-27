@@ -344,9 +344,10 @@ pub(super) fn run(args: Args) -> Result<()> {
                             generation = generation
                                 .checked_add(1)
                                 .ok_or("Development generation exhausted")?;
+                            let publish_start = trace.as_ref().map(|_| SystemTime::now());
                             let package = folder.publish(generation, &bytes)?;
-                            if let Some(t) = &mut trace {
-                                t.publish(generation)
+                            if let (Some(t), Some(start)) = (&mut trace, publish_start) {
+                                t.publish(generation, start)
                             }
                             if let Some(signal) = &publication {
                                 let _ = signal.try_send(());

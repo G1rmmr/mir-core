@@ -24,6 +24,7 @@ struct Sample {
     revision: u64,
     marks: Vec<(String, u64)>,
     detection: Option<Detection>,
+    publish_start: Option<u64>,
     hits: u64,
     total: u64,
 }
@@ -31,6 +32,28 @@ impl Sample {
     fn mark(&mut self, name: &str) {
         self.marks.push((name.into(), now()))
     }
+    // A polling player can see the marker while the coordinator is still
+    // returning from the rename. The first read bounds publication from above.
+    // Preserve the observed return time, and never repair unrelated clock jumps.
+    fn reconcile_publication(&mut self) -> Option<u64> {
+        let start = self.publish_start?;
+        let index = self
+            .marks
+            .iter()
+            .position(|(name, _)| name == "published")?;
+        let (name, read) = self.marks.get(index + 1)?;
+        if name != "read" {
+            return None;
+        }
+        let read = *read;
+        let published = &mut self.marks[index].1;
+        if start <= read && read < *published {
+            Some(std::mem::replace(published, read))
+        } else {
+            None
+        }
+    }
+
     fn cache(&mut self, v: &Value) {
         if let Some(obj) = v.as_object() {
             for (k, v) in obj {
@@ -161,9 +184,10 @@ impl Trace {
             }
         }
     }
-    pub fn publish(&mut self, generation: u64) {
+    pub fn publish(&mut self, generation: u64, start: SystemTime) {
         if let Some(mut s) = self.current.take() {
             s.mark("published");
+            s.publish_start = Some(micros(start));
             self.pending.insert(generation, s);
         }
     }
@@ -263,17 +287,23 @@ impl Report {
 
     fn append(&mut self, completed: Completed) {
         let Completed {
-            sample: s,
+            sample: mut s,
             generation: n,
             outcome,
             player,
         } = completed;
+        let publish_return = s.reconcile_publication();
         let args = json!({"generation":n,"revision":s.revision,"change":s.kind,"outcome":outcome,"player":player});
         for pair in s.marks.windows(2) {
             let (name, start) = &pair[0];
             let mut event = json!({"ph":"X","pid":1,"tid":n,"name":name,"ts":start,"dur":pair[1].1.saturating_sub(*start),"args":args});
             if name == "save" && s.detection.is_some() {
                 event["args"]["detection"] = json!(s.detection);
+            }
+            if name == "published"
+                && let Some(returned) = publish_return
+            {
+                event["args"]["publish_return_us"] = returned.into();
             }
             self.events.push(event);
         }
@@ -410,7 +440,7 @@ mod tests {
         for n in 0..=128 {
             let stamp = SourceStamp::from([("a.toml".into(), (n, Some(saved)))]);
             trace.detect(&stamp, n, Some((scan, refresh)));
-            trace.publish(n + 1);
+            trace.publish(n + 1, SystemTime::now());
         }
         // No timing files. Drop must record every outstanding generation as cancelled.
         drop(trace);
@@ -431,6 +461,37 @@ mod tests {
             assert_eq!(event["dur"], 50 + breakdown["refresh_us"].as_u64().unwrap());
         }
         assert!(saves.next().is_none());
+    }
+
+    #[test]
+    fn reading_during_marker_publication_preserves_latency_and_the_raw_return_time() {
+        let mut report = Report::new("unused".into());
+        for (generation, read) in [(1, 776), (2, 499)] {
+            report.append(Completed {
+                generation,
+                outcome: "presented",
+                player: Value::Null,
+                sample: Sample {
+                    kind: "toml".into(),
+                    publish_start: Some(500),
+                    marks: vec![
+                        ("save".into(), 100),
+                        ("package".into(), 200),
+                        ("published".into(), 1000),
+                        ("read".into(), read),
+                        ("present".into(), 1500),
+                    ],
+                    ..Default::default()
+                },
+            });
+        }
+        // The 224 us overlap is valid. A read before the call began is not.
+        assert_eq!(report.stats["toml"].0, [1400]);
+        let event = &report.events[2];
+        assert_eq!(event["ts"], 776);
+        assert_eq!(event["dur"], 0);
+        assert_eq!(event["args"]["publish_return_us"], 1000);
+        assert_eq!(report.events[7]["ts"], 1000);
     }
 
     #[test]

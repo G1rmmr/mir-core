@@ -196,7 +196,9 @@ checked by metadata on quiet polls to reduce conflicts with atomic saves.
 The coordinator checks contents on every notification, every tenth quiet
 poll, and before publication.
 The detect interval includes the stability wait. The published interval
-ends when the player begins reading the package.
+ends when the player begins reading the package. A player that observes
+the marker before the publish call returns has zero handoff delay. In this
+case the published event retains the return timestamp in `args.publish_return_us`.
 The player reports package decode, resource preparation where applicable and
 the first presented frame. With render profiling enabled, the frame number,
 CPU upload and submit times are attached. These are host timestamps.
