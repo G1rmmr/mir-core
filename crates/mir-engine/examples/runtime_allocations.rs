@@ -3530,6 +3530,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(all(feature = "render-profiling", not(target_arch = "wasm32"))))]
         let mut renderer = pollster::block_on(Renderer::offscreen(1280, 720))?;
         renderer.load_textures(&game)?;
+        // Match native player startup. A hidden restart control can first
+        // appear long after warmup, and must already have a resident raster.
+        #[cfg(not(target_arch = "wasm32"))]
+        renderer.prepare_deployment(&world, &Default::default(), false)?;
         println!(
             "GPU: {} ({:?}) at 1280×720; 30 warmup frames",
             renderer.adapter_name, renderer.adapter_backend

@@ -509,6 +509,21 @@ fn gpu_vector_scene() {
         gpu.adapter_name, gpu.adapter_backend, gpu.distance_field_supported
     );
     gpu.load_textures(&game).unwrap();
+    // Offscreen rendering uploads to one buffer. If the data changes,
+    // render_single swaps the previous frame's storage back into draw.quads.
+    // Inspect the current upload, including the case where a shorter frame
+    // reused a prefix of a longer upload.
+    let check_upload = |gpu: &Renderer, cached: bool| {
+        let active = &gpu.uploaded_quads[..gpu.last_frame_stats().quads as usize];
+        assert_eq!(active.len(), 2);
+        let fill = active.iter().find(|q| q.color[0] == 1.).expect("red fill");
+        let stroke = active
+            .iter()
+            .find(|q| q.color[1] == 1.)
+            .expect("green stroke");
+        assert_eq!(fill.user_parameters[0], f32::from(u8::from(cached)));
+        assert_eq!(stroke.user_parameters[0], 0.);
+    };
     gpu.render_editor(&project.scene, &view, None, &[]).unwrap();
     let direct = gpu.pixels().unwrap();
     let check = |pixels: &[u8]| {
@@ -529,6 +544,7 @@ fn gpu_vector_scene() {
         assert_eq!(rgb(3., -1.30), background);
     };
     check(&direct);
+    check_upload(&gpu, false);
     for runtime in [&play, &standalone] {
         gpu.render(&runtime.presentation_snapshot_for(&view), &view, None)
             .unwrap();
@@ -539,12 +555,15 @@ fn gpu_vector_scene() {
     gpu.render(&scene, &view, None).unwrap();
     let cached = gpu.pixels().unwrap();
     check(&cached);
+    check_upload(&gpu, gpu.distance_field_supported);
     let entries = &gpu.vector_cache.as_ref().unwrap().entries;
     assert_eq!(entries[0].reuse.ready, gpu.distance_field_supported);
     assert!(entries[1].generate.is_none());
     let changed = direct
-        .chunks_exact(4)
-        .zip(cached.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cached.as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count();
     println!("changed pixels on cache switch={changed}");
@@ -557,15 +576,26 @@ fn gpu_vector_scene() {
         ..view.clone()
     };
     gpu.render(&scene, &zoom, None).unwrap();
-    assert!(!gpu.draw.quads.is_empty());
-    assert!(gpu.draw.quads.iter().all(|q| q.user_parameters[0] == 0.));
+    check_upload(&gpu, false);
+    let zoomed = gpu.pixels().unwrap();
+    let center = (128 * 256 + 128) * 4;
+    let ring = center + 90 * 4;
+    assert_eq!(&zoomed[center..center + 3], &direct[0..3]);
+    assert_eq!(&zoomed[ring..ring + 3], &[255, 0, 0]);
+    gpu.render(&scene, &view, None).unwrap();
+    check_upload(&gpu, gpu.distance_field_supported);
+    assert_eq!(gpu.pixels().unwrap(), cached);
     let shape = &mut project.scene.entities[0].visual.as_mut().unwrap().shape;
     let crate::Shape::VectorPath { direct: force, .. } = shape else {
         unreachable!()
     };
     *force = true;
+    gpu.render_editor(&project.scene, &zoom, None, &[]).unwrap();
+    check_upload(&gpu, false);
+    assert_eq!(gpu.pixels().unwrap(), zoomed);
     gpu.render_editor(&project.scene, &view, None, &[]).unwrap();
     assert_eq!(direct, gpu.pixels().unwrap());
+    check_upload(&gpu, false);
     assert!(
         gpu.vector_cache
             .as_ref()
