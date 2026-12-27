@@ -178,7 +178,13 @@ and checkpoint switches are intentionally unavailable in this command.
 Use `mir dev my-game --trace trace.json` with a new file outside watched
 source directories. Open it in Perfetto. Durations use microseconds. The
 timeline starts at the most recent changed file modification time when
-available, otherwise at detection. Native file notifications wake the coordinator. It verifies two matching
+available, otherwise at detection. For file saves, the `save` event includes
+`args.detection` with the time before the scan (`wait_us`), the source
+scan (`scan_us`) and session lock and reload checks (`refresh_us`).
+The trace writer publishes cumulative snapshots in the background and
+drains pending events on normal exit.
+
+Native file notifications wake the coordinator. It verifies two matching
 snapshots 25 ms apart, then signals the player over a private pipe only
 after the complete package and generation marker are published. Both
 processes recheck the filesystem every 200 ms if a notification is lost.

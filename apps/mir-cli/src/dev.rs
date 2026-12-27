@@ -239,6 +239,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 };
             }
         }
+        let scan_start = trace.as_ref().map(|_| SystemTime::now());
         let sources = match stamp(&root) {
             Ok(sources) => sources,
             Err(error) => {
@@ -251,6 +252,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 continue;
             }
         };
+        let scan = scan_start.map(|start| (start, SystemTime::now()));
         let snapshot = {
             let mut session = shared
                 .lock()
@@ -275,7 +277,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             if observed.as_ref() != Some(&key) && last_attempt.as_ref() != Some(&key) {
                 settling = true;
                 if let Some(t) = &mut trace {
-                    t.detect(&key.0, revision)
+                    t.detect(&key.0, revision, scan)
                 }
             }
             // Two equal observations debounce multi-file saves and renames.
@@ -319,7 +321,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                             }
                             if let Some(t) = &mut trace {
                                 t.abort("cancelled");
-                                t.detect(&key.0, revision)
+                                t.detect(&key.0, revision, None)
                             }
                             last_stale = Some(reason);
                             last_attempt = None;

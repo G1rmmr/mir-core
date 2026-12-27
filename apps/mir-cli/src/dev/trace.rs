@@ -6,6 +6,8 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +23,7 @@ struct Sample {
     kind: String,
     revision: u64,
     marks: Vec<(String, u64)>,
+    detection: Option<Detection>,
     hits: u64,
     total: u64,
 }
@@ -41,14 +44,32 @@ impl Sample {
         }
     }
 }
+#[derive(Default, serde::Serialize)]
+struct Detection {
+    wait_us: u64,
+    scan_us: u64,
+    refresh_us: u64,
+}
+
+struct Completed {
+    sample: Sample,
+    generation: u64,
+    outcome: &'static str,
+    player: Value,
+}
+
 pub(super) struct Trace {
-    path: PathBuf,
-    #[cfg(windows)]
-    staged: Option<(tempfile::NamedTempFile, u8)>,
     folder: PathBuf,
     previous: SourceStamp,
     current: Option<Sample>,
     pending: BTreeMap<u64, Sample>,
+    writer: Option<(mpsc::Sender<Completed>, thread::JoinHandle<()>)>,
+}
+
+struct Report {
+    path: PathBuf,
+    #[cfg(windows)]
+    staged: Option<(tempfile::NamedTempFile, u8)>,
     events: Vec<Value>,
     stats: BTreeMap<String, (Vec<u64>, u64, u64)>,
 }
@@ -59,19 +80,25 @@ impl Trace {
             .create_new(true)
             .open(&path)
             .map_err(|e| format!("Create new trace {}: {e}", path.display()))?;
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("mir-dev-trace".into())
+            .spawn(move || Report::new(path).run(receiver))
+            .map_err(|e| format!("Start trace writer: {e}"))?;
         Ok(Self {
-            path,
-            #[cfg(windows)]
-            staged: None,
             folder: folder.into(),
             previous: Default::default(),
             current: None,
             pending: Default::default(),
-            events: vec![],
-            stats: Default::default(),
+            writer: Some((sender, worker)),
         })
     }
-    pub fn detect(&mut self, stamp: &SourceStamp, revision: u64) {
+    pub fn detect(
+        &mut self,
+        stamp: &SourceStamp,
+        revision: u64,
+        scan: Option<(SystemTime, SystemTime)>,
+    ) {
         self.abort("cancelled");
         let mut s = Sample {
             revision,
@@ -104,6 +131,17 @@ impl Trace {
                 .filter(|t| *t <= detected)
             {
                 s.marks.push(("save".into(), saved));
+                // Keep save -> detect comparable to earlier traces. Break down that
+                // interval without adding overlapping events to the timeline.
+                if let Some((start, refresh)) = scan {
+                    let start = micros(start).clamp(saved, detected);
+                    let refresh = micros(refresh).clamp(start, detected);
+                    s.detection = Some(Detection {
+                        wait_us: start - saved,
+                        scan_us: refresh - start,
+                        refresh_us: detected - refresh,
+                    });
+                }
             }
         }
         s.marks.push(("detect".into(), detected));
@@ -129,15 +167,13 @@ impl Trace {
             self.pending.insert(generation, s);
         }
     }
-    pub fn abort(&mut self, reason: &str) {
+    pub fn abort(&mut self, reason: &'static str) {
         if let Some(mut s) = self.current.take() {
             s.mark(reason);
             self.finish(s, 0, reason, Value::Null);
         }
     }
     pub fn collect(&mut self) {
-        #[cfg(windows)]
-        self.publish_staged();
         let mut latest = 0;
         let mut ready = vec![];
         for &n in self.pending.keys() {
@@ -169,11 +205,77 @@ impl Trace {
             self.finish(s, n, "cancelled", Value::Null);
         }
     }
-    fn finish(&mut self, s: Sample, n: u64, outcome: &str, player: Value) {
+    fn finish(&self, sample: Sample, generation: u64, outcome: &'static str, player: Value) {
+        if let Some((sender, _)) = &self.writer {
+            let _ = sender.send(Completed {
+                sample,
+                generation,
+                outcome,
+                player,
+            });
+        }
+    }
+}
+
+impl Report {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(windows)]
+            staged: None,
+            events: vec![],
+            stats: Default::default(),
+        }
+    }
+
+    // Queue just the completed samples. Only this thread serializes the history
+    // and flushes it to disk. A batch skips intermediate snapshots, never events.
+    fn run(mut self, receiver: mpsc::Receiver<Completed>) {
+        loop {
+            #[cfg(windows)]
+            let next = if self.staged.is_some() {
+                match receiver.recv_timeout(super::wake::FALLBACK) {
+                    Ok(sample) => Some(sample),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.publish_staged();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                receiver.recv().ok()
+            };
+            #[cfg(not(windows))]
+            let next = receiver.recv().ok();
+            let Some(sample) = next else { break };
+            self.append(sample);
+            for sample in receiver.try_iter().take(63) {
+                self.append(sample);
+            }
+            self.write();
+        }
+        #[cfg(windows)]
+        while self.staged.is_some() {
+            thread::sleep(std::time::Duration::from_millis(10));
+            self.publish_staged();
+        }
+    }
+
+    fn append(&mut self, completed: Completed) {
+        let Completed {
+            sample: s,
+            generation: n,
+            outcome,
+            player,
+        } = completed;
         let args = json!({"generation":n,"revision":s.revision,"change":s.kind,"outcome":outcome,"player":player});
         for pair in s.marks.windows(2) {
             let (name, start) = &pair[0];
-            self.events.push(json!({"ph":"X","pid":1,"tid":n,"name":name,"ts":start,"dur":pair[1].1.saturating_sub(*start),"args":args}));
+            let mut event = json!({"ph":"X","pid":1,"tid":n,"name":name,"ts":start,"dur":pair[1].1.saturating_sub(*start),"args":args});
+            if name == "save" && s.detection.is_some() {
+                event["args"]["detection"] = json!(s.detection);
+            }
+            self.events.push(event);
         }
         let end = s.marks.last().unwrap().1;
         self.events
@@ -185,13 +287,25 @@ impl Trace {
             *hits += s.hits;
             *total += s.total;
         }
+    }
+
+    fn write(&mut self) {
         let mut summary = BTreeMap::new();
         for (kind, (times, hits, total)) in &self.stats {
             let n = times.len();
             summary.insert(kind,json!({"count":n,"median_us":times[(n-1)/2]+(times[n/2]-times[(n-1)/2])/2,"p95_us":times[(95*n).div_ceil(100)-1],"cache_hit_rate":if *total==0{None}else{Some(*hits as f64 / *total as f64)}}));
         }
-        let report = json!({"traceEvents":self.events,"summary":summary});
-        let bytes = serde_json::to_vec(&report).unwrap();
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            #[serde(rename = "traceEvents")]
+            events: &'a [Value],
+            summary: &'a BTreeMap<&'a String, Value>,
+        }
+        let bytes = serde_json::to_vec(&Snapshot {
+            events: &self.events,
+            summary: &summary,
+        })
+        .unwrap();
         #[cfg(not(windows))]
         if let Err(e) = mir_project::atomic_write(&self.path, &bytes) {
             eprintln!("mir dev trace: {e}")
@@ -205,7 +319,7 @@ impl Trace {
             }
             Err(e) => eprintln!("mir dev trace: {e}"),
         }
-        eprintln!("mir dev trace: {}", report["summary"]);
+        eprintln!("mir dev trace: {}", json!(summary));
     }
 
     // A reader without FILE_SHARE_DELETE can temporarily block replacement.
@@ -231,10 +345,11 @@ impl Drop for Trace {
         for (n, s) in std::mem::take(&mut self.pending) {
             self.finish(s, n, "cancelled", Value::Null)
         }
-        #[cfg(windows)]
-        while self.staged.is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            self.publish_staged();
+        if let Some((sender, worker)) = self.writer.take() {
+            drop(sender);
+            if worker.join().is_err() {
+                eprintln!("mir dev trace: writer failed");
+            }
         }
     }
 }
@@ -250,7 +365,8 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.json");
-        let mut trace = Trace::new(path.clone(), tmp.path()).unwrap();
+        fs::write(&path, []).unwrap();
+        let mut trace = Report::new(path.clone());
         let reader = fs::OpenOptions::new()
             .read(true)
             .share_mode(1) // FILE_SHARE_READ, no delete sharing
@@ -262,13 +378,18 @@ mod tests {
                 marks: vec![("detect".into(), 100), ("present".into(), 200)],
                 ..Default::default()
             };
-            trace.finish(sample, n, "presented", Value::Null);
-            trace.collect();
+            trace.append(Completed {
+                sample,
+                generation: n,
+                outcome: "presented",
+                player: Value::Null,
+            });
+            trace.write();
             assert!(trace.staged.is_some());
         }
         assert_eq!(reader.metadata().unwrap().len(), 0);
         drop(reader);
-        trace.collect();
+        trace.publish_staged();
         assert!(trace.staged.is_none());
         let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(report["summary"]["toml"]["count"], 2);
@@ -276,10 +397,46 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_drains_bursts_and_detection_accounts_for_the_whole_interval() {
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("out.json");
+        let mut trace = Trace::new(file.clone(), tmp.path()).unwrap();
+        let saved = UNIX_EPOCH + Duration::from_secs(1);
+        let scan = saved + Duration::from_micros(33);
+        let refresh = scan + Duration::from_micros(17);
+        for n in 0..=128 {
+            let stamp = SourceStamp::from([("a.toml".into(), (n, Some(saved)))]);
+            trace.detect(&stamp, n, Some((scan, refresh)));
+            trace.publish(n + 1);
+        }
+        // No timing files. Drop must record every outstanding generation as cancelled.
+        drop(trace);
+        let data: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(data["summary"], json!({}));
+        let events = data["traceEvents"].as_array().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e["name"] == "cancelled").count(),
+            129
+        );
+        let mut saves = events.iter().filter(|e| e["name"] == "save");
+        for n in 2..=129 {
+            let event = saves.next().unwrap();
+            assert_eq!(event["tid"], n);
+            let breakdown = &event["args"]["detection"];
+            assert_eq!(breakdown["wait_us"], 33);
+            assert_eq!(breakdown["scan_us"], 17);
+            assert_eq!(event["dur"], 50 + breakdown["refresh_us"].as_u64().unwrap());
+        }
+        assert!(saves.next().is_none());
+    }
+
+    #[test]
     fn only_presented_samples_contribute_to_statistics() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("out.json");
-        let mut t = Trace::new(file.clone(), tmp.path()).unwrap();
+        let t = Trace::new(file.clone(), tmp.path()).unwrap();
         for (n, duration, outcome) in [
             (1, 100, "presented"),
             (2, 800, "cancelled"),
@@ -295,6 +452,7 @@ mod tests {
             s.cache(&json!({"a":{"reused":false},"b":{"reused":true}}));
             t.finish(s, n, outcome, Value::Null);
         }
+        drop(t);
         let data: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         assert_eq!(
             data["summary"]["png"],
