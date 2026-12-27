@@ -61,6 +61,28 @@ impl SessionFolder {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The player only reads a generation after the marker becomes visible.
+    /// Both files die with this session, so neither requires a disk flush for
+    /// crash recovery. Keep durable writes for projects and exported files.
+    pub(super) fn publish(&self, generation: u64, bytes: &[u8]) -> Result<PathBuf> {
+        publish(&self.path, generation, bytes)
+            .map_err(|e| format!("Cannot publish development generation {generation}: {e}"))
+    }
+}
+
+fn publish(root: &Path, generation: u64, bytes: &[u8]) -> io::Result<PathBuf> {
+    let package = root.join(format!("game-{generation}.json"));
+    let mut data = tempfile::NamedTempFile::new_in(root)?;
+    data.write_all(bytes)?;
+    let mut marker = tempfile::NamedTempFile::new_in(root)?;
+    write!(marker, "{generation}")?;
+    data.persist_noclobber(&package)?;
+    if let Err(error) = marker.persist(root.join("generation")) {
+        let _ = std::fs::remove_file(&package);
+        return Err(error.error);
+    }
+    Ok(package)
 }
 
 impl Drop for SessionFolder {
@@ -97,4 +119,31 @@ pub(crate) fn maintain_session_folder() -> Result<()> {
     folder
         .close()
         .map_err(|error| format!("Cannot remove development session folder: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn only_complete_packages_advance_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("generation");
+        let first = publish(root, 1, b"first").unwrap();
+        fs::write(root.join("game-2.json"), b"occupied").unwrap();
+        assert!(publish(root, 2, b"second").is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "1");
+        assert_eq!(fs::read(root.join("game-2.json")).unwrap(), b"occupied");
+        let next = publish(root, 3, b"third").unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "3");
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(next).unwrap(), b"third");
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(publish(root, 4, b"fourth").is_err());
+        assert!(!root.join("game-4.json").exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+    }
 }

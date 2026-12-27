@@ -329,12 +329,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                             generation = generation
                                 .checked_add(1)
                                 .ok_or("Development generation exhausted")?;
-                            let package = folder.path().join(format!("game-{generation}.json"));
-                            mir_project::atomic_write(&package, &bytes)?;
-                            mir_project::atomic_write(
-                                &folder.path().join("generation"),
-                                generation.to_string().as_bytes(),
-                            )?;
+                            let package = folder.publish(generation, &bytes)?;
                             if let Some(t) = &mut trace {
                                 t.publish(generation)
                             }

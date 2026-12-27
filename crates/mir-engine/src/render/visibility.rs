@@ -75,6 +75,17 @@ pub(super) struct Dispatch {
 }
 
 impl Visibility {
+    pub(super) fn without_buffers(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            pipelines: self.pipelines.clone(),
+            buffers: None,
+            jobs: Vec::new(),
+            ranges: Vec::new(),
+            current: false,
+        }
+    }
+
     pub(super) fn new(device: &Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MIR visibility layout"),

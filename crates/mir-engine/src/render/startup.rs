@@ -55,6 +55,7 @@ impl PipelineNeeds {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct LightingPipelines {
     pub(super) direct: wgpu::RenderPipeline,
     #[cfg(feature = "post-fx")]
