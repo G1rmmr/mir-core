@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 /// Distinct authored rows are bounded across scenes and prefabs before uploading.
 pub const MAX_SCENE_PATHS: usize = 64;
+/// Total prepared edge budget across all scenes and prefabs in a project.
 pub const MAX_SCENE_EDGES: usize = 16_384;
 
 use serde::{
@@ -29,17 +30,27 @@ const MAX_SUBDIVISION_DEPTH: u8 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PathCommand {
+    /// Start a new contour at the given point without drawing a segment.
     MoveTo([f32; 2]),
+    /// Draw a straight segment from the current point to this endpoint.
     LineTo([f32; 2]),
+    /// Draw a quadratic Bézier curve from the current point.
     QuadraticTo {
+        /// Control point shared by the start and end tangents.
         control: [f32; 2],
+        /// Endpoint that becomes the new current point.
         to: [f32; 2],
     },
+    /// Draw a cubic Bézier curve from the current point.
     CubicTo {
+        /// Control point adjacent to the start of the curve.
         control1: [f32; 2],
+        /// Control point adjacent to the end of the curve.
         control2: [f32; 2],
+        /// Endpoint that becomes the new current point.
         to: [f32; 2],
     },
+    /// Connect the current point to the contour's start and end the contour.
     Close,
 }
 
@@ -47,32 +58,45 @@ pub enum PathCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FillRule {
+    /// Fill points whose signed winding number is nonzero.
     NonZero,
+    /// Fill points where a ray crosses the path an odd number of times.
     EvenOdd,
 }
 
+/// Shape of the stroke at each end of an open contour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeCap {
+    /// End the stroke flush with the endpoint.
     Butt,
+    /// Extend the stroke with a semicircle centered on the endpoint.
     Round,
+    /// Extend the stroke by half its width along the segment direction.
     Square,
 }
 
+/// How consecutive stroke segments meet at a corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeJoin {
     /// Miter limit is four half-widths, falling back to a bevel.
     Miter,
+    /// Round the outer corner with an arc centered on the vertex.
     Round,
+    /// Connect the two outer edges with a straight cut across the corner.
     Bevel,
 }
 
+/// Outline settings applied to every contour of a vector path.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathStroke {
+    /// Full stroke width in local units, in the inclusive range 0.0001 to 10,000.
     pub width: f32,
+    /// Treatment of open contour endpoints.
     pub cap: StrokeCap,
+    /// Treatment of corners, including the seam of a closed contour.
     pub join: StrokeJoin,
 }
 
@@ -155,6 +179,15 @@ fn bounded_commands<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<PathCommand>
 }
 
 impl VectorPath {
+    /// Validate the commands and create a path with a fill, a stroke, or both.
+    ///
+    /// Each contour must start with [`PathCommand::MoveTo`] and contain at least
+    /// one segment. A fill requires every contour to end with [`PathCommand::Close`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid contours, degenerate segments, out-of-range
+    /// coordinates or widths, missing paint, or more than [`MAX_PATH_COMMANDS`] commands.
     pub fn new(
         commands: Vec<PathCommand>,
         fill: Option<FillRule>,
@@ -240,12 +273,15 @@ impl VectorPath {
             .map_err(|e| *e)
     }
 
+    /// Borrow the authored commands in drawing order, including contour markers.
     pub fn commands(&self) -> &[PathCommand] {
         &self.commands
     }
+    /// Return the interior rule, or `None` for a stroke-only path.
     pub fn fill(&self) -> Option<FillRule> {
         self.fill
     }
+    /// Return the outline settings, or `None` for a fill-only path.
     pub fn stroke(&self) -> Option<PathStroke> {
         self.stroke
     }
@@ -337,14 +373,21 @@ impl VectorPath {
 /// GPU representation must account for quantization in its own error budget.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathEdge {
+    /// Start of the directed segment in local XY coordinates.
     pub from: [f64; 2],
+    /// End of the directed segment in local XY coordinates.
     pub to: [f64; 2],
 }
+/// One contour in the flattened edge list of a [`PreparedPath`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathContour {
+    /// Half-open range of indices into [`PreparedPath::edges`].
     pub edges: Range<usize>,
+    /// Whether the authored contour ended with [`PathCommand::Close`].
     pub closed: bool,
 }
+/// Immutable polyline approximation produced by [`VectorPath::prepare`].
+/// Clones share the edge and contour arrays.
 #[derive(Debug, Clone)]
 pub struct PreparedPath {
     edges: Arc<[PathEdge]>,
@@ -353,12 +396,15 @@ pub struct PreparedPath {
     stroke: Option<PathStroke>,
 }
 impl PreparedPath {
+    /// Borrow all directed segments in contour order.
     pub fn edges(&self) -> &[PathEdge] {
         &self.edges
     }
+    /// Borrow the edge ranges and closure flags in authored contour order.
     pub fn contours(&self) -> &[PathContour] {
         &self.contours
     }
+    /// Return the original stroke settings, if the path has an outline.
     pub fn stroke(&self) -> Option<PathStroke> {
         self.stroke
     }

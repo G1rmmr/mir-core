@@ -142,9 +142,6 @@ export function physics_teleport_profile(): string;
  */
 export function planar_shapes_profile(): string;
 
-/** Capability for bounded Bézier fills and strokes. */
-export function vector_paths_profile(): string;
-
 /**
  * Capability for layered scene content and cross-scene authored targets.
  */
@@ -204,6 +201,11 @@ export function user_event_aliases_profile(): string;
  * Capability for list payloads in user events.
  */
 export function user_event_lists_profile(): string;
+
+/**
+ * Capability for bounded Bézier fills and strokes.
+ */
+export function vector_paths_profile(): string;
 
 /**
  * Capability advertised to the exporter for live camera viewport textures.
