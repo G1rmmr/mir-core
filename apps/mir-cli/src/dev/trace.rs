@@ -306,6 +306,7 @@ impl Report {
             summary: &summary,
         })
         .unwrap();
+        let summary = serde_json::to_string(&summary).unwrap();
         #[cfg(not(windows))]
         if let Err(e) = mir_project::atomic_write(&self.path, &bytes) {
             eprintln!("mir dev trace: {e}")
@@ -319,7 +320,7 @@ impl Report {
             }
             Err(e) => eprintln!("mir dev trace: {e}"),
         }
-        eprintln!("mir dev trace: {}", json!(summary));
+        eprintln!("mir dev trace: {summary}");
     }
 
     // A reader without FILE_SHARE_DELETE can temporarily block replacement.
