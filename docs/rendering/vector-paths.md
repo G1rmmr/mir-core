@@ -60,16 +60,28 @@ Directly from Glyph Outlines](https://jcgt.org/published/0006/02/02/) (2017),
 and [reference shader repository](https://github.com/EricLengyel/Slug).
 No third-party code is imported in this first stage.
 
-`VectorPath::prepare` uses deterministic de Casteljau subdivision and checks
-the control points against each chord in f64 before conversion to f32. It
-limits output to 4096 directed edges and recursion to 16 subdivisions per
-branch. Budget exhaustion fails rather than publishing a partially prepared
-path. Immutable shared output retains contour boundaries and cap/join metadata.
-`PreparedPath::contains_fill` is an allocation-free, binary point-membership
-reference over these edges, not an antialiased pixel shader, exact curve solver
-or stroke evaluator. Flatness and f32 rounding affect the approximation.
-Preparation allocates, so it must be scheduled outside the fixed tick and
-normal frame path.
+## CPU reference and precision
+
+`VectorPath::prepare` uses deterministic de Casteljau subdivision. The first
+split samples the midpoint of a quadratic. Cubics also sample the quarter
+points because a returning cubic can pass through its start at the midpoint.
+A control hull lying entirely on its chord can terminate early. These samples
+keep small loops from disappearing under coarse tolerances. They do not
+guarantee the topology of every feature below the chosen tolerance.
+
+The control hull must fit within the requested local distance of the stored
+chord. Authored points and their JSON representation stay in f32. The CPU
+reference keeps both endpoints of each `PathEdge` in f64, including after
+subdivision. This costs 32 bytes per edge, up to 128 KiB of edge payload at
+4096 edges. A branch may subdivide at most 16 times. Exhausting either budget
+returns an error without publishing partial geometry. Future GPU packing
+must budget for rounding, for example by using a nearby local origin.
+
+`PreparedPath::contains_fill` accepts f32 inputs. Use `contains_fill_f64` when
+inverse transforms produce sample locations closer together than one f32
+step. Both evaluate binary fill membership without allocating. Neither
+computes antialiasing or stroke coverage. Preparation allocates outside the
+frame loop. Clones share immutable geometry and contour ranges.
 
 ## Integration and acceptance gates
 

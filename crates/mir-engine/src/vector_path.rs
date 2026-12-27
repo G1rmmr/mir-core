@@ -207,9 +207,9 @@ impl VectorPath {
     /// Prepare a bounded polyline approximation in local units, outside the
     /// frame loop. A failed budget returns no partial geometry.
     ///
-    /// The control hull must fit within the tolerance of each emitted chord
-    /// (before f32 conversion). Use a tolerance appropriate to projected size;
-    /// this fallback is not resolution independent.
+    /// Each subcurve's control hull must fit within the tolerance of its stored
+    /// chord. Endpoints stay in f64 so large offsets do not erase subdivisions.
+    /// Choose a tolerance appropriate to the projected size.
     pub fn prepare(&self, tolerance: f32) -> Result<PreparedPath, &'static str> {
         if !(MIN_SIZE..=COORD_LIMIT).contains(&tolerance) {
             return Err("Invalid path flatness tolerance");
@@ -287,11 +287,12 @@ impl VectorPath {
     }
 }
 
-/// Directed edge, suitable for packing into a future GPU edge table.
+/// Directed CPU reference edge in authored local coordinates. A lower-precision
+/// GPU representation must account for quantization in its own error budget.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathEdge {
-    pub from: [f32; 2],
-    pub to: [f32; 2],
+    pub from: [f64; 2],
+    pub to: [f64; 2],
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathContour {
@@ -320,17 +321,22 @@ impl PreparedPath {
     /// crossing convention counts shared vertices once. No antialiasing or
     /// stroke coverage is applied here.
     pub fn contains_fill(&self, point: [f32; 2]) -> bool {
+        self.contains_fill_f64(point.map(f64::from))
+    }
+
+    /// Test a point without narrowing high-precision local coordinates to f32.
+    pub fn contains_fill_f64(&self, point: [f64; 2]) -> bool {
         let Some(rule) = self.fill else {
             return false;
         };
         if !point.iter().all(|v| v.is_finite()) {
             return false;
         }
-        let [x, y] = point.map(f64::from);
+        let [x, y] = point;
         let mut winding = 0i32;
         for edge in self.edges() {
-            let [ax, ay] = edge.from.map(f64::from);
-            let [bx, by] = edge.to.map(f64::from);
+            let [ax, ay] = edge.from;
+            let [bx, by] = edge.to;
             let up = ay <= y && y < by;
             let down = by <= y && y < ay;
             if (up || down) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
@@ -345,8 +351,6 @@ impl PreparedPath {
 }
 
 fn push_edge(edges: &mut Vec<PathEdge>, from: [f64; 2], to: [f64; 2]) -> Result<(), &'static str> {
-    let from = from.map(|v| v as f32);
-    let to = to.map(|v| v as f32);
     if from == to {
         return Ok(());
     }
@@ -375,9 +379,14 @@ fn subdivide<const N: usize>(
     depth: u8,
     edges: &mut Vec<PathEdge>,
 ) -> Result<(), &'static str> {
+    // A loose tolerance can collapse a loop to a point or two opposing chords.
+    // Sample a quadratic at least at its midpoint and a cubic at quarters
+    // (its midpoint can also coincide with both endpoints). A control hull
+    // already on the chord needs no extra edges.
+    let limit = if usize::from(depth) < N - 2 { 0. } else { tol2 };
     if points[1..N - 1]
         .iter()
-        .all(|p| distance_to_chord_sq(*p, points[0], points[N - 1]) <= tol2)
+        .all(|p| distance_to_chord_sq(*p, points[0], points[N - 1]) <= limit)
     {
         return push_edge(edges, points[0], points[N - 1]);
     }
@@ -513,6 +522,128 @@ mod tests {
         let json = serde_json::json!({"commands":vec![MoveTo([0.,0.]); MAX_PATH_COMMANDS+1],"fill":"even_odd"});
         assert!(serde_json::from_value::<VectorPath>(json).is_err());
     }
+    #[test]
+    fn loose_tolerance_preserves_closed_curves_and_tiny_strokes() {
+        let loop_at = |size| CubicTo {
+            control1: [size, 0.],
+            control2: [0., size],
+            to: [0., 0.],
+        };
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let path =
+                VectorPath::new(vec![MoveTo([0., 0.]), loop_at(1.), Close], Some(rule), None)
+                    .unwrap();
+            for tolerance in [1., COORD_LIMIT] {
+                let p = path.prepare(tolerance).unwrap();
+                assert!(p.contains_fill([0.2, 0.2]));
+                assert!(!p.contains_fill([0.5, 0.5]));
+            }
+        }
+
+        let stroke = PathStroke {
+            width: 1.,
+            cap: StrokeCap::Round,
+            join: StrokeJoin::Round,
+        };
+        let path = VectorPath::new(
+            vec![
+                MoveTo([0., 0.]),
+                loop_at(0.0002),
+                Close,
+                MoveTo([0., 0.]),
+                QuadraticTo {
+                    control: [0., 0.0002],
+                    to: [0., 0.],
+                },
+                Close,
+                // Both endpoints and the midpoint coincide on this retraced cubic.
+                MoveTo([0., 0.]),
+                CubicTo {
+                    control1: [0., 0.0002],
+                    control2: [0., -0.0002],
+                    to: [0., 0.],
+                },
+                Close,
+            ],
+            None,
+            Some(stroke),
+        )
+        .unwrap();
+        let p = path.prepare(0.001).unwrap();
+        assert_eq!(p.contours().len(), 3);
+        for contour in p.contours() {
+            let edges = &p.edges()[contour.edges.clone()];
+            assert!(contour.closed && !edges.is_empty());
+            assert_eq!(edges[0].from, edges.last().unwrap().to);
+            assert!(edges.iter().all(|e| e.from != e.to));
+            assert!(edges.windows(2).all(|w| w[0].to == w[1].from));
+        }
+    }
+
+    #[test]
+    fn close_cannot_flatten_curved_fill_into_retraced_chord() {
+        // The two arcs have distinct endpoints but the same chord.
+        let path = VectorPath::new(
+            vec![
+                MoveTo([-1., 0.]),
+                QuadraticTo {
+                    control: [0., 1.],
+                    to: [1., 0.],
+                },
+                QuadraticTo {
+                    control: [0., -1.],
+                    to: [-1., 0.],
+                },
+                Close,
+            ],
+            Some(FillRule::EvenOdd),
+            None,
+        )
+        .unwrap();
+        let p = path.prepare(COORD_LIMIT).unwrap();
+        assert!(p.contains_fill([0., 0.25]));
+        assert!(p.contains_fill([0., -0.25]));
+    }
+
+    #[test]
+    fn stored_edges_respect_flatness_far_from_origin() {
+        for x in [-10000_f32, 9000., 9999.] {
+            let path = VectorPath::new(
+                vec![
+                    MoveTo([x, x]),
+                    QuadraticTo {
+                        control: [x + 0.5, x + 1.],
+                        to: [x + 1., x],
+                    },
+                    Close,
+                ],
+                Some(FillRule::NonZero),
+                None,
+            )
+            .unwrap();
+            let p = path.prepare(MIN_SIZE).unwrap();
+            let x = f64::from(x);
+            // The two samples would round to the same f32 point at this offset.
+            assert!(p.contains_fill_f64([x + 0.5, x + 0.5 - 0.0002]));
+            assert!(!p.contains_fill_f64([x + 0.5, x + 0.5 + 0.0002]));
+            // Sample the exact parabola. Exclude the straight closing edge.
+            let arc = &p.edges()[..p.edges().len() - 1];
+            for i in 0..=1000 {
+                let t = f64::from(i) / 1000.;
+                let point = [x + t, x + 2. * t * (1. - t)];
+                let error_sq = arc
+                    .iter()
+                    .map(|edge| distance_to_chord_sq(point, edge.from, edge.to))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    error_sq <= f64::from(MIN_SIZE).powi(2),
+                    "x={x} t={t} error={}",
+                    error_sq.sqrt()
+                );
+            }
+        }
+    }
+
     #[test]
     fn over_budget_preparation_fails() {
         let mut commands = vec![MoveTo([-10000., 0.])];
