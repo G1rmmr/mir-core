@@ -43,6 +43,8 @@ impl Sample {
 }
 pub(super) struct Trace {
     path: PathBuf,
+    #[cfg(windows)]
+    staged: Option<(tempfile::NamedTempFile, u8)>,
     folder: PathBuf,
     previous: SourceStamp,
     current: Option<Sample>,
@@ -59,6 +61,8 @@ impl Trace {
             .map_err(|e| format!("Create new trace {}: {e}", path.display()))?;
         Ok(Self {
             path,
+            #[cfg(windows)]
+            staged: None,
             folder: folder.into(),
             previous: Default::default(),
             current: None,
@@ -132,6 +136,8 @@ impl Trace {
         }
     }
     pub fn collect(&mut self) {
+        #[cfg(windows)]
+        self.publish_staged();
         let mut latest = 0;
         let mut ready = vec![];
         for &n in self.pending.keys() {
@@ -185,11 +191,37 @@ impl Trace {
             summary.insert(kind,json!({"count":n,"median_us":times[(n-1)/2]+(times[n/2]-times[(n-1)/2])/2,"p95_us":times[(95*n).div_ceil(100)-1],"cache_hit_rate":if *total==0{None}else{Some(*hits as f64 / *total as f64)}}));
         }
         let report = json!({"traceEvents":self.events,"summary":summary});
-        if let Err(e) = mir_project::atomic_write(&self.path, &serde_json::to_vec(&report).unwrap())
-        {
+        let bytes = serde_json::to_vec(&report).unwrap();
+        #[cfg(not(windows))]
+        if let Err(e) = mir_project::atomic_write(&self.path, &bytes) {
             eprintln!("mir dev trace: {e}")
         }
+        #[cfg(windows)]
+        match mir_project::project::stage_atomic_write(&self.path, &bytes) {
+            Ok(file) => {
+                // Reports are cumulative. Only the newest snapshot needs to survive.
+                self.staged = Some((file, 8));
+                self.publish_staged();
+            }
+            Err(e) => eprintln!("mir dev trace: {e}"),
+        }
         eprintln!("mir dev trace: {}", report["summary"]);
+    }
+
+    // A reader without FILE_SHARE_DELETE can temporarily block replacement.
+    // Retry only the rename on subsequent passes, without sleeping in the build loop.
+    #[cfg(windows)]
+    fn publish_staged(&mut self) {
+        let Some((file, retries)) = self.staged.take() else {
+            return;
+        };
+        if let Err(e) = file.persist(&self.path) {
+            if retries > 0 && matches!(e.error.raw_os_error(), Some(5 | 32)) {
+                self.staged = Some((e.file, retries - 1));
+            } else {
+                eprintln!("mir dev trace: {}", e.error);
+            }
+        }
     }
 }
 impl Drop for Trace {
@@ -199,12 +231,50 @@ impl Drop for Trace {
         for (n, s) in std::mem::take(&mut self.pending) {
             self.finish(s, n, "cancelled", Value::Null)
         }
+        #[cfg(windows)]
+        while self.staged.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.publish_staged();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reader_blocking_replacement_does_not_lose_the_last_trace() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.json");
+        let mut trace = Trace::new(path.clone(), tmp.path()).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, no delete sharing
+            .open(&path)
+            .unwrap();
+        for n in 1..=2 {
+            let sample = Sample {
+                kind: "toml".into(),
+                marks: vec![("detect".into(), 100), ("present".into(), 200)],
+                ..Default::default()
+            };
+            trace.finish(sample, n, "presented", Value::Null);
+            trace.collect();
+            assert!(trace.staged.is_some());
+        }
+        assert_eq!(reader.metadata().unwrap().len(), 0);
+        drop(reader);
+        trace.collect();
+        assert!(trace.staged.is_none());
+        let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["summary"]["toml"]["count"], 2);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn only_presented_samples_contribute_to_statistics() {
         let tmp = tempfile::tempdir().unwrap();
