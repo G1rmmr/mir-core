@@ -343,9 +343,27 @@ jobs after CI passes. The gate requires GitHub to verify the tag signature.
 Manual runs build and test without publishing by default. To recover a failed
 tag push whose workflow needs a fix, run the corrected Release workflow from
 `main` with `recover_release` enabled. This selects the signed tag matching
-the workspace version. Only the release workflow and this guide may differ
-from the tag. The gate checks the tagged commit's main CI and pins all builds
+the workspace version. Only the release workflow, its manifest helper and
+offline test, and this guide may differ from the tag. Both assembly and
+publication use the helper from the workflow revision, even if the tag
+predates it. The gate checks the tagged commit's main CI and pins all builds
 to that commit. Never move the tag or replace existing release assets.
+
+Run `python3 scripts/test-release-manifest.py` for offline release checks with
+Python 3.11+, Bash and GNU sha256sum. On Windows use Git for Windows in its
+default location. The tests replace git and gh during the publication step.
+To exercise real [GitHub attestations](https://github.com/actions/attest/releases/tag/v4.2.2)
+without creating a tag or release, dispatch Release on `main` with only
+`verify_attestation` enabled. This registers a public attestation for a unique
+synthetic file, checks it against this workflow, then expects failures for a
+different workflow and altered contents. It does not build or publish an SDK.
+
+For a signed tag or recovery, the isolated attestation job covers the installers,
+native and web binaries, notices, licenses, manifest and checksums. Any failure
+blocks publication. Verify the workflow run, correct the problem and rerun the
+failed jobs on the same tag, or use the recovery procedure above for a workflow
+fix. Preserve the distinction between the workflow revision and the signed build
+revision when reviewing a recovered release.
 
 ## Origin of files
 

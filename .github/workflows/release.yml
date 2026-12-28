@@ -5,6 +5,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      verify_attestation:
+        description: "On main, attest a synthetic file and test verification without creating a release"
+        type: boolean
+        default: false
       recover_release:
         description: "Publish the existing signed tag for the current main version after a workflow-only fix"
         type: boolean
@@ -39,8 +43,13 @@ jobs:
         shell: bash
         env:
           RECOVER: ${{ inputs.recover_release }}
+          VERIFY_ONLY: ${{ inputs.verify_attestation }}
         run: |
           set -euo pipefail
+          if [[ "$VERIFY_ONLY" == true ]]; then
+            [[ "$RECOVER" != true && "$GITHUB_REF" == refs/heads/main ]] || exit 1
+            exit 0
+          fi
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="mir-cli"))')
           echo "Workspace version $version"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
@@ -59,7 +68,9 @@ jobs:
           else
             # Recovery accepts no external ref and cannot select different build inputs.
             git merge-base --is-ancestor "$commit" HEAD
-            git diff --exit-code "$commit" HEAD -- . ':(exclude).github/workflows/release.yml' ':(exclude)CONTRIBUTING.md'
+            git diff --exit-code "$commit" HEAD -- . \
+              ':(exclude).github/workflows/release.yml' ':(exclude)CONTRIBUTING.md' \
+              ':(exclude)scripts/release_manifest.py' ':(exclude)scripts/test-release-manifest.py'
           fi
           git merge-base --is-ancestor "$commit" refs/remotes/origin/main
           echo "object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
@@ -91,6 +102,7 @@ jobs:
 
   build:
     needs: gate
+    if: ${{ !inputs.verify_attestation }}
     strategy:
       fail-fast: false
       matrix:
@@ -203,6 +215,7 @@ jobs:
 
   web:
     needs: gate
+    if: ${{ !inputs.verify_attestation }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -239,9 +252,95 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  release:
+  attest:
     needs: [gate, build, web]
-    if: needs.gate.outputs.tag != ''
+    if: >-
+      !cancelled() && needs.gate.result == 'success' &&
+      ((needs.gate.outputs.tag != '' && needs.build.result == 'success' && needs.web.result == 'success') ||
+       (inputs.verify_attestation && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      sums: ${{ steps.stage.outputs.sums }}
+      artifact: ${{ steps.seal.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: needs.gate.outputs.tag != ''
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.recover_release && '0' || '1' }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.gate.outputs.tag != ''
+        with:
+          pattern: mir-*
+          path: incoming
+          merge-multiple: false
+      - name: Assemble final bytes from the signed source
+        id: stage
+        if: needs.gate.outputs.tag != ''
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          TAG_OBJECT: ${{ needs.gate.outputs.object }}
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+          RECOVER: ${{ inputs.recover_release }}
+        run: |
+          set -euo pipefail
+          # The signed commit can predate this helper. Use workflow logic
+          # from the run revision and all package inputs from the tag.
+          git show "$GITHUB_SHA:scripts/release_manifest.py" > "$RUNNER_TEMP/release_manifest.py"
+          git checkout --detach "$RELEASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          sums=$(python3 -I "$RUNNER_TEMP/release_manifest.py" prepare)
+          echo "sums=$sums" >> "$GITHUB_OUTPUT"
+      - name: Create a unique non-release fixture
+        if: inputs.verify_attestation
+        run: |
+          mkdir dist
+          printf 'MIR provenance test only %s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > dist/mir-linux-x64
+      - name: Attest every subject including the manifest and SHA256SUMS
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Verify the bundle against this workflow run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          VERIFY_ONLY: ${{ inputs.verify_attestation }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE"
+          verify() {
+            gh attestation verify "$1" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/$2" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+          }
+          for asset in dist/*; do
+            verify "$asset" release.yml
+          done
+          if [[ "$VERIFY_ONLY" == true ]]; then
+            if verify dist/mir-linux-x64 public-core.yml; then exit 1; fi
+            echo changed >> dist/mir-linux-x64
+            if verify dist/mir-linux-x64 release.yml; then exit 1; fi
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: seal
+        if: needs.gate.outputs.tag != ''
+        with:
+          name: attested-${{ github.run_attempt }}
+          path: dist/*
+          retention-days: 3
+          if-no-files-found: error
+
+  release:
+    needs: [gate, attest]
+    if: needs.gate.outputs.tag != '' && needs.attest.result == 'success' && !inputs.verify_attestation
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -261,9 +360,13 @@ jobs:
           set -euo pipefail
           git merge-base --is-ancestor "$RELEASE_COMMIT" HEAD
           git checkout --detach "$RELEASE_COMMIT"
+      - name: Require an immutable staged artifact
+        env:
+          ARTIFACT: ${{ needs.attest.outputs.artifact }}
+        run: '[[ "$ARTIFACT" =~ ^[0-9]+$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: mir-*
+          artifact-ids: ${{ needs.attest.outputs.artifact }}
           path: dist
           merge-multiple: true
       - name: Publish the templates, the mir command and their checksums
@@ -272,34 +375,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.gate.outputs.tag }}
           TAG_OBJECT: ${{ needs.gate.outputs.object }}
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+          RECOVER: ${{ inputs.recover_release }}
+          ATTESTED_SUMS: ${{ needs.attest.outputs.sums }}
         run: |
           set -euo pipefail
           # Refuse a replacement tag even if it points at the same commit.
           test "$(git rev-parse "refs/tags/$TAG")" = "$TAG_OBJECT"
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
-          cp crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt LICENSE-MIT LICENSE-APACHE dist/
-          cp scripts/install.sh scripts/install.ps1 dist/
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          git show "$GITHUB_SHA:scripts/release_manifest.py" > "$RUNNER_TEMP/release_manifest.py"
+          python3 -I "$RUNNER_TEMP/release_manifest.py" verify
           cd dist
-          assets=(
-            "mir-player-windows-x64.exe"
-            "mir-player-linux-x64"
-            "mir-player-macos-arm64"
-            "mir-windows-x64.exe"
-            "mir-linux-x64"
-            "mir-macos-arm64"
-            "THIRD-PARTY-NOTICES.txt"
-            "mir_web_runtime.js"
-            "mir_web_runtime_bg.wasm"
-            "install.sh"
-            "install.ps1"
-            "LICENSE-MIT"
-            "LICENSE-APACHE"
-          )
-          for asset in "${assets[@]}"; do
-            test -s "$asset"
-          done
-          sha256sum "${assets[@]}" > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
           if [[ "$(git cat-file -t "refs/tags/$TAG")" != tag ]]; then
             echo "$TAG is a lightweight tag; push an annotated tag with the release notes" >&2
             exit 1
@@ -309,6 +397,6 @@ jobs:
           git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' "refs/tags/$TAG" > "$notes"
           test -s "$notes"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
-          gh release create "$TAG" "${assets[@]}" SHA256SUMS \
+          gh release create "$TAG" ./* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file "$notes" \
             --title "MIR Engine $TAG"

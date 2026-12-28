@@ -14,7 +14,7 @@
 //!
 //! A prefab with `max_instances > 0` can also be spawned while the game runs (see the
 //! runtime's spawn commands). Its nodes may then hold only plain content (sprites, moving
-//! bodies, components, animation, entity scripts; no static bodies, players, cameras, UI or
+//! bodies, static bodies in physics v2, components, animation, entity scripts; no players, cameras, UI or
 //! other scene-wide behaviour), and the world reserves `max_instances` copies of every node,
 //! including one script instance per scripted node (at most [`MAX_SPAWN_SCRIPTS`]).
 use crate::{ComponentDefinition, Entity, Project, Scene, Transform};

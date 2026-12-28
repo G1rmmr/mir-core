@@ -418,6 +418,12 @@ impl PhysicsV2 {
         self.world.as_deref().expect("physics v2 world is available")
     }
 
+    /// Upper bound for the obstacle list, including every reserved spawn slot.
+    pub(in crate::runtime) fn fixed_part_capacity(&self) -> usize {
+        self.rows.iter().filter(|row| matches!(row.kind, Kind::Fixed))
+            .map(|row| row.part_count as usize).sum()
+    }
+
     /// Whether storage slot `slot` holds a dynamic or kinematic body this world moves.
     pub(in crate::runtime) fn owns(&self, slot: usize) -> bool {
         self.row(slot)
@@ -1314,6 +1320,19 @@ impl Runtime {
                                 part.refresh_query(world);
                             }
                         }
+                        // NPCs and sound use the same active parts as the solver. Keep
+                        // compound gaps open and read the pose after size/mirror sync.
+                        let collider = &world.colliders[part.collider];
+                        if !collider.is_sensor() {
+                            let bounds = collider.compute_aabb();
+                            let center = bounds.center();
+                            self.collision_scratch.push((
+                                [center.x, center.y, 0.],
+                                (bounds.maxs - bounds.mins).to_array(),
+                                collider.restitution(),
+                                collider.friction(),
+                            ));
+                        }
                     }
                 }
                 Kind::Dynamic(handle) if row.active => {
@@ -2084,6 +2103,8 @@ mod tests {
         runtime.apply_gameplay_command(spawn(prefabs[0], [2., 2.]));
         runtime.apply_gameplay_command(spawn(prefabs[1], [3.5, 4.]));
         run(&mut runtime, 90, Input::default());
+        assert!(runtime.collision_scratch.iter().any(|&(center, size, ..)|
+            center[..2] == [2., 2.] && size[0] == 4.));
         let landed = find(&runtime, "Debris").unwrap().transform.position;
         assert!((landed[1] - 2.4).abs() < 0.05, "debris rests on the shelf at {landed:?}");
         assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
@@ -2746,6 +2767,8 @@ mod tests {
         runtime.apply_gameplay_command(spawn(prefabs[0], [3., 2.]));
         runtime.apply_gameplay_command(spawn(prefabs[1], [4.6, 4.]));
         run(&mut runtime, 90, Input::default());
+        assert!(runtime.collision_scratch.iter().any(|&(center, size, ..)|
+            center[..2] == [4., 2.] && size[0] == 2.));
         let landed = find(&runtime, "Pebble").unwrap().transform.position;
         assert!((landed[1] - 2.4).abs() < 0.05, "pebble rests on the shape at {landed:?}");
         let ledge = find(&runtime, "Ledge").unwrap().id;
@@ -2769,6 +2792,7 @@ mod tests {
         run(&mut runtime, 120, Input::default());
         let ball = position(&runtime, 2);
         assert!((ball[1] - 0.5).abs() < 0.05, "ball fell through the sensor to {ball:?}");
+        assert_eq!(runtime.collision_scratch.len(), 1, "only the floor blocks navigation");
     }
 
     /// Physics v1 refuses authored colliders and kinematic bodies. A v2 player can

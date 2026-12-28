@@ -655,6 +655,8 @@ pub(crate) struct FrameInputs {
     pub spawn: bool,
     /// Reads or changes the time scale, timers or tweens.
     pub time: bool,
+    /// Can enqueue tween requests.
+    pub tweens: bool,
 }
 
 impl FrameInputs {
@@ -694,6 +696,7 @@ impl FrameInputs {
                     "tween_begin" | "tween_field" | "tween_from" | "tween_to" | "tween_commit"
                     | "tween_stop" => {
                         inputs.time = true;
+                        inputs.tweens = true;
                         // Field tweens check that the entity carries the component.
                         inputs.world_store = true;
                     }
@@ -795,6 +798,7 @@ impl FrameInputs {
                         structured_field_writes: true,
                         spawn: true,
                         time: true,
+                        tweens: true,
                     };
                 }
             }
@@ -3556,9 +3560,12 @@ fn queue_tween(host: &mut Host, spec: crate::time::TweenSpec, stop: bool) -> Res
             "A callback may start or stop at most {MAX_TWEENS_PER_CALLBACK} tweens."
         )));
     }
-    host.push(ScriptCommand::Tween)?;
     host.frame.tweens_queued += 1;
-    Ok(host.frame.lent.time.request(spec, stop))
+    if !host.frame.lent.time.request(spec, stop).map_err(host_error)? {
+        return Ok(false);
+    }
+    host.push(ScriptCommand::Tween)?;
+    Ok(true)
 }
 
 fn register_v2_tween_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
@@ -3700,10 +3707,6 @@ fn register_v2_tween_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 clock: draft.clock,
             };
             crate::time::check_values(&spec, arity).map_err(host_error)?;
-            if !host.frame.lent.time.tween_fits(&target) {
-                host.frame.lent.time.refuse();
-                return Ok(0);
-            }
             Ok(i32::from(queue_tween(host, spec, false)?))
         },
     )?;
@@ -3736,8 +3739,8 @@ fn register_v2_tween_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 easing: crate::time::Easing::Linear,
                 clock: crate::time::Clock::Game,
             };
-            queue_tween(host, spec, true)?;
-            Ok(i32::from(running))
+            let queued = queue_tween(host, spec, true)?;
+            Ok(i32::from(queued && running))
         },
     )?;
     Ok(())
