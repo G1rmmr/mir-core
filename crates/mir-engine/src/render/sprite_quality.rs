@@ -7,6 +7,7 @@ use crate::{
 use glam::{DVec2, Vec4};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(super) struct Filtered {
     pub bind: wgpu::BindGroup,
     pub bounds: Rects,
