@@ -430,6 +430,7 @@ impl NativeComponent for PlayerController2D {
     /// position. Physics v2 accepts custom tuning on dynamic bodies.
     const FIELDS: &'static [FieldSpec] = &[
         spec("speed", number(0., 1000.)),
+        optional("pad_slot", integer(0, crate::input::PAD_SLOTS as i64 - 1)),
         optional("platformer", FieldKind::Group),
         spec("platformer/jump_speed", number(0.01, 1000.)),
         spec("platformer/fall_limit", number(f32::MIN, f32::MAX)),

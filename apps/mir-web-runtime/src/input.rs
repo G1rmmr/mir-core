@@ -1,7 +1,7 @@
 //! The browser delivers changes independently of the fixed clock. Keep the
 //! latest levels and retain short button presses until the next simulation tick.
 use mir_engine::input::{
-    Bindings, DeviceInput, FrameEdges, InputFrame, PAD_SLOTS,
+    Bindings, DeviceInput, FrameEdges, InputFrame, PAD_SLOTS, PadTaps,
     sources::{KEY_NAMES, PadState},
 };
 use std::collections::VecDeque;
@@ -33,6 +33,7 @@ pub(super) struct WebInput {
     pub device: DeviceInput,
     local: Buttons,
     pad_buttons: Buttons,
+    player_taps: PadTaps,
     // Viewport.pick returns canonical, hyphenated UUIDs. Reserve the queue at load.
     clicks: VecDeque<[u8; 36]>,
 }
@@ -57,6 +58,7 @@ impl WebInput {
             device: DeviceInput::default(),
             local: Buttons::default(),
             pad_buttons: Buttons::default(),
+            player_taps: PadTaps::default(),
             clicks: VecDeque::with_capacity(MAX_CLICKS),
         }
     }
@@ -69,6 +71,7 @@ impl WebInput {
         self.device = DeviceInput::default();
         self.local = Buttons::default();
         self.pad_buttons = Buttons::default();
+        self.player_taps = PadTaps::default();
         self.clicks.clear();
     }
 
@@ -116,6 +119,8 @@ impl WebInput {
         };
         // A connected pad stays visible while held controls are gated. Each
         // slot rearms independently, including after focus loss or hot-plug.
+        let old = (!*waiting && self.device.pads[slot].is_some())
+            .then(|| self.bindings.sample_pad(&self.device, slot));
         let pad = match sample {
             None => {
                 *waiting = true;
@@ -132,6 +137,11 @@ impl WebInput {
             some => some,
         };
         self.device.set_pad(slot, pad);
+        if let Some(old) = old.filter(|_| pad.is_some()) {
+            self.player_taps.observe(slot, &old, &self.bindings.sample_pad(&self.device, slot));
+        } else {
+            self.player_taps.set(slot, false, false);
+        }
         if slot == 0 {
             self.primary = pad;
             if pad.is_some() {
@@ -179,6 +189,14 @@ impl WebInput {
         self.local.observe(frame);
     }
 
+    pub fn clear_pads(&mut self) {
+        self.primary = None;
+        self.wait_for_release.fill(true);
+        self.device.pads.fill(None);
+        self.pad_buttons = Buttons::default();
+        self.player_taps = PadTaps::default();
+    }
+
     pub fn next(&mut self) -> InputFrame {
         let mut frame = self.bindings.sample_frame(&self.device, |source| {
             self.keys[..self.count].contains(&source)
@@ -186,6 +204,10 @@ impl WebInput {
         self.apply_fallback(&mut frame);
         self.local.edges.consume(&mut frame);
         self.pad_buttons.edges.consume(&mut frame);
+        frame.pad_taps = std::mem::take(&mut self.player_taps);
+        for slot in 0..PAD_SLOTS {
+            frame.pad_taps.complete(slot, &self.bindings.sample_pad(&frame.device, slot));
+        }
         if let Some(bytes) = self.clicks.pop_front() {
             frame.clicked_button = std::str::from_utf8(&bytes)
                 .ok()
@@ -213,6 +235,39 @@ mod tests {
         }
         bindings.validate().unwrap();
         WebInput::new(bindings)
+    }
+
+    #[test]
+    fn player_pad_taps_are_independent_and_expire_on_disconnect_or_pause() {
+        let mut input = WebInput::new(Bindings::default());
+        let released = PadState::default();
+        let jump_and_dash = PadState { buttons: 5, ..released };
+        input.pad(0, Some(released));
+        input.pad(0, Some(PadState { axes: [-1., 0., 0., 0.], ..released }));
+        input.pad(3, Some(released));
+        input.pad(3, Some(jump_and_dash));
+        input.pad(3, Some(released));
+        let tap = input.next();
+        assert_eq!(tap.pad_taps.get(3), (true, true));
+        assert_eq!(tap.pad_taps.get(0), (false, false));
+        assert!(!tap.jump && !tap.dash);
+        assert_eq!(tap.move_x, -1.);
+        assert_eq!(input.next().pad_taps, PadTaps::default());
+
+        input.pad(3, Some(jump_and_dash));
+        input.pad(3, None);
+        input.pad(3, Some(jump_and_dash));
+        let reconnected = input.next();
+        assert_eq!(reconnected.pad_taps, PadTaps::default());
+        assert_eq!(reconnected.move_x, -1.);
+        assert_eq!(reconnected.device.pads[3].unwrap().buttons, 0);
+        input.pad(3, Some(released));
+        input.pad(3, Some(jump_and_dash));
+        input.clear_pads();
+        input.pad(3, Some(jump_and_dash));
+        let resumed = input.next();
+        assert_eq!(resumed.pad_taps, PadTaps::default());
+        assert_eq!(resumed.device.pads[3].unwrap().buttons, 0);
     }
 
     #[test]

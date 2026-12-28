@@ -231,6 +231,8 @@ pub const PLAYER_INPUT_SOURCES: &str = "MIR_PLAYER_INPUT_SOURCES_1";
 pub const PLAYER_PAD_MOUSE_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_2";
 /// Player supports normalized touch-zone bindings.
 pub const PLAYER_TOUCH_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_3";
+/// Player supports per-controller local gamepad slots and slot-aware recorded taps.
+pub const PLAYER_LOCAL_PAD_SLOTS: &str = "MIR_PLAYER_LOCAL_PAD_SLOTS_1";
 /// Player marker for project capacities above 4096 entities, 64 components or 64 systems.
 pub const PLAYER_SIZED_CAPACITY: &str = "MIR_PLAYER_SIZED_CAPACITY_1";
 /// Player marker for PNG game icons.
@@ -931,7 +933,7 @@ pub fn web_player_reads_atlas(wasm: &[u8], javascript: &[u8]) -> bool {
 // authored bindings, independently of whether a script reads raw input frames.
 fn input_source_requirements(
     project: &Project,
-) -> [(bool, &'static str, &'static str, &'static str); 3] {
+) -> [(bool, &'static str, &'static str, &'static str); 4] {
     let bindings = &project.settings.bindings;
     [
         (
@@ -954,6 +956,12 @@ fn input_source_requirements(
             PLAYER_TOUCH_INPUT,
             "touch_input_profile",
             "touch input sources",
+        ),
+        (
+            project.uses_player_pad_slots(),
+            PLAYER_LOCAL_PAD_SLOTS,
+            "local_pad_slots_profile",
+            "assigned local gamepad slots",
         ),
     ]
 }
@@ -2134,6 +2142,27 @@ mod tests {
         let error = check_web_player_features(project, &wasm, stale_glue).unwrap_err();
         assert!(error.contains(marker), "{error}");
         error
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assigned_local_pads_require_matching_player_profiles() {
+        let mut project = Project::new("Pads".into(), "starter-2d").unwrap();
+        let controller = project.scene.entities[0].player_controller.as_mut().unwrap();
+        controller.pad_slot = Some(0);
+        assert!(check_web_player_features(&project, b"legacy", b"legacy")
+            .unwrap_err().contains(PLAYER_LOCAL_PAD_SLOTS));
+        let wasm = wat::parse_str(format!(
+            r#"(module (memory 1) (data (i32.const 0) "{PLAYER_LOCAL_PAD_SLOTS}")
+                (func (export "local_pad_slots_profile")))"#
+        )).unwrap();
+        check_web_player_features(&project, &wasm, b"function local_pad_slots_profile()").unwrap();
+        assert!(check_web_player_features(&project, &wasm, b"old glue").is_err());
+        let legacy = format!("{PLAYER_PACKAGE_V4} {PLAYER_RIGIDBODY_CAPABILITY}");
+        let error = check_player_features(legacy.as_bytes(), &project).unwrap_err();
+        assert!(error.contains("assigned local gamepad slots"), "{error}");
+        let current = format!("{legacy} {PLAYER_LOCAL_PAD_SLOTS}");
+        check_player_features(current.as_bytes(), &project).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

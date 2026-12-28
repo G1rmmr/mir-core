@@ -278,6 +278,7 @@ impl Player {
         self.pressed_button = None;
         self.ui_actions.clear();
         self.controls.clear();
+        self.controls.suppress_menu_pad();
         self.record_checkpoint(mir_engine::runtime::checkpoint::Action::ToggleSettings);
         self.runtime.toggle_settings();
         if self.runtime.options.opened {
@@ -309,14 +310,22 @@ impl Player {
         }
         let bindings = &self.project.settings.bindings;
         let samples = self.gamepad_device.sample_slots(true, bindings);
-        let pressed = self.controls.pads(bindings, self.menu_active(), samples);
+        let (changed, taps) = self.gamepad_device.take_pad_updates();
+        self.controls.reset_pad_slots(changed);
+        let menu = self.menu_active();
+        let paused = self.debugger.as_ref().is_some_and(|d| d.blocked());
+        let pressed = self.controls.pads(bindings, menu || paused, samples);
+        if paused {
+            self.controls.suppress_menu_pad();
+        } else if !menu {
+            self.controls.add_pad_taps(taps);
+        }
         if pressed == 0 {
             return;
         }
         self.redraw_dirty = true;
         if pressed & START != 0 || (self.runtime.options.opened && pressed & BACK != 0) {
             self.toggle_settings();
-            self.controls.suppress_menu_pad();
         } else if pressed & SELECT != 0
             && !self.menu_active()
             && !bindings.0.iter().any(|action| action.sources().any(|source| source == "Pad:Select"))
@@ -1079,6 +1088,7 @@ impl ApplicationHandler for Player {
                     {
                         self.set_ui_focus(self.default_menu_focus());
                         self.controls.clear();
+                        self.controls.suppress_menu_pad();
                     }
                     if let (Some(debugger), Some(started)) = (&mut self.debugger, started) {
                         debugger.advanced(started.elapsed(), &self.runtime);
@@ -2009,6 +2019,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_INPUT_SOURCES,
                 mir_engine::package::PLAYER_PAD_MOUSE_INPUT,
                 mir_engine::package::PLAYER_TOUCH_INPUT,
+                mir_engine::package::PLAYER_LOCAL_PAD_SLOTS,
                 mir_engine::package::PLAYER_SIZED_CAPACITY,
                 mir_engine::package::PLAYER_GAME_ICON_SLOTS,
                 mir_engine::package::PLAYER_ANIMATION_VOLUMES,

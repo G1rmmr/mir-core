@@ -1,5 +1,5 @@
 //! Native gamepad polling and feedback. Backend IDs never enter simulation input.
-use super::{Bindings, InputFrame, sources::PadState};
+use super::{Bindings, DeviceInput, InputFrame, PadTaps, sources::PadState};
 use crate::runtime::Input;
 use gilrs::{
     Axis, Button, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder,
@@ -115,6 +115,9 @@ impl Slots {
 pub struct Device {
     backend: Option<Gilrs>,
     slots: Slots,
+    last_samples: [Option<Sample>; 4],
+    changed_slots: u8,
+    pad_taps: PadTaps,
 }
 
 impl Device {
@@ -124,6 +127,9 @@ impl Device {
         Self {
             backend: GilrsBuilder::new().with_force_feedback(false).build().ok(),
             slots: Slots::default(),
+            last_samples: [None; 4],
+            changed_slots: 0,
+            pad_taps: PadTaps::default(),
         }
     }
 
@@ -154,11 +160,19 @@ impl Device {
         self.poll(focused, Some(bindings)).0
     }
 
+    /// Hot-plugged slots and rising presses observed while draining the event queue.
+    /// Consume once after `sample_slots`. Backend identities stay local to the host.
+    pub fn take_pad_updates(&mut self) -> (u8, PadTaps) {
+        (std::mem::take(&mut self.changed_slots), std::mem::take(&mut self.pad_taps))
+    }
+
     fn poll(
         &mut self,
         focused: bool,
         bindings: Option<&Bindings>,
     ) -> ([Option<Sample>; 4], Option<Sample>) {
+        self.changed_slots = 0;
+        self.pad_taps = PadTaps::default();
         let Some(backend) = &mut self.backend else {
             return ([None; 4], None);
         };
@@ -170,13 +184,37 @@ impl Device {
             drain_feedback(&mut output);
         }
         let mut drained = false;
+        let mut levels = DeviceInput::default();
+        for (slot, sample) in self.last_samples.iter().enumerate() {
+            levels.set_pad(slot, sample.map(|(_, _, pad)| pad));
+        }
         for _ in 0..128 {
             let Some(event) = backend.next_event() else {
                 drained = true;
                 break;
             };
+            let id = event.id.into();
+            let slot = self.slots.0.iter().position(|slot| slot.id == Some(id));
             if matches!(event.event, EventType::Disconnected | EventType::Connected) {
-                self.slots.connection_changed(event.id.into());
+                if let Some(slot) = slot {
+                    self.changed_slots |= 1 << slot;
+                    self.pad_taps.set(slot, false, false);
+                }
+                self.slots.connection_changed(id);
+            } else if let (Some(slot), Some(bindings)) = (slot, bindings)
+                && focused
+                && self.slots.0[slot].connected
+                && !self.slots.0[slot].waiting
+                && matches!(
+                    event.event,
+                    EventType::ButtonPressed(..) | EventType::ButtonReleased(..)
+                        | EventType::AxisChanged(..)
+                )
+            {
+                let old = bindings.sample_pad(&levels, slot);
+                let (_, _, state) = read_pad((event.id, backend.gamepad(event.id)));
+                levels.set_pad(slot, Some(state));
+                self.pad_taps.observe(slot, &old, &bindings.sample_pad(&levels, slot));
             }
         }
         // Do not rearm in the middle of draining a backlog after focus loss.
@@ -185,6 +223,14 @@ impl Device {
             first.get_or_insert(*sample);
         });
         let samples = self.slots.update(pads, focused && drained, bindings);
+        for (slot, sample) in samples.iter().enumerate() {
+            if !focused || !drained || sample.is_none()
+                || self.last_samples[slot].map(|(id, _, _)| id) != sample.map(|(id, _, _)| id)
+            {
+                self.pad_taps.set(slot, false, false);
+            }
+        }
+        self.last_samples = samples;
         (samples, first)
     }
 
@@ -673,6 +719,9 @@ mod tests {
         let mut device = Device {
             backend: None,
             slots: Slots::default(),
+            last_samples: [None; 4],
+            changed_slots: 0,
+            pad_taps: PadTaps::default(),
         };
         assert!(device.rumble(4, 1., 1., 100).is_err());
         assert!(device.rumble(0, 1., 1., 100).is_err());

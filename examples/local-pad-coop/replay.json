@@ -1,0 +1,171 @@
+{
+  "version": 2,
+  "segments": [
+    {
+      "ticks": 12,
+      "frame": {
+        "device": {
+          "pads": [
+            {},
+            {},
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 3,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "axes": [
+                32767,
+                0,
+                0,
+                0
+              ]
+            },
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 1,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "axes": [
+                32767,
+                0,
+                0,
+                0
+              ]
+            },
+            null,
+            null
+          ]
+        },
+        "pad_taps": 11
+      }
+    },
+    {
+      "ticks": 8,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "axes": [
+                32767,
+                0,
+                0,
+                0
+              ]
+            },
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 16,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            null,
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 1,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            {},
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 3,
+      "frame": {
+        "device": {
+          "pads": [
+            {
+              "axes": [
+                -32767,
+                0,
+                0,
+                0
+              ]
+            },
+            {
+              "axes": [
+                32767,
+                0,
+                0,
+                0
+              ]
+            },
+            null,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "ticks": 1,
+      "frame": {}
+    }
+  ]
+}

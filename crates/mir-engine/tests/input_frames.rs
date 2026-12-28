@@ -315,3 +315,114 @@ fn canonical_layout_positions_only_room_restarts_like_empty_flow() {
     assert!(!left.room_won() && !right.room_won());
     assert_eq!(checkpoint::state_hash(&left).unwrap(), checkpoint::state_hash(&right).unwrap());
 }
+
+#[test]
+fn local_pad_coop_replay_checkpoint_and_server_movement() {
+    let mut project = Project::new("Local gamepad co-op".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.scene = serde_json::from_str(include_str!(
+        "../../../examples/local-pad-coop/scenes/main.mirscene"
+    )).unwrap();
+    // The saved scene also exercises the native component's optional slot field.
+    project.validate().unwrap();
+    let game = checkpoint::game_id(&project).unwrap();
+    let mut live = Runtime::new(&project).unwrap();
+    let frames = exposure_trace::read_frames_checked(
+        include_bytes!("../../../examples/local-pad-coop/replay.json").as_slice(),
+        |input| {
+            let frame = live.input_frame(input);
+            frame.validate(live.action_count())?;
+            Ok(frame)
+        },
+    ).unwrap();
+    assert_eq!(frames.len(), 45);
+    let mut trace = Trace::default();
+    let positions = |runtime: &Runtime| {
+        let scene = runtime.snapshot();
+        [scene.entities[0].transform.position, scene.entities[1].transform.position]
+    };
+    for (index, recorded) in frames.iter().enumerate() {
+        let before = positions(&live);
+        let mut input = *recorded;
+        // Mixed keyboard/action input and an unused pointer cannot control assigned players.
+        input.move_x = 1.;
+        input.device.set_pointer(0.3, 0.4);
+        let frame = live.observed_frame(&input);
+        assert_eq!(frame.device.pads, recorded.device.pads);
+        assert_eq!(frame.pad_taps, recorded.pad_taps);
+        assert_eq!(frame.device.pointer, None);
+        trace.record(Action::Frame(frame)).unwrap();
+        live.step_frame(1. / 60., &input);
+        let [left, right] = positions(&live);
+        match index + 1 {
+            // Regular movement speed is 4 units/s.
+            15 => {
+                assert!((left[0] - before[0][0] + 4. / 60.).abs() < 0.001);
+                assert!((right[0] - before[1][0] - 4. / 60.).abs() < 0.001);
+            }
+            16 => {
+                assert!((left[0] - before[0][0] + 12. / 60.).abs() < 0.001);
+                assert!((right[0] - before[1][0] - 12. / 60.).abs() < 0.001);
+                assert!(left[1] > before[0][1] + 0.08);
+                assert!((right[1] - before[1][1]).abs() < 0.001);
+            }
+            // Unplug slot 1 after its dash, without affecting slot 0.
+            25 | 40 | 41 => {
+                assert!((left[0] - before[0][0] + 4. / 60.).abs() < 0.001);
+                assert!((right[0] - before[1][0]).abs() < 0.001);
+                assert!((right[1] - before[1][1]).abs() < 0.001);
+            }
+            42 => assert!(right[0] > before[1][0] + 0.06),
+            45 => {
+                assert_eq!(left[0], before[0][0]);
+                assert_eq!(right[0], before[1][0]);
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = checkpoint::encode(&game, 1, &trace, &live).unwrap();
+    let (generation, restored_trace, restored) = checkpoint::restore(&project, &game, &bytes).unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(checkpoint::state_hash(&restored).unwrap(), checkpoint::state_hash(&live).unwrap());
+    assert_eq!(positions(&restored), positions(&live));
+    assert_eq!(restored_trace.preview_at(&project, 16).unwrap().last_input().pad_taps.get(0), (true, true));
+
+    // The server owns movement for assigned actors too, with neutral axes for absent actors.
+    let mut server = Runtime::new(&project).unwrap();
+    let before = positions(&server);
+    server.step_player_movement(1. / 60., &[(project.scene.entities[0].id, [0.5, 0.])]);
+    let after = positions(&server);
+    assert!((after[0][0] - before[0][0] - 2. / 60.).abs() < 0.001);
+    assert_eq!(after[1][0], before[1][0]);
+
+    // A Settings close click takes priority over pad taps sampled on that tick.
+    let mut menu = Runtime::new(&project).unwrap();
+    for frame in &frames[..12] {
+        menu.step_frame(1. / 60., frame);
+    }
+    menu.toggle_settings();
+    let mut close = frames[15];
+    close.clicked_button = menu.options.focus_order().next();
+    let before = positions(&menu);
+    menu.step_frame(1. / 60., &close);
+    assert!(!menu.options.opened);
+    assert_eq!(positions(&menu), before);
+    menu.step_frame(1. / 60., &frames[16]);
+    let resumed = positions(&menu);
+    assert!((resumed[0][0] - before[0][0] + 4. / 60.).abs() < 0.001);
+    assert!((resumed[0][1] - before[0][1]).abs() < 0.001);
+
+    // Assign both entities to the same pad, with their distinct transforms intact.
+    project.scene.entities[1].player_controller.as_mut().unwrap().pad_slot = Some(0);
+    let mut shared = Runtime::new(&project).unwrap();
+    let before = positions(&shared);
+    shared.step_frame(1. / 60., &frames[14]);
+    let after = positions(&shared);
+    for index in 0..2 {
+        assert!((after[index][0] - before[index][0] + 4. / 60.).abs() < 0.001);
+    }
+    let controller = project.scene.entities[1].player_controller.as_mut().unwrap();
+    controller.pad_slot = Some(4);
+    assert!(project.validate().unwrap_err().contains("pad_slot"));
+}

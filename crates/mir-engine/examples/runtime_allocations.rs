@@ -2702,6 +2702,7 @@ fn character_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error:
             ..Default::default()
         });
         e.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed,
             tuning,
             platformer: Some(Platformer {
@@ -2916,6 +2917,7 @@ fn physics_v2_project() -> Result<Project, Box<dyn std::error::Error>> {
         ..Default::default()
     });
     player.player_controller = Some(PlayerController2D {
+        pad_slot: None,
         speed: 5.,
         platformer: Some(Platformer {
             jump_speed: 9.,

@@ -79,6 +79,7 @@ pub(super) struct TickContext<'a> {
     /// Game time stands still this tick: the time scale is 0 or the game is paused.
     pub paused: bool,
     pub input: InputFrame,
+    pub pad_input_blocked: bool,
     pub movement: Option<&'a [(Uuid, [f32; 2])]>,
 }
 
@@ -164,6 +165,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         Continue
     }),
     system("settings_ui", Input, &[], |rt, cx| {
+        cx.pad_input_blocked |= rt.options.opened;
         if rt
             .options
             .activate(&rt.authored, cx.input.clicked_button, &mut rt.graphics)
@@ -229,6 +231,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         &["mir.door_sequence"],
         |rt, cx| {
             if !rt.door_sequences.advance(&rt.authored, &mut cx.input) {
+                cx.pad_input_blocked = true;
                 cx.movement = cx.movement.map(|_| &[][..]);
             }
             Continue
@@ -251,6 +254,13 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         cx.dt = rt.time.game_dt(cx.real_dt, paused);
         cx.game_ticks = rt.time.game_ticks();
         cx.paused = paused || rt.time.paused();
+        if rt.player_pads.is_some() {
+            let blocked = cx.paused
+                || cx.pad_input_blocked
+                || cx.movement.is_some()
+                || rt.live_input_policy().capture_navigation;
+            rt.player_pads.as_mut().unwrap().sample(&cx.input, blocked);
+        }
         rt.elapsed += cx.dt;
         for (index, pool) in &mut rt.particle_pools {
             pool.advance(rt.authored.entities[*index].emitter.as_ref().unwrap(), cx.game_ticks);
@@ -389,6 +399,15 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         }
         for (h, animator) in rt.animators.iter_mut() {
             let entity = &rt.authored.entities[h.slot()];
+            let mut assigned = rt.player_pads.as_ref().and_then(|pads| pads.frame(entity)).copied();
+            if let (Some(input), Some(players)) = (&mut assigned, cx.movement) {
+                let [x, y] = players.iter()
+                    .find_map(|(id, axes)| (*id == entity.id).then_some(*axes))
+                    .unwrap_or_default();
+                input.move_x = super::input_axis(x);
+                input.move_y = super::input_axis(y);
+            }
+            let input = assigned.as_ref().unwrap_or(&cx.input);
             let set = entity.animation_set.as_ref().unwrap();
             let finished = if let Some(states) = rt.exposure_events.get(&h.slot()) {
                 let markers = &states[animator.state_index()];
@@ -400,7 +419,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
                 if animator.take_entry().is_some() && !markers.is_empty() {
                     emit(0);
                 }
-                let finished = animator.advance_with_entries(set, cx.dt, &cx.input, Some(&mut emit));
+                let finished = animator.advance_with_entries(set, cx.dt, input, Some(&mut emit));
                 if let Some(state) = animator.take_entry()
                     && let Some(&Some(event)) = states[state].first()
                 {
@@ -408,7 +427,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
                 }
                 finished
             } else {
-                animator.advance(set, cx.dt, &cx.input)
+                animator.advance(set, cx.dt, input)
             };
             if finished {
                 rt.direction.animation_finished(entity.id);
@@ -490,6 +509,7 @@ impl Runtime {
             game_ticks: 1,
             paused: false,
             input,
+            pad_input_blocked: false,
             movement,
         };
         for system in SYSTEMS {

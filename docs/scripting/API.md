@@ -581,6 +581,11 @@ pub fn on_update(game: &mut Game) {
 
 스키마 v2부터 엔진이 정의한 동작도 엔티티의 `components`에 `mir.` 이름공간 키로 저장합니다. 커스텀 컴포넌트 이름에는 `.`을 쓸 수 없으므로 두 종류가 겹치지 않습니다. 표준 컴포넌트는 `mir.audio_volume`, `mir.dash`, `mir.disc_material`, `mir.door_sequence`, `mir.film_grain`, `mir.glow`, `mir.goal_rule`, `mir.npc_follow`, `mir.npc_guard`, `mir.physics_field`, `mir.player_controller`, `mir.pressure_plate`, `mir.scanlines`, `mir.water`입니다. 값은 스키마 v1에서 같은 이름의 엔티티 필드에 있던 객체 그대로입니다. 켜고 끄기만 하는 `mir.glow`, `mir.film_grain`, `mir.scanlines`, `mir.disc_material`은 빈 객체 `{}`이고, `mir.water`는 `{"phase": 0.0}`입니다.
 
+`mir.player_controller.pad_slot`은 로컬 게임패드 번호(0~3)입니다. `"pad_slot": 0`은 첫 번째 패드만 읽고, 필드를 생략하면 키보드·마우스·터치·첫 번째 패드의 기존 혼합 입력을 읽습니다. 패드가 비어 있는 슬롯의 이동·점프·대시는 중립입니다. 여러 플레이어에게 같은 슬롯을 지정하면 같은 입력을 공유합니다. 지정한 플레이어의 애니메이션도 그 슬롯의 입력을 따릅니다. 프로젝트에 패드 바인딩이 없다면 D패드와 왼쪽 스틱으로 이동하고, 아래쪽 버튼으로 점프하며, 왼쪽 버튼이나 오른쪽 어깨 버튼으로 대시합니다.
+
+입력 녹화의 `frame.pad_taps`는 연결된 슬롯에서 틱 사이에 끝난 점프·대시를 담습니다. 0번 슬롯부터 2비트씩 사용하며 하위 비트는 점프, 상위 비트는 대시입니다. 기록할 누름이 없으면 필드를 생략합니다. [두 플레이어 예제와 녹화](../../examples/local-pad-coop/)에서 동시 대시와 독립 점프를 재현할 수 있습니다.
+
+
 ```json
 {
   "components": {

@@ -5,6 +5,7 @@ mod particle_pool;
 use particles::{DashState, add_particles};
 mod listener;
 mod physics;
+mod player_pads;
 mod rapier;
 pub use rapier::world::queries::{QueryHit, QueryShape};
 /// Geometric tile contact sampled from a physics v2 character's live collider.
@@ -468,6 +469,7 @@ pub struct Runtime {
     pointer_world: Option<[f32; 2]>,
     /// Device samples the project's scripts can read; see [`Runtime::observed_frame`].
     device_reads: scripts::DeviceReads,
+    player_pads: Option<Box<player_pads::PlayerPads>>,
     dashes: SparseSet<DashState>,
     platformers: SparseSet<PlatformState>,
     goals: SparseSet<GoalState>,
@@ -761,6 +763,9 @@ impl Runtime {
             self.overrides.tint.remove(handle);
         }
         self.jump_down = false;
+        if let Some(pads) = &mut self.player_pads {
+            pads.reset();
+        }
         self.diagnostics.clear();
         self.tick_diagnostics = 0;
         self.scene_refusal_reported = false;
@@ -1065,6 +1070,9 @@ impl Runtime {
             self.jump_down = true;
             self.events.suppress_held_jump();
             self.events.script_input.hold_device(&held_device);
+            if let Some(pads) = &mut self.player_pads {
+                pads.sample(&InputFrame { device: held_device, ..Default::default() }, true);
+            }
         }
         for (slot, setting) in [
             &mut self.graphics.gi,
@@ -1132,6 +1140,8 @@ impl Runtime {
             last_input: InputFrame::default(),
             pointer_world: None,
             device_reads,
+            player_pads: project.uses_player_pad_slots()
+                .then(|| Box::new(player_pads::PlayerPads::new(project.settings.bindings.clone()))),
             platformers: SparseSet::new(rows),
             goals: SparseSet::with_dense_capacity(
                 rows,
@@ -1623,17 +1633,19 @@ impl Runtime {
         self.pointer_world
     }
 
-    /// `input` reduced to what a tick of this project can observe, for recording. When no
-    /// compiled script of the project imports a `mir_v2` device read (`input_pointer`,
-    /// `input_pad`, `input_touch`, `input_text`), the raw device sample is cleared: bound
-    /// sources already reached the frame's actions and analog values, so the state replays
-    /// the same. Hosts record this frame, so pointer motion or stick noise that no tick
-    /// observes does not split checkpoint runs. Stepping still receives the full frame, so
-    /// [`last_input`](Self::last_input) keeps it for debugging.
+    /// `input` reduced to what this project can observe, for recording. Without
+    /// script device reads, only pads used by assigned local players remain.
+    /// Stepping still receives the full frame and keeps it in [`last_input`](Self::last_input).
     pub fn observed_frame(&self, input: &InputFrame) -> InputFrame {
         let mut frame = *input;
         if !self.device_reads.any {
             frame.device = Default::default();
+            if self.player_pads.is_some() {
+                frame.device.pads = input.device.pads;
+            }
+        }
+        if self.player_pads.is_none() {
+            frame.pad_taps = Default::default();
         }
         frame
     }

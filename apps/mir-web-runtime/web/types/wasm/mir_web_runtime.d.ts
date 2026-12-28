@@ -11,6 +11,10 @@ export class PlaySession {
     advance_frame(dt: number): void;
     arrows(directions: number): void;
     clear_input(): void;
+    /**
+     * Re-arm pads on both sides of a host-side pause.
+     */
+    clear_pad_input(): void;
     clear_pointer(): void;
     click(id: string): void;
     commit_text(text: string): void;
@@ -121,6 +125,11 @@ export function extended_materials_profile(): string;
  * Capability for extended key bindings and additional input sources.
  */
 export function input_sources_profile(): string;
+
+/**
+ * Capability marker for assigned player pad slots.
+ */
+export function local_pad_slots_profile(): string;
 
 /**
  * Capability for gamepad and mouse bindings and custom deadzones.

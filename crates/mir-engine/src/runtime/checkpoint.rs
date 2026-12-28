@@ -308,6 +308,9 @@ fn hash_scene_fields(runtime: &Runtime, scene: &crate::Scene) -> Result<[u8; 32]
         ),
     )
     .map_err(|error| error.to_string())?;
+    if let Some(pads) = &runtime.player_pads {
+        serde_json::to_writer(&mut hash, &pads.held()).map_err(|error| error.to_string())?;
+    }
     if runtime.events.user_declared() {
         serde_json::to_writer(&mut hash, &runtime.events.user_payload_view())
             .map_err(|error| error.to_string())?;

@@ -249,3 +249,56 @@ fn exposure_events_explicit_direction_entry_is_not_delayed_or_repeated() {
     rt.step(1. / 60., Default::default());
     assert_eq!(sends(rt.events.current()), [(entity, 1)]);
 }
+
+#[test]
+fn local_coop_replay_drives_exposure_events_from_each_players_own_pad() {
+    let mut p = walkers(0);
+    p.settings.two_dimensional = true;
+    p.scene = serde_json::from_str(include_str!(
+        "../../../../examples/local-pad-coop/scenes/main.mirscene"
+    ))
+    .unwrap();
+    let (&asset, animation) = p.animation_assets.iter_mut().next().unwrap();
+    let mut jump = State::new("Jump".into());
+    let mut key = animation.set.states[0].clip.exposures_v1[0].clone();
+    p.events.insert("jumped".into(), Default::default());
+    key.event = Some("jumped".into());
+    jump.clip.looping = false;
+    jump.clip.exposures_v1.push(key);
+    animation.set.states[0].transitions.push(Transition {
+        target: jump.id,
+        enabled: true,
+        condition: Condition::Jump,
+    });
+    animation.set.states.push(jump);
+    for player in &mut p.scene.entities[..2] {
+        player.animation_asset = Some(asset);
+    }
+    let mut rt = Runtime::new(&p).unwrap();
+    let frames = super::exposure_trace::read_frames_checked(
+        include_bytes!("../../../../examples/local-pad-coop/replay.json").as_slice(),
+        |input| Ok(rt.input_frame(input)),
+    )
+    .unwrap();
+    let mut trace = checkpoint::Trace::default();
+    let mut jumps = Vec::new();
+    for (tick, input) in frames.iter().enumerate() {
+        trace
+            .record(checkpoint::Action::Frame(rt.observed_frame(input)))
+            .unwrap();
+        rt.step_frame(1. / 60., input);
+        for (sender, event) in sends(&rt.events.dispatch) {
+            if event == p.event_index("jumped").unwrap() {
+                jumps.push((tick + 1, sender));
+            }
+        }
+    }
+    assert_eq!(jumps, [(17, p.scene.entities[0].id)]);
+    let game = checkpoint::game_id(&p).unwrap();
+    let bytes = checkpoint::encode(&game, 1, &trace, &rt).unwrap();
+    let (_, _, replay) = checkpoint::restore(&p, &game, &bytes).unwrap();
+    assert_eq!(
+        checkpoint::state_hash(&rt).unwrap(),
+        checkpoint::state_hash(&replay).unwrap()
+    );
+}
