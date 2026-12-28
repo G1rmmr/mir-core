@@ -639,7 +639,7 @@ impl Tick<'_> {
         let inputs = vm.inputs();
         let v2 = vm.is_v2();
         self.user_mark = self.events.user.mark();
-        let tween_mark = sinks.time.requests.len();
+        let tween_mark = sinks.time.request_mark();
         let frame = vm.frame_mut();
         frame.tween_draft = None;
         frame.tweens_queued = 0;
@@ -718,7 +718,7 @@ impl Tick<'_> {
             vm.discard_commands();
             self.reject_user_events();
             Self::reject_spawns(vm.frame_mut(), sinks, spawn_mark);
-            sinks.time.requests.truncate(tween_mark);
+            sinks.time.rollback_requests(tween_mark);
         } else {
             for (prefab, reason) in vm.frame_mut().spawn_rejected.drain(..) {
                 self.events
@@ -993,6 +993,9 @@ impl Runtime {
         }
         let presentation = scripts().any(|vm| vm.inputs().presentation);
         let sound = scripts().any(|vm| vm.inputs().sound);
+        if scripts().any(|vm| vm.inputs().tweens) {
+            self.time.reserve_tween_requests();
+        }
         let scene = Rc::new(ScriptScene {
             index: handles.clone(),
             slots: self
@@ -1788,6 +1791,129 @@ pub(super) mod tests {
     use super::*;
 
     const PATH: &str = "scripts/actor.rs";
+
+    fn tween_project(start: &str, update: &str) -> Project {
+        let mut project = Project::new("Queued tweens".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.settings.time.tweens = 1;
+        for (id, name) in [(42, "A"), (43, "B")] {
+            let mut entity = Entity::empty(name, [0.; 3]);
+            entity.id = Uuid::from_u128(id);
+            if id == 42 {
+                entity.script = Some(PATH.into());
+            }
+            project.scene.entities.push(entity);
+        }
+        install(&mut project, &format!(r#"(module
+            (import "mir_v2" "tween_begin" (func $begin (param i64 i64 i32 i32 i32 i32)))
+            (import "mir_v2" "tween_to" (func $to (param f32 f32 f32 f32)))
+            (import "mir_v2" "tween_commit" (func $commit (result i32)))
+            (import "mir_v2" "tween_stop" (func $stop_raw (param i64 i64 i32 i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func $play (param $id i64) (result i32)
+                (call $play_timed (local.get $id) (i32.const 0)))
+            (func $play_timed (param $id i64) (param $real i32) (result i32)
+                (call $begin (local.get $id) (i64.const 0) (i32.const 0) (i32.const 30) (i32.const 0) (local.get $real))
+                (call $to (f32.const 3) (f32.const 0) (f32.const 0) (f32.const 0))
+                (call $commit))
+            (func $stop (param $id i64) (result i32)
+                (call $stop_raw (local.get $id) (i64.const 0) (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+            (func $expect (param i32) (if (i32.eqz (local.get 0)) (then unreachable)))
+            (func (export "mir_start") (param f32 f32 f32 i32 i32) {start})
+            (func (export "mir_fixed_update") (param f32 f32 f32 i32) {update}))"#));
+        project
+    }
+
+    fn tween_targets(world: &Runtime) -> [bool; 2] {
+        [42, 43].map(|id| world.time.tween_running(&crate::time::TweenTarget::Position {
+            entity: Uuid::from_u128(id),
+        }))
+    }
+
+    #[test]
+    fn tween_replacement_and_stop_reserve_distinct_targets_in_order() {
+        for (commands, expected) in [
+            ("(call $expect (call $play (i64.const 42))) (call $expect (call $stop (i64.const 42)))", [false, false]),
+            ("(call $expect (call $stop (i64.const 42))) (call $expect (call $play (i64.const 43)))", [false, true]),
+        ] {
+            let project = tween_project(
+                "(call $expect (call $play (i64.const 42)))",
+                &format!("(if (local.get 3) (then {commands}))"),
+            );
+            for scale in [0, 1000] {
+                let mut world = Runtime::new(&project).unwrap();
+                world.step(1. / 60., Input::default());
+                assert_eq!(tween_targets(&world), [true, false]);
+                world.time.set_scale(scale);
+                world.step(1. / 60., Input { jump: true, ..Default::default() });
+                assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+                assert_eq!(tween_targets(&world), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tween_reactivated_at_zero_scale_uses_its_selected_clock_on_replay() {
+        for real in [0, 1] {
+            let project = tween_project(
+                "(call $expect (call $play (i64.const 42)))",
+                &format!("(if (local.get 3) (then
+                    (call $expect (call $stop (i64.const 42)))
+                    (call $expect (call $play_timed (i64.const 43) (i32.const {real})))))"),
+            );
+            let run = || {
+                let mut world = Runtime::new(&project).unwrap();
+                world.step(1. / 60., Input::default());
+                world.time.set_scale(0);
+                world.step(1. / 60., Input { jump: true, ..Default::default() });
+                world.step(1. / 60., Input::default());
+                assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+                assert_eq!(tween_targets(&world), [false, true]);
+                assert_eq!(logged(&world, Uuid::from_u128(43)) > 0., real == 1);
+                checkpoint::state_hash(&world).unwrap()
+            };
+            assert_eq!(run(), run());
+        }
+    }
+
+    #[test]
+    fn tween_callback_budget_and_traps_restore_prior_callbacks() {
+        let play = "(call $expect (call $play (i64.const 42)))";
+        for (count, trap) in [(64, false), (65, false), (2, true)] {
+            // mir_start has reserved B, but B was not running at callback entry.
+            let commands = format!("(call $expect (i32.eqz (call $stop (i64.const 43)))) {} {}",
+                play.repeat(count - 1), if trap { "unreachable" } else { "" });
+            let project = tween_project("(call $expect (call $play (i64.const 43)))", &commands);
+            let mut world = Runtime::new(&project).unwrap();
+            world.step(1. / 60., Input::default());
+            if count == 64 {
+                assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+                assert_eq!(tween_targets(&world), [true, false]);
+            } else {
+                assert_eq!(tween_targets(&world), [false, true]);
+                assert_eq!(world.diagnostics.len(), 1);
+                if count == 65 {
+                    assert!(world.diagnostics[0].message.contains("at most 64"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tween_full_target_capacity_refuses_only_new_targets_once_per_scene() {
+        let project = tween_project("", r#"
+            (call $expect (call $play (i64.const 42)))
+            (call $expect (i32.eqz (call $play (i64.const 43))))
+            (call $expect (call $play (i64.const 42)))"#);
+        let mut world = Runtime::new(&project).unwrap();
+        for _ in 0..3 {
+            world.step(1. / 60., Input::default());
+            assert_eq!(tween_targets(&world), [true, false]);
+        }
+        assert_eq!(world.diagnostics.len(), 1);
+        assert_eq!(world.diagnostics[0].file, "time");
+    }
 
     fn install(project: &mut Project, wat: &str) {
         project
