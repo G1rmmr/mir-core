@@ -30,6 +30,7 @@ Usage:
   mir build <project> [-o <game.json>] [--canonical-layout] [--report [--json]]
   mir test <project|game.json> <scenario.json> [--player <mir-player>] [--output <dir>]
   mir inspect <session-dir> [--entity <uuid>] [--watch] [--revision <generation>] [--action pause|step|resume|break --event <name>]
+  mir dev <project> --web [--runtime <dir>] [--mcp [--allow <permissions>]]
   mir dev <project> [--trace <new-file.json>] [--inspect [--control] [--save-project]] [--player <mir-player>] [--mcp [--allow <permissions>]]
   mir run <project|game.json> [--inputs <replay.json>] [--frames <n>] [--player <mir-player>]
   mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>] [--input-end <stop|neutral|loop>]
@@ -165,8 +166,8 @@ fn run(raw: Vec<OsString>) -> Result<()> {
         )?),
         "dev" => dev::run(Args::parse(
             rest,
-            &["--player", "--allow", "--trace"],
-            &["--mcp", "--inspect", "--control", "--save-project"],
+            &["--player", "--allow", "--trace", "--runtime"],
+            &["--web", "--mcp", "--inspect", "--control", "--save-project"],
         )?),
         dev::SESSION_FOLDER_COMMAND if rest.is_empty() => dev::maintain_session_folder(),
         "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout", "--report", "--json"])?),
@@ -682,6 +683,16 @@ fn find_player(explicit: Option<PathBuf>) -> Result<PathBuf> {
         })
 }
 
+fn web_runtime(args: &Args) -> Result<PathBuf> {
+    args.value("--runtime")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = std::env::current_exe().ok()?.parent()?.parent()?.join("web");
+            path.join("mir_web_runtime.js").is_file().then_some(path)
+        })
+        .ok_or_else(|| "Web preview/export needs --runtime <dir> containing mir_web_runtime.js and mir_web_runtime_bg.wasm (scripts/build-web.sh)".into())
+}
+
 fn export(args: Args) -> Result<()> {
     args.exact(1)?;
     let root = args.path(0, "project folder")?;
@@ -721,14 +732,7 @@ fn export(args: Args) -> Result<()> {
     };
     match target.as_str() {
         "web" => {
-            let runtime = args
-                .value("--runtime")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    let path = std::env::current_exe().ok()?.parent()?.parent()?.join("web");
-                    path.join("mir_web_runtime.js").is_file().then_some(path)
-                })
-                .ok_or("web export needs --runtime <dir> containing mir_web_runtime.js and mir_web_runtime_bg.wasm (scripts/build-web.sh)")?;
+            let runtime = web_runtime(&args)?;
             let path = mir_project::export::web(project, &session.root, &runtime, &output)?;
             println!("Exported web game to {}", path.display());
         }

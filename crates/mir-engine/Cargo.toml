@@ -65,6 +65,7 @@ mir-fxc = { path = "../mir-fxc", optional = true }
 [dev-dependencies]
 wat = "1"
 pollster = "0.4"
+allocation-counter = "0.8.1"
 
 [[example]]
 name = "tile_stream"

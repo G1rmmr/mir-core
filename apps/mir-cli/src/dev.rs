@@ -4,6 +4,7 @@ use super::{Args, Result, find_player, open};
 mod session_folder;
 mod trace;
 mod wake;
+mod web;
 use mir_mcp_core::{Permission, debug::Debugger, server, tools};
 use mir_project::{
     compiler::{self, PackageCache},
@@ -110,6 +111,11 @@ impl server::Backend for DevBackend {
     }
 }
 
+enum Build {
+    Native(Vec<u8>),
+    Web(tempfile::TempDir),
+}
+
 struct Player(Child);
 impl Drop for Player {
     fn drop(&mut self) {
@@ -123,7 +129,17 @@ impl Drop for Player {
 pub(super) fn run(args: Args) -> Result<()> {
     args.exact(1)?;
     let explicit = args.value("--player").map(PathBuf::from);
-    let player = find_player(explicit)?;
+    let (player, preview) = if args.has("--web") {
+        if explicit.is_some() || args.has("--inspect") || args.value("--trace").is_some() {
+            return Err("--web cannot use native --player, --inspect or --trace".into());
+        }
+        (None, Some(web::Preview::start(super::web_runtime(&args)?)?))
+    } else {
+        if args.value("--runtime").is_some() {
+            return Err("--runtime requires --web".into());
+        }
+        (Some(find_player(explicit)?), None)
+    };
     let mcp = args.has("--mcp");
     if !mcp && args.has("--allow") {
         return Err("--allow requires --mcp".into());
@@ -220,8 +236,13 @@ pub(super) fn run(args: Args) -> Result<()> {
     let mut last_error = None;
     let mut last_stale = None;
     eprintln!(
-        "mir dev: watching {}; close the player to end the session",
-        root.display()
+        "mir dev: watching {}; {} to end the session",
+        root.display(),
+        if preview.is_some() {
+            "press Ctrl+C"
+        } else {
+            "close the player"
+        }
     );
     loop {
         if let Some(t) = &mut trace {
@@ -308,15 +329,20 @@ pub(super) fn run(args: Args) -> Result<()> {
                 if let Some(t) = &mut trace {
                     t.compiling()
                 }
-                let build = compiler::build_development_with_cache(&document, &root, &mut cache)
-                    .and_then(|(game, report)| {
-                        if let Some(t) = &mut trace {
-                            t.compiled(&report)
-                        }
-                        game.to_json()
-                    });
+                let build = if let Some(web) = &preview {
+                    web.build(&document, &root, folder.path()).map(Build::Web)
+                } else {
+                    compiler::build_development_with_cache(&document, &root, &mut cache).and_then(
+                        |(game, report)| {
+                            if let Some(t) = &mut trace {
+                                t.compiled(&report)
+                            }
+                            game.to_json().map(Build::Native)
+                        },
+                    )
+                };
                 match build {
-                    Ok(bytes) => {
+                    Ok(build) => {
                         let session = shared
                             .lock()
                             .map_err(|_| "Development session is unavailable")?;
@@ -344,55 +370,64 @@ pub(super) fn run(args: Args) -> Result<()> {
                             generation = generation
                                 .checked_add(1)
                                 .ok_or("Development generation exhausted")?;
-                            let publish_start = trace.as_ref().map(|_| SystemTime::now());
-                            let package = folder.publish(generation, &bytes)?;
-                            if let (Some(t), Some(start)) = (&mut trace, publish_start) {
-                                t.publish(generation, start)
+                            match build {
+                                Build::Web(site) => {
+                                    preview.as_ref().unwrap().publish(generation, site)
+                                }
+                                Build::Native(bytes) => {
+                                    let publish_start = trace.as_ref().map(|_| SystemTime::now());
+                                    let package = folder.publish(generation, &bytes)?;
+                                    if let (Some(t), Some(start)) = (&mut trace, publish_start) {
+                                        t.publish(generation, start)
+                                    }
+                                    if let Some(signal) = &publication {
+                                        let _ = signal.try_send(());
+                                    }
+                                    if child.is_none() {
+                                        let mut command = Command::new(player.as_ref().unwrap());
+                                        command
+                                            .arg(&package)
+                                            .arg("--dev-session")
+                                            .arg(folder.path())
+                                            .env("MIR_DEV_WAKE", "1")
+                                            .stdin(Stdio::piped())
+                                            .stdout(Stdio::inherit());
+                                        command.env_remove("MIR_DEV_TIMING");
+                                        if trace.is_some() {
+                                            command
+                                                .env("MIR_DEV_TIMING", "1")
+                                                .env("MIR_RENDER_PROFILE", "1");
+                                        }
+                                        command
+                                            .env_remove("MIR_LIVE")
+                                            .env_remove("MIR_EDITOR_DEBUG_PIPE");
+                                        if inspect {
+                                            command.env(
+                                                "MIR_LIVE",
+                                                if control { "control" } else { "read" },
+                                            );
+                                        }
+                                        if mcp {
+                                            command.stdout(Stdio::null());
+                                        }
+                                        let mut process =
+                                            Player(command.spawn().map_err(|e| {
+                                                format!("Cannot start player: {e}")
+                                            })?);
+                                        publication =
+                                            process.0.stdin.take().map(wake::publication_pipe);
+                                        child = Some(process);
+                                    }
+                                    eprintln!(
+                                        "mir dev: revision {revision}, generation {generation}; {}",
+                                        if generation == 1 {
+                                            "initial build"
+                                        } else {
+                                            "published change; player decides preserve or restart"
+                                        }
+                                    );
+                                }
                             }
-                            if let Some(signal) = &publication {
-                                let _ = signal.try_send(());
-                            }
-                            if child.is_none() {
-                                let mut command = Command::new(&player);
-                                command
-                                    .arg(&package)
-                                    .arg("--dev-session")
-                                    .arg(folder.path())
-                                    .env("MIR_DEV_WAKE", "1")
-                                    .stdin(Stdio::piped())
-                                    .stdout(Stdio::inherit());
-                                command.env_remove("MIR_DEV_TIMING");
-                                if trace.is_some() {
-                                    command
-                                        .env("MIR_DEV_TIMING", "1")
-                                        .env("MIR_RENDER_PROFILE", "1");
-                                }
-                                command
-                                    .env_remove("MIR_LIVE")
-                                    .env_remove("MIR_EDITOR_DEBUG_PIPE");
-                                if inspect {
-                                    command
-                                        .env("MIR_LIVE", if control { "control" } else { "read" });
-                                }
-                                if mcp {
-                                    command.stdout(Stdio::null());
-                                }
-                                let mut process = Player(
-                                    command
-                                        .spawn()
-                                        .map_err(|e| format!("Cannot start player: {e}"))?,
-                                );
-                                publication = process.0.stdin.take().map(wake::publication_pipe);
-                                child = Some(process);
-                            }
-                            eprintln!(
-                                "mir dev: revision {revision}, generation {generation}; {}",
-                                if generation == 1 {
-                                    "initial build"
-                                } else {
-                                    "published change; player decides preserve or restart"
-                                }
-                            );
                         }
                     }
                     Err(e) => {
