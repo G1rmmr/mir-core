@@ -48,7 +48,7 @@ fn pack(c: Vec4) -> [u8; 4] {
     ]
 }
 
-/// Bake a static source-over group, back to front. The view is [left,bottom,right,top].
+/// Bake a static source-over group, back to front. The view is `[left, bottom, right, top]`.
 /// Each sample retains its own coverage until every layer is composited.
 /// Returns straight sRGB for normal MIR PNG import. Bake only when the group changes.
 pub fn rasterize_vector_group(
