@@ -111,6 +111,16 @@ column ranges when the compiler or reader can locate them. Unknown positions
 are null. The process exits unsuccessfully on errors; warnings do not fail
 the check. Plain `mir check` still uses its original text output.
 
+For browser development, run `scripts/build-web.sh` and then
+`mir dev my-game --web --runtime target/mir-web-player`. If the distribution
+includes a sibling `web` directory next to `bin`, omit `--runtime`. Open the
+printed loopback URL. The page waits for a successful web export and checks
+for a new generation every 350 ms. A failed edit leaves the previous game
+running. Each new generation reloads the whole page and resets game state.
+Only the current export is served. Use Ctrl+C to stop the server. After
+replacing runtime files, restart the command. Live inspection, player overrides
+and frame tracing require the native player.
+
 For native development, `mir dev` watches the project source directories, debounces
 saves, and keeps the last successful game while an invalid edit is being fixed.
 A successful source change restarts the game state inside the existing player
