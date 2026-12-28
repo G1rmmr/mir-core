@@ -189,3 +189,79 @@ fn main() {
             .success()
     );
 }
+
+#[test]
+fn web_publishes_only_stable_exports() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("game");
+    let log = tmp.path().join("dev.log");
+    let exe = env!("CARGO_BIN_EXE_mir");
+    assert!(
+        Command::new(exe)
+            .arg("new")
+            .arg(&project)
+            .args(["--name", "Original", "--template", "empty"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(tmp.path().join("mir_web_runtime.js"), "export default 0;").unwrap();
+    fs::write(
+        tmp.path().join("mir_web_runtime_bg.wasm"),
+        b"\0asm\x01\0\0\0",
+    )
+    .unwrap();
+    let _process = Process(
+        Command::new(exe)
+            .arg("dev")
+            .arg(&project)
+            .args(["--web", "--runtime"])
+            .arg(tmp.path())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| read(&log).contains("web generation 1;"));
+    let host = read(&log)
+        .split("http://")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(host.starts_with("127.0.0.1:"));
+    let get = |path: &str| {
+        let mut s = std::net::TcpStream::connect(&host).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(get("/").contains("<base href=\"/1/\">"));
+    assert!(get("/1/game.json").contains("Original"));
+    assert!(get("/1/wasm/mir_web_runtime_bg.wasm").contains("application/wasm"));
+    for path in [
+        "/mir.project.toml",
+        "/1/../dev.log",
+        "/1/%2e%2e/dev.log",
+        "/1/scripts/test.rs",
+    ] {
+        assert!(get(path).starts_with("HTTP/1.1 404"));
+    }
+    let manifest = project.join("mir.project.toml");
+    let saved = read(&manifest);
+    fs::write(&manifest, "[").unwrap();
+    wait_for(|| read(&log).contains("retaining last successful game"));
+    assert!(get("/generation").ends_with("\r\n\r\n1"));
+    assert!(get("/1/game.json").contains("Original"));
+    fs::write(&manifest, saved.replace("Original", "Revised")).unwrap();
+    wait_for(|| read(&log).contains("web generation 2;"));
+    assert!(get("/1/game.json").starts_with("HTTP/1.1 404"));
+    let updated = get("/2/game.json");
+    assert!(updated.contains("Cache-Control: no-store") && updated.contains("Revised"));
+    thread::sleep(Duration::from_millis(500));
+    assert!(get("/generation").ends_with("\r\n\r\n2"));
+}

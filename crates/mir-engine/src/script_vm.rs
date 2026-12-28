@@ -1218,6 +1218,36 @@ impl ScriptVm {
         Ok(())
     }
 
+    /// Test-only counter migration into a fresh candidate. Never transfer guest memory.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn stage_counter_v2(
+        &mut self,
+        old: &Self,
+        versions: (u32, u32),
+    ) -> Result<(), &'static str> {
+        if versions != (1, 2)
+            || !self.is_v2
+            || !old.is_v2
+            || self.entity.is_none()
+            || old.entity.is_none()
+            || self.system.is_some()
+            || old.system.is_some()
+            || self.store.data().random.is_some()
+            || old.store.data().random.is_some()
+            || Lifecycle::ALL
+                .into_iter()
+                .any(|cb| self.has_lifecycle(cb) != old.has_lifecycle(cb))
+        {
+            return Err("restart or replay required");
+        }
+        let ticks = old.state_slots()[0];
+        if !ticks.is_finite() || ticks < 0. || ticks.fract() != 0. {
+            return Err("invalid counter");
+        }
+        self.store.data_mut().state[3] = ticks;
+        Ok(())
+    }
+
     /// The `set_state` slots.
     pub(crate) fn state_slots(&self) -> &[f64; 32] {
         &self.store.data().state
