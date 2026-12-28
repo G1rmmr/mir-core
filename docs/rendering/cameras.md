@@ -118,6 +118,40 @@ Output targets are prepared for the configured camera count, and each
 camera uses two persistent textures. Single-view scenes without capture
 references keep the existing direct rendering path.
 
+## Screen pixels to world rays
+
+Rust hosts can use `View::screen_ray(x, y, width, height)` for either an
+orthographic 2D view or a perspective 3D view. Pass positions and dimensions
+in output pixels with the origin at the top left. The frontmost overlay
+whose clip contains the pixel supplies the projection. When no overlay
+covers the pixel, the primary view supplies it if the pixel is visible.
+The result carries the selected authored camera ID when one exists.
+
+The ray starts on the world-space near plane. Its direction is normalized
+and its length measures the distance to the far plane in world units.
+Invalid coordinates, invisible pixels and degenerate projections return
+`None`. Framed views test against their rounded, half-open raster clip.
+Views without framing keep scene picking's inclusive viewport edges.
+
+The following function intersects the visible ray segment with the world
+plane at `z = 0`.
+
+```rust
+use mir_engine::camera::View;
+
+fn on_world_plane(view: &View, x: f32, y: f32, width: f32, height: f32) -> Option<[f32; 3]> {
+    let ray = view.screen_ray(x, y, width, height)?;
+    if ray.direction.z == 0.0 {
+        return None;
+    }
+    let distance = -ray.origin.z / ray.direction.z;
+    if !(0.0..=ray.length).contains(&distance) {
+        return None;
+    }
+    Some((ray.origin + ray.direction * distance).to_array())
+}
+```
+
 The layer mask is a draw mask and leaves physics and scene-wide lighting
 unchanged. Camera cuts in director sequences temporarily take over camera
 presentation. Secondary views rebase inherited parallax to their own

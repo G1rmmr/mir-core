@@ -51,7 +51,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 pub mod prelude {
     pub use crate::{
         AssetId, ContactInfo, Easing, EntityId, Event, EventKind, Game, PrefabId, Query, QueryHit,
-        QueryShape, SceneHandle, Spawn, SpawnRejection, StateAddress, StateValue, Text, TouchPhase,
+        MAX_OVERLAPS, QueryShape, SceneHandle, Spawn, SpawnRejection, StateAddress, StateValue, Text, TouchPhase,
         TouchPoint, Tween, TweenProperty, UserEvent,
     };
 }
@@ -86,8 +86,11 @@ impl QueryShape {
     }
 }
 
-/// The first solid collider hit by a physics v2 query.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Maximum number of distinct contacts in one overlap query.
+pub const MAX_OVERLAPS: usize = 32;
+
+/// A solid collider hit by a physics v2 query.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct QueryHit {
     /// The body, or `None` for a tile. A miss returns no `QueryHit` at all.
     pub entity: Option<EntityId>,
@@ -107,13 +110,17 @@ impl QueryHit {
         if query(words.as_mut_ptr()) == 0 {
             return None;
         }
+        Some(Self::decode(words))
+    }
+
+    fn decode(words: [u32; 9]) -> Self {
         let [a, b, c, d, px, py, nx, ny, fraction] = words;
-        Some(Self {
+        Self {
             entity: optional_id(u64::from(a) | u64::from(b) << 32, u64::from(c) | u64::from(d) << 32),
             point: [px, py].map(f32::from_bits),
             normal: [nx, ny].map(f32::from_bits),
             fraction: f32::from_bits(fraction),
-        })
+        }
     }
 }
 
@@ -371,6 +378,10 @@ mod host_v2 {
         ) -> i32;
         pub fn overlap_shape(
             kind: u32, sx: f32, sy: f32, angle: f32, x: f32, y: f32, mask: u32, out: *mut u32,
+        ) -> i32;
+        pub fn overlap_shape_into(
+            kind: u32, sx: f32, sy: f32, angle: f32, x: f32, y: f32, mask: u32,
+            out: *mut u32, capacity: u32,
         ) -> i32;
         pub fn event_contact(index: usize, out: *mut f32) -> i32;
         pub fn set_rotation(lo: u64, hi: u64, x: f32, y: f32, z: f32, w: f32);
@@ -728,6 +739,25 @@ impl Game {
         QueryHit::read(|out| unsafe {
             host_v2::overlap_shape(kind, sx, sy, angle, center[0], center[1], layer_mask, out)
         })
+    }
+
+    /// Write distinct solid overlaps in slot order with tiles grouped last.
+    /// Returns (written, truncated). Up to [MAX_OVERLAPS] entries are written.
+    pub fn overlap_shape_into(
+        &self, shape: QueryShape, center: [f32; 2], layer_mask: u32, output: &mut [QueryHit],
+    ) -> (usize, bool) {
+        let (kind, sx, sy, angle) = shape.parameters();
+        let capacity = output.len().min(MAX_OVERLAPS);
+        let mut words = [[0u32; 9]; MAX_OVERLAPS];
+        let result = unsafe {
+            host_v2::overlap_shape_into(kind, sx, sy, angle, center[0], center[1],
+                layer_mask, words.as_mut_ptr().cast(), capacity as u32)
+        };
+        let count = (result as usize & 255).min(capacity);
+        for (dst, src) in output[..count].iter_mut().zip(words.iter()) {
+            *dst = QueryHit::decode(*src);
+        }
+        (count, result & 256 != 0)
     }
 
     /// Read a declared game variable. Values carry between scenes.

@@ -304,6 +304,8 @@ pub const PLAYER_PHYSICS_V2: &str = "MIR_PHYSICS_V2_1";
 pub const PLAYER_PHYSICS_DYNAMICS: &str = "MIR_PHYSICS_DYNAMICS_1";
 /// Player support for shape-aware sensors, goals, queries and contact details.
 pub const PLAYER_PHYSICS_QUERIES: &str = "MIR_PHYSICS_QUERIES_1";
+/// Supports the bounded mir_v2 overlap_shape_into import.
+pub const PLAYER_MULTI_OVERLAP: &str = "MIR_MULTI_OVERLAP_1";
 /// Player capability for the pathless kinematic placement script import.
 pub const PLAYER_PHYSICS_TELEPORT: &str = "MIR_PHYSICS_TELEPORT_1";
 /// Player marker for latched pressure plates and pushable props.
@@ -1858,6 +1860,15 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
         })
     {
         return Err("Rebuild the player template for Rust physics query imports".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !project.rust_modules.is_empty()
+        && !includes(PLAYER_MULTI_OVERLAP)
+        && project.rust_modules.values().any(|encoded| {
+            STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_multi_overlap_host(&bytes))
+        })
+    {
+        return Err("Rebuild the player template for overlap_shape_into (MIR_MULTI_OVERLAP_1)".into());
     }
     Ok(())
 }

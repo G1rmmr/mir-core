@@ -1589,6 +1589,33 @@ mod tests {
     }
 
     #[test]
+    fn overlap_results_follow_the_new_identity_after_slot_reuse() {
+        use crate::runtime::{QueryHit, QueryShape};
+        let (mut project, _, _) = shooter();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let mut runtime = Runtime::new(&project).unwrap();
+        let mut hits = [QueryHit::default(); 2];
+        let mut query = |runtime: &Runtime| {
+            let result = runtime.overlap_shape_into(
+                QueryShape::Circle { radius: 1. }, [1.5, 2.], u32::MAX, Uuid::nil(), &mut hits,
+            );
+            assert!(!result.1 && result.0 <= 1);
+            (result.0 == 1).then_some(hits[0].entity)
+        };
+        press(&mut runtime, true);
+        press(&mut runtime, false);
+        let first = query(&runtime).unwrap();
+        assert!(runtime.spawner.as_mut().unwrap().request_despawn(first));
+        press(&mut runtime, false);
+        assert_eq!(query(&runtime), None);
+        press(&mut runtime, true);
+        press(&mut runtime, false);
+        let next = query(&runtime).unwrap();
+        assert_ne!(first, next);
+        assert_eq!(next, spawned(&runtime).iter().find(|e| e.body.is_some()).unwrap().id);
+    }
+
+    #[test]
     fn despawn_frees_the_slot_for_reuse_with_a_new_id_and_detaches_children() {
         let (mut project, _, gun) = shooter();
         let first = Uuid::from_u128(PREFAB_SPAWN_PREFIX | 1);

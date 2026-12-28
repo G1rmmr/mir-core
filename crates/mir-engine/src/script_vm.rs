@@ -66,7 +66,7 @@ fn is_world_read_import(name: &str) -> bool {
 }
 
 fn is_physics_query(name: &str) -> bool {
-    matches!(name, "raycast_hit" | "shape_cast" | "overlap_shape")
+    matches!(name, "raycast_hit" | "shape_cast" | "overlap_shape" | "overlap_shape_into")
 }
 
 fn is_game_command_import(name: &str) -> bool {
@@ -93,6 +93,11 @@ pub(crate) fn requires_dynamics_host(bytes: &[u8]) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn requires_teleport_host(bytes: &[u8]) -> bool {
     imports_host(bytes, |name| name == "teleport_kinematic")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn requires_multi_overlap_host(bytes: &[u8]) -> bool {
+    imports_host(bytes, |name| name == "overlap_shape_into")
 }
 
 /// Detect optional physics query imports even without an authored collider.
@@ -3104,6 +3109,13 @@ fn physics_output(memory: &mut [u8], ptr: u32, bytes: usize) -> Result<&mut [u8]
         .ok_or_else(|| host_error("Physics result is outside guest memory."))
 }
 
+fn overlap_output(memory: &mut [u8], ptr: u32, capacity: usize) -> Result<&mut [u8], Error> {
+    if capacity > crate::runtime::MAX_OVERLAPS {
+        return Err(host_error("Too many physics query results."));
+    }
+    physics_output(memory, ptr, capacity * 36)
+}
+
 fn write_geometry(output: &mut [u8], point: [f32; 2], normal: [f32; 2], value: f32) {
     let fields = [point[0], point[1], normal[0], normal[1], value];
     for (word, number) in output.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
@@ -3172,6 +3184,30 @@ fn register_physics_queries(linker: &mut Linker<Host>) -> Result<(), Error> {
                 world.overlap_shape(shape, [x, y], mask, frame.entity)
             });
             write_query_hit(memory, out, hit)
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "overlap_shape_into",
+        |mut caller: Caller<Host>, kind: u32, sx: f32, sy: f32, angle: f32,
+         x: f32, y: f32, mask: u32, out: u32, capacity: u32| -> Result<i32, Error> {
+            use crate::runtime::{MAX_OVERLAPS, QueryHit};
+            let (memory, host) = parts(&mut caller)?;
+            let capacity = capacity as usize;
+            let bytes = overlap_output(memory, out, capacity)?;
+            let frame = &host.frame;
+            let (Some(world), Some(shape)) = (&frame.world, query_shape(kind, sx, sy, angle)) else {
+                return Ok(0);
+            };
+            let mut hits = [QueryHit::default(); MAX_OVERLAPS];
+            let (count, truncated) = world.overlap_shape_into(
+                shape, [x, y], mask, frame.entity, &mut hits[..capacity],
+            );
+            for (dst, hit) in bytes.chunks_exact_mut(36).zip(&hits[..count]) {
+                write_query_hit(dst, 0, Some(*hit))?;
+            }
+            // Low byte is the count, bit 8 signals an omitted distinct hit.
+            Ok(count as i32 | (i32::from(truncated) << 8))
         },
     )?;
     linker.func_wrap(
@@ -4067,6 +4103,18 @@ mod tests {
     }
 
     #[test]
+    fn overlap_output_checks_the_entire_guest_slice_before_writing() {
+        use crate::runtime::MAX_OVERLAPS;
+        let mut memory = [0x55; MAX_OVERLAPS * 36];
+        for (ptr, capacity) in [(1, MAX_OVERLAPS), (u32::MAX, 1), (0, MAX_OVERLAPS + 1), (0, usize::MAX)] {
+            assert!(overlap_output(&mut memory, ptr, capacity).is_err());
+            assert!(memory.iter().all(|b| *b == 0x55));
+        }
+        assert_eq!(overlap_output(&mut memory, 0, MAX_OVERLAPS).unwrap().len(), memory.len());
+        assert!(overlap_output(&mut memory, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn query_results_distinguish_tiles_from_misses_and_reject_short_buffers_atomically() {
         let tile = crate::runtime::QueryHit {
             entity: Uuid::nil(),
@@ -4346,6 +4394,7 @@ mod tests {
             ("apply_impulse", "(param i64 i64 f32 f32)", |i| !i.transforms),
             ("raycast_hit", "(param f32 f32 f32 f32 i32 i32) (result i32)", |i| i.world_read),
             ("shape_cast", "(param i32 f32 f32 f32 f32 f32 f32 f32 i32 i32) (result i32)", |i| i.world_read),
+            ("overlap_shape_into", "(param i32 f32 f32 f32 f32 f32 i32 i32 i32) (result i32)", |i| i.world_read),
             ("overlap_shape", "(param i32 f32 f32 f32 f32 f32 i32 i32) (result i32)", |i| i.world_read),
             ("event_contact", "(param i32 i32) (result i32)", |i| i.events && !i.world_read),
             ("query_begin", "(param i32 i32) (result i32)", |i| i.query),

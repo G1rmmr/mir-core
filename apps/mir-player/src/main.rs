@@ -2075,6 +2075,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_PHYSICS_V2,
                 mir_engine::package::PLAYER_PHYSICS_DYNAMICS,
                 mir_engine::package::PLAYER_PHYSICS_QUERIES,
+                mir_engine::package::PLAYER_MULTI_OVERLAP,
                 mir_engine::package::PLAYER_PHYSICS_TELEPORT,
                 mir_engine::package::PLAYER_INTERACTIVE_PROPS,
                 mir_engine::package::PLAYER_SMOOTH_SPRITES,

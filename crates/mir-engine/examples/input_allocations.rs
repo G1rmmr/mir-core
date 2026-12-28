@@ -1,7 +1,8 @@
-//! Allocation gate for device capture, fixed ticks and indexed checkpoint recording.
+//! Allocation gate for device capture, fixed ticks, checkpoint recording and screen rays.
 //! Run with cargo run -p mir-engine --release --example input_allocations.
 use mir_engine::{
     Project,
+    camera::{CameraOverlay, View},
     input::{Bindings, DeviceInput, FrameEdges, InputFrame, TouchPhase, sources::PadState},
     runtime::{
         Runtime,
@@ -219,7 +220,49 @@ fn local_pad_allocations() -> Result<(), String> {
     Ok(())
 }
 
+fn screen_ray_allocations() {
+    let overlay = CameraOverlay {
+        effects: Default::default(),
+        camera_id: uuid::Uuid::new_v4(),
+        center: [4., 0., 0.],
+        zoom: 3.,
+        framing: mir_engine::camera::CameraFraming2D {
+            viewport: Some([0.5, 0., 0.5, 1.]),
+            ..Default::default()
+        },
+        parallax_delta: [0.; 2],
+    };
+    let view = View {
+        overlays: [Some(overlay), None, None],
+        ..Default::default()
+    };
+    let perspective = View {
+        mode: "3d".into(),
+        ..Default::default()
+    };
+    const PASSES: usize = 1024;
+    let calls = CALLS.load(Ordering::Relaxed);
+    let bytes = BYTES.load(Ordering::Relaxed);
+    for _ in 0..PASSES {
+        for (view, x, id) in [
+            (&view, 320., None),
+            (&view, 960., Some(overlay.camera_id)),
+            (&perspective, 640., None),
+        ] {
+            let ray = black_box(view)
+                .screen_ray(black_box(x), 360., 1280., 720.)
+                .unwrap();
+            assert_eq!(black_box(ray).camera_id, id);
+        }
+    }
+    let calls = CALLS.load(Ordering::Relaxed) - calls;
+    let bytes = BYTES.load(Ordering::Relaxed) - bytes;
+    println!("screen rays={} calls={calls} bytes={bytes}", PASSES * 3);
+    assert_eq!((calls, bytes), (0, 0), "screen ray allocated");
+}
+
 fn main() -> Result<(), String> {
+    screen_ray_allocations();
     const WARMUP: u32 = 240;
     // End on a press to check a populated device sample after replay.
     const MEASURED: u32 = 36_001;

@@ -428,6 +428,19 @@ fn no_overlays(overlays: &[Option<CameraOverlay>; MAX_SCREEN_CAMERAS - 1]) -> bo
     overlays.iter().all(Option::is_none)
 }
 
+/// The world-space segment visible through one output pixel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRay {
+    /// Identity of the authored camera supplying the projection, if any.
+    pub camera_id: Option<uuid::Uuid>,
+    /// World position on the near clipping plane.
+    pub origin: Vec3,
+    /// Unit vector from the near plane toward the far plane.
+    pub direction: Vec3,
+    /// Distance along the direction from the near plane to the far plane, in world units.
+    pub length: f32,
+}
+
 /// A render camera: an orthographic 2D view or an orbiting 3D view. Missing fields take the
 /// defaults of a 2D view at the origin with zoom 6.
 #[derive(Clone, Serialize, Deserialize)]
@@ -662,6 +675,74 @@ impl View {
         self.pick_visible(scene, x, y, width, height, |_| true)
             .map(|id| id.to_string())
     }
+
+    /// Unprojects a pixel into the visible world segment of the frontmost camera.
+    ///
+    /// The origin of the viewport is its top left. All inputs are in output pixels.
+    /// As in scene picking, unframed edges are inclusive. Framed views use the
+    /// half-open clip of the rounded raster size. The primary view is the fallback
+    /// wherever no overlay clip contains the pixel. Returns `None` when the pixel
+    /// or projection is invalid, or the chosen view's clip excludes the pixel.
+    pub fn screen_ray(&self, x: f32, y: f32, width: f32, height: f32) -> Option<ScreenRay> {
+        self.screen_ray_and_overlay(x, y, width, height)
+            .map(|(ray, _)| ray)
+    }
+
+    fn screen_ray_and_overlay(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Option<(ScreenRay, Option<View>)> {
+        if ![x, y, width, height].into_iter().all(f32::is_finite)
+            || width <= 0.
+            || height <= 0.
+            || !(0.0..=width).contains(&x)
+            || !(0.0..=height).contains(&y)
+        {
+            return None;
+        }
+        let (raster_width, raster_height) = (width.round() as u32, height.round() as u32);
+        let overlay = self.overlay_at_pixel(x, y, raster_width, raster_height);
+        let view = overlay.as_ref().unwrap_or(self);
+        let projection = if view.framing.has_projection() {
+            if view.mode != "3d"
+                && !view.frame_2d(raster_width, raster_height).fits_point(x, y)
+            {
+                return None;
+            }
+            view.matrix_for_size(raster_width, raster_height)
+        } else {
+            let aspect = width / height;
+            if !aspect.is_finite() || aspect <= 0. {
+                return None;
+            }
+            view.matrix(aspect)
+        };
+        let determinant = projection.determinant();
+        if !determinant.is_finite() || determinant == 0. {
+            return None;
+        }
+        let inverse = projection.inverse();
+        let (nx, ny) = (x / width * 2. - 1., 1. - y / height * 2.);
+        let origin = inverse.project_point3(Vec3::new(nx, ny, 0.));
+        let segment = inverse.project_point3(Vec3::new(nx, ny, 1.)) - origin;
+        let length = segment.length();
+        if !origin.is_finite() || !length.is_finite() || length <= 0. {
+            return None;
+        }
+        Some((
+            ScreenRay {
+                camera_id: view.camera_id,
+                origin,
+                direction: segment / length,
+                length,
+            },
+            overlay,
+        ))
+    }
+
     /// Like [`View::pick`], considering only entities for which `visible` returns `true`.
     ///
     /// Returns `None` for non-finite input, a non-positive viewport size or a point outside the
@@ -675,32 +756,17 @@ impl View {
         height: f32,
         visible: impl Fn(uuid::Uuid) -> bool,
     ) -> Option<uuid::Uuid> {
-        if ![x, y, width, height].into_iter().all(f32::is_finite)
-            || width <= 0.
-            || height <= 0.
-            || !(0.0..=width).contains(&x)
-            || !(0.0..=height).contains(&y)
-        {
-            return None;
-        }
-        if let Some(view) = self.overlay_at_pixel(x, y, width.round() as u32, height.round() as u32) {
-            return view.pick_visible(scene, x, y, width, height, visible);
-        }
-        if self.mode != "3d" && self.framing.has_projection()
-            && self.pointer_world_2d(x, y, width.round() as u32, height.round() as u32).is_none()
-        {
-            return None;
-        }
-        let inverse = if !self.framing.has_projection() { self.matrix(width / height) }
-            else { self.matrix_for_size(width.round() as u32, height.round() as u32) }.inverse();
-        let near = inverse.project_point3(Vec3::new(x / width * 2. - 1., 1. - y / height * 2., 0.));
-        let far = inverse.project_point3(Vec3::new(x / width * 2. - 1., 1. - y / height * 2., 1.));
-        let segment = far - near;
-        let length = segment.length();
-        if !length.is_finite() || length <= 0. {
-            return None;
-        }
-        let direction = segment / length;
+        let (ray, overlay) = self.screen_ray_and_overlay(x, y, width, height)?;
+        overlay.as_ref().unwrap_or(self).pick_ray(scene, ray, visible)
+    }
+
+    fn pick_ray(
+        &self,
+        scene: &Scene,
+        ray: ScreenRay,
+        visible: impl Fn(uuid::Uuid) -> bool,
+    ) -> Option<uuid::Uuid> {
+        let ScreenRay { origin: near, direction, length, .. } = ray;
         let mut transforms = crate::scene::WorldTransforms::default();
         transforms.update(scene);
         transforms.apply_camera_parallax(scene, Vec2::from(self.parallax_delta));
@@ -1029,6 +1095,196 @@ mod tests {
         assert!(response(&p).1[0] > normal[0] && normal[0] > 6.);
         p.scene.entities[3].camera = None;
         assert_eq!(response(&p).1, [-6., 2., 0.]);
+    }
+
+    #[test]
+    fn picking_includes_exact_float_edges_and_skips_hidden_entities() {
+        let mut scene = Project::new("Edges".into(), "empty").unwrap().scene;
+        let view = View::default();
+        let sprite = |name| Entity::sprite(name, [0.; 3], [1000., 1000., 1.], [1.; 4]);
+        scene.entities = vec![sprite("Visible"), sprite("Hidden")];
+        let visible = scene.entities[0].id;
+        let (w, h) = (100.75, 80.25);
+        for (x, y, expected) in [
+            (w / 2., h / 2., Some(visible)),
+            (0., 0., Some(visible)),
+            (w, h, Some(visible)),
+            (101., h, None),
+            (w, 80.5, None),
+        ] {
+            assert_eq!(view.pick_visible(&scene, x, y, w, h, |id| id == visible), expected);
+            assert_eq!(view.screen_ray(x, y, w, h).is_some(), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn picking_routes_through_clipped_rotated_overlays_in_paint_order() {
+        use crate::tilemap::Layer;
+        let mut scene = Project::new("Stacked viewports".into(), "empty").unwrap().scene;
+        let overlay = |center, clip| CameraOverlay {
+            effects: CameraEffects::default(),
+            camera_id: uuid::Uuid::new_v4(),
+            center: [center, 0., 0.],
+            zoom: 3.,
+            framing: CameraFraming2D {
+                rotation: std::f32::consts::FRAC_PI_2,
+                virtual_resolution: Some([100, 100]),
+                resolution_policy: ResolutionPolicy::Letterbox,
+                viewport: Some([0.25, 0., 0.5, 1.]),
+                clip,
+                layer_mask: Some(1 << 1),
+                ..Default::default()
+            },
+            parallax_delta: [0.; 2],
+        };
+        let lower = overlay(20., None);
+        let upper = overlay(40., Some([0.5, 0., 0.5, 1.]));
+        let view = View { overlays: [Some(lower), Some(upper), None], ..Default::default() };
+        let sprite = |center, layer| {
+            let mut sprite = Entity::sprite("Target", [center, 0., 0.], [12., 12., 1.], [1.; 4]);
+            sprite.draw_layer = Some(layer);
+            sprite
+        };
+        let mut primary = sprite(0., Layer::Ground);
+        primary.visual.as_mut().unwrap().size = [30., 30., 1.];
+        scene.entities = vec![
+            primary,
+            sprite(20., Layer::Ground),
+            sprite(40., Layer::Ground),
+            sprite(40., Layer::Background),
+        ];
+        for (x, y, index) in [
+            (0., 50., 0),
+            (50., 50., 1),
+            (99., 50., 1),
+            (100., 50., 2),
+            (149., 99., 2),
+            (150., 50., 0),
+            (100., 100., 0),
+        ] {
+            assert_eq!(
+                view.pick_visible(&scene, x, y, 200., 100., |_| true),
+                Some(scene.entities[index].id),
+                "{x}, {y}",
+            );
+            let ray = view.screen_ray(x, y, 200., 100.).unwrap();
+            assert_eq!(ray.camera_id, [None, Some(lower.camera_id), Some(upper.camera_id)][index]);
+            if let Some(pointer) = view.pointer_world_2d(x, y, 200, 100) {
+                let point = ray.origin - ray.direction * (ray.origin.z / ray.direction.z);
+                assert!(point.truncate().abs_diff_eq(Vec2::from(pointer), 1e-5));
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_picking_prefers_nearer_visible_geometry() {
+        let mut scene = Project::new("Perspective depth".into(), "empty").unwrap().scene;
+        let view = View { mode: "3d".into(), yaw: 0., pitch: 0., ..Default::default() };
+        let cube = |z| {
+            let mut entity = Entity::sprite("Cube", [0., 0., z], [1.; 3], [1.; 4]);
+            entity.visual.as_mut().unwrap().shape = Shape::Cube;
+            entity
+        };
+        scene.entities = vec![cube(2.), cube(0.)];
+        let near = scene.entities[0].id;
+        let far = scene.entities[1].id;
+        for (x, y, show_near, expected) in [
+            (80., 60., true, Some(near)),
+            (80., 60., false, Some(far)),
+            (0., 0., true, None),
+        ] {
+            assert_eq!(
+                view.pick_visible(&scene, x, y, 160., 120., |id| id != near || show_near),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn screen_ray_follows_orthographic_rotation_and_virtual_resolution() {
+        let view = View {
+            camera_id: Some(uuid::Uuid::new_v4()),
+            center: [11., 17., 2.],
+            framing: CameraFraming2D {
+                rotation: 0.7,
+                virtual_resolution: Some([320, 180]),
+                resolution_policy: ResolutionPolicy::IntegerScale,
+                clip: Some([0.25, 0., 0.5, 1.]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (x, y, visible) in [
+            (239., 120., false),
+            (240., 119., false),
+            (240., 120., true),
+            (400., 300., true),
+            (559., 479., true),
+            (560., 479., false),
+            (559., 480., false),
+        ] {
+            let pointer = view.pointer_world_2d(x, y, 800, 600);
+            let ray = view.screen_ray(x, y, 800., 600.);
+            assert_eq!((pointer.is_some(), ray.is_some()), (visible, visible), "{x}, {y}");
+            if let (Some(pointer), Some(ray)) = (pointer, ray) {
+                assert_eq!(ray.camera_id, view.camera_id);
+                assert!(ray.direction.abs_diff_eq(Vec3::NEG_Z, 1e-5));
+                let distance = (view.center[2] - ray.origin.z) / ray.direction.z;
+                assert!((0. ..=ray.length).contains(&distance));
+                let hit = ray.origin + ray.direction * distance;
+                assert!(hit.truncate().abs_diff_eq(Vec2::from(pointer), 1e-5));
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_screen_ray_reprojects_to_the_same_pixel() {
+        let view = View {
+            mode: "3d".into(),
+            center: [1., 2., 3.],
+            ..Default::default()
+        };
+        let (width, height) = (640.25, 480.75);
+        let matrix = view.matrix(width / height);
+        for (x, y) in [(0., 0.), (100.5, 250.25), (width / 2., height / 2.), (width, height)] {
+            let ray = view.screen_ray(x, y, width, height).unwrap();
+            assert_eq!(ray.camera_id, None);
+            assert!((ray.direction.length() - 1.).abs() < 1e-6);
+            assert!(matrix.project_point3(ray.origin).z.abs() < 1e-4);
+            assert!((matrix.project_point3(ray.origin + ray.direction * ray.length).z - 1.).abs() < 1e-5);
+            for fraction in [0.01, 0.75] {
+                let point = ray.origin + ray.direction * (ray.length * fraction);
+                let ndc = matrix.project_point3(point);
+                let pixel = Vec2::new((ndc.x + 1.) * width * 0.5, (1. - ndc.y) * height * 0.5);
+                // The far plane is 100,000 times farther away than the near plane.
+                // Allow subpixel error from the existing f32 inverse projection.
+                assert!(pixel.abs_diff_eq(Vec2::new(x, y), 0.05), "{pixel:?} vs {x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn screen_ray_rejects_invalid_coordinates_and_degenerate_views() {
+        let view = View::default();
+        for (x, y, width, height) in [
+            (f32::NAN, 0., 100., 100.),
+            (0., f32::INFINITY, 100., 100.),
+            (-1., 0., 100., 100.),
+            (0., 101., 100., 100.),
+            (0., 0., 0., 100.),
+            (0., 0., 100., -1.),
+            (0., 0., f32::NAN, 100.),
+            (0., 0., f32::MAX, f32::MIN_POSITIVE),
+        ] {
+            assert!(view.screen_ray(x, y, width, height).is_none());
+        }
+        let collapsed = View { center: [0., 0., f32::MAX], ..View::default() };
+        assert!(collapsed.screen_ray(50., 50., 100., 100.).is_none());
+        let clipped = View {
+            framing: CameraFraming2D { clip: Some([0., 0., 0.001, 1.]), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(clipped.screen_ray(0., 0., 100., 100.).is_none());
     }
 
     #[test]
