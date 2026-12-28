@@ -75,6 +75,17 @@ struct Table {
 }
 
 impl Bindless {
+    pub(super) fn without_textures(&self) -> Self {
+        Self {
+            slots: self.slots,
+            layout: self.layout.clone(),
+            pipelines: self.pipelines.clone(),
+            table: None,
+            ids: ArrayVec::new(),
+            pages: 0,
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn slots(&self) -> usize { self.slots }
 

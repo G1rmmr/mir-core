@@ -11,12 +11,12 @@ texts of these crates. `mir export` writes `THIRD-PARTY-NOTICES.txt` next to eve
 with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 ([generated copy](crates/mir-project/src/export/THIRD-PARTY-NOTICES.txt)).
 
-514 crates.
+520 crates.
 
 | License | Crates |
 | --- | ---: |
-| MIT OR Apache-2.0 | 243 |
-| MIT | 73 |
+| MIT OR Apache-2.0 | 244 |
+| MIT | 76 |
 | Apache-2.0 OR MIT | 29 |
 | MIT/Apache-2.0 | 28 |
 | Apache-2.0 WITH LLVM-exception | 25 |
@@ -25,7 +25,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 11 |
 | MPL-2.0 | 11 |
 | Apache-2.0/MIT | 8 |
-| Zlib OR Apache-2.0 OR MIT | 7 |
+| Zlib OR Apache-2.0 OR MIT | 8 |
 | BSD-3-Clause | 5 |
 | Unlicense OR MIT | 5 |
 | ISC | 4 |
@@ -36,6 +36,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | BSD-2-Clause OR MIT OR Apache-2.0 | 2 |
 | BSD-3-Clause OR Apache-2.0 | 2 |
 | BSD-3-Clause OR MIT OR Apache-2.0 | 2 |
+| CC0-1.0 | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Zlib OR Apache-2.0 | 2 |
 | Unlicense/MIT | 2 |
@@ -46,7 +47,6 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | Apache-2.0 / MIT | 1 |
 | Apache-2.0 AND MIT | 1 |
 | Apache-2.0 OR GPL-2.0-only | 1 |
-| CC0-1.0 | 1 |
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
@@ -233,6 +233,8 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
 | js-sys | 0.3.106 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | khronos-egl | 6.0.0 | MIT/Apache-2.0 | https://github.com/timothee-haudebourg/khronos-egl |
+| kqueue | 1.2.1 | MIT | https://gitlab.com/rust-kqueue/rust-kqueue |
+| kqueue-sys | 1.1.2 | MIT | https://gitlab.com/rust-kqueue/rust-kqueue-sys |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | leb128fmt | 0.1.0 | MIT OR Apache-2.0 | https://github.com/bluk/leb128fmt |
 | lewton | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustAudio/lewton |
@@ -260,6 +262,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | mint | 0.5.9 | MIT | https://github.com/kvark/mint |
+| mio | 1.2.6 | MIT | https://github.com/tokio-rs/mio |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |
 | multi-stash | 0.2.0 | MIT/Apache-2.0 | https://github.com/robbepop/multi-stash |
 | multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/multiversion_no_op |
@@ -273,6 +276,8 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 | https://github.com/rust-mobile/ndk |
 | nix | 0.31.4 | MIT | https://github.com/nix-rust/nix |
 | nom | 7.1.3 | MIT | https://github.com/Geal/nom |
+| notify | 8.2.2 | CC0-1.0 | https://github.com/notify-rs/notify.git |
+| notify-types | 2.3.1 | MIT OR Apache-2.0 | https://github.com/notify-rs/notify.git |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | https://github.com/rust-num/num-complex |
 | num-derive | 0.4.2 | MIT OR Apache-2.0 | https://github.com/rust-num/num-derive |
 | num-derive | 0.5.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num-derive |
@@ -286,6 +291,7 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | objc2 | 0.5.3 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-app-kit | 0.2.2 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
+| objc2-core-services | 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |
 | objc2-encode | 4.1.0 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-foundation | 0.2.2 | MIT | https://github.com/madsmtm/objc2 |
 | objc2-io-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2 |

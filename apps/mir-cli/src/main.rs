@@ -2,6 +2,8 @@
 //! and serve a project's tools to MCP clients.
 mod build_report;
 mod dev;
+mod inspect;
+mod scenario;
 mod replay_diff;
 
 use mir_engine::{
@@ -26,7 +28,9 @@ Usage:
   mir check <project> [--json]
   mir ide <project>
   mir build <project> [-o <game.json>] [--canonical-layout] [--report [--json]]
-  mir dev <project> [--player <mir-player>] [--mcp [--allow <permissions>]]
+  mir test <project|game.json> <scenario.json> [--player <mir-player>] [--output <dir>]
+  mir inspect <session-dir> [--entity <uuid>] [--watch] [--revision <generation>] [--action pause|step|resume|break --event <name>]
+  mir dev <project> [--trace <new-file.json>] [--inspect [--control] [--save-project]] [--player <mir-player>] [--mcp [--allow <permissions>]]
   mir run <project|game.json> [--inputs <replay.json>] [--frames <n>] [--player <mir-player>]
   mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>] [--input-end <stop|neutral|loop>]
   mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player>]
@@ -148,7 +152,22 @@ fn run(raw: Vec<OsString>) -> Result<()> {
         "new" => new(Args::parse(rest, &["--name", "--template"], &[])?),
         "check" => check(Args::parse(rest, &[], &["--json"])?),
         "ide" => ide::generate(Args::parse(rest, &[], &[])?),
-        "dev" => dev::run(Args::parse(rest, &["--player", "--allow"], &["--mcp"])?),
+        "test" => scenario::run(Args::parse(rest, &["--player", "--output"], &[])?).map_err(|e| {
+            let argv = std::env::args_os()
+                .map(|v| format!("'{}'", v.to_string_lossy().replace('\'', "'\\''")))
+                .collect::<Vec<_>>();
+            format!("{e}\nReproduce: {}", argv.join(" "))
+        }),
+        "inspect" => inspect::run(Args::parse(
+            rest,
+            &["--entity", "--action", "--event", "--revision"],
+            &["--watch"],
+        )?),
+        "dev" => dev::run(Args::parse(
+            rest,
+            &["--player", "--allow", "--trace"],
+            &["--mcp", "--inspect", "--control", "--save-project"],
+        )?),
         dev::SESSION_FOLDER_COMMAND if rest.is_empty() => dev::maintain_session_folder(),
         "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout", "--report", "--json"])?),
         "run" => play(Args::parse(

@@ -10,6 +10,7 @@ repository.workspace = true
 publish = false
 
 [features]
+live-inspect = []
 default = ["post-fx", "audio"]
 post-fx = ["mir-engine/post-fx"]
 audio = ["mir-engine/native-audio"]

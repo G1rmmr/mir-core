@@ -429,12 +429,8 @@ const MANIFEST: &str = "mir.project.toml";
 const SCENE: &str = "scenes/main.mirscene";
 
 /// The manifest as JSON, so that its schema version can be read before any typed value.
-fn manifest_value(root: &Path) -> Result<serde_json::Value, String> {
-    let text = String::from_utf8(read_limited(
-        &confined(root, MANIFEST, false)?,
-        MAX_OWNED_FILE_BYTES,
-    )?)
-    .map_err(|e| e.to_string())?;
+fn parse_manifest(bytes: Vec<u8>) -> Result<serde_json::Value, String> {
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     toml::from_str(&text).map_err(|e| e.to_string())
 }
 
@@ -451,6 +447,16 @@ fn refuse_newer(document: &serde_json::Value) -> Result<Option<u32>, String> {
 /// any version newer than this build. Returns the manifest's version, or `None` when the
 /// manifest cannot be read; opening reports that error itself. Nothing is written.
 fn disk_schema_version(root: &Path) -> Result<Option<u32>, String> {
+    check_recovery_versions(root)?;
+    let bytes = confined(root, MANIFEST, false)
+        .and_then(|path| read_limited(&path, MAX_OWNED_FILE_BYTES));
+    match bytes.and_then(parse_manifest) {
+        Ok(manifest) => refuse_newer(&manifest),
+        Err(_) => Ok(None),
+    }
+}
+
+fn check_recovery_versions(root: &Path) -> Result<(), String> {
     for record in [".mir/recovery/session.json", PENDING_SAVE] {
         let Ok(path) = confined(root, record, false) else {
             continue;
@@ -467,10 +473,7 @@ fn disk_schema_version(root: &Path) -> Result<Option<u32>, String> {
         // were a bare project.
         refuse_newer(value.get("project").unwrap_or(&value))?;
     }
-    match manifest_value(root) {
-        Ok(manifest) => refuse_newer(&manifest),
-        Err(_) => Ok(None),
-    }
+    Ok(())
 }
 
 fn take_array(
@@ -490,8 +493,32 @@ fn read_project_files(
     root: &Path,
     conflict: Option<&crate::asset_files::Marker>,
 ) -> Result<(Project, bool), String> {
-    let mut manifest = manifest_value(root)?;
-    let version = mir_engine::migrate::version(&manifest, &mir_engine::migrate::PROJECT).ok();
+    let (project, graph, _) = read_project_snapshot(root, conflict, None)?;
+    Ok((project, graph))
+}
+
+/// Reload records the hashes of the bytes actually parsed, before migration.
+/// Opening a recovery conflict can read stashed files, so it keeps its separate
+/// baseline of the files at their live paths.
+fn read_project_snapshot(
+    root: &Path,
+    conflict: Option<&crate::asset_files::Marker>,
+    mut baseline: Option<&mut BTreeMap<String, String>>,
+) -> Result<(Project, bool, Option<u32>), String> {
+    let mut read = |relative: &str, path: &Path, limit| {
+        let bytes = read_limited(path, limit)?;
+        if let Some(hashes) = baseline.as_deref_mut() {
+            hashes.insert(relative.to_owned(), digest(&bytes));
+        }
+        Ok::<_, String>(bytes)
+    };
+    let bytes = read(
+        MANIFEST,
+        &confined(root, MANIFEST, false)?,
+        MAX_OWNED_FILE_BYTES,
+    )?;
+    let mut manifest = parse_manifest(bytes)?;
+    let version = refuse_newer(&manifest)?;
     let fields = manifest
         .as_object_mut()
         .ok_or("Unsupported project manifest")?;
@@ -523,12 +550,6 @@ fn read_project_files(
         Some(marker) => marker.source_path(root, relative),
         None => confined(root, relative, false),
     };
-    let read_json = |relative: &str, limit: u64| -> Result<serde_json::Value, String> {
-        let bytes = read_limited(&source_path(relative)?, limit)?;
-        mir_engine::migrate::read_document(&mut serde_json::Deserializer::from_slice(&bytes))
-            .map_err(|e| format!("{relative}: {e}"))
-    };
-    fields.insert("scene".into(), read_json(SCENE, MAX_SCENE_BYTES)?);
     let mut sources = serde_json::Map::new();
     for path in scripts {
         let path = path
@@ -536,13 +557,20 @@ fn read_project_files(
             .ok_or("Project manifest scripts must be paths")?
             .to_owned();
         mir_engine::validate_script_path(&path)?;
-        let source = String::from_utf8(read_limited(
+        let source = String::from_utf8(read(
+            &path,
             &source_path(&path)?,
             mir_engine::MAX_SCRIPT_BYTES as u64,
         )?)
         .map_err(|e| e.to_string())?;
         sources.insert(path, source.into());
     }
+    let mut read_json = |relative: &str, limit: u64| -> Result<serde_json::Value, String> {
+        let bytes = read(relative, &source_path(relative)?, limit)?;
+        mir_engine::migrate::read_document(&mut serde_json::Deserializer::from_slice(&bytes))
+            .map_err(|e| format!("{relative}: {e}"))
+    };
+    fields.insert("scene".into(), read_json(SCENE, MAX_SCENE_BYTES)?);
     fields.insert("scripts".into(), sources.into());
     if scene_graph {
         fields.insert(
@@ -573,7 +601,11 @@ fn read_project_files(
         if prefabs.contains_key(&id.to_string()) {
             return Err(format!("Duplicate prefab ID: {id}"));
         }
-        let bytes = read_limited(&confined(root, &relative, false)?, MAX_PREFAB_BYTES)?;
+        let bytes = read(
+            &relative,
+            &confined(root, &relative, false)?,
+            MAX_PREFAB_BYTES,
+        )?;
         let prefab =
             mir_engine::Prefab::from_file(&bytes).map_err(|e| format!("{relative}: {e}"))?;
         if prefab.id != id {
@@ -622,7 +654,7 @@ fn read_project_files(
         })
         .unwrap_or_else(|| error.to_string())
     })?;
-    Ok((project, scene_graph))
+    Ok((project, scene_graph, version))
 }
 
 /// Copies the project files that a save replaces into a new folder under `.mir/backup/`,
@@ -952,18 +984,14 @@ impl ProjectSession {
         if self.recovered || self.recovery_conflict || self.editor.revision != self.editor.saved_revision {
             return Err("External changes conflict with unsaved recovery; save or resolve the draft before reloading".into());
         }
-        let version = disk_schema_version(&self.root)?;
-        let (project, graph) = read_project_files(&self.root, None)?;
+        check_recovery_versions(&self.root)?;
+        let mut baseline = BTreeMap::new();
+        let (project, _, version) = read_project_snapshot(&self.root, None, Some(&mut baseline))?;
         if project.id != self.editor.project.id {
             return Err("Project identity changed; end the development session and reopen it".into());
         }
-        let baseline = project_hashes(&self.root, &project, graph)?;
-        // An external writer does not share the lock. Do not associate a document
-        // read before a rename/save with the hashes read after it.
-        let (confirmed, confirmed_graph) = read_project_files(&self.root, None)?;
-        if confirmed != project || confirmed_graph != graph {
-            return Err("Project files changed while reloading; waiting for a stable save".into());
-        }
+        // The final baseline check below compares every source against its
+        // original bytes, including files renamed during parsing.
         let mut editor = Editor::new(project)?;
         let revision = self.editor.revision.checked_add(1).ok_or("Project revision exhausted")?;
         editor.revision = revision;
@@ -1487,6 +1515,40 @@ mod tests {
         drop(session);
         assert_eq!(ProjectSession::open(&root).unwrap().editor.project.settings, expected);
     }
+    #[test]
+    fn reload_tracks_the_original_bytes_and_rejects_intervening_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("flow");
+        let mut project = Project::new("Route".into(), "scene-flow-2d").unwrap();
+        let script = "scripts/a.rs";
+        project.scripts.insert(script.into(), "// one".into());
+        let mut session = ProjectSession::create(&root, project).unwrap();
+        let mut hashes = BTreeMap::new();
+        let (snapshot, graph, _) =
+            read_project_snapshot(&session.root, None, Some(&mut hashes)).unwrap();
+        assert!(graph);
+        assert_eq!(hashes, project_hashes(&session.root, &snapshot, graph).unwrap());
+        // Even semantically identical files must conflict after a rename.
+        let manifest = root.join(MANIFEST);
+        let mut bytes = fs::read(&manifest).unwrap();
+        bytes.extend_from_slice(b"\n# resaved\n");
+        atomic_write(&manifest, &bytes).unwrap();
+        assert!(checked_baseline(&session.root, &hashes, None).is_err());
+        assert!(session.refresh_saved_files().unwrap());
+        assert_eq!(session.baseline[MANIFEST], digest(&bytes));
+        let revision = session.editor.revision;
+        let scene = fs::read(root.join(SCENE)).unwrap();
+        fs::write(root.join(SCENE), "{").unwrap();
+        fs::write(root.join(script), "// two").unwrap();
+        assert!(session.refresh_saved_files().is_err());
+        assert_eq!(session.editor.revision, revision);
+        assert_eq!(session.editor.project.scripts[script], "// one");
+        fs::write(root.join(SCENE), scene).unwrap();
+        assert!(session.refresh_saved_files().unwrap());
+        assert_eq!(session.editor.project.scripts[script], "// two");
+        assert!(!session.refresh_saved_files().unwrap());
+    }
+
     #[test]
     fn scene_graph_save_reopen_and_undo_preserve_start_and_loading_scene() {
         let temp = tempfile::tempdir().unwrap();

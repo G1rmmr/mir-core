@@ -114,6 +114,24 @@ fn initialize_with<T>(
     }
 }
 
+// AppKit can block before the first window callback in a session with no GPU.
+// Only replay captures need this preflight. The surface still decides whether
+// the selected adapter can actually present a frame.
+#[cfg(target_os = "macos")]
+pub fn check_capture_adapter(choice: Option<GraphicsApi>, saved: GraphicsApi) -> Result<(), String> {
+    initialize(choice, saved, |backends| {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        if instance.enumerate_adapters(backends).is_empty() {
+            return Err("No compatible GPU adapter for rendering".into());
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("Capture unavailable before window creation: {e}"))
+}
+
 pub fn renderer_error(error: String) -> String {
     if error.contains("No compatible GPU adapter for rendering") {
         format!("{error}. MIR requires a graphics adapter; --probe-graphics checks availability.")

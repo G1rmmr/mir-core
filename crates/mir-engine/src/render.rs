@@ -243,6 +243,7 @@ struct TextureBinding<'a> {
     smooth_sampler: Option<&'a wgpu::Sampler>,
 }
 
+#[derive(Clone)]
 struct GpuTexture {
     quality: Option<Box<sprite_quality::Filtered>>,
     view: wgpu::TextureView,
@@ -262,6 +263,7 @@ struct MaterialSlot {
 
 /// The sprite pipelines of one shader, indexed by [`crate::BlendMode`]. Alpha is always
 /// built; another mode is built when a loaded game uses it, or at its first draw.
+#[derive(Clone)]
 struct MaterialPipelines {
     shader: wgpu::ShaderModule,
     msdf: bool,
@@ -391,6 +393,7 @@ fn material_shader(source: &str) -> Result<String, String> {
 const FULLSCREEN_SHADER: &str = include_str!("render/fullscreen.wgsl");
 const SCANLINES_SHADER: &str = include_str!("scanlines.wgsl");
 
+#[derive(Clone)]
 struct PrimitivePipelines {
     sprites: MaterialPipelines,
     msdf: MaterialPipelines,
@@ -436,6 +439,7 @@ impl PrimitivePipelines {
     }
 }
 
+#[derive(Clone)]
 struct OverlayPipelines {
     post: wgpu::RenderPipeline,
     grain: wgpu::RenderPipeline,
@@ -1147,6 +1151,7 @@ impl Renderer {
             device_lost,
             (adapter_name, adapter_backend, sprite_views),
             DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
+            None,
         ).await
     }
 
@@ -1161,6 +1166,7 @@ impl Renderer {
         device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
         (adapter_name, adapter_backend, sprite_views): (String, wgpu::Backend, SpriteViews),
         options: DeviceRenderOptions,
+        previous: Option<&Self>,
     ) -> Result<Self, String> {
         let DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
         let _ = (timing, bindless_requested);
@@ -1170,15 +1176,16 @@ impl Renderer {
         }
         let format = config.format;
         let required_features = device.features();
-        let offscreen = surface
-            .is_none()
+        // A replacement borrows the live device and format. It needs fresh mutable
+        // state, but not a second set of compiled pipelines or a throwaway target.
+        let offscreen = (surface.is_none() && previous.is_none())
             .then(|| Self::color_target(&device, &config));
         let camera = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera"),
             contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let create_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Camera layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -1191,6 +1198,7 @@ impl Renderer {
                 count: None,
             }],
         });
+        let layout = previous.map_or_else(create_layout, |r| r.vector_camera_layout.clone());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Camera"),
             layout: &layout,
@@ -1199,7 +1207,7 @@ impl Renderer {
                 resource: camera.as_entire_binding(),
             }],
         });
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let create_texture_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Sprite texture layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -1260,17 +1268,20 @@ impl Renderer {
                 },
             ],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let texture_layout = previous.map_or_else(create_texture_layout, |r| r.texture_layout.clone());
+        let create_sampler = || device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Sprite nearest clamp sampler"),
             ..Default::default()
         });
-        let transport_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = previous.map_or_else(create_sampler, |r| r.sampler.clone());
+        let create_transport_sampler = || device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Linear clamp for light fields and UI"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let white = Self::upload_texture(
+        let transport_sampler = previous.map_or_else(create_transport_sampler, |r| r.transport_sampler.clone());
+        let create_white = || Self::upload_texture(
             &device,
             &queue,
             TextureBinding {
@@ -1283,6 +1294,7 @@ impl Renderer {
             &[255; 4],
             false,
         );
+        let white = previous.map_or_else(create_white, |r| r.white.clone());
         let light_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Polar blocker depths and owners"),
             size: wgpu::Extent3d {
@@ -1302,7 +1314,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&[[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let lamp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let create_lamp_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Surface illumination"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -1337,6 +1349,7 @@ impl Renderer {
                 },
             ],
         });
+        let lamp_layout = previous.map_or_else(create_lamp_layout, |r| r.lamp_layout.clone());
         let depth_view = light_depth.create_view(&Default::default());
         let lamp_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Surface illumination"),
@@ -1356,17 +1369,20 @@ impl Renderer {
                 },
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let create_pipeline_layout = || device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("MIR pipeline layout"),
             bind_group_layouts: &[&layout, &texture_layout, &lamp_layout, &texture_layout],
             push_constant_ranges: &[],
         });
+        let pipeline_layout = previous.map_or_else(create_pipeline_layout, |r| r.primitive_layout.clone());
         let game_hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Game HUD pipeline layout"),
             bind_group_layouts: &[&layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let bindless = if let Some(slots) = bindless_slots {
+        let bindless = if let Some(old) = previous {
+            old.bindless.as_ref().map(bindless::Bindless::without_textures)
+        } else if let Some(slots) = bindless_slots {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let table = bindless::Bindless::new(&device, slots, format, sprite_views, &layout, &lamp_layout, &texture_layout);
             let error = device.pop_error_scope().await;
@@ -1380,16 +1396,23 @@ impl Renderer {
         };
         let selective = adapter_backend == wgpu::Backend::Dx12;
         let parallel_pipelines = selective && startup::parallel_enabled(&device);
-        let primitives = PrimitivePipelines::new(
-            &device, &pipeline_layout, &game_hud_layout, format, (!selective).then_some(0),
-            primitive_source(DEFAULT_MATERIAL, sprite_views),
-        );
-        let overlays = (!selective).then(|| {
-            OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None)
-        });
+        let (primitives, overlays) = if let Some(old) = previous {
+            (old.primitives.clone(), old.overlays.clone())
+        } else {
+            let primitives = PrimitivePipelines::new(
+                &device, &pipeline_layout, &game_hud_layout, format, (!selective).then_some(0),
+                primitive_source(DEFAULT_MATERIAL, sprite_views),
+            );
+            let overlays = (!selective).then(|| {
+                OverlayPipelines::new(&device, format, adapter_backend, SCANLINES_SHADER, None)
+            });
+            (primitives, overlays)
+        };
         let capacity = 1;
         let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-        let visibility = if enable_visibility {
+        let visibility = if let Some(old) = previous {
+            old.visibility.as_ref().map(visibility::Visibility::without_buffers)
+        } else if enable_visibility {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let visibility = visibility::Visibility::new(&device);
             let error = device.pop_error_scope().await;
@@ -2022,27 +2045,7 @@ impl Renderer {
         if self.surface.is_none() || self.is_device_lost() {
             return Err("Development presentation surface is unavailable".into());
         }
-        #[cfg(feature = "render-profiling")]
-        let bindless_requested = self.bindless_requested;
-        #[cfg(not(feature = "render-profiling"))]
-        let bindless_requested = self.bindless.is_some();
-        let mut staged = pollster::block_on(Self::from_device(
-            RenderSurface {
-                surface: None,
-                config: self.config.clone(),
-                canvas_config: self.canvas_config.clone(),
-            },
-            self.device.clone(), self.queue.clone(), self.device_lost.clone(),
-            (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
-            DeviceRenderOptions {
-                timing: self.timing_mode,
-                enable_visibility: self.visibility.is_some(),
-                distance_field_supported: self.distance_field_supported,
-                radiance_supported: self.radiance_supported,
-                bindless_requested,
-                bindless_slots: self.bindless.as_ref().map(bindless::Bindless::slots),
-            },
-        ))?;
+        let mut staged = self.stage_development_renderer()?;
         staged.set_distance_shadow_mode(self.distance_mode);
         staged.set_radiance_cascade_quality(self.radiance_quality);
         staged.set_material_programs_enabled(!baseline);
@@ -2064,6 +2067,37 @@ impl Renderer {
         staged.presented_frames = self.presented_frames;
         *self = staged;
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_development_renderer(&self) -> Result<Self, String> {
+        // Active shader overrides must be revalidated against the new package.
+        #[cfg(feature = "shader-hot-reload")]
+        let previous = self.shader_overrides.is_none().then_some(self);
+        #[cfg(not(feature = "shader-hot-reload"))]
+        let previous = Some(self);
+        #[cfg(feature = "render-profiling")]
+        let bindless_requested = self.bindless_requested;
+        #[cfg(not(feature = "render-profiling"))]
+        let bindless_requested = self.bindless.is_some();
+        pollster::block_on(Self::from_device(
+            RenderSurface {
+                surface: None,
+                config: self.config.clone(),
+                canvas_config: self.canvas_config.clone(),
+            },
+            self.device.clone(), self.queue.clone(), self.device_lost.clone(),
+            (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
+            DeviceRenderOptions {
+                timing: self.timing_mode,
+                enable_visibility: self.visibility.is_some(),
+                distance_field_supported: self.distance_field_supported,
+                radiance_supported: self.radiance_supported,
+                bindless_requested,
+                bindless_slots: self.bindless.as_ref().map(bindless::Bindless::slots),
+            },
+            previous,
+        ))
     }
 
     /// Prepare native Play and exported games, staging tile-only textures for the visible chunks.
@@ -4582,6 +4616,65 @@ mod tests {
         let dual = SpriteViews::for_adapter(Flags::VIEW_FORMATS);
         assert_eq!(dual, SpriteViews::SrgbAndLinear);
         assert_eq!(dual.formats(), &[wgpu::TextureFormat::Rgba8Unorm]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn development_staging_reuses_pipelines_but_isolates_package_resources() {
+        use crate::{Entity, Project, package::GamePackage, texture::{DecodedTexture, TextureAsset, encode_png}};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let id = Uuid::new_v4();
+        let mut project = Project::new("Staging".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut sprite = Entity::sprite("Surface", [0.; 3], [5., 5., 1.], [1.; 4]);
+        let visual = sprite.visual.as_mut().unwrap();
+        visual.texture = Some(id);
+        visual.unlit = true;
+        project.scene.entities = vec![sprite];
+        let package = |rgba: [u8; 4]| {
+            let png = encode_png(&DecodedTexture { width: 1, height: 1, rgba: rgba.to_vec() }).unwrap();
+            let mut project = project.clone();
+            project.textures.insert(id, TextureAsset::from_png("Sprite".into(), &png).unwrap());
+            let mut game = GamePackage::new(project);
+            game.textures.insert(id, STANDARD.encode(png));
+            game
+        };
+        let red = package([255, 0, 0, 255]);
+        let green = package([0, 255, 0, 255]);
+        let mut live = pollster::block_on(Renderer::offscreen(64, 64)).unwrap();
+        eprintln!("Development staging on {:?} ({})", live.adapter_backend, live.adapter_name);
+        let draw = |gpu: &mut Renderer, game: &GamePackage| {
+            gpu.render(&game.project.scene, &View::default(), None).unwrap();
+            gpu.pixels().unwrap()
+        };
+        live.load_streamed_textures(&red).unwrap();
+        let original = draw(&mut live, &red);
+        let mut invalid = green.clone();
+        invalid.textures.insert(id, "corrupt".into());
+        let mut failed = live.stage_development_renderer().unwrap();
+        assert!(failed.load_streamed_textures(&invalid).is_err());
+        drop(failed);
+        assert_eq!(draw(&mut live, &red), original);
+
+        let mut staged = live.stage_development_renderer().unwrap();
+        assert!(staged.offscreen.is_none());
+        assert_eq!(live.primitives.game_hud_pipeline, staged.primitives.game_hud_pipeline);
+        assert_eq!(live.primitives.sprites.color, staged.primitives.sprites.color);
+        assert_ne!(live.camera, staged.camera);
+        assert!(staged.textures.is_empty());
+        staged.load_streamed_textures(&green).unwrap();
+        assert_ne!(live.textures[&id].view, staged.textures[&id].view);
+        let target = Renderer::color_target(&staged.device, &staged.config);
+        staged.offscreen_view = Some(target.create_view(&Default::default()));
+        staged.offscreen = Some(target);
+        let updated = draw(&mut staged, &green);
+        assert_ne!(original, updated);
+        assert_eq!(draw(&mut live, &red), original);
+        let mut fresh = pollster::block_on(Renderer::offscreen(64, 64)).unwrap();
+        fresh.load_streamed_textures(&green).unwrap();
+        assert_eq!(updated, draw(&mut fresh, &green));
     }
 
     #[test]

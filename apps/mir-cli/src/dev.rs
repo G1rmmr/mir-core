@@ -2,12 +2,14 @@
 //! its revision with an optional stdio MCP connection. No watcher in normal run.
 use super::{Args, Result, find_player, open};
 mod session_folder;
-pub(super) use session_folder::{SESSION_FOLDER_COMMAND, maintain_session_folder};
+mod trace;
+mod wake;
 use mir_mcp_core::{Permission, debug::Debugger, server, tools};
 use mir_project::{
     compiler::{self, PackageCache},
     project::ProjectSession,
 };
+pub(super) use session_folder::{SESSION_FOLDER_COMMAND, maintain_session_folder};
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,7 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 type Shared = Arc<Mutex<ProjectSession>>;
@@ -51,7 +53,7 @@ fn stamp(root: &Path) -> Result<SourceStamp> {
         Ok(())
     }
     let mut result = BTreeMap::new();
-    for name in ["mir.project.toml", "scenes", "scripts", "assets", "prefabs"] {
+    for name in wake::SOURCES {
         visit(&root.join(name), &mut result)?;
     }
     Ok(result)
@@ -60,9 +62,21 @@ fn stamp(root: &Path) -> Result<SourceStamp> {
 struct DevBackend {
     shared: Shared,
     debugger: Debugger,
+    live: Option<PathBuf>,
+    save: bool,
+    signal: std::sync::mpsc::SyncSender<()>,
 }
 impl server::Backend for DevBackend {
     fn call(&mut self, name: &str, arguments: serde_json::Value) -> Result<serde_json::Value> {
+        if name == "live" {
+            return super::inspect::request(
+                self.live.as_deref().ok_or("Live inspection disabled")?,
+                arguments,
+            );
+        }
+        if self.live.is_some() && name == "save_project" && !self.save {
+            return Err("Project save requires --save-project".into());
+        }
         let mut session = self
             .shared
             .lock()
@@ -81,9 +95,18 @@ impl server::Backend for DevBackend {
                 root: &session.root,
                 revision: session.editor.revision,
             };
-            return self.debugger.call(&document, arguments);
+            let mut result = self.debugger.call(&document, arguments)?;
+            if result.is_object() {
+                result["source"] = serde_json::json!("headless");
+            }
+            return Ok(result);
         }
-        tools::execute(&mut session, name, arguments).map(|outcome| outcome.value)
+        let revision = session.editor.revision;
+        let result = tools::execute(&mut session, name, arguments).map(|outcome| outcome.value);
+        if session.editor.revision != revision {
+            let _ = self.signal.try_send(());
+        }
+        result
     }
 }
 
@@ -112,22 +135,68 @@ pub(super) fn run(args: Args) -> Result<()> {
         .unwrap_or_default();
     let session = open(&args.path(0, "project folder")?)?;
     let root = session.root.clone();
+    let mut changes = wake::Changes::new(&root);
     let shared = Arc::new(Mutex::new(session));
     let finished = Arc::new(AtomicBool::new(false));
     let folder = session_folder::SessionFolder::start()?;
+    let mut trace = args
+        .value("--trace")
+        .map(|p| {
+            let path = std::path::absolute(p).map_err(|e| e.to_string())?;
+            let parent = path
+                .parent()
+                .ok_or("Missing trace directory")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?;
+            if ["assets", "scripts", "scenes", "prefabs"]
+                .iter()
+                .any(|d| parent.starts_with(root.join(d)))
+            {
+                return Err("Place the trace outside watched sources".into());
+            }
+            trace::Trace::new(path, folder.path())
+        })
+        .transpose()?;
+    let control = args.has("--control");
+    let save = args.has("--save-project");
+    let inspect = args.has("--inspect");
+    if control && !inspect || save && !(inspect && mcp) {
+        return Err("--control requires --inspect; --save-project requires --inspect --mcp".into());
+    }
+    let live = inspect.then(|| folder.path().to_owned());
+    if inspect {
+        eprintln!("mir inspect {}", folder.path().display());
+    }
     if mcp {
         let session_for_mcp = shared.clone();
+        let signal = changes.sender.clone();
         let finished = finished.clone();
         thread::spawn(move || {
             let backend = DevBackend {
                 shared: session_for_mcp,
+                signal: signal.clone(),
+                live,
+                save,
                 debugger: Debugger::default(),
             };
             let config = server::Config {
                 name: "mir",
                 version: env!("CARGO_PKG_VERSION"),
                 instructions: mir_mcp_core::headless::instructions(),
-                tools: tools::catalog(),
+                tools: {
+                    let mut list = tools::catalog();
+                    if inspect {
+                        list.retain(|tool| {
+                            let name = tool["name"].as_str().unwrap_or_default();
+                            tool["annotations"]["readOnlyHint"] == true
+                                || name == "debug"
+                                || (save && name == "save_project")
+                                || (control && name != "save_project")
+                        });
+                        list.push(serde_json::json!({"name":"live","description":"Native player. For control, supply the revision from inspect.","inputSchema":{"type":"object","properties":{"action":{"enum":["inspect","pause","resume","step","break"]},"entity":{"type":"string"},"revision":{"type":"integer"},"event":{"enum":mir_mcp_core::debug::EVENTS}},"required":["action"],"additionalProperties":false}}));
+                    }
+                    list
+                },
                 required: tools::required_permissions,
                 granted,
                 ask_timeout: server::DEFAULT_ASK_TIMEOUT,
@@ -138,12 +207,15 @@ pub(super) fn run(args: Args) -> Result<()> {
                 eprintln!("mir dev MCP: {e}");
             }
             finished.store(true, Ordering::Release);
+            let _ = signal.try_send(());
         });
     }
     let mut cache = PackageCache::default();
     let mut child: Option<Player> = None;
     let mut generation = 0_u64;
-    let mut last_attempt = None;
+    let mut publication: Option<std::sync::mpsc::SyncSender<()>> = None;
+    let mut cleaned_through = 0;
+    let mut last_attempt: Option<(SourceStamp, u64)> = None;
     let mut observed = None;
     let mut last_error = None;
     let mut last_stale = None;
@@ -152,6 +224,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         root.display()
     );
     loop {
+        if let Some(t) = &mut trace {
+            t.collect()
+        }
         if finished.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -164,6 +239,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 };
             }
         }
+        let scan_start = trace.as_ref().map(|_| SystemTime::now());
         let sources = match stamp(&root) {
             Ok(sources) => sources,
             Err(error) => {
@@ -172,15 +248,29 @@ pub(super) fn run(args: Args) -> Result<()> {
                 }
                 last_error = Some(error);
                 observed = None;
-                thread::sleep(Duration::from_millis(200));
+                changes.wait(false);
                 continue;
             }
         };
+        let scan = scan_start.map(|start| (start, SystemTime::now()));
         let snapshot = {
             let mut session = shared
                 .lock()
                 .map_err(|_| "Development session is unavailable")?;
-            match session.refresh_saved_files() {
+            #[cfg(windows)]
+            let unchanged = changes.metadata_only()
+                && last_error.is_none()
+                && last_attempt.as_ref().is_some_and(|(stamp, revision)| {
+                    stamp == &sources && *revision == session.editor.revision
+                });
+            #[cfg(not(windows))]
+            let unchanged = false;
+            let refresh = if unchanged {
+                Ok(false)
+            } else {
+                session.refresh_saved_files()
+            };
+            match refresh {
                 Ok(_) => {
                     last_error = None;
                     Some(session.editor.revision)
@@ -194,8 +284,15 @@ pub(super) fn run(args: Args) -> Result<()> {
                 }
             }
         };
+        let mut settling = false;
         if let Some(revision) = snapshot {
             let key = (sources, revision);
+            if observed.as_ref() != Some(&key) && last_attempt.as_ref() != Some(&key) {
+                settling = true;
+                if let Some(t) = &mut trace {
+                    t.detect(&key.0, revision, scan)
+                }
+            }
             // Two equal observations debounce multi-file saves and renames.
             if observed.as_ref() == Some(&key) && last_attempt.as_ref() != Some(&key) {
                 last_attempt = Some(key.clone());
@@ -208,8 +305,16 @@ pub(super) fn run(args: Args) -> Result<()> {
                 if last_stale.is_none() {
                     eprintln!("mir dev: preparing revision {revision}");
                 }
+                if let Some(t) = &mut trace {
+                    t.compiling()
+                }
                 let build = compiler::build_development_with_cache(&document, &root, &mut cache)
-                    .and_then(|(game, _)| game.to_json());
+                    .and_then(|(game, report)| {
+                        if let Some(t) = &mut trace {
+                            t.compiled(&report)
+                        }
+                        game.to_json()
+                    });
                 match build {
                     Ok(bytes) => {
                         let session = shared
@@ -227,35 +332,58 @@ pub(super) fn run(args: Args) -> Result<()> {
                             if last_stale.as_ref() != Some(&reason) {
                                 eprintln!("mir dev: waiting for stable package: {reason}");
                             }
+                            if let Some(t) = &mut trace {
+                                t.abort("cancelled");
+                                t.detect(&key.0, revision, None)
+                            }
                             last_stale = Some(reason);
                             last_attempt = None;
+                            settling = true;
                         } else {
                             last_stale = None;
                             generation = generation
                                 .checked_add(1)
                                 .ok_or("Development generation exhausted")?;
-                            let package = folder.path().join(format!("game-{generation}.json"));
-                            mir_project::atomic_write(&package, &bytes)?;
-                            mir_project::atomic_write(
-                                &folder.path().join("generation"),
-                                generation.to_string().as_bytes(),
-                            )?;
+                            let publish_start = trace.as_ref().map(|_| SystemTime::now());
+                            let package = folder.publish(generation, &bytes)?;
+                            if let (Some(t), Some(start)) = (&mut trace, publish_start) {
+                                t.publish(generation, start)
+                            }
+                            if let Some(signal) = &publication {
+                                let _ = signal.try_send(());
+                            }
                             if child.is_none() {
                                 let mut command = Command::new(&player);
                                 command
                                     .arg(&package)
                                     .arg("--dev-session")
                                     .arg(folder.path())
-                                    .stdin(Stdio::null())
+                                    .env("MIR_DEV_WAKE", "1")
+                                    .stdin(Stdio::piped())
                                     .stdout(Stdio::inherit());
+                                command.env_remove("MIR_DEV_TIMING");
+                                if trace.is_some() {
+                                    command
+                                        .env("MIR_DEV_TIMING", "1")
+                                        .env("MIR_RENDER_PROFILE", "1");
+                                }
+                                command
+                                    .env_remove("MIR_LIVE")
+                                    .env_remove("MIR_EDITOR_DEBUG_PIPE");
+                                if inspect {
+                                    command
+                                        .env("MIR_LIVE", if control { "control" } else { "read" });
+                                }
                                 if mcp {
                                     command.stdout(Stdio::null());
                                 }
-                                child = Some(Player(
+                                let mut process = Player(
                                     command
                                         .spawn()
                                         .map_err(|e| format!("Cannot start player: {e}"))?,
-                                ));
+                                );
+                                publication = process.0.stdin.take().map(wake::publication_pipe);
+                                child = Some(process);
                             }
                             eprintln!(
                                 "mir dev: revision {revision}, generation {generation}; {}",
@@ -268,18 +396,28 @@ pub(super) fn run(args: Args) -> Result<()> {
                         }
                     }
                     Err(e) => {
+                        if let Some(t) = &mut trace {
+                            t.abort("failed")
+                        }
                         eprintln!("mir dev: build failed; retaining last successful game: {e}")
                     }
                 }
             }
             observed = Some(key);
         } else {
+            if let Some(t) = &mut trace {
+                t.abort("failed")
+            }
             observed = None;
             last_attempt = None;
         }
         // The player acknowledges every attempted generation. Never remove an unread package.
         if let Ok(ack) = fs::read_to_string(folder.path().join("ack")) {
-            if let Ok(ack) = ack.parse::<u64>() {
+            if let Ok(ack) = ack.parse::<u64>()
+                && ack > cleaned_through
+                && ack <= generation
+            {
+                let mut complete = true;
                 for entry in fs::read_dir(folder.path()).map_err(|e| e.to_string())? {
                     let entry = entry.map_err(|e| e.to_string())?;
                     if let Some(n) = entry.file_name().to_str().and_then(|name| {
@@ -289,13 +427,16 @@ pub(super) fn run(args: Args) -> Result<()> {
                             .ok()
                     }) {
                         if n < ack && n < generation {
-                            let _ = fs::remove_file(entry.path());
+                            complete &= fs::remove_file(entry.path()).is_ok();
                         }
                     }
                 }
+                if complete {
+                    cleaned_through = ack;
+                }
             }
         }
-        thread::sleep(Duration::from_millis(200));
+        changes.wait(settling);
     }
 }
 
