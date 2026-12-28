@@ -189,6 +189,36 @@ fn live_menu_allocations() -> Result<(), String> {
     Ok(())
 }
 
+fn local_pad_allocations() -> Result<(), String> {
+    let mut project = Project::new("Local pad allocation fixture".into(), "empty")?;
+    project.settings.two_dimensional = true;
+    project.scene = serde_json::from_str(include_str!(
+        "../../../examples/local-pad-coop/scenes/main.mirscene"
+    )).map_err(|error| error.to_string())?;
+    let mut runtime = Runtime::new(&project)?;
+    let frames = mir_engine::runtime::exposure_trace::read_frames_checked(
+        include_bytes!("../../../examples/local-pad-coop/replay.json").as_slice(),
+        |input| Ok(runtime.input_frame(input)),
+    )?;
+    let mut trace = Trace::default();
+    trace.reserve_recording_capacity();
+    for frame in &frames {
+        runtime.step_frame(1. / 60., frame);
+    }
+    let calls = CALLS.load(Ordering::Relaxed);
+    let bytes = BYTES.load(Ordering::Relaxed);
+    for frame in &frames {
+        let frame = black_box(frame);
+        runtime.step_frame(1. / 60., frame);
+        trace.record(Action::Frame(runtime.observed_frame(frame)))?;
+    }
+    let calls = CALLS.load(Ordering::Relaxed) - calls;
+    let bytes = BYTES.load(Ordering::Relaxed) - bytes;
+    println!("local pad ticks={} calls={calls} bytes={bytes}", frames.len());
+    assert_eq!((calls, bytes), (0, 0), "local pad input allocated");
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     const WARMUP: u32 = 240;
     // End on a press to check a populated device sample after replay.
@@ -277,5 +307,6 @@ fn main() -> Result<(), String> {
         checkpoint::state_hash(&replay)?,
         checkpoint::state_hash(&runtime)?
     );
-    live_menu_allocations()
+    live_menu_allocations()?;
+    local_pad_allocations()
 }

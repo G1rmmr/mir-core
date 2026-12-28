@@ -1609,6 +1609,7 @@ mod tests {
             ..Default::default()
         });
         player.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed: 4.,
             platformer: Some(Platformer {
                 jump_speed: 8.,
@@ -2176,6 +2177,7 @@ mod tests {
             ..Default::default()
         });
         player.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed: 4.,
             platformer: None,
             tuning: Default::default(),
@@ -2401,6 +2403,7 @@ mod tests {
             ..Default::default()
         });
         player.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed: 4.,
             platformer: None,
             tuning: Default::default(),

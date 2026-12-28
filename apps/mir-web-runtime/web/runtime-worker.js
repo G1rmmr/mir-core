@@ -67,6 +67,7 @@ function step() {
     tick++;
     if (tick === breakAt) {
         paused = true;
+        session.clear_pad_input?.();
         breakAt = null;
         postMessage({ type: "breakpoint", target: null });
     }
@@ -185,6 +186,7 @@ self.onmessage = ({ data }) => {
         }
         else if (session && data.type === "pause") {
             paused = data.paused;
+            session.clear_pad_input?.();
             previous = performance.now();
             accumulator = 0;
             postMessage({ type: "debug-state", paused, tick });

@@ -368,7 +368,7 @@ fn gameplay_fixture(logic: bool) -> Result<(GamePackage, Vec<Replay>), Box<dyn s
 
 /// An emitter script sends a broadcast and a targeted user event with text every tick, a
 /// listener script reads them, and a scene rule counts the targeted deliveries.
-fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
+fn user_events_fixture(markers: bool) -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use mir_engine::{
         EventEmission,
@@ -515,7 +515,39 @@ fn user_events_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::erro
         ticks: 720,
         input: Input::default(),
     }];
-    Ok((GamePackage::new(project), replay))
+    let mut game = GamePackage::new(project);
+    if markers {
+        use mir_engine::animation::{AnimationAsset, AnimationSet};
+        use mir_engine::authoring::{FrameClip, FrameExposure};
+        let png = include_bytes!("../tests/fixtures/sprite.png");
+        let image = Uuid::from_u128(901);
+        let asset = Uuid::from_u128(902);
+        let project = &mut game.project;
+        project.events.insert("step".into(), Default::default());
+        project.textures.insert(image, mir_engine::texture::TextureAsset::from_png("walk.png".into(), png)?);
+        game.textures.insert(image, STANDARD.encode(png));
+        let clip = FrameClip {
+            looping: true,
+            exposures_v1: [1, 2, 1].map(|ticks| {
+                let mut key = FrameExposure::new(image, ticks, [2, 2]);
+                key.event = Some("step".into());
+                key
+            }).into(),
+            ..Default::default()
+        };
+        project.animation_assets.insert(asset, AnimationAsset {
+            name: "Walk".into(),
+            set: AnimationSet::new("Walk".into(), Some(clip), None),
+        });
+        for id in [903, 904] {
+            let mut entity = Entity::sprite("Walker", [0.; 3], [1.; 3], [1.; 4]);
+            entity.id = Uuid::from_u128(id);
+            entity.animation_asset = Some(asset);
+            project.scene.entities.push(entity);
+        }
+        game.validate()?;
+    }
+    Ok((game, replay))
 }
 
 /// Every `mir_v2` group in one scene: lifecycle, collision and sensor callbacks, user
@@ -2670,6 +2702,7 @@ fn character_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error:
             ..Default::default()
         });
         e.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed,
             tuning,
             platformer: Some(Platformer {
@@ -2884,6 +2917,7 @@ fn physics_v2_project() -> Result<Project, Box<dyn std::error::Error>> {
         ..Default::default()
     });
     player.player_controller = Some(PlayerController2D {
+        pad_slot: None,
         speed: 5.,
         platformer: Some(Platformer {
             jump_speed: 9.,
@@ -3349,8 +3383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rapier_fixture(42.)?
     } else if source == "--gameplay-fixture" || source == "--logic-fixture" {
         gameplay_fixture(source == "--logic-fixture")?
-    } else if source == "--user-events-fixture" {
-        user_events_fixture()?
+    } else if source == "--user-events-fixture" || source == "--exposure-events-fixture" {
+        user_events_fixture(source == "--exposure-events-fixture")?
     } else if source == "--script-v2-fixture" || source == "--script-v2-traps-fixture" {
         script_v2_fixture(source == "--script-v2-traps-fixture")?
     } else if let Some(trail_tags) = trail_tags {
@@ -4205,7 +4239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("gameplay: 180 spawn/sensor/despawn cycles");
     }
-    if source == "--user-events-fixture" {
+    if source == "--user-events-fixture" || source == "--exposure-events-fixture" {
         let id = *game
             .project
             .settings

@@ -6,7 +6,7 @@ pub use device::{DeviceInput, PadSample, TouchPhase, TouchPoint, MAX_TOUCHES, PA
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gamepad;
 pub mod sources;
-pub use frame::{ActionMask, FrameEdges, InputFrame, MAX_CUSTOM_ACTIONS};
+pub use frame::{ActionMask, FrameEdges, InputFrame, MAX_CUSTOM_ACTIONS, PadTaps};
 use crate::runtime::Input;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -568,6 +568,25 @@ mod tests {
         assert_eq!(map.slot_count(), 3);
         assert!(serde_json::from_str::<Bindings>(r#"[{"name":"a","sources":["KeyA",null,null]}]"#).is_err());
         assert!(serde_json::from_str::<Bindings>(r#"[{"name":"a","keys":["KeyA",null],"sources":[]}]"#).is_err());
+    }
+
+    #[test]
+    fn unassigned_player_mixes_keyboard_with_only_the_first_pad() {
+        let mut bindings = Bindings::default();
+        bindings.0[4].keys[1] = Some("Pad:South".into());
+        let mut device = crate::input::DeviceInput::default();
+        let pressed = crate::input::PadSample {
+            buttons: 1,
+            ..Default::default()
+        };
+        for slot in 0..device.pads.len() {
+            device.pads.fill(None);
+            device.pads[slot] = Some(pressed);
+            let frame = bindings.sample_frame(&device, |_| false);
+            assert_eq!(frame.jump, slot == 0);
+            assert_eq!(frame.device.pads[slot], Some(pressed));
+            assert!(bindings.sample_frame(&device, |key| key == "Space").jump);
+        }
     }
 
     #[test]

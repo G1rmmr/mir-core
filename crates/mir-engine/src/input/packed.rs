@@ -12,6 +12,7 @@ const DASH: u8 = 2;
 const CLICK: u8 = 4;
 const POINTER: u8 = 8;
 const VIEWPORT: u8 = 16;
+const PAD_TAPS: u8 = 32;
 
 fn mask<T>(slots: &[Option<T>]) -> u8 {
     slots
@@ -26,7 +27,8 @@ fn write(out: &mut &mut [u8], frame: &InputFrame) -> std::io::Result<()> {
         | (u8::from(frame.dash) * DASH)
         | (u8::from(frame.clicked_button.is_some()) * CLICK)
         | (u8::from(device.pointer.is_some()) * POINTER)
-        | (u8::from(device.viewport.is_some()) * VIEWPORT);
+        | (u8::from(device.viewport.is_some()) * VIEWPORT)
+        | (u8::from(frame.pad_taps.0 != 0) * PAD_TAPS);
     out.write_all(&[flags])?;
     out.write_all(&frame.move_x.to_le_bytes())?;
     out.write_all(&frame.move_y.to_le_bytes())?;
@@ -74,6 +76,9 @@ fn write(out: &mut &mut [u8], frame: &InputFrame) -> std::io::Result<()> {
             TouchPhase::Tap => 4,
         }])?;
     }
+    if frame.pad_taps.0 != 0 {
+        out.write_all(&[frame.pad_taps.0])?;
+    }
     out.write_all(device.text().as_bytes())
 }
 
@@ -85,7 +90,7 @@ fn read<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
 
 fn decode(mut data: &[u8]) -> Option<InputFrame> {
     let [flags] = read(&mut data)?;
-    if flags & !(JUMP | DASH | CLICK | POINTER | VIEWPORT) != 0 {
+    if flags & !(JUMP | DASH | CLICK | POINTER | VIEWPORT | PAD_TAPS) != 0 {
         return None;
     }
     let mut frame = InputFrame {
@@ -158,6 +163,12 @@ fn decode(mut data: &[u8]) -> Option<InputFrame> {
                 _ => return None,
             },
         });
+    }
+    if flags & PAD_TAPS != 0 {
+        frame.pad_taps = super::PadTaps(read::<1>(&mut data)?[0]);
+        if frame.pad_taps.0 == 0 {
+            return None;
+        }
     }
     if data.len() > TEXT_BYTES {
         return None;

@@ -2,7 +2,7 @@
 //! device state. The simulation and checkpoint receive the same copyable frame.
 use super::{GameKeys, gamepad::Gamepad};
 use mir_engine::input::{
-    Bindings, DeviceInput, FrameEdges, InputFrame, TouchPhase, sources::PadState,
+    Bindings, DeviceInput, FrameEdges, InputFrame, PAD_SLOTS, PadTaps, TouchPhase, sources::PadState,
 };
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
@@ -14,6 +14,7 @@ pub(super) struct Controls {
     keys: GameKeys,
     taps: FrameEdges,
     pad_taps: FrameEdges,
+    player_taps: PadTaps,
     devices: DeviceInput,
     pads: [Gamepad; 4],
 }
@@ -24,6 +25,7 @@ impl Controls {
             keys: GameKeys::new(bindings),
             taps: FrameEdges::default(),
             pad_taps: FrameEdges::default(),
+            player_taps: PadTaps::default(),
             devices: DeviceInput::default(),
             pads: Default::default(),
         }
@@ -34,6 +36,7 @@ impl Controls {
         self.keys.clear();
         self.taps = FrameEdges::default();
         self.pad_taps = FrameEdges::default();
+        self.player_taps = PadTaps::default();
         let (pointer, viewport) = (self.devices.pointer, self.devices.viewport);
         self.devices = DeviceInput::default();
         self.devices.pointer = pointer;
@@ -48,7 +51,10 @@ impl Controls {
 
     pub fn suppress_menu_pad(&mut self) {
         self.pad_taps = FrameEdges::default();
-        self.pads[0].suppress_until_release();
+        self.player_taps = PadTaps::default();
+        for pad in &mut self.pads {
+            pad.suppress_until_release();
+        }
     }
 
     fn sample(&self, bindings: &Bindings, menu: bool) -> InputFrame {
@@ -81,10 +87,19 @@ impl Controls {
     pub fn tick(&mut self, bindings: &Bindings, menu: bool) -> InputFrame {
         let mut frame = self.sample(bindings, menu);
         self.taps.consume(&mut frame);
+        let mut player_taps = std::mem::take(&mut self.player_taps);
         if menu {
             self.pad_taps = FrameEdges::default();
         } else {
             self.pad_taps.consume(&mut frame);
+            for slot in 0..PAD_SLOTS {
+                if frame.device.pads[slot].is_some() {
+                    player_taps.complete(slot, &bindings.sample_pad(&frame.device, slot));
+                } else {
+                    player_taps.set(slot, false, false);
+                }
+            }
+            frame.pad_taps = player_taps;
         }
         self.devices.finish_tick();
         frame
@@ -126,7 +141,21 @@ impl Controls {
         };
         let mut pressed = 0;
         for (slot, (pad, sample)) in self.pads.iter_mut().zip(samples).enumerate() {
+            let same_pad = !menu
+                && pad.controller_id().is_some()
+                && sample.is_some_and(|(id, _, _)| Some(id) == pad.controller_id());
+            let mut device = DeviceInput::default();
+            let old = same_pad.then(|| {
+                device.set_pad(slot, pad.state(false).copied());
+                bindings.sample_pad(&device, slot)
+            });
             let buttons = pad.update_pad(sample, bindings);
+            if let Some(old) = old {
+                device.set_pad(slot, pad.state(false).copied());
+                self.player_taps.observe(slot, &old, &bindings.sample_pad(&device, slot));
+            } else {
+                self.player_taps.set(slot, false, false);
+            }
             if slot == 0 {
                 pressed = buttons;
             }
@@ -135,6 +164,27 @@ impl Controls {
             self.pad_taps.observe(&old, &self.pad_only(bindings));
         }
         pressed
+    }
+
+    /// A hotplug can reuse a backend ID during one poll. Drop latches for that lifetime.
+    pub fn reset_pad_slots(&mut self, slots: u8) {
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            if slots & (1 << slot) != 0 {
+                *pad = Gamepad::default();
+                self.player_taps.set(slot, false, false);
+                if slot == 0 {
+                    self.pad_taps = FrameEdges::default();
+                }
+            }
+        }
+    }
+
+    pub fn add_pad_taps(&mut self, taps: PadTaps) {
+        for slot in 0..PAD_SLOTS {
+            let (old_jump, old_dash) = self.player_taps.get(slot);
+            let (jump, dash) = taps.get(slot);
+            self.player_taps.set(slot, old_jump || jump, old_dash || dash);
+        }
     }
 
     pub fn pointer(&mut self, point: Option<PhysicalPosition<f64>>, size: PhysicalSize<u32>) {
@@ -400,6 +450,53 @@ mod tests {
         let next = controls.tick(&bindings, false);
         assert!(next.device.pads[0].is_none() && next.device.pads[3].is_some());
         assert!(next.actions.is_empty());
+    }
+
+    #[test]
+    fn assigned_pad_taps_are_consumed_once_and_cleared_by_lifetime() {
+        let bindings = Bindings::default();
+        let mut controls = Controls::new(&bindings);
+        let left = PadState { axes: [-1., 0., 0., 0.], ..Default::default() };
+        let mut samples = [
+            Some((10, 0, PadState::default())),
+            None,
+            Some((12, 0, PadState::default())),
+            None,
+        ];
+        controls.pads(&bindings, false, samples);
+        samples[0] = Some((10, 0, left));
+        samples[2] = Some((12, ACCEPT, PadState { buttons: 5, ..Default::default() }));
+        controls.pads(&bindings, false, samples);
+        samples[2] = Some((12, 0, PadState::default()));
+        controls.pads(&bindings, false, samples);
+        let tap = controls.tick(&bindings, false);
+        assert_eq!(tap.pad_taps.get(2), (true, true));
+        assert!(!tap.jump && !tap.dash);
+        assert_eq!(bindings.sample_pad(&tap.device, 0).move_x, -1.);
+        assert_eq!(controls.tick(&bindings, false).pad_taps, PadTaps::default());
+
+        // Press and release within the backend's event drain, even though its final
+        // state has no buttons pressed. Another slot's direction stays held.
+        let mut drained = PadTaps::default();
+        drained.set(2, true, false);
+        controls.add_pad_taps(drained);
+        let tap = controls.tick(&bindings, false);
+        assert_eq!(tap.pad_taps.get(2), (true, false));
+        assert_eq!(controls.tick(&bindings, false).pad_taps, PadTaps::default());
+
+        controls.add_pad_taps(drained);
+        controls.reset_pad_slots(1 << 2);
+        controls.pads(&bindings, false, samples);
+        let reconnected = controls.tick(&bindings, false);
+        assert_eq!(reconnected.pad_taps, PadTaps::default());
+        assert_eq!(bindings.sample_pad(&reconnected.device, 0).move_x, -1.);
+
+        controls.add_pad_taps(drained);
+        controls.tick(&bindings, true);
+        assert_eq!(controls.tick(&bindings, false).pad_taps, PadTaps::default());
+        controls.add_pad_taps(drained);
+        controls.reset();
+        assert_eq!(controls.tick(&bindings, false), InputFrame::default());
     }
 
     #[test]

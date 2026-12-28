@@ -118,6 +118,11 @@ impl AnimationSet {
         self.states.iter().any(|state| !state.clip.exposures_v1.is_empty())
     }
 
+    /// Returns whether a timed exposure broadcasts a user event.
+    pub fn has_exposure_events(&self) -> bool {
+        self.states.iter().any(|state| state.clip.exposures_v1.iter().any(|key| key.event.is_some()))
+    }
+
     /// Returns whether any state's clip has an exposure with geometry.
     pub fn has_exposure_geometry(&self) -> bool {
         self.states.iter().any(|state| state.clip.has_exposure_geometry())
@@ -196,6 +201,7 @@ pub(crate) struct Animator {
     state: usize,
     elapsed: f32,
     ticks: f64,
+    entry_pending: bool,
 }
 impl Animator {
     pub fn new(set: &AnimationSet) -> Self {
@@ -203,16 +209,53 @@ impl Animator {
             state: set.states.iter().position(|s| s.id == set.entry).unwrap(),
             elapsed: 0.,
             ticks: 0.,
+            entry_pending: true,
         }
     }
     pub fn advance(&mut self, set: &AnimationSet, dt: f32, input: &InputFrame) -> bool {
+        self.advance_with_entries(set, dt, input, None)
+    }
+
+    /// Reports crossed source exposures in (old, new] before applying a transition.
+    /// The caller handles initial entry and entry into the destination state separately.
+    pub(crate) fn advance_with_entries(
+        &mut self,
+        set: &AnimationSet,
+        dt: f32,
+        input: &InputFrame,
+        entries: Option<&mut dyn FnMut(usize)>,
+    ) -> bool {
         let state = &set.states[self.state];
         let clip = &state.clip;
         let duration = clip.frames.len().max(1) as f32 / clip.fps;
         let length = f64::from(clip.exposure_ticks());
         let already_finished = if length > 0. { self.ticks >= length } else { self.elapsed >= duration };
         let finished = if length > 0. {
+            let previous = self.ticks;
             self.ticks += f64::from(dt) / f64::from(FrameClip::EXPOSURE_TICK_SECONDS);
+            if let Some(emit) = entries
+                && self.ticks > previous
+                && self.ticks.is_finite()
+            {
+                let end = self.ticks as u64;
+                let period = length as u64;
+                let last_cycle = if clip.looping { end / period } else { 0 };
+                'cycles: for cycle in 0..=last_cycle {
+                    let mut boundary = cycle * period;
+                    for (index, exposure) in clip.exposures_v1.iter().enumerate() {
+                        if boundary > end {
+                            break 'cycles;
+                        }
+                        if boundary > previous as u64 {
+                            emit(index);
+                        }
+                        let Some(next) = boundary.checked_add(u64::from(exposure.ticks)) else {
+                            break 'cycles;
+                        };
+                        boundary = next;
+                    }
+                }
+            }
             self.ticks >= length
         } else {
             self.elapsed += dt;
@@ -230,9 +273,7 @@ impl Animator {
                 }
         });
         if let Some(edge) = transition {
-            self.state = set.states.iter().position(|s| s.id == edge.target).unwrap();
-            self.elapsed = 0.;
-            self.ticks = 0.;
+            self.enter(set.states.iter().position(|s| s.id == edge.target).unwrap());
         } else if length > 0. {
             self.ticks = if clip.looping {
                 self.ticks % length
@@ -248,9 +289,13 @@ impl Animator {
     }
 
     pub(crate) fn enter(&mut self, state: usize) {
+        self.entry_pending = true;
         self.state = state;
         self.elapsed = 0.;
         self.ticks = 0.;
+    }
+    pub(crate) fn take_entry(&mut self) -> Option<usize> {
+        std::mem::take(&mut self.entry_pending).then_some(self.state)
     }
     pub(crate) fn state_index(&self) -> usize {
         self.state
@@ -275,6 +320,48 @@ impl Animator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn looping_exposure_sampling_at_four_rates() {
+        let texture = Uuid::new_v4();
+        let set = AnimationSet::new(
+            "Walk".into(),
+            Some(FrameClip {
+                exposures_v1: [1, 2, 1]
+                    .map(|ticks| FrameExposure::new(texture, ticks, [8, 8]))
+                    .into(),
+                looping: true,
+                ..Default::default()
+            }),
+            None,
+        );
+        let frames = &set.states[0].clip.exposures_v1;
+        for (rate, expected) in [
+            (0., [0; 9]),
+            (0.5, [0, 0, 1, 1, 1, 1, 2, 2, 0]),
+            (1., [0, 1, 1, 2, 0, 1, 1, 2, 0]),
+            (4., [0; 9]),
+        ] {
+            let mut animator = Animator::new(&set);
+            let mut crossed = Vec::new();
+            for index in expected {
+                assert_eq!(animator.exposure(&set).unwrap().id, frames[index].id);
+                animator.advance_with_entries(
+                    &set,
+                    FrameClip::EXPOSURE_TICK_SECONDS * rate,
+                    &InputFrame::default(),
+                    Some(&mut |index| crossed.push(index)),
+                );
+            }
+            let expected: &[usize] = match rate {
+                0. => &[],
+                0.5 => &[1, 2, 0],
+                1. => &[1, 2, 0, 1, 2, 0, 1],
+                _ => &[1, 2, 0].repeat(9),
+            };
+            assert_eq!(crossed, expected);
+        }
+    }
+
     #[test]
     fn nonlooping_exposures_hold_or_transition_after_the_last_tick() {
         let texture = Uuid::new_v4();

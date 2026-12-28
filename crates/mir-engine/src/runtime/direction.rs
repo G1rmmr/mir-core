@@ -442,6 +442,13 @@ impl Runtime {
                         .and_then(|set| set.states.iter().position(|entry| entry.id == state))
                 {
                     animator.enter(index);
+                    // Direction runs after the animator system, so publish on this tick.
+                    if let Some(states) = self.exposure_events.get(&handle.slot()) {
+                        let _ = animator.take_entry();
+                        if let Some(&Some(event)) = states[index].first() {
+                            self.events.emit_exposure(event, self.authored.entities[handle.slot()].id);
+                        }
+                    }
                 }
             }
             Action::Sound { entity, gain } => {

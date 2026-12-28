@@ -184,6 +184,9 @@ impl Runtime {
                     .transform_point3(self.transforms.get(handle).unwrap().position.into()),
                 ..Default::default()
             };
+            let (input, jump_pressed, dash_pressed) = self.player_pads.as_ref()
+                .and_then(|pads| pads.controls(entity))
+                .unwrap_or((input, jump_pressed, dash_pressed));
             let axes = movement.map_or([input.move_x, input.move_y], |players| {
                 let id = self.entity_ids.get(handle);
                 players

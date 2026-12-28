@@ -522,6 +522,9 @@ pub struct PlayerController2D {
     /// Platformer jump and fall rules; without them the player moves freely on both axes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platformer: Option<Platformer>,
+    /// A zero-based local gamepad slot. None keeps the default mixed input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_slot: Option<u8>,
     /// Movement speed in world units per second, 0 to 1000. Defaults to 4.
     pub speed: f32,
     /// Optional v2 character controls, saved only when customized.
@@ -532,6 +535,7 @@ impl Default for PlayerController2D {
     fn default() -> Self {
         Self {
             speed: 4.,
+            pad_slot: None,
             platformer: None,
             tuning: CharacterTuning::default(),
         }
@@ -2641,6 +2645,13 @@ pub(crate) fn validate_component_values(
 
 
 impl Project {
+    pub(crate) fn uses_player_pad_slots(&self) -> bool {
+        self.scenes()
+            .flat_map(|scene| &scene.entities)
+            .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
+            .any(|entity| entity.player_controller.as_ref().is_some_and(|c| c.pad_slot.is_some()))
+    }
+
     /// Rewrites every custom component value and default, and every authored user event value, in
     /// canonical number spelling, so the same value gives the same file, game ID, package
     /// and state hash whether it was written as `1` or `1.0`.
@@ -2770,6 +2781,7 @@ impl Project {
                 ..Default::default()
             });
             player.player_controller = Some(PlayerController2D {
+                pad_slot: None,
                 speed: 4.,
                 platformer: Some(Platformer {
                     animation: None,
@@ -3473,6 +3485,12 @@ impl Project {
             }
             let v2 = self.settings.physics.version == PhysicsVersion::V2;
             if let Some(controller) = &e.player_controller {
+                if controller.pad_slot.is_some_and(|slot| usize::from(slot) >= crate::input::PAD_SLOTS) {
+                    return Err(format!(
+                        "{}: mir.player_controller.pad_slot must be in 0..{}",
+                        e.name, crate::input::PAD_SLOTS
+                    ));
+                }
                 if v2 && e.body.as_ref().is_some_and(|b| b.kind != BodyKind::Dynamic) {
                     return Err(format!(
                         "{}: a player controller needs a dynamic body",

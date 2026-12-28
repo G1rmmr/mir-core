@@ -103,6 +103,12 @@ pub fn touch_input_profile() -> String {
     mir_engine::package::PLAYER_TOUCH_INPUT.into()
 }
 
+/// Capability marker for assigned player pad slots.
+#[wasm_bindgen]
+pub fn local_pad_slots_profile() -> String {
+    mir_engine::package::PLAYER_LOCAL_PAD_SLOTS.into()
+}
+
 /// Capability for pathless kinematic placement in compiled game scripts.
 #[wasm_bindgen]
 pub fn physics_teleport_profile() -> String {
@@ -125,6 +131,12 @@ pub fn camera_effects_profile() -> String {
 #[wasm_bindgen]
 pub fn script_input_profile() -> String {
     mir_engine::package::PLAYER_SCRIPT_INPUT.into()
+}
+
+/// Capability for fieldless events on sprite exposure entry.
+#[wasm_bindgen]
+pub fn exposure_events_profile() -> String {
+    mir_engine::package::PLAYER_EXPOSURE_EVENTS.into()
 }
 
 /// Capability for sending user events from scene rules and logic graphs.
@@ -351,6 +363,10 @@ impl PlaySession {
     pub fn clear_input(&mut self) {
         self.input.clear();
     }
+    /// Re-arm pads on both sides of a host-side pause.
+    pub fn clear_pad_input(&mut self) {
+        self.input.clear_pads();
+    }
     pub fn key(&mut self, code: &str, down: bool) {
         self.input.key(code, down);
     }
@@ -421,6 +437,7 @@ impl PlaySession {
             .and_then(|v| serde_json::to_string(&v).ok())
     }
     pub fn toggle_settings(&mut self) {
+        self.input.clear_pads();
         self.runtime.toggle_settings();
     }
     pub fn move_debug_window(&mut self, id: &str, dx: f32, dy: f32) {

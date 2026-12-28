@@ -719,13 +719,21 @@ impl TickEvents {
     /// Appends the new event to the current tick's output for tools. Listeners still read it
     /// from the next tick's dispatch, along with the script and timer sends.
     pub(super) fn emit_authored(&mut self, emission: &CompiledEmission) {
+        self.emit_from(emission, Uuid::nil());
+    }
+
+    pub(super) fn emit_exposure(&mut self, event: u16, sender: Uuid) {
+        self.emit_from(&CompiledEmission { event, target: None, overrides: Vec::new() }, sender);
+    }
+
+    fn emit_from(&mut self, emission: &CompiledEmission, sender: Uuid) {
         self.user.mark();
         self.user.begin(&self.user_schema, emission.event, emission.target)
             .expect("authored event buffers are prepared");
         for (slot, literal) in &emission.overrides {
             self.user.stage_literal(*slot, literal);
         }
-        if self.user.send(Uuid::nil()).expect("authored event is staged") {
+        if self.user.send(sender).expect("authored event is staged") {
             self.batch.push(*self.user.events.last().expect("accepted authored event"));
         }
     }

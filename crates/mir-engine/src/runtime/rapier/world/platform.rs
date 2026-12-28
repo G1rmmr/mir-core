@@ -264,6 +264,7 @@ mod tests {
             ..Default::default()
         });
         player.player_controller = Some(PlayerController2D {
+            pad_slot: None,
             speed: 4.,
             platformer: Some(Platformer::new(0.51)),
             tuning: Default::default(),

@@ -3,7 +3,7 @@
 //! A frame refers to project actions by index instead of by name, so building and reading
 //! one never allocates. [`Runtime::step`](crate::runtime::Runtime::step) converts the
 //! named [`Input`] that hosts and recordings use into a frame.
-use super::{BUILTIN_ACTIONS, Bindings, DeviceInput, TouchPhase, sources};
+use super::{BUILTIN_ACTIONS, Bindings, DeviceInput, PAD_SLOTS, TouchPhase, sources};
 use crate::runtime::Input;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -101,6 +101,9 @@ pub struct InputFrame {
     /// Additional device samples quantized before simulation.
     #[serde(skip_serializing_if = "neutral")]
     pub device: DeviceInput,
+    /// Jump and dash taps that began and ended between ticks, by physical pad slot.
+    #[serde(skip_serializing_if = "neutral")]
+    pub pad_taps: PadTaps,
     /// Per-action magnitude in signed normalized units. A held digital action defaults to full.
     #[serde(with = "values", skip_serializing_if = "values::silent")]
     pub analog: [i16; MAX_CUSTOM_ACTIONS],
@@ -120,8 +123,45 @@ impl Default for InputFrame {
             actions: ActionMask::default(),
             clicked_button: None,
             device: DeviceInput::default(),
+            pad_taps: PadTaps::default(),
             analog: [0; MAX_CUSTOM_ACTIONS],
         }
+    }
+}
+
+/// Two bits per pad slot (jump, dash), packed into one byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PadTaps(pub(crate) u8);
+
+impl PadTaps {
+    /// Read the slot's jump and dash bits. Out-of-range slots read as released.
+    pub fn get(self, slot: usize) -> (bool, bool) {
+        if slot >= PAD_SLOTS {
+            return (false, false);
+        }
+        let bits = self.0 >> (2 * slot);
+        (bits & 1 != 0, bits & 2 != 0)
+    }
+
+    /// Set the slot's jump and dash bits, leaving the other slots unchanged.
+    pub fn set(&mut self, slot: usize, jump: bool, dash: bool) {
+        if slot < PAD_SLOTS {
+            let shift = 2 * slot;
+            self.0 = (self.0 & !(3 << shift)) | ((u8::from(jump) | (u8::from(dash) << 1)) << shift);
+        }
+    }
+
+    /// Latch each rising edge until consumed by the next tick.
+    pub fn observe(&mut self, slot: usize, old: &InputFrame, new: &InputFrame) {
+        let (jump, dash) = self.get(slot);
+        self.set(slot, jump || (new.jump && !old.jump), dash || (new.dash && !old.dash));
+    }
+
+    /// Only completed taps need sideband bits. Current levels remain in the pad sample.
+    pub fn complete(&mut self, slot: usize, held: &InputFrame) {
+        let (jump, dash) = self.get(slot);
+        self.set(slot, jump && !held.jump, dash && !held.dash);
     }
 }
 
@@ -208,6 +248,11 @@ impl InputFrame {
         {
             return Err("Input frame contains an invalid or undeclared action".into());
         }
+        if self.device.pads.iter().enumerate().any(|(slot, sample)| {
+            sample.is_none() && self.pad_taps.get(slot) != (false, false)
+        }) {
+            return Err("Input frame contains a tap for a disconnected pad".into());
+        }
         if !self.device.valid() {
             return Err("Invalid device sample in input frame".into());
         }
@@ -287,8 +332,39 @@ impl Bindings {
     pub fn sample_frame(
         &self,
         device: &DeviceInput,
-        mut key: impl FnMut(&str) -> bool,
+        key: impl FnMut(&str) -> bool,
     ) -> InputFrame {
+        self.sample_sources(device, key, None)
+    }
+
+    /// Evaluate one player's pad. Unbound projects use the fixed pad controls.
+    /// Keyboard, mouse and touch input never contribute to an assigned slot.
+    pub fn sample_pad(&self, device: &DeviceInput, slot: usize) -> InputFrame {
+        let Some(pad) = device.pads.get(slot).copied().flatten() else {
+            return InputFrame::default();
+        };
+        if self.uses_pad() {
+            return self.sample_sources(device, |_| false, Some(slot));
+        }
+        let pressed = |index: u32| pad.buttons & (1 << index) != 0;
+        let [x, y, ..] = pad.axes;
+        let direction = |positive, negative| f32::from(u8::from(positive)) - f32::from(u8::from(negative));
+        InputFrame {
+            move_x: direction(x >= 16384 || pressed(15), x <= -16384 || pressed(14)),
+            move_y: direction(y >= 16384 || pressed(12), y <= -16384 || pressed(13)),
+            jump: pressed(0),
+            dash: pressed(2) || pressed(5),
+            ..Default::default()
+        }
+    }
+
+    fn sample_sources(
+        &self,
+        device: &DeviceInput,
+        mut key: impl FnMut(&str) -> bool,
+        player_slot: Option<usize>,
+    ) -> InputFrame {
+        let pad = device.pads.get(player_slot.unwrap_or(0)).copied().flatten();
         let mut zones = 0u16;
         for touch in device.touches.iter().flatten() {
             if matches!(touch.phase, TouchPhase::End | TouchPhase::Cancel) {
@@ -298,7 +374,12 @@ impl Bindings {
             zones |= 1 << (y * 3 + x);
         }
         let mut frame = self.evaluate(|source, deadzone| {
-            let held = if source.starts_with("Touch:") {
+            let held = if player_slot.is_some()
+                && !source.starts_with("Pad:")
+                && !source.starts_with("PadAxis:")
+            {
+                false
+            } else if source.starts_with("Touch:") {
                 sources::TOUCH_ZONES
                     .iter()
                     .position(|s| *s == source)
@@ -309,14 +390,14 @@ impl Bindings {
                     .position(|s| *s == source)
                     .is_some_and(|i| device.mouse_buttons & (1 << i) != 0)
             } else if source.starts_with("Pad:") {
-                device.pads[0].is_some_and(|pad| {
+                pad.is_some_and(|pad| {
                     sources::PAD_BUTTONS
                         .iter()
                         .position(|s| *s == source)
                         .is_some_and(|i| pad.buttons & (1 << i) != 0)
                 })
             } else if source.starts_with("PadAxis:") {
-                let Some(pad) = device.pads[0] else { return 0 };
+                let Some(pad) = pad else { return 0 };
                 let Some(i) = sources::PAD_AXES.iter().position(|s| *s == source) else {
                     return 0;
                 };
@@ -338,7 +419,9 @@ impl Bindings {
             };
             if held { i16::MAX } else { 0 }
         });
-        frame.device = *device;
+        if player_slot.is_none() {
+            frame.device = *device;
+        }
         frame
     }
 
@@ -388,6 +471,27 @@ impl Bindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigned_pad_ignores_keyboard_and_other_slots() {
+        let mut bindings = Bindings::default();
+        bindings.0[4].keys[1] = Some("Pad:South".into());
+        bindings.0[0].set_source(2, Some("PadAxis:LeftStickX-".into()));
+        let mut device = DeviceInput::default();
+        for active in 0..device.pads.len() {
+            device.pads.fill(None);
+            device.pads[active] = Some(crate::input::PadSample {
+                buttons: 1,
+                axes: [i16::MIN, 0, 0, 0],
+            });
+            for slot in 0..=device.pads.len() {
+                let frame = bindings.sample_sources(&device, |_| true, Some(slot));
+                assert_eq!(frame.jump, slot == active);
+                assert_eq!(frame.move_x, if slot == active { -1. } else { 0. });
+                assert!(!frame.dash);
+            }
+        }
+    }
 
     #[test]
     fn named_actions_become_indices_and_unknown_names_drop() {

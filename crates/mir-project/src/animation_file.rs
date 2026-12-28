@@ -32,7 +32,9 @@ struct Image {
 const LIMIT: u64 = 48 * 1024 * 1024;
 
 fn version_for(animation: &AnimationSet) -> u32 {
-    if animation
+    if animation.has_exposure_events() {
+        5
+    } else if animation
         .states
         .iter()
         .flat_map(|state| &state.clip.exposures_v1)
@@ -282,6 +284,40 @@ mod tests {
             })
             .unwrap();
     }
+    #[test]
+    fn exposure_event_file_and_project_reopen_with_the_same_marker() {
+        use mir_engine::authoring::FrameExposure;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Studio");
+        let mut project = Project::new("Studio".into(), "empty").unwrap();
+        project.events.insert("step".into(), Default::default());
+        let mut session = ProjectSession::create(&root, project).unwrap();
+        let (id, texture) = assets::stage_texture(
+            &session,
+            "walk.png",
+            include_bytes!("../../mir-engine/tests/fixtures/sprite.png"),
+        ).unwrap();
+        let mut set = AnimationSet::new("Walk".into(), None, None);
+        let mut key = FrameExposure::new(id, 2, [2, 2]);
+        key.event = Some("step".into());
+        set.states[0].clip.exposures_v1.push(key);
+        let asset = AnimationAsset { name: "Walk".into(), set };
+        let walker = Uuid::new_v4();
+        apply_edit(&mut session, vec![
+            Edit::RegisterTexture { id, texture },
+            Edit::SetAnimationAsset { id: walker, asset: asset.clone() },
+        ]);
+        session.save().unwrap();
+        let path = temp.path().join("walk.miranim");
+        export_asset(&session, walker, &path).unwrap();
+        drop(session);
+        let session = ProjectSession::open(&root).unwrap();
+        assert_eq!(session.editor.project.animation_assets[&walker], asset);
+        let (_, imported) = read(&session, &path).unwrap();
+        assert_eq!(version_for(&imported), 5);
+        assert_eq!(imported, asset.set);
+    }
+
     #[test]
     fn exposure_recovery_retains_both_keys_and_external_edits_until_conflict_is_resolved() {
         use std::fs;
