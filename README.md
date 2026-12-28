@@ -27,7 +27,41 @@ CI checks the first two on every push.
 
 Download and review `install.ps1` (Windows x64) or `install.sh` (Linux x64 and macOS
 Apple Silicon) from the [matching release](https://github.com/G1rmmr/mir-core/releases).
-Run the downloaded file with PowerShell or Bash:
+
+#### Optional provenance check before installation
+
+For a release with `release-manifest.json`, download that file, `SHA256SUMS` and
+your installer from the same release. With a current authenticated
+[GitHub CLI](https://cli.github.com/manual/gh_attestation_verify), verify each
+download. For example, run these commands for Linux or macOS. On Windows,
+substitute `./install.ps1` for `./install.sh`.
+
+```sh
+gh attestation verify ./release-manifest.json --repo G1rmmr/mir-core --signer-workflow G1rmmr/mir-core/.github/workflows/release.yml --deny-self-hosted-runners
+gh attestation verify ./SHA256SUMS --repo G1rmmr/mir-core --signer-workflow G1rmmr/mir-core/.github/workflows/release.yml --deny-self-hosted-runners
+gh attestation verify ./install.sh --repo G1rmmr/mir-core --signer-workflow G1rmmr/mir-core/.github/workflows/release.yml --deny-self-hosted-runners
+```
+
+Check that `tag`, `tag_object` and `build_commit` in the verified manifest match
+the intended signed tag, its annotated tag object and the commit it points to.
+Compare the installer's SHA-256 with its manifest entry and `SHA256SUMS`.
+Use `sha256sum`, `shasum -a 256` or `Get-FileHash -Algorithm SHA256`. For a
+standalone CLI, player or web asset, repeat the same checks for that file.
+
+- A tag push uses `refs/tags/vX.Y.Z` and the same commit for `workflow_sha`
+  and `build_commit`.
+- A recovery run uses `refs/heads/main`. Its `workflow_sha` identifies the
+  corrected workflow. The SDK still comes from the signed `build_commit`.
+  To enforce the run identity, add `--source-ref <workflow_ref>` and
+  `--source-digest <workflow_sha>` from the verified manifest to each command.
+
+Stop before running any file if verification fails or the identities or hashes
+disagree. Provenance identifies the build source and workflow. It cannot guarantee
+safe code. For older releases without attestations or systems without `gh`, the
+existing checksum path remains available. Compare your installer with the matching
+`SHA256SUMS` before running it and pin the same version when installing.
+
+#### Run the reviewed installer
 
 ```powershell
 powershell -NoProfile -File .\install.ps1
@@ -37,7 +71,8 @@ powershell -NoProfile -File .\install.ps1
 bash install.sh
 ```
 
-The installer verifies release asset SHA-256 hashes, installs prebuilt MIR tools and
+The installer defaults to its own release version. It verifies release asset
+SHA-256 hashes, installs prebuilt MIR tools and
 the matching WASM compiler into a versioned user-owned directory, and prints the
 command and PATH for the current shell. It does not change global Rust or require
 Git, Cargo projects, MSVC or a native C compiler. Review OS execution-policy prompts
