@@ -133,6 +133,7 @@ pub fn on_fixed_update(game: &mut Game) {
 | `raycast(from, to, layer_mask)` | 자기 몸체를 제외하고 처음 막힌 위치를 선분 길이의 0–1 비율로 반환한다. 물리 v1은 기존 경계 상자를 쓰고 v2는 `raycast_hit`과 같은 형상을 검사한다. |
 | `raycast_hit(from, to, layer_mask)` | 물리 v2의 첫 교차 결과인 `Option<QueryHit>`를 반환한다. |
 | `shape_cast(shape, from, to, layer_mask)` | 물리 v2에서 원 또는 상자의 중심을 시작점부터 끝점으로 옮길 때 처음 닿는 결과를 반환한다. 회전각은 일정하다. |
+| `overlap_shape_into(shape, center, layer_mask, output)` | 물리 v2에서 슬롯 순으로 최대 32건을 기록하고 (기록 수, 잘림 여부)를 반환한다. |
 | `overlap_shape(shape, center, layer_mask)` | 물리 v2에서 지정한 위치에 겹친 첫 대상을 반환한다. |
 | `spawn(prototype, offset, velocity)`, `despawn(entity)` | 지정한 씬 스프라이트의 풀에서 한 슬롯을 사용하거나 반환한다. 풀에 빈 자리가 생기면 다음 생성부터 사용한다. 생성물 ID는 재사용할 때마다 바뀐다. 생성물은 선형 속도와 센서 상호작용을 사용한다. |
 | `variable(id)`, `set_variable(id, value)`, `add_variable(id, delta)` | UI에서 선언한 프로젝트 변수의 틱 시작 값을 읽거나 변경을 예약한다. `add_variable`은 명령을 적용할 때 현재 값에 더한다. 값과 증감폭의 허용 범위는 ±1,000,000,000이다. |
@@ -294,7 +295,22 @@ MCP `describe_schema`의 `events` 주제가 선언, 필드 타입, 한도를 보
 
 ### 물리 v2의 형상 질의와 접촉 읽기
 
-`raycast_hit`·`shape_cast`·`overlap_shape`는 틱 시작 시점의 월드 좌표를 사용한다. 자기 몸체, 센서와 열린 문은 제외한다. 레이어 번호가 `n`이면 마스크의 `1 << n` 비트로 선택한다. 타일은 레이어 0이다. 좌표의 각 성분은 ±1,000,000 이내의 유한값이며 반지름과 반쪽 크기는 0.0001부터 100,000까지다. 형상은 `QueryShape::Circle { radius }` 또는 `QueryShape::Box { half_extents, angle }`로 지정한다. 상자의 각도는 반시계 방향의 도 단위다.
+범위 공격은 같은 적의 충돌체 여러 개가 겹쳐도 첫 접점만 받는다. 타일은 마지막 한 건으로 합치며 `entity`가 `None`이다. 빈 버퍼도 겹친 대상이 있으면 잘림을 보고한다. 네이티브 내보내기에는 `MIR_MULTI_OVERLAP_1`이 필요하다.
+
+```rust
+let mut hits = [QueryHit::default(); MAX_OVERLAPS];
+let (count, truncated) = game.overlap_shape_into(
+    QueryShape::Circle { radius: 2.0 }, center, enemy_mask, &mut hits,
+);
+for hit in &hits[..count] {
+    if let Some(enemy) = hit.entity {
+        game.apply_impulse(enemy, [1.0, 0.0]);
+    }
+}
+// truncated가 참이면 기록하지 못한 대상이 있다.
+```
+
+`raycast_hit`·`shape_cast`·`overlap_shape`·`overlap_shape_into`는 틱 시작 시점의 월드 좌표를 사용한다. 자기 몸체, 센서와 열린 문은 제외한다. 레이어 번호가 `n`이면 마스크의 `1 << n` 비트로 선택한다. 타일은 레이어 0이다. 좌표의 각 성분은 ±1,000,000 이내의 유한값이며 반지름과 반쪽 크기는 0.0001부터 100,000까지다. 형상은 `QueryShape::Circle { radius }` 또는 `QueryShape::Box { half_extents, angle }`로 지정한다. 상자의 각도는 반시계 방향의 도 단위다.
 
 세 메서드는 빗나갔거나 입력 범위를 벗어났거나 물리 v1일 때 `None`을 반환한다. `Some(hit)`의 `entity`는 엔티티에 닿으면 `Some(EntityId)`, 타일에 닿으면 `None`이다. `point`는 대상 위의 월드 좌표이고 `normal`은 대상 바깥을 향한다. `fraction`은 전체 이동 거리에서 처음 닿기까지의 비율이며 시작 시 겹쳐 있으면 0이다. 레이를 몸체 내부에서 시작하면 시작점과 영벡터 법선을 반환한다. 같은 거리에서는 먼저 배치한 엔티티와 먼저 등록한 형상이 우선한다.
 

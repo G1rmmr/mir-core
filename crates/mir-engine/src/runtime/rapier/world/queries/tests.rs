@@ -39,6 +39,26 @@ fn close(v: [f32; 2], expected: [f32; 2]) {
 }
 
 #[test]
+fn single_overlap_prefers_first_slot_even_with_compound_parts() {
+    let mut p = scene();
+    let first = solid(0., vec![circle(0.1), circle(-0.1)]);
+    let second = solid(0.1, vec![circle(0.)]);
+    let (a, b) = (first.id, second.id);
+    p.scene.entities.extend([first, second]);
+    let mut runtime = Runtime::new(&p).unwrap();
+    runtime.refresh_gameplay_view();
+    let probe = QueryShape::Circle { radius: 0.25 };
+    for (mask, skip, expected) in [(4, NONE, Some(a)), (4, a, Some(b)), (2, NONE, None)] {
+        let hit = runtime.overlap_shape(probe, [0.6, 0.], mask, skip);
+        assert_eq!(hit.map(|h| h.entity), expected);
+        assert_eq!(
+            runtime.gameplay.read.overlap_shape(probe, [0.6, 0.], mask, skip),
+            hit
+        );
+    }
+}
+
+#[test]
 fn casts_report_the_target_surface_and_leave_the_compound_gap_empty() {
     let mut p = scene();
     let target = solid(3., vec![circle(1.), circle(-1.)]);
@@ -329,4 +349,59 @@ fn point_and_short_rays_keep_finite_witnesses_and_bad_shapes_are_rejected() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn distinct_overlaps_keep_lowest_slots_even_when_snapshot_order_changes() {
+    let mut project = scene();
+    for _ in 0..=MAX_OVERLAPS {
+        project.scene.entities.push(solid(0., vec![circle(0.), circle(0.)]));
+    }
+    let mut world = Runtime::new(&project).unwrap();
+    world.refresh_gameplay_view();
+    let shape = QueryShape::Circle { radius: 0.25 };
+    let center = [0.6, 0.];
+    let first = world.overlap_shape(shape, center, ALL, NONE).unwrap();
+    let read = std::rc::Rc::get_mut(&mut world.gameplay.read).unwrap();
+    read.queries.as_mut().unwrap().leaves.reverse();
+    for n in [0, 1, MAX_OVERLAPS, MAX_OVERLAPS + 1] {
+        let mut hits = [QueryHit::default(); MAX_OVERLAPS + 1];
+        let mut snapshot = hits;
+        let count = n.min(MAX_OVERLAPS);
+        assert_eq!(world.overlap_shape_into(shape, center, ALL, NONE, &mut hits[..n]), (count, true));
+        assert_eq!(world.gameplay.read.overlap_shape_into(shape, center, ALL, NONE, &mut snapshot[..n]), (count, true));
+        assert_eq!(hits, snapshot);
+        for (hit, entity) in hits[..count].iter().zip(&project.scene.entities) {
+            assert_eq!(hit.entity, entity.id);
+        }
+        assert_eq!(hits[count], QueryHit::default());
+        if count > 0 {
+            assert_eq!(hits[0], first);
+        }
+    }
+    let mut hits = [QueryHit::default(); MAX_OVERLAPS];
+    assert_eq!(world.overlap_shape_into(shape, center, 4, first.entity, &mut hits), (MAX_OVERLAPS, false));
+    assert_eq!(world.overlap_shape_into(shape, center, 1, NONE, &mut []), (0, false));
+}
+
+#[test]
+fn tiles_merge_last_and_sensors_are_excluded() {
+    let mut p = scene();
+    let mut sensor = solid(0., vec![circle(0.)]);
+    sensor.collider.as_mut().unwrap().sensor = true;
+    let body = solid(0., vec![circle(0.)]);
+    let id = body.id;
+    p.scene.entities.extend([sensor, body]);
+    let mut world = Runtime::new(&p).unwrap();
+    world.tile_colliders = vec![([0.; 3], [2.; 2], 0., 0.); 2];
+    let mut hits = [QueryHit::default(); 2];
+    let shape = QueryShape::Circle { radius: 0.25 };
+    assert_eq!(world.overlap_shape_into(shape, [0.; 2], ALL, NONE, &mut hits), (2, false));
+    assert_eq!(hits.map(|h| h.entity), [id, NONE]);
+    assert_eq!(world.overlap_shape_into(shape, [0.; 2], 1, NONE, &mut hits[..1]), (1, false));
+    assert!(hits[0].entity.is_nil());
+    p.settings.physics.version = PhysicsVersion::V1;
+    for entity in &mut p.scene.entities { entity.collider = None; }
+    let legacy = Runtime::new(&p).unwrap();
+    assert_eq!(legacy.overlap_shape_into(shape, [0.; 2], ALL, NONE, &mut hits), (0, false));
 }

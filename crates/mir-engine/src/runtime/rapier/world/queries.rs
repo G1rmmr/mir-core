@@ -33,7 +33,7 @@ pub enum QueryShape {
 }
 
 /// First hit along a finite segment, or an overlap at the start.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct QueryHit {
     /// Target entity. Tiles have no entity and use the nil UUID.
     pub entity: Uuid,
@@ -469,7 +469,37 @@ impl Probe {
     }
 }
 
-struct Search {
+/// Maximum number of distinct overlaps written by a single query.
+pub const MAX_OVERLAPS: usize = 32;
+
+fn collect_overlaps(
+    shape: QueryShape, center: [f32; 2], mask: u32, ignore: Uuid, output: &mut [QueryHit],
+    scan: impl FnOnce(Search<'_>) -> Option<QueryHit>,
+) -> (usize, bool) {
+    let capacity = output.len().min(MAX_OVERLAPS);
+    let mut slots = [0; MAX_OVERLAPS];
+    let mut count = 0;
+    let mut truncated = false;
+    let mut insert = |slot: usize, hit: QueryHit| {
+        let Err(index) = slots[..count].binary_search(&slot) else { return };
+        truncated |= count == capacity;
+        if index < capacity {
+            count = (count + 1).min(capacity);
+            slots.copy_within(index..count - 1, index + 1);
+            output.copy_within(index..count - 1, index + 1);
+            slots[index] = slot;
+            output[index] = hit;
+        }
+    };
+    if let Some(mut search) = Search::new(Some(shape), center, center, mask, ignore) {
+        search.collect = Some(&mut insert);
+        scan(search);
+    }
+    (count, truncated)
+}
+
+struct Search<'a> {
+    collect: Option<&'a mut dyn FnMut(usize, QueryHit)>,
     at: Pose,
     to: Vector,
     probe: Probe,
@@ -479,7 +509,7 @@ struct Search {
     best: Option<(usize, f64, QueryHit)>,
 }
 
-impl Search {
+impl Search<'_> {
     fn new(
         shape: Option<QueryShape>,
         from: [f32; 2],
@@ -521,6 +551,7 @@ impl Search {
             bounds,
             mask,
             ignore,
+            collect: None,
             best: None,
         })
     }
@@ -572,16 +603,17 @@ impl Search {
         {
             return;
         }
-        self.best = Some((
-            target.slot,
-            fraction,
-            QueryHit {
-                entity: target.id,
-                point: point.to_array(),
-                normal: normal.normalize_or_zero().to_array(),
-                fraction: fraction as f32,
-            },
-        ));
+        let hit = QueryHit {
+            entity: target.id,
+            point: point.to_array(),
+            normal: normal.normalize_or_zero().to_array(),
+            fraction: fraction as f32,
+        };
+        if let Some(collect) = &mut self.collect {
+            collect(target.slot, hit);
+        } else {
+            self.best = Some((target.slot, fraction, hit));
+        }
     }
 }
 
@@ -637,6 +669,16 @@ impl WorldRead {
         ignore: Uuid,
     ) -> Option<QueryHit> {
         self.shape_cast(shape, center, center, mask, ignore)
+    }
+
+    /// Write the first contact per solid in slot order, then at most one tile.
+    /// Returns (written, truncated). At most MAX_OVERLAPS entries are written.
+    /// An empty buffer still reports whether anything overlapped.
+    pub(crate) fn overlap_shape_into(
+        &self, shape: QueryShape, center: [f32; 2], mask: u32, ignore: Uuid,
+        output: &mut [QueryHit],
+    ) -> (usize, bool) {
+        collect_overlaps(shape, center, mask, ignore, output, |search| self.cast_query(search))
     }
 }
 
@@ -722,5 +764,15 @@ impl Runtime {
         ignore: Uuid,
     ) -> Option<QueryHit> {
         self.shape_cast(shape, center, center, mask, ignore)
+    }
+
+    /// Write the first contact per solid in slot order, then at most one tile.
+    /// Returns (written, truncated). At most MAX_OVERLAPS entries are written.
+    /// An empty buffer still reports whether anything overlapped.
+    pub fn overlap_shape_into(
+        &self, shape: QueryShape, center: [f32; 2], mask: u32, ignore: Uuid,
+        output: &mut [QueryHit],
+    ) -> (usize, bool) {
+        collect_overlaps(shape, center, mask, ignore, output, |search| self.cast_query(search))
     }
 }

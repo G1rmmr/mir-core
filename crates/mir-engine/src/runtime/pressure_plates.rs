@@ -188,6 +188,32 @@ mod tests {
     }
 
     #[test]
+    fn open_door_is_excluded_from_both_overlap_paths() {
+        use crate::runtime::{QueryHit, QueryShape};
+        let mut project = room();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        project.scene.entities[2].gameplay.layer = 2;
+        let door = project.scene.entities[2].id;
+        project.scene.entities[0].transform.position = [-0.6, 0., 0.3];
+        let mut world = Runtime::new(&project).unwrap();
+        let shape = QueryShape::Circle { radius: 0.05 };
+        for open in [false, true] {
+            if open {
+                world.step(1. / 60., Input::default());
+            }
+            world.refresh_gameplay_view();
+            let mut hits = [QueryHit::default(); 4];
+            let mut snapshot = hits;
+            let result = world.overlap_shape_into(shape, [0.; 2], u32::MAX, Uuid::nil(), &mut hits);
+            assert_eq!(world.gameplay.read.overlap_shape_into(
+                shape, [0.; 2], u32::MAX, Uuid::nil(), &mut snapshot,
+            ), result);
+            assert_eq!(hits, snapshot);
+            assert_eq!(hits[..result.0].iter().any(|h| h.entity == door), !open);
+        }
+    }
+
+    #[test]
     fn prepared_worlds_match_fresh_worlds_through_reentry_restart_and_saves() {
         use crate::authoring::{SceneLink, Trigger};
         use crate::runtime::checkpoint::{Encoder, Trace, encode};

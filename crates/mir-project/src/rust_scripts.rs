@@ -794,7 +794,11 @@ pub fn on_start(game: &mut Game) {
     }
     let rect = |angle| QueryShape::Box { half_extents: [0.05, 0.25], angle };
     let p = [1.3, 0.];
-    if game.overlap_shape(rect(0.), p, 1).is_none()
+    let mut hits = [QueryHit::default(); MAX_OVERLAPS];
+    if game.overlap_shape_into(rect(90.), p, 1, &mut hits) == (1, false)
+        && game.overlap_shape_into(rect(90.), p, 1, &mut []) == (0, true)
+        && Some(hits[0]) == game.overlap_shape(rect(90.), p, 1)
+        && game.overlap_shape(rect(0.), p, 1).is_none()
         && game.overlap_shape(rect(90.), p, 1).and_then(|h| h.entity) == Some(WALL)
     {
         game.add_variable(SCORE, 4.);
@@ -1131,6 +1135,13 @@ pub fn on_stop(game: &mut Game) {
         };
         assert_eq!(play(&game.project), play(&editor));
         compare_web_frames(&game.project, 120);
+    }
+
+    #[test]
+    fn sdk_overlap_limit_matches_the_engine() {
+        assert!(SDK_SOURCE.contains(&format!(
+            "pub const MAX_OVERLAPS: usize = {};", mir_engine::runtime::MAX_OVERLAPS
+        )));
     }
 
     #[test]

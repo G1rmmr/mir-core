@@ -7,7 +7,7 @@ mod listener;
 mod physics;
 mod player_pads;
 mod rapier;
-pub use rapier::world::queries::{QueryHit, QueryShape};
+pub use rapier::world::queries::{MAX_OVERLAPS, QueryHit, QueryShape};
 /// Geometric tile contact sampled from a physics v2 character's live collider.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct TileContact {

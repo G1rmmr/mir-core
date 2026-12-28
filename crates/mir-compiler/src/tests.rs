@@ -426,6 +426,10 @@ fn native_export_checks_query_imports_and_the_physics_version_of_legacy_rays() {
     let error = build(PhysicsVersion::V2, &old, legacy).err().unwrap();
     assert!(error.contains("physics query imports"), "{error}");
     build(PhysicsVersion::V2, &current, legacy).unwrap();
+    let multi = r#"(import "mir_v2" "overlap_shape_into" (func (param i32 f32 f32 f32 f32 f32 i32 i32 i32) (result i32)))"#;
+    assert!(build(PhysicsVersion::V2, &current, multi).err().unwrap().contains("MIR_MULTI_OVERLAP_1"));
+    let updated = format!("{current} {}", mir_engine::package::PLAYER_MULTI_OVERLAP);
+    build(PhysicsVersion::V2, &updated, multi).unwrap();
     for (name, params) in [
         ("raycast_hit", "f32 f32 f32 f32 i32 i32"),
         ("shape_cast", "i32 f32 f32 f32 f32 f32 f32 f32 i32 i32"),

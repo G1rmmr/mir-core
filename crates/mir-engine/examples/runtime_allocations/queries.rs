@@ -174,6 +174,12 @@ pub(super) fn query(world: &Runtime) -> Result<(), &'static str> {
     ) {
         return Err("Circle cast or overlap missed the reflected rail surface");
     }
+    let mut hits = [QueryHit::default(); mir_engine::runtime::MAX_OVERLAPS];
+    if world.overlap_shape_into(disk, [2.375, 7.], mask, any, &mut hits) != (1, false)
+        || hits[0].entity != RAILS
+    {
+        return Err("Wrong distinct overlap result");
+    }
     let (start, end) = ([0., 8.], [5., 8.]);
     let bar = |angle| QueryShape::Box {
         half_extents: [0.6, 0.125],
