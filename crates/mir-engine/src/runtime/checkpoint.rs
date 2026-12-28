@@ -446,6 +446,7 @@ pub struct Encoder {
     scenes: Vec<crate::Scene>,
     material_error: Option<String>,
     hidden: Vec<super::HiddenPresentation>,
+    spawn_rows: SpawnRows,
     payload: Vec<u8>,
     output: Vec<u8>,
 }
@@ -454,6 +455,54 @@ struct ProgressSource {
     project: Uuid,
     schema: crate::save::Schema,
     layouts: BTreeMap<Uuid, Vec<Uuid>>,
+}
+
+// Keep Scene's derived serialization (including field order and skipped defaults)
+// identical to the one-shot encoder. The same buffers serve every resident scene.
+#[derive(Default)]
+struct SpawnRows {
+    dormant: Vec<crate::Entity>,
+    moved_from: Vec<usize>,
+}
+
+impl SpawnRows {
+    fn with_live<T>(
+        &mut self,
+        scene: &mut crate::Scene,
+        read: impl FnOnce(&crate::Scene) -> T,
+    ) -> T {
+        let rows = &mut scene.entities;
+        let Some(first) = rows.iter().position(|row| row.id.is_nil()) else {
+            return read(scene);
+        };
+        // Each active row after the first hole moves once into a consecutive
+        // destination. Record only the source so we can undo swaps in reverse.
+        let mut live = first;
+        for source in first + 1..rows.len() {
+            if !rows[source].id.is_nil() {
+                rows.swap(live, source);
+                self.moved_from.push(source);
+                live += 1;
+            }
+        }
+        if live == 0 {
+            // A spawn-only scene can lend its entire allocation without moving rows.
+            let all = std::mem::take(rows);
+            let result = read(scene);
+            scene.entities = all;
+            return result;
+        }
+        self.dormant.extend(rows.drain(live..));
+        let result = read(scene);
+        // Restore indices even on a hashing error, before replacing hidden parts.
+        let rows = &mut scene.entities;
+        rows.append(&mut self.dormant);
+        for source in self.moved_from.drain(..).rev() {
+            live -= 1;
+            rows.swap(live, source);
+        }
+        result
+    }
 }
 
 impl Encoder {
@@ -481,6 +530,7 @@ impl Encoder {
             scenes,
             material_error,
             hidden,
+            spawn_rows: SpawnRows::default(),
             payload: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
             output: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
         }
@@ -538,9 +588,7 @@ impl Encoder {
             &mut super::ComponentSpares::default(),
         );
         let state = if runtime.spawner.is_some() {
-            let mut live = scene.clone();
-            live.entities.retain(|entity| !entity.id.is_nil());
-            hash_scene(runtime, &live)
+            self.spawn_rows.with_live(scene, |live| hash_scene(runtime, live))
         } else {
             hash_scene(runtime, scene)
         };
@@ -753,6 +801,129 @@ fn restore_legacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacted_rows_restore_exact_order_on_hash_error() {
+        let mut scene = Project::new("Rows".into(), "empty").unwrap().scene;
+        let mut scratch = SpawnRows::default();
+        for mask in 0..64 {
+            scene.entities = (0..6)
+                .map(|index| {
+                    let mut row = crate::Entity::ui_control(crate::UiKind::Label, [0.; 3]);
+                    row.name = format!("Row {index}");
+                    if mask & (1 << index) == 0 {
+                        row.id = Uuid::nil();
+                    }
+                    row
+                })
+                .collect();
+            let before = scene.clone();
+            let expected: Vec<_> = before.entities.iter().filter(|e| !e.id.is_nil()).collect();
+            let result = scratch.with_live(&mut scene, |live| {
+                assert!(live.entities.iter().eq(expected));
+                Err::<(), _>("hash failed")
+            });
+            assert_eq!(result, Err("hash failed"));
+            assert_eq!(scene, before);
+            assert!(scratch.dormant.is_empty() && scratch.moved_from.is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_encoder_restores_hidden_parts_after_failure_and_slot_reuse() {
+        use crate::{
+            Entity, UiKind,
+            authoring::{SceneLink, Trigger},
+        };
+        let mut project = Project::new("Reuse".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let button = Entity::ui_control(UiKind::Button, [0.; 3]);
+        let button_id = button.id;
+        project.scene.entities.push(button);
+        let other = Project::new("Other".into(), "empty").unwrap().scene;
+        let other_id = other.id;
+        project.flow.start = Some(project.scene.id);
+        project.flow.links.push(SceneLink {
+            from: project.scene.id,
+            to: other_id,
+            trigger: Trigger::Button(button_id),
+            loading: None,
+        });
+        project.flow.scenes.push(other);
+        let prefab = Uuid::new_v4();
+        project.prefabs.insert(
+            prefab,
+            crate::Prefab {
+                id: prefab,
+                name: "Shot".into(),
+                max_instances: 3,
+                entities: vec![Entity::sprite("Shot", [0.; 3], [1.; 3], [0.5; 4])],
+            },
+        );
+        project.validate().unwrap();
+        let mut world = Runtime::new(&project).unwrap();
+        let mut encoder = Encoder::new(&project);
+        let trace = Trace::default();
+        let compare = |encoder: &mut Encoder, world: &Runtime| {
+            assert_eq!(
+                encoder.encode("game", 1, &trace, world).unwrap(),
+                encode("game", 1, &trace, world).unwrap()
+            );
+        };
+        let spawn = |w: &mut Runtime, x| w.request_spawn(prefab, [x, 0.], 0., None).unwrap();
+        let first = spawn(&mut world, 1.);
+        let second = spawn(&mut world, 2.);
+        world.step(1. / 60., Input::default());
+        compare(&mut encoder, &world);
+        assert!(world.spawner.as_mut().unwrap().request_despawn(first));
+        world.step(1. / 60., Input::default());
+        for id in [button_id, second] {
+            let handle = world.resolve(id).unwrap();
+            let _ = world.overrides.hidden.insert(handle, true);
+        }
+        let oversized = "x".repeat(MAX_CHECKPOINT_BYTES);
+        assert!(encoder.encode(&oversized, 1, &trace, &world).is_err());
+        let saved = &encoder
+            .scenes
+            .iter()
+            .find(|s| s.id == project.scene.id)
+            .unwrap()
+            .entities;
+        assert_eq!(saved[0].ui, project.scene.entities[0].ui);
+        assert!(saved[1].id.is_nil());
+        assert_eq!(saved[2].id, second);
+        assert!(saved[2].visual.is_some());
+        compare(&mut encoder, &world);
+        world.overrides.hidden.clear();
+        let next = spawn(&mut world, 3.);
+        let last = spawn(&mut world, 4.);
+        world.step(1. / 60., Input::default());
+        assert_ne!(first, next);
+        assert_eq!(world.active_scene().entities[1].id, next);
+        assert_eq!(world.active_scene().entities[3].id, last);
+        compare(&mut encoder, &world);
+        for scene in [other_id, project.scene.id] {
+            world.enter_scene(scene, None).unwrap();
+            compare(&mut encoder, &world);
+        }
+        // Reuse the same scene buffers with a fresh, fully recorded session.
+        let mut world = Runtime::new(&project).unwrap();
+        let mut trace = Trace::default();
+        let input = Input {
+            clicked_button: Some(button_id),
+            ..Default::default()
+        };
+        trace.record(Action::Tick(input.clone())).unwrap();
+        world.step(1. / 60., input);
+        assert_eq!(world.active_scene().id, other_id);
+        let game = game_id(&project).unwrap();
+        let bytes = encoder.encode(&game, 2, &trace, &world).unwrap();
+        assert_eq!(bytes, encode(&game, 2, &trace, &world).unwrap());
+        let (_, _, mut restored) = restore(&project, &game, bytes).unwrap();
+        world.step(1. / 60., Input::default());
+        restored.step(1. / 60., Input::default());
+        assert_eq!(state_hash(&world).unwrap(), state_hash(&restored).unwrap());
+    }
 
     fn layout_project() -> Project {
         use crate::{game_state::Value, logic_graph::{Graph, Node, Operation, LOCALS}};
