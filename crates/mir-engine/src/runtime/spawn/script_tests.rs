@@ -661,3 +661,7 @@ fn replay_hashes_match_with_scripted_spawns() {
     a.instances[index].2.enabled = false;
     assert_ne!(checkpoint::state_hash(&a).unwrap(), hash);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "code_swap.rs"]
+mod code_swap;
