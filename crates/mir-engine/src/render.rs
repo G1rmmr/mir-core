@@ -1,6 +1,8 @@
 //! The same renderer is used by the browser viewport and winit player.
 mod draw_bundle;
 mod draw_list;
+mod sprite_quality;
+pub use sprite_quality::{JointSamples, VectorLayer, rasterize_vector_group};
 mod startup;
 use startup::{LightingPipelines, PipelineNeeds};
 mod visibility;
@@ -243,6 +245,7 @@ struct TextureBinding<'a> {
 
 #[derive(Clone)]
 struct GpuTexture {
+    quality: Option<Box<sprite_quality::Filtered>>,
     view: wgpu::TextureView,
     parameter_view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
@@ -1585,6 +1588,17 @@ impl Renderer {
     fn upload_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        binding: TextureBinding<'_>,
+        dimensions: [u32; 2],
+        rgba: &[u8],
+        msdf: bool,
+    ) -> GpuTexture {
+        Self::upload_levels(device, queue, binding, dimensions, rgba, msdf, None)
+    }
+
+    fn upload_levels(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         TextureBinding {
             layout,
             views,
@@ -1594,6 +1608,7 @@ impl Renderer {
         [width, height]: [u32; 2],
         rgba: &[u8],
         msdf: bool,
+        half: Option<&[u8]>,
     ) -> GpuTexture {
         let views = if msdf { SpriteViews::SrgbOnly } else { views };
         let size = wgpu::Extent3d {
@@ -1604,7 +1619,7 @@ impl Renderer {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("MIR Sprite texture"),
             size,
-            mip_level_count: 1,
+            mip_level_count: 1 + u32::from(half.is_some()),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: if msdf { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
@@ -1626,6 +1641,15 @@ impl Renderer {
             },
             size,
         );
+        if let Some(bytes) = half {
+            let width = (width / 2).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 1, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some((height / 2).max(1)) },
+                wgpu::Extent3d { width, height: (height / 2).max(1), depth_or_array_layers: 1 },
+            );
+        }
         let view = texture.create_view(&Default::default());
         let parameter_view = match views {
             SpriteViews::SrgbAndLinear => texture.create_view(&wgpu::TextureViewDescriptor {
@@ -1667,6 +1691,7 @@ impl Renderer {
             })
         };
         GpuTexture {
+            quality: None,
             bind_group: bind(sampler),
             smooth_bind_group: smooth_sampler.map(bind),
             dimensions: [width, height],
@@ -1711,17 +1736,21 @@ impl Renderer {
         {
             return Err("GPU texture budget exceeded".into());
         }
+        self.install_sprite(id, &decoded);
+        Ok(())
+    }
+
+    fn install_sprite(&mut self, id: Uuid, decoded: &crate::texture::DecodedTexture) {
         self.occluders.regions.upload(id, decoded.width, decoded.height, &decoded.rgba);
         self.silhouettes.insert(
             id,
             crate::effects::alpha_outline(decoded.width, decoded.height, &decoded.rgba),
         );
-        self.textures.insert(id, self.upload_sprite(&decoded));
-        Ok(())
+        self.textures.insert(id, self.upload_sprite(decoded));
     }
     /// Textures and atlas pages resident on the GPU.
     fn gpu_textures(&self) -> usize {
-        self.textures.len() + self.pages.len()
+        self.textures.len() + self.pages.len() + self.textures.values().filter(|t| t.quality.is_some()).count()
     }
     /// Pixels of the textures and atlas pages resident on the GPU.
     fn gpu_pixels(&self) -> u64 {
@@ -1929,6 +1958,16 @@ impl Renderer {
     }
     /// Prepares rendering for a game package and uploads all of its render textures.
     pub fn load_textures(&mut self, game: &crate::package::GamePackage) -> Result<(), String> {
+        self.load_textures_with_quality(game, &[])
+    }
+
+    /// Opt in selected standalone images before their first upload. Atlas slots and
+    /// already-resident textures retain their existing representation.
+    pub fn load_textures_with_quality(
+        &mut self,
+        game: &crate::package::GamePackage,
+        quality: &[Uuid],
+    ) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.tile_stream = None;
@@ -1940,7 +1979,11 @@ impl Renderer {
                 continue;
             }
             let bytes = game.texture_bytes(id)?;
-            self.set_texture(id, &bytes)?;
+            if quality.contains(&id) && self.texture_info(id).is_none() {
+                self.set_quality_texture(id, &bytes)?;
+            } else {
+                self.set_texture(id, &bytes)?;
+            }
         }
         self.occluders.regions.prepare(&game.project);
         self.preload_material_maps(&game.project);
@@ -4116,6 +4159,7 @@ impl Renderer {
                                     &texture.bind_group
                                 }
                             }
+                            Some(TextureSource::Filtered(id)) => &self.textures[id].quality.as_ref().unwrap().bind,
                             Some(TextureSource::Asset(id)) => {
                                 let texture = self.textures.get(id).unwrap_or(&self.white);
                                 if scene.smooth_sprites {
@@ -4473,6 +4517,9 @@ impl Renderer {
     }
 }
 impl draw_list::Resources for Renderer {
+    fn filtered(&self, id: Uuid) -> Option<&[[f32; 4]]> {
+        Some(&self.textures.get(&id)?.quality.as_ref()?.bounds)
+    }
     fn vector_path(&mut self, path: &crate::vector_path::VectorPath, direct: bool, blend: crate::BlendMode, clip: Mat4) -> Result<(usize, bool), String> {
         self.path_slot(path, direct, blend, clip)
     }
