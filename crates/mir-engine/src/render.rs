@@ -766,6 +766,23 @@ fn primitive_pipeline(
         })
 }
 
+fn presentation_mode(
+    windows: bool,
+    backend: wgpu::Backend,
+    vendor: u32,
+    modes: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    // Win32 NVIDIA Vulkan (observed on 610.91) can lose the device even
+    // presenting a clear-only FIFO frame. Mailbox keeps synchronized scanout.
+    if windows && backend == wgpu::Backend::Vulkan && vendor == 0x10de
+        && modes.contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
 fn surface_configuration(
     caps: &wgpu::SurfaceCapabilities,
     width: u32,
@@ -821,6 +838,11 @@ fn render_surface_configuration(
 }
 
 impl Renderer {
+    /// True when the surface can replace queued frames without pacing the producer.
+    pub fn uses_mailbox(&self) -> bool {
+        self.surface.is_some() && self.config.present_mode == wgpu::PresentMode::Mailbox
+    }
+
     /// Creates a renderer that presents to `surface`, sized `width` by `height` pixels.
     pub async fn new(
         instance: &wgpu::Instance,
@@ -1110,12 +1132,15 @@ impl Renderer {
                 usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                 ..Default::default()
             });
-        let config = surface_configuration(
+        let mut config = surface_configuration(
             &caps,
             width,
             height,
             device.limits().max_texture_dimension_2d,
         )?;
+        config.present_mode = presentation_mode(
+            cfg!(windows), adapter_backend, info.vendor, &caps.present_modes,
+        );
         let (config, canvas_config) = render_surface_configuration(
             config,
             cfg!(target_arch = "wasm32") && surface.is_some(),
@@ -4605,6 +4630,18 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_only_on_supported_windows_nvidia_vulkan_surfaces() {
+        use wgpu::{Backend::*, PresentMode::*};
+        let modes = &[Fifo, Immediate, Mailbox];
+        assert_eq!(presentation_mode(true, Vulkan, 0x10de, modes), Mailbox);
+        assert_eq!(presentation_mode(false, Vulkan, 0x10de, modes), Fifo);
+        assert_eq!(presentation_mode(true, Dx12, 0x10de, modes), Fifo);
+        assert_eq!(presentation_mode(true, Vulkan, 0x8086, modes), Fifo);
+        assert_eq!(presentation_mode(true, Vulkan, 0x10de, &[Fifo, Immediate]), Fifo);
+        assert_eq!(presentation_mode(true, Vulkan, 0x10de, &[]), Fifo);
+    }
 
     #[test]
     fn sprite_textures_only_request_supported_view_formats() {

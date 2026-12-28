@@ -642,6 +642,72 @@ fn v1_tick_script_on_a_spawned_child_moves_it() {
 }
 
 #[test]
+fn reused_bullet_restores_authored_color_in_frames_and_replay_checkpoints() {
+    fn step(world: &mut Runtime, trace: &mut checkpoint::Trace, jump: bool) {
+        let input = Input {
+            jump,
+            ..Default::default()
+        };
+        trace.record(checkpoint::Action::Tick(input.clone())).unwrap();
+        world.step(1. / 60., input);
+    }
+
+    // Tint only the first instance, once. Its on_stop increments STOPS before reuse.
+    let (mut project, prefab) = scripted_shooter(&bullet(
+        3,
+        r#"(import "mir_v1" "game_variable" (func $var (param i64 i64) (result f64)))
+           (import "mir_v2" "set_tint" (func $tint (param i64 i64 f32 f32 f32 f32)))"#,
+        &format!(
+            r#"(if (i32.and (f64.eq (call $get (i32.const 1)) (f64.const 1))
+                            (f64.eq (call $var (i64.const {STOPS}) (i64.const 0)) (f64.const 0)))
+                   (then (call $tint (i64.const 0) (i64.const 0)
+                       (f32.const 1) (f32.const 0) (f32.const 0) (f32.const 1))))"#
+        ),
+        "",
+    ));
+    project.prefabs.get_mut(&prefab).unwrap().max_instances = 1;
+    let game = checkpoint::game_id(&project).unwrap();
+    let view = crate::camera::View::default();
+    let row = project.scene.entities.len();
+    let color = |scene: &Scene| scene.entities[row].visual.as_ref().unwrap().color;
+    for sample_idle in [false, true] {
+        let mut world = Runtime::new(&project).unwrap();
+        let mut trace = checkpoint::Trace::default();
+        let mut frame = PresentationFrame::default();
+        let mut encoder = checkpoint::Encoder::new(&project);
+        step(&mut world, &mut trace, true);
+        step(&mut world, &mut trace, false);
+        step(&mut world, &mut trace, false);
+        let first = world.active_scene().entities[row].id;
+        assert!(!first.is_nil());
+        assert_eq!(color(frame.update(&world, &view)), [1., 0., 0., 1.]);
+        encoder.encode(&game, 1, &trace, &world).unwrap();
+        step(&mut world, &mut trace, false); // Third update requests despawn.
+        step(&mut world, &mut trace, true); // Retire A and request B.
+        assert!(world.active_scene().entities[row].id.is_nil());
+        if sample_idle {
+            assert!(frame.update(&world, &view).entities[row].visual.is_none());
+            encoder.encode(&game, 2, &trace, &world).unwrap();
+        }
+        step(&mut world, &mut trace, false);
+        let second = world.active_scene().entities[row].id;
+        assert!(!second.is_nil() && second != first);
+        assert!(world.overrides.tint.get(world.resolve(second).unwrap()).is_none());
+        assert_eq!(color(&world.snapshot()), [1., 1., 0., 1.]);
+        assert_eq!(color(frame.update(&world, &view)), color(&world.snapshot()));
+        let bytes = encoder.encode(&game, 3, &trace, &world).unwrap();
+        assert_eq!(bytes, checkpoint::encode(&game, 3, &trace, &world).unwrap().as_slice());
+        let (_, _, mut restored) = checkpoint::restore(&project, &game, bytes).unwrap();
+        tick(&mut world);
+        tick(&mut restored);
+        assert_eq!(checkpoint::state_hash(&world).unwrap(), checkpoint::state_hash(&restored).unwrap());
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+        world.rewind();
+        assert!(frame.update(&world, &view).entities[row].visual.is_none());
+    }
+}
+
+#[test]
 fn replay_hashes_match_with_scripted_spawns() {
     let (project, _) = scripted_shooter(&bullet(7, "", "", ""));
     let run = || {

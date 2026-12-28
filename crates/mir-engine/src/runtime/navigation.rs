@@ -422,6 +422,109 @@ mod tests {
     use crate::{Body, BodyKind, PlayerController2D, PressurePlate, Project, runtime::Input};
 
     #[test]
+    fn v2_spawned_cover_matches_authored_cover_and_replans_on_removal() {
+        use crate::{gameplay::Command, runtime::events::Event};
+        let mut project = Project::new("Cover".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        let target = Entity::sprite("Target", [2.5, 0.5, 0.], [0.4, 0.4, 1.], [1.; 4]);
+        let mut guard = Entity::sprite("Guard", [0.5, 0.5, 0.], [0.4, 0.4, 1.], [1.; 4]);
+        guard.npc_guard = Some(NpcGuard {
+            waypoints: vec![[0.5, 0.5], [0.5, 1.5]],
+            target: Some(target.id),
+            speed: 1.,
+            search_radius: 8,
+            sight_radius: 5.,
+            attack_radius: 2.5,
+            attack_interval: 4,
+            attack_signal: 21,
+            detect_signal: Some(20),
+            lose_signal: None,
+        });
+        let mut scout = Entity::sprite("Scout", [0.5, 0.5, 0.], [0.4, 0.4, 1.], [1.; 4]);
+        scout.npc_follow = Some(NpcFollow {
+            companion: Some(target.id), speed: 1., search_radius: 8,
+        });
+        let mut source = Entity::empty("Sound", [2.5, 0.5, 0.]);
+        source.sound = Some(crate::Sound2D { radius: Some(10.), ..Default::default() });
+        let (guard_id, scout_id, sound_id) = (guard.id, scout.id, source.id);
+        project.scene.entities = vec![target, guard, scout, source];
+        let mut wall = Entity::sprite("Wall", [1.5, 0.5, 0.], [0.8, 0.8, 1.], [1.; 4]);
+        wall.body = Some(Body { kind: BodyKind::Static, ..Default::default() });
+        let mut authored = project.clone();
+        authored.scene.entities.push(wall.clone());
+        let mut reference = Runtime::new(&authored).unwrap();
+        wall.transform.position = [0.; 3];
+        let prefab = Uuid::new_v4();
+        project.prefabs.insert(prefab, crate::Prefab {
+            id: prefab, name: "Wall".into(), max_instances: 1, entities: vec![wall],
+        });
+        let mut runtime = Runtime::new(&project).unwrap();
+        let spawn = |offset| Command::SpawnPrefab {
+            prefab, anchor: None, offset, rotation: 0., velocity: [0.; 2],
+        };
+        let step = |rt: &mut Runtime| rt.step(1. / 60., Input::default());
+        let cast = |rt: &Runtime| rt.raycast_hit([0.5, 0.5], [2.5, 0.5], u32::MAX, guard_id);
+        let signal = |rt: &Runtime, channel| rt.events.current().contains(&Event::Signal { channel });
+        assert!(runtime.collision_scratch.capacity() >= 1);
+        assert!(runtime.navigation.obstacles.capacity() >= 1);
+        runtime.apply_gameplay_command(spawn([1.5, 0.5]));
+        for _ in 0..3 {
+            step(&mut runtime);
+            step(&mut reference);
+            assert_eq!(cast(&runtime).unwrap().point, cast(&reference).unwrap().point);
+            assert_eq!(runtime.navigation_status(guard_id).unwrap().0, NavigationReason::Patrolling);
+            assert!(!signal(&runtime, 20) && !signal(&runtime, 21));
+            let path = runtime.navigation_status(scout_id).unwrap().1;
+            assert_eq!(path, reference.navigation_status(scout_id).unwrap().1);
+            assert!(!path.is_empty() && !path.contains(&[1, 0]));
+            assert!(runtime.sound_occluded(sound_id));
+        }
+        runtime.apply_gameplay_command(Command::Despawn { entity: cast(&runtime).unwrap().entity });
+        step(&mut runtime);
+        assert!(cast(&runtime).is_none());
+        assert!(signal(&runtime, 20) && signal(&runtime, 21));
+        assert!(!runtime.sound_occluded(sound_id));
+        assert!(runtime.navigation_status(scout_id).unwrap().1.contains(&[1, 0]));
+        runtime.apply_gameplay_command(spawn([1.5, 2.5]));
+        step(&mut runtime);
+        assert!(cast(&runtime).is_none());
+        assert_eq!(runtime.collision_scratch[0].0, [1.5, 2.5, 0.]);
+        assert_eq!(runtime.navigation_status(guard_id).unwrap().0, NavigationReason::Attacking);
+
+        // A replay must create cover via the game itself, not a host-side test command.
+        use crate::{direction::{Action, Cue, Sequence, Trigger}, runtime::checkpoint};
+        project.scene.sequences.push(Sequence {
+            id: Uuid::new_v4(),
+            name: "Place cover".into(),
+            trigger: Trigger::SceneStarted,
+            repeat: false,
+            condition: None,
+            cues: vec![Cue {
+                id: Uuid::new_v4(),
+                tick: 0,
+                action: Action::Gameplay { command: spawn([1.5, 0.5]) },
+            }],
+            timing_constraints: Vec::new(),
+            clock: Default::default(),
+        });
+        let mut game = Runtime::new(&project).unwrap();
+        let mut trace = checkpoint::Trace::default();
+        for _ in 0..4 {
+            trace.record(checkpoint::Action::Tick(Input::default())).unwrap();
+            step(&mut game);
+        }
+        assert!(cast(&game).is_some());
+        let id = checkpoint::game_id(&project).unwrap();
+        let bytes = checkpoint::encode(&id, 1, &trace, &game).unwrap();
+        let (_, _, mut restored) = checkpoint::restore(&project, &id, &bytes).unwrap();
+        step(&mut game);
+        step(&mut restored);
+        assert_eq!(game.navigation_status(scout_id), restored.navigation_status(scout_id));
+        assert_eq!(checkpoint::state_hash(&game).unwrap(), checkpoint::state_hash(&restored).unwrap());
+    }
+
+    #[test]
     fn guard_patrols_behind_cover_and_attacks_on_fixed_ticks_after_detection() {
         use crate::{runtime::events::Event, tilemap::{Layer, Tile}};
         let mut project = Project::new("Guard fixture".into(), "empty").unwrap();

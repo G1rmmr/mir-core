@@ -1450,8 +1450,6 @@ impl Runtime {
         runtime.prepare_spawn_rows(&spawn_rows)?;
         runtime.load_spawn_scripts(project, loader, &spawn_rows);
         runtime.puzzle = pressure_plates::Puzzle::new(&project.scene, &handles)?;
-        runtime.navigation =
-            navigation::Navigation::new(&runtime.authored, &handles, runtime.fixed.len());
         for entity in &mut runtime.authored.entities {
             entity.components.clear();
         }
@@ -1477,7 +1475,6 @@ impl Runtime {
                 }),
             }
         }
-        runtime.collision_scratch.reserve_exact(runtime.fixed.len());
         if runtime.authored.entities.iter().any(|entity| {
             entity.gameplay.layer != 0 || entity.gameplay.collision_mask != u32::MAX
         }) {
@@ -1545,6 +1542,13 @@ impl Runtime {
         }
         runtime.prepare_rapier();
         runtime.prepare_physics_v2();
+        // V2 includes disabled spawn rows and may have multiple parts per fixed body.
+        let obstacle_capacity = runtime.physics_v2.as_ref()
+            .map_or(runtime.fixed.len(), |world| world.fixed_part_capacity());
+        runtime.collision_scratch.reserve_exact(obstacle_capacity);
+        runtime.navigation = navigation::Navigation::new(
+            &runtime.authored, &runtime.entity_index, obstacle_capacity,
+        );
         runtime.authored_components = runtime.components.clone();
         let writable = runtime.systems.iter().any(|s| s.script.inputs().component_writes);
         let structured_writes = runtime.systems.iter().map(|system| &system.script)
@@ -2144,9 +2148,8 @@ impl Runtime {
                 visual.render_pivot = None;
                 visual.render_trim = None;
                 visual.render_protection = None;
-                if let Some(tint) = self.overrides.tint.get(handle) {
-                    visual.color = *tint;
-                }
+                // A cached visual may still carry the previous occupant's tint.
+                visual.color = self.overrides.tint.get(handle).copied().unwrap_or(source.color);
             }
             if !hidden && let Some(source) = &original.ui {
                 let ui = entity.ui.get_or_insert_with(|| source.clone());

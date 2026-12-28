@@ -16,6 +16,9 @@ use uuid::Uuid;
 /// Most times one timer may fire in a tick: the scale cap of 4 crossing a 1-tick period.
 pub(super) const MAX_CROSSINGS: u32 = 4;
 
+/// Ordered script requests between tween steps, independent of the active tween limit.
+const MAX_TWEEN_REQUESTS: usize = 1024;
+
 /// A project timer resolved for the runtime.
 #[derive(Clone, Copy)]
 pub(crate) struct TimerDef {
@@ -55,6 +58,14 @@ struct Tween {
     start: u64,
 }
 
+#[derive(Clone, Copy)]
+struct TweenRequest {
+    spec: TweenSpec,
+    stop: bool,
+    /// Change to the number of active targets when this request is applied.
+    delta: i8,
+}
+
 /// Time state of one scene world.
 pub(crate) struct Time {
     scale_milli: u16,
@@ -76,7 +87,7 @@ pub(crate) struct Time {
     tween_capacity: usize,
     /// Tween starts (`false`) and stops (`true`) scripts requested this tick, applied by the
     /// `tweens` system.
-    pub(crate) requests: Vec<(TweenSpec, bool)>,
+    requests: Vec<TweenRequest>,
     rejected: bool,
     reported: bool,
     two_dimensional: bool,
@@ -170,7 +181,6 @@ impl Time {
             timer_capacity,
             tweens: Vec::with_capacity(tween_capacity),
             tween_capacity,
-            requests: Vec::with_capacity(tween_capacity),
             two_dimensional: project.settings.two_dimensional,
             ..Self::default()
         }
@@ -310,6 +320,12 @@ impl Time {
             .position(|tween| tween.spec.target == TweenTarget::TimeScale)
         {
             self.tweens.remove(at);
+            // The first pending scale command will now act on an empty slot.
+            if let Some(first) = self.requests.iter_mut()
+                .find(|request| request.spec.target == TweenTarget::TimeScale)
+            {
+                first.delta += 1;
+            }
         }
         self.set_scale(milli);
     }
@@ -412,22 +428,38 @@ impl Time {
         Some(timer.due.saturating_sub(now).div_ceil(1000))
     }
 
-    /// Whether a tween start would find room, counting requests not applied yet.
-    pub(crate) fn tween_fits(&self, target: &TweenTarget) -> bool {
-        self.requests.len() < self.tween_capacity
-            && (self.tweens.iter().any(|tween| tween.spec.target == *target)
-                || self.tweens.len() + self.requests.len() < self.tween_capacity)
+    pub(super) fn reserve_tween_requests(&mut self) {
+        self.requests.reserve_exact(MAX_TWEEN_REQUESTS);
     }
 
-    /// Queues a script's tween start or stop for the `tweens` system; returns `false` when
-    /// the queue is full.
-    pub(crate) fn request(&mut self, spec: TweenSpec, stop: bool) -> bool {
-        if self.requests.len() >= self.tween_capacity {
-            self.rejected |= !stop;
-            return false;
+    pub(super) fn request_mark(&self) -> (usize, bool) {
+        (self.requests.len(), self.rejected)
+    }
+
+    pub(super) fn rollback_requests(&mut self, (len, rejected): (usize, bool)) {
+        self.requests.truncate(len);
+        self.rejected = rejected;
+    }
+
+    /// Predict membership only. Keep the commands in order so omitted start
+    /// values are still read after rules and graphs in the tween step.
+    pub(crate) fn request(&mut self, spec: TweenSpec, stop: bool) -> Result<bool, &'static str> {
+        let present = self.requests.iter().rev()
+            .find(|queued| queued.spec.target == spec.target)
+            .map_or_else(|| self.tween_running(&spec.target), |queued| !queued.stop);
+        if !stop && !present {
+            let change = self.requests.iter().map(|r| isize::from(r.delta)).sum();
+            if self.tweens.len().saturating_add_signed(change) >= self.tween_capacity {
+                self.refuse();
+                return Ok(false);
+            }
         }
-        self.requests.push((spec, stop));
-        true
+        if self.requests.len() >= MAX_TWEEN_REQUESTS {
+            return Err("Script tween request capacity exceeded for this tick.");
+        }
+        let delta = i8::from(!stop) - i8::from(present);
+        self.requests.push(TweenRequest { spec, stop, delta });
+        Ok(true)
     }
 
     /// Whether a tween runs on `target`.
@@ -439,6 +471,8 @@ impl Time {
     pub(super) fn forget(&mut self, id: Uuid, handle: EntityId) {
         if !id.is_nil() {
             self.timers.retain(|timer| timer.target != id);
+            // An on_stop callback may have queued a tween on the leaving entity.
+            self.requests.retain(|request| request.spec.target.entity() != Some(id));
         }
         self.tweens.retain(|tween| tween.handle != Some(handle));
     }
@@ -762,7 +796,7 @@ impl Runtime {
     /// every running tween's value for this tick and ends those that reached their length.
     pub(super) fn step_tweens(&mut self) {
         for index in 0..self.time.requests.len() {
-            let (spec, stop) = self.time.requests[index];
+            let TweenRequest { spec, stop, .. } = self.time.requests[index];
             if stop {
                 self.stop_tween(&spec.target);
             } else {
@@ -1244,6 +1278,35 @@ mod tests {
         assert!(world.time.tweens.is_empty());
         let (other, _) = run(&project);
         assert_eq!(state_hash(&world).unwrap(), state_hash(&other).unwrap());
+    }
+
+    #[test]
+    fn tween_request_budget_is_independent_of_live_slots_and_rolls_back() {
+        let mut project = project();
+        let a = sprite(&mut project, "A");
+        let b = sprite(&mut project, "B");
+        project.settings.time.tweens = 1;
+        let action = tween(TweenTarget::Position { entity: a }, [3.; 4], 30, Clock::Game);
+        let Action::Tween { tween: spec } = action else { unreachable!() };
+        project.scene.sequences.push(rule(Trigger::SceneStarted, Clock::Game, vec![(0, action)]));
+        let mut world = Runtime::new(&project).unwrap();
+        world.time.reserve_tween_requests();
+        let prior = world.time.request_mark();
+        let b_spec = TweenSpec { target: TweenTarget::Position { entity: b }, ..spec };
+        for _ in 0..MAX_TWEEN_REQUESTS {
+            assert_eq!(world.time.request(spec, false), Ok(true));
+        }
+        assert!(world.time.request(spec, true).is_err());
+        world.time.rollback_requests(prior);
+        assert_eq!(world.time.request(b_spec, false), Ok(true));
+        let accepted = world.time.request_mark();
+        assert_eq!(world.time.request(spec, false), Ok(false));
+        assert_eq!(world.time.request(b_spec, true), Ok(true));
+        world.time.rollback_requests(accepted);
+        assert!(!world.time.rejected);
+        assert_eq!(world.time.request(spec, false), Ok(false));
+        world.time.forget(b, world.entity_handle(b).unwrap());
+        assert_eq!(world.time.request(spec, false), Ok(true));
     }
 
     #[test]

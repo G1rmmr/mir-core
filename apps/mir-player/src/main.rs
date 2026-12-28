@@ -109,6 +109,7 @@ struct Player {
     /// only the start of the run.
     presentation_truncated: bool,
     last_presentation: Instant,
+    mailbox_interval: Option<Duration>,
     frame_limit: Option<u64>,
     /// Stop the frame-limited run once this many input-trace ticks have been replayed.
     replay_tick_limit: Option<usize>,
@@ -573,6 +574,14 @@ fn player_renderer(
     })
 }
 
+fn refresh_interval(window: &Window) -> Duration {
+    let mhz = window.current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz())
+        .filter(|&rate| rate > 0)
+        .unwrap_or(60_000);
+    Duration::from_secs_f64(1000.0 / f64::from(mhz))
+}
+
 impl Player {
     fn initialize_renderer(
         &mut self,
@@ -581,6 +590,7 @@ impl Player {
         exclude_adapter: Option<&str>,
     ) -> Result<Renderer, String> {
         let mut renderer = player_renderer(window, api, self.graphics_preferences.saved(), exclude_adapter)?;
+        self.mailbox_interval = renderer.uses_mailbox().then(|| refresh_interval(window));
         self.graphics_preferences.renderer_started(renderer.adapter_backend);
         renderer.set_material_programs_enabled(!self.graphics_baseline);
         if let Some(t) = self.dev.as_mut().and_then(|d| d.timing.as_mut()) {
@@ -747,6 +757,9 @@ impl ApplicationHandler for Player {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Moved(_) if self.mailbox_interval.is_some() => {
+                self.mailbox_interval = self.window.as_ref().map(|w| refresh_interval(w));
+            }
             // Windows can queue several intermediate client sizes while creating or
             // dragging a window. Only the final drawable size needs a swapchain.
             WindowEvent::Resized(size) => {
@@ -1378,6 +1391,16 @@ impl ApplicationHandler for Player {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
         if let Some(window) = &self.window {
+            // Mailbox can accept frames faster than the monitor can display them.
+            // Pace scheduled redraws without blocking input or GPU completion.
+            if let Some(interval) = self.mailbox_interval {
+                let next = self.last + interval;
+                if Instant::now() < next {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    return;
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             // X11 and AppKit rebuild their redraw queues on each iteration.
             // Bounded Windows runs also need direct redraws for hidden surfaces.
             if direct_redraw {
@@ -2246,6 +2269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
         presentation_truncated: false,
         last_presentation: Instant::now(),
+        mailbox_interval: None,
         frame_limit,
         replay_tick_limit: options.replay_tick_limit,
         failure: None,

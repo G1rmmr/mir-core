@@ -87,6 +87,35 @@ impl Runtime {
         pressed
     }
 
+    fn collect_fixed_v1(&mut self) {
+        self.collision_groups.clear();
+        let reports_contacts = self.gameplay.reports_contacts();
+        self.gameplay.fixed_contact_ids.clear();
+        for collider in &self.fixed {
+            if self.puzzle.door_open(collider.handle) == Some(true) {
+                continue;
+            }
+            let t = self.transforms.get(collider.handle).unwrap();
+            let world =
+                parent_matrix(collider.handle, &self.parents, &self.transforms) * t.matrix();
+            self.collision_scratch.push((
+                world.w_axis.truncate().to_array(),
+                collider_size(world, collider.size),
+                collider.restitution,
+                collider.friction,
+            ));
+            if self.collision_groups.capacity() > 0 {
+                self.collision_groups.push(self.authored.entities[collider.handle.slot()].gameplay);
+            }
+            if reports_contacts {
+                let entity = &self.authored.entities[collider.handle.slot()];
+                let report =
+                    entity.gameplay.report_contacts || self.gameplay.script_contact(entity.id);
+                self.gameplay.fixed_contact_ids.push((entity.id, report));
+            }
+        }
+    }
+
     pub(super) fn step_physics(
         &mut self,
         dt: f32,
@@ -104,38 +133,15 @@ impl Runtime {
         self.puzzle.sample(
             &self.parents, &self.transforms, &mut self.events, self.physics_v2.as_deref(),
         );
+        self.collision_scratch.clear();
         if self.physics == crate::PhysicsVersion::V2 {
             // Doors and moved static bodies apply before the characters move.
             self.sync_physics_v2(dt);
+        } else {
+            self.collect_fixed_v1();
         }
-        let mut static_boxes = std::mem::take(&mut self.collision_scratch);
-        static_boxes.clear();
-        self.collision_groups.clear();
+        let static_boxes = std::mem::take(&mut self.collision_scratch);
         let reports_contacts = self.gameplay.reports_contacts();
-        self.gameplay.fixed_contact_ids.clear();
-        for collider in &self.fixed {
-            if self.puzzle.door_open(collider.handle) == Some(true) {
-                continue;
-            }
-            let t = self.transforms.get(collider.handle).unwrap();
-            let world =
-                parent_matrix(collider.handle, &self.parents, &self.transforms) * t.matrix();
-            static_boxes.push((
-                world.w_axis.truncate().to_array(),
-                collider_size(world, collider.size),
-                collider.restitution,
-                collider.friction,
-            ));
-            if self.collision_groups.capacity() > 0 {
-                self.collision_groups.push(self.authored.entities[collider.handle.slot()].gameplay);
-            }
-            if reports_contacts {
-                let entity = &self.authored.entities[collider.handle.slot()];
-                let report =
-                    entity.gameplay.report_contacts || self.gameplay.script_contact(entity.id);
-                self.gameplay.fixed_contact_ids.push((entity.id, report));
-            }
-        }
         self.field_world.clear();
         for &(handle, field) in &self.fields {
             let world = parent_matrix(handle, &self.parents, &self.transforms)
