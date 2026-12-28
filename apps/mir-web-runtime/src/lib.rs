@@ -127,6 +127,12 @@ pub fn script_input_profile() -> String {
     mir_engine::package::PLAYER_SCRIPT_INPUT.into()
 }
 
+/// Capability for fieldless events on sprite exposure entry.
+#[wasm_bindgen]
+pub fn exposure_events_profile() -> String {
+    mir_engine::package::PLAYER_EXPOSURE_EVENTS.into()
+}
+
 /// Capability for sending user events from scene rules and logic graphs.
 #[wasm_bindgen]
 pub fn authored_events_profile() -> String {

@@ -389,7 +389,28 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
         }
         for (h, animator) in rt.animators.iter_mut() {
             let entity = &rt.authored.entities[h.slot()];
-            if animator.advance(entity.animation_set.as_ref().unwrap(), cx.dt, &cx.input) {
+            let set = entity.animation_set.as_ref().unwrap();
+            let finished = if let Some(states) = rt.exposure_events.get(&h.slot()) {
+                let markers = &states[animator.state_index()];
+                let mut emit = |index: usize| {
+                    if let Some(event) = markers[index] {
+                        rt.events.emit_exposure(event, entity.id);
+                    }
+                };
+                if animator.take_entry().is_some() && !markers.is_empty() {
+                    emit(0);
+                }
+                let finished = animator.advance_with_entries(set, cx.dt, &cx.input, Some(&mut emit));
+                if let Some(state) = animator.take_entry()
+                    && let Some(&Some(event)) = states[state].first()
+                {
+                    rt.events.emit_exposure(event, entity.id);
+                }
+                finished
+            } else {
+                animator.advance(set, cx.dt, &cx.input)
+            };
+            if finished {
                 rt.direction.animation_finished(entity.id);
             }
         }

@@ -30,6 +30,8 @@ pub mod events;
 mod direction;
 mod logic_graph;
 pub mod exposure_trace;
+#[cfg(test)]
+mod exposure_events;
 pub mod checkpoint;
 mod progress;
 mod scripts;
@@ -491,6 +493,8 @@ pub struct Runtime {
     field_world: Vec<(glam::Mat4, crate::fields::PhysicsField2D)>,
     followed: Option<(EntityId, crate::camera::FollowState)>,
     animators: SparseSet<crate::animation::Animator>,
+    // Reserved spawn rows share the same immutable marker layout across respawns.
+    exposure_events: BTreeMap<usize, Vec<Vec<Option<u16>>>>,
     exposure_canvases: std::collections::BTreeMap<Uuid, [u32; 2]>,
     contacts: SparseSet<physics::Contact>,
     acoustics: crate::acoustics::Acoustics,
@@ -1204,6 +1208,15 @@ impl Runtime {
             physics_v2: None,
             navigation: Default::default(),
             animators: SparseSet::new(rows),
+            exposure_events: all_entities.iter().enumerate().filter_map(|(row, entity)| {
+                let set = entity.animation(project).filter(|set| set.has_exposure_events())?;
+                let states = set.states.iter().map(|state| {
+                    state.clip.exposures_v1.iter().map(|key| {
+                        key.event.as_deref().and_then(|name| project.event_index(name))
+                    }).collect()
+                }).collect();
+                Some((row, states))
+            }).collect(),
             // A PNG used only by a reserved prefab or additive row still needs
             // its canvas dimensions when that row becomes visible.
             exposure_canvases: all_entities

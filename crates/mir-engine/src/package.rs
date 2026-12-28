@@ -255,6 +255,8 @@ pub const PLAYER_UI_GROUP_CAPABILITY: &str = "MIR_PLAYER_UI_GROUP_1";
 pub const PLAYER_EXPOSURE_TIMING: &str = "MIR_PLAYER_EXPOSURES_1";
 /// Player marker for exposure trim and sockets.
 pub const PLAYER_EXPOSURE_GEOMETRY: &str = "MIR_PLAYER_EXPOSURE_GEOMETRY_1";
+/// Player understands fieldless exposure entry events.
+pub const PLAYER_EXPOSURE_EVENTS: &str = "MIR_PLAYER_EXPOSURE_EVENTS_1";
 /// Player marker for custom sprite material programs.
 pub const PLAYER_MATERIAL_PROGRAMS: &str = "MIR_PLAYER_MATERIAL_PROGRAMS_1";
 /// Player marker for door sequences.
@@ -956,6 +958,14 @@ fn input_source_requirements(
     ]
 }
 
+fn uses_exposure_events(project: &Project) -> bool {
+    project.animation_assets.values().any(|asset| asset.set.has_exposure_events())
+            || project.scenes().flat_map(|scene| &scene.entities)
+                .chain(project.prefabs.values().flat_map(|prefab| &prefab.entities))
+                .filter_map(|entity| entity.animation_set.as_ref())
+                .any(crate::animation::AnimationSet::has_exposure_events)
+}
+
 fn uses_particle_pools(project: &Project) -> bool {
     project.scenes().any(|scene| scene.entities.iter().any(|entity|
         entity.emitter.as_ref().is_some_and(|emitter| emitter.system.is_some())))
@@ -983,6 +993,11 @@ pub fn check_web_player_features(
     wasm: &[u8],
     javascript: &[u8],
 ) -> Result<(), String> {
+    if uses_exposure_events(project)
+        && !web_profile(wasm, javascript, PLAYER_EXPOSURE_EVENTS, "exposure_events_profile")
+    {
+        return Err(format!("Exposure events require {PLAYER_EXPOSURE_EVENTS}. Rebuild the browser player."));
+    }
     if uses_particle_pools(project)
         && (!web_profile(wasm, javascript, PLAYER_PARTICLE_POOLS, "particle_pools_profile")
             || !javascript.windows(b"particle_draws_json(".len()).any(|s| s == b"particle_draws_json(")
@@ -1305,6 +1320,10 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             .any(|marker| marker == PLAYER_EXPOSURE_TIMING.as_bytes())
     {
         return Err("Rebuild the player template for per-frame exposure timing and pivots".into());
+    }
+    if uses_exposure_events(project) && !includes(PLAYER_EXPOSURE_EVENTS)
+    {
+        return Err(format!("Rebuild the player template for exposure events ({PLAYER_EXPOSURE_EVENTS})"));
     }
     let uses_exposure_geometry = project.scenes().any(|scene| {
         scene.tile_clips.values().any(crate::authoring::FrameClip::has_exposure_geometry)

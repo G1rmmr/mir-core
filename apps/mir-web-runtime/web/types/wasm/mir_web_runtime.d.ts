@@ -108,6 +108,11 @@ export function camera_framing_profile(): string;
 export function create_viewport(canvas: HTMLCanvasElement): Promise<Viewport>;
 
 /**
+ * Capability for fieldless events on sprite exposure entry.
+ */
+export function exposure_events_profile(): string;
+
+/**
  * Advertises extended sprite maps and the configurable light budget.
  */
 export function extended_materials_profile(): string;

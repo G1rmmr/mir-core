@@ -186,6 +186,9 @@ pub struct FrameExposure {
     /// Crop and sockets in the original PNG; empty by default.
     #[serde(default, skip_serializing_if = "ExposureGeometry::is_empty")]
     pub geometry: ExposureGeometry,
+    /// Canonical name of a fieldless user event broadcast on entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
     /// Optional authored gameplay intent for this frame; none by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<crate::frame_intent::FrameIntent>,
@@ -239,6 +242,7 @@ impl FrameExposure {
             ticks,
             pivot: pixels.map(|size| size as f32 / 2.),
             geometry: ExposureGeometry::default(),
+            event: None,
             intent: None,
         }
     }
@@ -349,6 +353,11 @@ impl FrameClip {
                     || !(0.0..=image.height as f32).contains(&key.pivot[1])
                 {
                     return Err("Exposure pivot must be inside the original PNG canvas".into());
+                }
+                if let Some(name) = &key.event
+                    && !project.events.get(name).is_some_and(|event| event.fields.is_empty())
+                {
+                    return Err(format!("Exposure requires a declared fieldless event: {name}"));
                 }
                 key.geometry.validate(image.width, image.height)?;
                 if let Some(intent) = &key.intent {

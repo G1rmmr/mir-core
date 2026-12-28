@@ -407,6 +407,20 @@ fn rename_event(project: &mut Project, from: &str, to: &str) -> Result<(), Strin
             }
         }
     }
+    let inline = std::iter::once(&mut project.scene)
+        .chain(&mut project.flow.scenes)
+        .flat_map(|scene| &mut scene.entities)
+        .chain(project.prefabs.values_mut().flat_map(|prefab| &mut prefab.entities))
+        .filter_map(|entity| entity.animation_set.as_mut());
+    for set in inline.chain(project.animation_assets.values_mut().map(|asset| &mut asset.set)) {
+        for state in &mut set.states {
+            for key in &mut state.clip.exposures_v1 {
+                if let Some(name) = &mut key.event {
+                    rename(name);
+                }
+            }
+        }
+    }
     for timer in &mut project.timers {
         rename(&mut timer.event);
     }
@@ -2277,6 +2291,35 @@ mod tests {
         assert!(editor.project.events.is_empty());
         editor.undo(editor.revision).unwrap();
         assert_eq!(editor.project.events["door_bell"], list);
+    }
+
+    #[test]
+    fn rename_event_updates_shared_and_inline_exposures() {
+        use mir_engine::animation::{AnimationAsset, AnimationSet};
+        use mir_engine::authoring::{FrameClip, FrameExposure};
+        let mut project = Project::new("Walk".into(), "empty").unwrap();
+        project.events.insert("step".into(), Default::default());
+        let image = Uuid::new_v4();
+        let png = include_bytes!("../../mir-engine/tests/fixtures/sprite.png");
+        project.textures.insert(image, mir_engine::texture::TextureAsset::from_png("walk.png".into(), png).unwrap());
+        let mut key = FrameExposure::new(image, 1, [2, 2]);
+        key.event = Some("step".into());
+        let clip = FrameClip { exposures_v1: vec![key], ..Default::default() };
+        let set = AnimationSet::new("Walk".into(), Some(clip), None);
+        let mut sprite = mir_engine::Entity::sprite("Walker", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.animation_set = Some(set.clone());
+        project.scene.entities.push(sprite);
+        project.animation_assets.insert(Uuid::new_v4(), AnimationAsset { name: "Walk".into(), set });
+        let mut editor = Editor::new(project).unwrap();
+        let rename = event_transaction(&editor, vec![Edit::RenameEvent {
+            name: "step".into(), new_name: "footstep".into(),
+        }]);
+        editor.apply(&rename).unwrap();
+        let project = &editor.project;
+        for set in [project.scene.entities[0].animation_set.as_ref().unwrap(),
+                    &project.animation_assets.values().next().unwrap().set] {
+            assert_eq!(set.states[0].clip.exposures_v1[0].event.as_deref(), Some("footstep"));
+        }
     }
 
     #[test]

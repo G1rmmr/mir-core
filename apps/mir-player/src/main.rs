@@ -2041,6 +2041,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TILE_ARCHIVE,
                 mir_engine::package::PLAYER_EXPOSURE_TIMING,
                 mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,
+                mir_engine::package::PLAYER_EXPOSURE_EVENTS,
                 mir_engine::package::PLAYER_MATERIAL_PROGRAMS,
                 mir_engine::package::PLAYER_DOOR_SEQUENCES,
                 mir_engine::package::PLAYER_DIRECTOR_SEQUENCES,
