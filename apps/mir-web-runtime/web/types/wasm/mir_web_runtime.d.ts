@@ -197,11 +197,6 @@ export function texture_regions_profile(): string;
 export function touch_input_profile(): string;
 
 /**
- * Capability for per-contact 2D world coordinates.
- */
-export function touch_world_profile(): string;
-
-/**
  * Capability advertised to the exporter for packages with UI fonts.
  */
 export function ui_fonts_profile(): string;

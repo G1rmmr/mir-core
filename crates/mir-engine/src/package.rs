@@ -220,8 +220,6 @@ pub const PLAYER_LOCALIZATION: &str = "MIR_PLAYER_LOCALIZATION_1";
 pub const PLAYER_RUST_SCRIPTS: &str = "MIR_RUST_SCRIPT_ABI_1";
 /// Player marker for the `mir_v2` input-frame script imports.
 pub const PLAYER_SCRIPT_INPUT: &str = "MIR_SCRIPT_INPUT_1";
-/// Player marker for the optional per-contact 2D projection import.
-pub const PLAYER_TOUCH_WORLD: &str = "MIR_TOUCH_WORLD_1";
 /// Player marker for script-requested local controller output.
 pub const PLAYER_SCRIPT_RUMBLE: &str = "MIR_SCRIPT_RUMBLE_1";
 /// Player marker for custom named input actions beyond the legacy binding layout.
@@ -1247,13 +1245,6 @@ pub fn check_web_script_input(
     let Some(path) = input_script(project) else {
         return Ok(());
     };
-    if !web_profile(wasm, javascript, PLAYER_TOUCH_WORLD, "touch_world_profile")
-        && let Some(path) = script_with_imports(project, crate::script_vm::requires_touch_world_host)
-    {
-        return Err(format!(
-            "{path} requires {PLAYER_TOUCH_WORLD}. Rebuild the browser player with scripts/build-web.sh."
-        ));
-    }
     if !web_profile(
         wasm,
         javascript,
@@ -1804,14 +1795,6 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     {
         return Err(format!(
             "{path} requires {PLAYER_SCRIPT_INPUT}. Rebuild the player template for Rust input frame imports."
-        ));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if !includes(PLAYER_TOUCH_WORLD)
-        && let Some(path) = script_with_imports(project, crate::script_vm::requires_touch_world_host)
-    {
-        return Err(format!(
-            "{path} requires {PLAYER_TOUCH_WORLD}. Rebuild the player template for touch world coordinates."
         ));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2744,39 +2727,6 @@ mod tests {
             b"export function script_rumble_profile(){} class PlaySession { take_rumble_requests(){} }",
             b"export function script_rumble_profile(){}",
         );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn touch_world_requires_a_new_template_only_for_the_new_import() {
-        let mut project = Project::new("Touch".into(), "empty").unwrap();
-        let old = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_SCRIPT_INPUT}").as_bytes());
-        let current = v4(format!("{PLAYER_RUST_SCRIPTS} {PLAYER_SCRIPT_INPUT} {PLAYER_TOUCH_WORLD}").as_bytes());
-        let browser = |extra| wat::parse_str(format!(
-            r#"(module (memory 1) (data (i32.const 0) "{PLAYER_SCRIPT_INPUT} {extra}")
-                (func (export "script_input_profile")) (func (export "touch_world_profile")))"#
-        )).unwrap();
-        let glue = b"function script_input_profile(){} function touch_world_profile(){} class PlaySession { advance_frame(){} }";
-        let old_glue = b"function script_input_profile(){} class PlaySession { advance_frame(){} }";
-        for name in ["input_touch", "input_touch_world"] {
-            let module = wat::parse_str(format!(
-                r#"(module (import "mir_v2" "{name}" (func (param i32 i32) (result i32))))"#
-            )).unwrap();
-            project.rust_modules.insert("scripts/touch.rs".into(), STANDARD.encode(module));
-            check_player_features(&current, &project).unwrap();
-            check_web_player_features(&project, &browser(PLAYER_TOUCH_WORLD), glue).unwrap();
-            for result in [
-                check_player_features(&old, &project),
-                check_web_player_features(&project, &browser(""), glue),
-                check_web_player_features(&project, &browser(PLAYER_TOUCH_WORLD), old_glue),
-            ] {
-                if name == "input_touch" {
-                    result.unwrap();
-                } else {
-                    assert!(result.unwrap_err().contains(PLAYER_TOUCH_WORLD));
-                }
-            }
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

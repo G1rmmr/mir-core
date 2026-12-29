@@ -270,14 +270,7 @@ impl DeviceInput {
 
     /// Project the captured pointer through the 2D camera at the start of a tick.
     pub fn pointer_world(&self, view: &crate::camera::View) -> Option<[f32; 2]> {
-        self.project_world(view, self.pointer?)
-    }
-
-    pub(crate) fn project_world(
-        &self,
-        view: &crate::camera::View,
-        [x, y]: [u16; 2],
-    ) -> Option<[f32; 2]> {
+        let [x, y] = self.pointer?;
         if view.mode == "3d" {
             return None;
         }

@@ -1633,12 +1633,6 @@ impl Runtime {
         self.pointer_world
     }
 
-    /// Last tick's 2D position for a touch slot, cleared on scene changes.
-    /// End, Cancel and Tap are valid only on the tick carrying the sample.
-    pub fn touch_world(&self, slot: usize) -> Option<[f32; 2]> {
-        self.events.script_input.touch_world.get(slot).copied().flatten()
-    }
-
     /// `input` reduced to what this project can observe, for recording. Without
     /// script device reads, only pads used by assigned local players remain.
     /// Stepping still receives the full frame and keeps it in [`last_input`](Self::last_input).
@@ -1715,15 +1709,11 @@ impl Runtime {
             .get(crate::hud::DebugWindow::Profiler)
             .visible
             .then(web_time::Instant::now);
-        // Freeze a single view for every callback, even when the mouse is absent.
-        let device = &input.device;
-        let view = (device.pointer.is_some() || device.touches.iter().any(Option::is_some))
-            .then(|| self.play_camera().unwrap_or_default());
-        let pointer_world = view.as_ref().and_then(|v| device.pointer_world(v));
-        self.events.script_input.world = pointer_world;
-        self.events.script_input.touch_world = device.touches.map(|touch| {
-            device.project_world(view.as_ref()?, touch?.position)
+        let pointer_world = input.device.pointer.and_then(|_| {
+            input.device.pointer_world(&self.play_camera().unwrap_or_default())
         });
+        // All callbacks, including those after a camera move, use this projection.
+        self.events.script_input.world = pointer_world;
         self.telemetry.tick += 1;
         let generation = self.scene_generation;
         self.step_game(dt.min(1. / 30.), input, movement);

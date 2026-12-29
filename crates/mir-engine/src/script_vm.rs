@@ -112,11 +112,6 @@ pub(crate) fn requires_input_host(bytes: &[u8]) -> bool {
     imports_host(bytes, input::is_import)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn requires_touch_world_host(bytes: &[u8]) -> bool {
-    imports_host(bytes, |name| name == "input_touch_world")
-}
-
 /// Camera effect imports need the same player capability as authored camera settings.
 pub(crate) fn requires_camera_effects_host(bytes: &[u8]) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -4374,7 +4369,6 @@ mod tests {
             ("input_pointer", "(param i32) (result f32)", |i| i.input),
             ("input_pad", "(param i32 i32) (result f32)", |i| i.input),
             ("input_touch", "(param i32 i32) (result i32)", |i| i.input),
-            ("input_touch_world", "(param i32 i32) (result i32)", |i| i.input),
             ("input_text", "(param i32 i32) (result i32)", |i| i.input),
             ("position", "(param i64 i64 i32) (result f32)", |i| {
                 i.transforms

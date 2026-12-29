@@ -603,11 +603,10 @@ use mir_script::prelude::*;
 pub fn on_start(game: &mut Game) {
     if game.pressed("charge") && game.mouse_pressed(0) && game.pad_pressed(1, 7)
         && game.pointer_world() == Some([10., 3.]) && game.input_text().as_str() == "미르🌐"
-        && game.touch_world(0) == Some([-6., -5.])
     {
         game.add_variable(EntityId(10), 1.);
     }
-    // Neither pointer nor touch projections change between callbacks.
+    // The new zoom must not affect this tick's pointer in on_fixed_update.
     game.camera_zoom(3.);
 }
 
@@ -642,16 +641,7 @@ pub fn on_fixed_update(game: &mut Game) {
         _ => None,
     };
     let extra = match tick { 1 => Some(TouchPhase::Tap), 2 => Some(TouchPhase::Cancel), _ => None };
-    let projected = match tick {
-        1 => Some([-6., -5.]),
-        2 | 3 => Some([8., 2.]),
-        _ => None,
-    };
-    let second_world = match tick { 1 => Some([-6., 3.]), 2 => Some([-4., 2.]), _ => None };
-    if contact == expected && game.touch(1).map(|t| t.phase) == extra
-        && game.touch_world(0) == projected && game.touch_world(1) == second_world
-        && game.touch_world(8).is_none() && game.touch_world(usize::MAX).is_none()
-    {
+    if contact == expected && game.touch(1).map(|t| t.phase) == extra {
         game.add_variable(EntityId(13), 1.);
     }
     let second = tick <= 3;

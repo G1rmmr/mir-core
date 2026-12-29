@@ -363,7 +363,6 @@ mod host_v2 {
         pub fn input_pointer(field: u32) -> f32;
         pub fn input_pad(slot: u32, field: u32) -> f32;
         pub fn input_touch(slot: u32, out: *mut u8) -> i32;
-        pub fn input_touch_world(slot: u32, out: *mut f32) -> i32;
         pub fn input_text(out: *mut u8, capacity: usize) -> i32;
         pub fn position(lo: u64, hi: u64, axis: u32) -> f32;
         pub fn rotation(lo: u64, hi: u64, component: u32) -> f32;
@@ -1025,17 +1024,6 @@ impl Game {
             return None;
         }
         TouchPoint::decode(&bytes)
-    }
-
-    /// Project a touch through the topmost 2D camera at tick start. Returns None
-    /// for vacant or invalid slots, clipped regions and letterbox bars. End,
-    /// Cancel and Tap positions are available only on their sample tick.
-    pub fn touch_world(&self, slot: usize) -> Option<[f32; 2]> {
-        let mut point = [0.; 2];
-        if slot >= 8 || unsafe { host_v2::input_touch_world(slot as u32, point.as_mut_ptr()) } != 1 {
-            return None;
-        }
-        Some(point)
     }
 
     /// Text committed during this tick, up to 64 complete UTF-8 bytes. Returns
