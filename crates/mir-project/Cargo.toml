@@ -24,7 +24,7 @@ uuid.workspace = true
 sha2 = "0.10"
 base64 = "0.22"
 directories = "6"
-toml = "0.8"
+toml = "1.2"
 tempfile = "3"
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
