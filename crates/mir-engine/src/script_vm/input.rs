@@ -1,16 +1,18 @@
 //! Read-only fixed-tick input for the mir_v2 guest ABI.
 use super::{Caller, Error, Frame, Host, IMPORT_MODULE_V2, Linker, guest_text, host_error, parts};
-use crate::input::{ActionMask, InputFrame, PAD_SLOTS, TouchPhase};
+use crate::input::{ActionMask, InputFrame, MAX_TOUCHES, PAD_SLOTS, TouchPhase};
 
 /// Imports through which a script observes the raw device sample of a frame.
-pub(crate) const DEVICE_IMPORTS: [&str; 4] =
-    ["input_pointer", "input_pad", "input_touch", "input_text"];
+pub(crate) const DEVICE_IMPORTS: [&str; 5] = [
+    "input_pointer",
+    "input_pad",
+    "input_touch",
+    "input_touch_world",
+    "input_text",
+];
 
 pub(super) fn is_import(name: &str) -> bool {
-    matches!(
-        name,
-        "input_action" | "input_pointer" | "input_pad" | "input_touch" | "input_text"
-    )
+    name == "input_action" || DEVICE_IMPORTS.contains(&name)
 }
 
 /// The action change masks are set by the same comparisons that publish
@@ -19,6 +21,7 @@ pub(super) fn is_import(name: &str) -> bool {
 pub(crate) struct Sample {
     pub(crate) frame: InputFrame,
     pub(crate) world: Option<[f32; 2]>,
+    pub(crate) touch_world: [Option<[f32; 2]>; MAX_TOUCHES],
     pub(crate) changed: u8,
     pub(crate) custom_changed: ActionMask,
     previous_mouse: u8,
@@ -192,6 +195,21 @@ pub(super) fn register(linker: &mut Linker<Host>) -> Result<(), Error> {
     )?;
     linker.func_wrap(
         module,
+        "input_touch_world",
+        |mut c: Caller<Host>, slot: u32, ptr: u32| -> Result<i32, Error> {
+            let positions = &sample(&c.data().frame).touch_world;
+            let Some([x, y]) = positions.get(slot as usize).copied().flatten() else {
+                return Ok(0);
+            };
+            let (mem, _) = parts(&mut c)?;
+            let bytes = output(mem, ptr, 8)?;
+            bytes[..4].copy_from_slice(&x.to_le_bytes());
+            bytes[4..].copy_from_slice(&y.to_le_bytes());
+            Ok(1)
+        },
+    )?;
+    linker.func_wrap(
+        module,
         "input_text",
         |mut c: Caller<Host>, ptr: u32, capacity: u32| -> Result<i32, Error> {
             let (mem, host) = parts(&mut c)?;
@@ -204,4 +222,57 @@ pub(super) fn register(linker: &mut Linker<Host>) -> Result<(), Error> {
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script_vm::{Callback, ScriptVm, VmEngine};
+
+    fn guest(body: &str) -> ScriptVm {
+        let bytes = wat::parse_str(format!(
+            r#"(module
+                (import "mir_v2" "input_touch_world" (func $world (param i32 i32) (result i32)))
+                (import "mir_v2" "input_touch" (func $raw (param i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "mir_fixed_update") (param f32 f32 f32 i32) {body}))"#
+        ))
+        .unwrap();
+        let mut vm = VmEngine::new(&Default::default())
+            .compile(&bytes)
+            .unwrap()
+            .instantiate()
+            .unwrap();
+        let input = vm.frame_mut().input.as_deref_mut().unwrap();
+        input.frame.device.touch(77, 1., 0., TouchPhase::Tap);
+        input.touch_world[0] = Some([4., -2.]);
+        vm
+    }
+
+    #[test]
+    fn touch_world_writes_two_floats_and_preserves_the_legacy_contact_layout() {
+        let mut vm = guest(
+            r#"
+            (if (i32.ne (call $world (i32.const 0) (i32.const 65528)) (i32.const 1)) (then unreachable))
+            (if (call $world (i32.const 1) (i32.const 65528)) (then unreachable))
+            (if (call $world (i32.const -1) (i32.const -1)) (then unreachable))
+            (if (call $world (i32.const 8) (i32.const 65536)) (then unreachable))
+            (if (i32.ne (call $raw (i32.const 0) (i32.const 65508)) (i32.const 1)) (then unreachable))
+            (if (i64.ne (i64.load (i32.const 65508)) (i64.const 77)) (then unreachable))
+            (if (f32.ne (f32.load (i32.const 65516)) (f32.const 1)) (then unreachable))
+            (if (f32.ne (f32.load (i32.const 65520)) (f32.const 0)) (then unreachable))
+            (if (i32.ne (i32.load (i32.const 65524)) (i32.const 4)) (then unreachable))
+            (if (f32.ne (f32.load (i32.const 65528)) (f32.const 4)) (then unreachable))
+            (if (f32.ne (f32.load (i32.const 65532)) (f32.const -2)) (then unreachable))
+            "#,
+        );
+        vm.call(Callback::Entity, 0., 0., 0., 0).unwrap();
+    }
+
+    #[test]
+    fn touch_world_rejects_a_short_output_buffer() {
+        let mut vm = guest("(drop (call $world (i32.const 0) (i32.const 65529)))");
+        let error = vm.call(Callback::Entity, 0., 0., 0., 0).unwrap_err();
+        assert!(error.contains("outside guest memory"), "{error}");
+    }
 }

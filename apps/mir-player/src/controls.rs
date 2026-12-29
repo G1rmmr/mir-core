@@ -326,6 +326,26 @@ mod tests {
     }
 
     #[test]
+    fn touch_world_without_pointer_resets_on_focus_loss() {
+        let bindings = Bindings::default();
+        let mut controls = Controls::new(&bindings);
+        let size = PhysicalSize::new(800, 400);
+        let project = mir_engine::Project::new("Touch".into(), "empty").unwrap();
+        let mut runtime = mir_engine::runtime::Runtime::new(&project).unwrap();
+        for (id, x) in [(17, 200.), (29, 600.)] {
+            controls.touch(id, PhysicalPosition::new(x, 200.), Phase::Started, size);
+        }
+        runtime.step_frame(1. / 60., &controls.tick(&bindings, false));
+        assert_eq!(runtime.pointer_world(), None);
+        assert!(runtime.touch_world(0).unwrap()[0] < 0.);
+        assert!(runtime.touch_world(1).unwrap()[0] > 0.);
+        controls.reset();
+        runtime.step_frame(1. / 60., &controls.tick(&bindings, false));
+        assert_eq!(runtime.touch_world(0), None);
+        assert_eq!(runtime.touch_world(1), None);
+    }
+
+    #[test]
     fn touch_taps_end_and_cancel_independently_even_when_minimized() {
         let bindings = bindings(&["Touch:TopLeft", "Touch:BottomRight"]);
         let mut controls = Controls::new(&bindings);

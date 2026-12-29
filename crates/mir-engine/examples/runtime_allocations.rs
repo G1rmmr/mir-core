@@ -1421,8 +1421,11 @@ fn time_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Erro
     };
     use uuid::Uuid;
     let mut project = Project::new("Time allocation fixture".into(), "empty")?;
+    // Compare checkpoint hashes across independent runs of the fixture.
+    project.id = Uuid::from_u128(0x5700);
+    project.scene.id = Uuid::from_u128(0x5701);
     project.settings.two_dimensional = true;
-    for name in ["pulse_event", "beat_event", "metro_event"] {
+    for name in ["pulse_event", "beat_event", "metro_event", "burst_event"] {
         project.events.insert(name.into(), Default::default());
     }
     let timer = |id: u128, name: &str, ticks, repeat, clock, event: &str| TimerDefinition {
@@ -1437,6 +1440,7 @@ fn time_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Erro
         timer(0x71, "pulse", 5, false, Clock::Game, "pulse_event"),
         timer(0x72, "beat", 1, true, Clock::Game, "beat_event"),
         timer(0x73, "metronome", 3, true, Clock::Real, "metro_event"),
+        timer(0x74, "burst", 8, false, Clock::Game, "burst_event"),
     ];
     let (pulses, beats) = (Uuid::from_u128(0xb1), Uuid::from_u128(0xb2));
     for (id, name) in [(pulses, "pulses"), (beats, "beats")] {
@@ -1518,13 +1522,19 @@ fn time_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Erro
     project
         .rust_modules
         .insert("scripts/clock.rs".into(), STANDARD.encode(&clock));
+    let next_id = std::cell::Cell::new(0x5800_u128);
+    let fresh = || {
+        let id = next_id.get();
+        next_id.set(id + 1);
+        Uuid::from_u128(id)
+    };
     let cue = |tick, action| Cue {
-        id: Uuid::new_v4(),
+        id: fresh(),
         tick,
         action,
     };
     let rule = |trigger, repeat, cues| Sequence {
-        id: Uuid::new_v4(),
+        id: fresh(),
         name: "Time rule".into(),
         trigger,
         repeat,
@@ -1609,6 +1619,34 @@ fn time_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Erro
             ],
         ),
     ];
+    // Expire a batch together while the periodic timers and script tweens remain live.
+    for i in 0..16 {
+        let mut sprite = Entity::sprite("Burst", [0.; 3], [1.; 3], [1.; 4]);
+        let entity = Uuid::from_u128(0x800 + i);
+        sprite.id = entity;
+        project.scene.entities.push(sprite);
+        let cues = &mut project.scene.sequences[0].cues;
+        cues.push(cue(
+            0,
+            command(Command::StartTimer {
+                timer: Uuid::from_u128(0x74),
+                target: Some(entity),
+            }),
+        ));
+        cues.push(cue(
+            0,
+            Action::Tween {
+                tween: TweenSpec {
+                    target: TweenTarget::Position { entity },
+                    from: None,
+                    to: [i as f32 + 1., 0., 0., 0.],
+                    ticks: 8,
+                    easing: Easing::Linear,
+                    clock: Clock::Game,
+                },
+            },
+        ));
+    }
     let node = |id: u128, operation, next: Option<u128>| Node {
         id: Uuid::from_u128(id),
         position: [0; 2],
@@ -1617,7 +1655,7 @@ fn time_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Erro
         otherwise: None,
     };
     project.scene.logic_graphs.push(Graph {
-        id: Uuid::new_v4(),
+        id: fresh(),
         name: "Fast forward".into(),
         trigger: Trigger::ButtonPressed { entity: button_id },
         repeat: true,
@@ -4374,6 +4412,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mover = entity(0x7e1);
         let level = mover.components["Gauge"]["level"].as_f64();
         let light = entity(0x7e2).light.as_ref().map(|light| light.color[3]);
+        for i in 0..16 {
+            if entity(0x800 + i).transform.position[0] != i as f32 + 1. {
+                return Err(format!("Simultaneous tween {i} did not finish").into());
+            }
+        }
         if pulses < 10.
             || beats < 300.
             || mover.transform.position[0] != 0.

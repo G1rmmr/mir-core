@@ -133,6 +133,12 @@ pub fn script_input_profile() -> String {
     mir_engine::package::PLAYER_SCRIPT_INPUT.into()
 }
 
+/// Capability for per-contact 2D world coordinates.
+#[wasm_bindgen]
+pub fn touch_world_profile() -> String {
+    mir_engine::package::PLAYER_TOUCH_WORLD.into()
+}
+
 /// Capability for fieldless events on sprite exposure entry.
 #[wasm_bindgen]
 pub fn exposure_events_profile() -> String {
@@ -487,6 +493,27 @@ impl PlaySession {
     pub fn diagnostics(&self) -> String {
         serde_json::to_string(&self.runtime.diagnostics).unwrap_or_default()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn touch_world_without_pointer_resets_on_blur() {
+    let project = Project::new("Touch".into(), "empty").unwrap();
+    let mut session = PlaySession {
+        runtime: Runtime::new(&project).unwrap(),
+        input: WebInput::new(project.settings.bindings),
+        frame: mir_engine::runtime::PresentationFrame::default(),
+    };
+    session.touch(17, 0, 0.25, 0.5, 800., 400.);
+    session.touch(29, 0, 0.75, 0.5, 800., 400.);
+    session.advance_frame(1. / 60.);
+    assert_eq!(session.runtime.pointer_world(), None);
+    assert!(session.runtime.touch_world(0).unwrap()[0] < 0.);
+    assert!(session.runtime.touch_world(1).unwrap()[0] > 0.);
+    session.clear_input();
+    session.advance_frame(1. / 60.);
+    assert_eq!(session.runtime.touch_world(0), None);
+    assert_eq!(session.runtime.touch_world(1), None);
 }
 
 #[cfg(test)]

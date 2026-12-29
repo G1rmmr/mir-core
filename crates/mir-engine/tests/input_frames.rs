@@ -155,6 +155,141 @@ fn live_frames_replay_and_cold_restore_agree_through_the_last_tick() {
 }
 
 #[test]
+fn touch_world_replays_without_a_pointer_across_split_cameras() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use mir_engine::{
+        Entity,
+        camera::{Camera2D, CameraFraming2D},
+        input::MAX_TOUCHES,
+    };
+    let mut project = Project::new("Touch split".into(), "empty").unwrap();
+    // This import alone must keep the raw device sample in recorded frames.
+    let path = "scripts/aim.rs";
+    let module = wat::parse_str(
+        r#"(module
+        (import "mir_v2" "input_touch_world" (func $world (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "mir_fixed_update") (param f32 f32 f32 i32)
+            (drop (call $world (i32.const 0) (i32.const 0)))))"#,
+    )
+    .unwrap();
+    project.scripts.insert(path.into(), "// Fixture".into());
+    project
+        .rust_modules
+        .insert(path.into(), STANDARD.encode(module));
+    project.settings.two_dimensional = true;
+    project.scene.entities.clear();
+    for (name, x, left) in [("Left", 0., 0.), ("Right", 10., 0.5)] {
+        let mut camera = Entity::empty(name, [x, 0., 0.]);
+        if left == 0. {
+            camera.script = Some(path.into());
+        }
+        camera.camera = Some(Camera2D {
+            primary: left == 0.,
+            zoom: 2.,
+            framing: CameraFraming2D {
+                viewport: Some([left, 0., 0.5, 1.]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        project.scene.entities.push(camera);
+    }
+    let mut live = Runtime::new(&project).unwrap();
+    let mut frame = InputFrame::default();
+    frame.device.set_viewport(800., 400.);
+    for slot in 0..=MAX_TOUCHES {
+        let x = if slot % 2 == 0 { 0.25 } else { 0.75 };
+        frame.device.touch(slot as u64, x, 0.5, TouchPhase::Start);
+    }
+    live.step_frame(1. / 60., &frame);
+    assert_eq!(live.pointer_world(), None);
+    assert_eq!(live.touch_world(MAX_TOUCHES), None);
+    assert_eq!(live.touch_world(usize::MAX), None);
+    let mut trace = Trace::default();
+    let observed = live.observed_frame(&frame);
+    assert_eq!(observed, frame);
+    trace.record(Action::Frame(observed)).unwrap();
+    let game = checkpoint::game_id(&project).unwrap();
+    let bytes = checkpoint::encode(&game, 5, &trace, &live).unwrap();
+    let (_, _, replay) = checkpoint::restore(&project, &game, &bytes).unwrap();
+    for slot in 0..MAX_TOUCHES {
+        let [x, y] = live.touch_world(slot).unwrap();
+        let center = if slot % 2 == 0 { 0. } else { 10. };
+        assert!((x - center).abs() < 0.001 && y.abs() < 0.001);
+        assert_eq!(replay.touch_world(slot), Some([x, y]));
+    }
+
+    frame.device.finish_tick();
+    frame.device.touch(0, 0.25, 0.5, TouchPhase::End);
+    frame.device.touch(1, 0.75, 0.5, TouchPhase::Cancel);
+    live.step_frame(1. / 60., &frame);
+    for slot in 0..2 {
+        assert_eq!(live.touch_world(slot), replay.touch_world(slot));
+    }
+    frame.device.finish_tick();
+    live.step_frame(1. / 60., &frame);
+    assert_eq!(live.touch_world(0), None);
+    assert_eq!(live.touch_world(1), None);
+    assert_eq!(live.touch_world(2), replay.touch_world(2));
+    frame.device.touch(99, 0.75, 0.5, TouchPhase::Start);
+    live.step_frame(1. / 60., &frame);
+    assert_eq!(live.touch_world(0), replay.touch_world(1));
+    live.step_frame(1. / 60., &InputFrame::default());
+    assert!((0..MAX_TOUCHES).all(|slot| live.touch_world(slot).is_none()));
+}
+
+#[test]
+fn touch_world_uses_rotated_virtual_resolution_and_resets_on_scene_entry() {
+    use mir_engine::{
+        Entity, UiKind,
+        authoring::{SceneLink, Trigger},
+        camera::{Camera2D, CameraFraming2D, ResolutionPolicy},
+    };
+    let mut project = Project::new("Touch framing".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    let mut camera = Entity::empty("Camera", [0.; 3]);
+    camera.camera = Some(Camera2D {
+        primary: true,
+        zoom: 3.,
+        framing: CameraFraming2D {
+            virtual_resolution: Some([320, 180]),
+            resolution_policy: ResolutionPolicy::IntegerScale,
+            rotation: std::f32::consts::FRAC_PI_2,
+            clip: Some([0.25, 0., 0.5, 1.]),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let button = Entity::ui_control(UiKind::Button, [0.; 3]);
+    let id = button.id;
+    project.scene.entities = vec![camera, button];
+    project.flow.links.push(SceneLink {
+        from: project.scene.id,
+        to: project.scene.id,
+        trigger: Trigger::Button(id),
+        loading: None,
+    });
+    let mut runtime = Runtime::new(&project).unwrap();
+    let mut frame = InputFrame::default();
+    frame.device.set_viewport(800., 600.);
+    frame.device.touch(1, 0.65, 0.5, TouchPhase::Start);
+    frame.device.touch(2, 0.5, 0.05, TouchPhase::Start); // black bar
+    frame.device.touch(3, 0.25, 0.5, TouchPhase::Start); // clipped
+    runtime.step_frame(1. / 60., &frame);
+    let [x, y] = runtime.touch_world(0).unwrap();
+    assert!(x.abs() < 0.001 && (y - 2.).abs() < 0.001);
+    assert_eq!(runtime.touch_world(1), None);
+    assert_eq!(runtime.touch_world(2), None);
+    frame.clicked_button = Some(id);
+    runtime.step_frame(1. / 60., &frame);
+    assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
+    assert_eq!(runtime.touch_world(0), None);
+    runtime.step_frame(1. / 60., &InputFrame::default());
+    assert_eq!(runtime.touch_world(0), None);
+}
+
+#[test]
 fn malformed_or_ambiguous_recordings_never_reach_playback() {
     for json in [
         r#"[{"ticks":1,"move_x":0,"move_y":0,"jump":false,"frame":{}}]"#,

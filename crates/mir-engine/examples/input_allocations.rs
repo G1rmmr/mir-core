@@ -92,7 +92,7 @@ impl Capture {
     }
 }
 
-// Exercise all five mir_v2 imports from an actual module. It deliberately
+// Exercise all six mir_v2 input imports from an actual module. It deliberately
 // never imports mir_v1.action. Each successful invocation moves the witness
 // by an exactly representable amount, so missing callbacks cannot pass.
 fn install_guest(project: &mut Project) -> uuid::Uuid {
@@ -102,6 +102,7 @@ fn install_guest(project: &mut Project) -> uuid::Uuid {
         (import "mir_v2" "input_pointer" (func $pointer (param i32) (result f32)))
         (import "mir_v2" "input_pad" (func $pad (param i32 i32) (result f32)))
         (import "mir_v2" "input_touch" (func $touch (param i32 i32) (result i32)))
+        (import "mir_v2" "input_touch_world" (func $world (param i32 i32) (result i32)))
         (import "mir_v2" "input_text" (func $text (param i32 i32) (result i32)))
         (import "mir_v2" "rumble" (func $rumble (param i32 f32 f32 i32) (result i32)))
         (import "mir_v1" "move_by" (func $move (param f32 f32 f32)))
@@ -119,6 +120,10 @@ fn install_guest(project: &mut Project) -> uuid::Uuid {
             (if (i32.ne (call $touch (i32.const 0) (i32.const 16)) (i32.const 1))
                 (then unreachable))
             (if (i64.ne (i64.load (i32.const 16)) (i64.const 42)) (then unreachable))
+            (if (i32.ne (call $world (i32.const 0) (i32.const 36)) (i32.const 1))
+                (then unreachable))
+            (if (f32.ge (f32.load (i32.const 36)) (f32.const 0)) (then unreachable))
+            (if (f32.le (f32.load (i32.const 40)) (f32.const 0)) (then unreachable))
             ;; Four bytes of space must preserve only the first three-byte syllable.
             (if (i32.ne (call $text (i32.const 48) (i32.const 4))
                     (i32.mul (local.get $down) (i32.const 3))) (then unreachable))
@@ -220,6 +225,56 @@ fn local_pad_allocations() -> Result<(), String> {
     Ok(())
 }
 
+fn touch_world_allocations() -> Result<(), String> {
+    use mir_engine::{
+        Entity,
+        camera::{Camera2D, CameraFraming2D},
+        input::MAX_TOUCHES,
+    };
+    let mut project = Project::new("Split touch".into(), "empty")?;
+    project.settings.two_dimensional = true;
+    project.scene.entities.clear();
+    for (name, x, left) in [("Left", -10., 0.), ("Right", 10., 0.5)] {
+        let mut entity = Entity::empty(name, [x, 0., 0.]);
+        entity.camera = Some(Camera2D {
+            primary: left == 0.,
+            zoom: 2.,
+            framing: CameraFraming2D {
+                viewport: Some([left, 0., 0.5, 1.]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        project.scene.entities.push(entity);
+    }
+    let mut runtime = Runtime::new(&project)?;
+    let mut frame = InputFrame::default();
+    frame.device.set_viewport(1280., 720.);
+    for slot in 0..MAX_TOUCHES {
+        let x = if slot % 2 == 0 { 0.25 } else { 0.75 };
+        frame.device.touch(slot as u64, x, 0.5, TouchPhase::Start);
+    }
+    runtime.step_frame(1. / 60., &frame);
+    frame.device.finish_tick();
+    let calls = CALLS.load(Ordering::Relaxed);
+    let bytes = BYTES.load(Ordering::Relaxed);
+    for _ in 0..1024 {
+        runtime.step_frame(1. / 60., black_box(&frame));
+        for slot in 0..MAX_TOUCHES {
+            let [x, _] = black_box(runtime.touch_world(slot)).unwrap();
+            assert_eq!(x < 0., slot % 2 == 0);
+        }
+    }
+    let calls = CALLS.load(Ordering::Relaxed) - calls;
+    let bytes = BYTES.load(Ordering::Relaxed) - bytes;
+    println!(
+        "split touch queries={} calls={calls} bytes={bytes}",
+        1024 * MAX_TOUCHES
+    );
+    assert_eq!((calls, bytes), (0, 0), "touch projection allocated");
+    Ok(())
+}
+
 fn screen_ray_allocations() {
     let overlay = CameraOverlay {
         effects: Default::default(),
@@ -263,6 +318,7 @@ fn screen_ray_allocations() {
 
 fn main() -> Result<(), String> {
     screen_ray_allocations();
+    touch_world_allocations()?;
     const WARMUP: u32 = 240;
     // End on a press to check a populated device sample after replay.
     const MEASURED: u32 = 36_001;

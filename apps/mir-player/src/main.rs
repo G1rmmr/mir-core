@@ -2013,6 +2013,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_LOCALIZATION,
                 mir_engine::package::PLAYER_RUST_SCRIPTS,
                 mir_engine::package::PLAYER_SCRIPT_INPUT,
+                mir_engine::package::PLAYER_TOUCH_WORLD,
                 mir_engine::package::PLAYER_SCRIPT_RUMBLE,
                 mir_engine::package::PLAYER_CAMERA_EFFECTS,
                 mir_engine::package::PLAYER_NAMED_INPUT,
