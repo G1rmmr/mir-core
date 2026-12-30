@@ -1,6 +1,6 @@
 //! Reuse the encoder's two buffers for an externally published replay. Decode
 //! only the canonical envelope here. The compatibility reader handles all other
-//! encodings and is the sole authority on damaged versus protected slots.
+//! encodings and all ambiguous failures.
 use super::*;
 use serde::de::{Deserializer, SeqAccess, Visitor};
 
@@ -45,15 +45,17 @@ impl Recording<'_> {
     }
 }
 
-fn unpack<'a>(
-    bytes: &[u8],
-    scratch: &'a mut Vec<u8>,
-) -> Option<Checkpoint<&'a str, Recording<'a>>> {
+// None leaves the decision to the compatibility reader. In particular,
+// escaped digest strings must not be mistaken for a mismatched checksum.
+fn verify_envelope(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<bool> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return None;
     }
     let body = bytes.strip_prefix(br#"{"sha256":""#)?;
     let (digest, tail) = body.split_at_checked(64)?;
+    if !digest.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     let escaped = tail
         .strip_prefix(br#"","payload":""#)?
         .strip_suffix(br#""}"#)?;
@@ -69,7 +71,23 @@ fn unpack<'a>(
             _ => scratch.push(byte),
         }
     }
-    if hex_digest(&Sha256::digest(&*scratch), &mut [0; 64]).as_bytes() != digest {
+    Some(hex_digest(&Sha256::digest(&*scratch), &mut [0; 64]).as_bytes() == digest)
+}
+
+impl Encoder {
+    /// True only for a definite checksum mismatch in a native slot. Use after
+    /// a failed replacement, before any further read or encode. False includes
+    /// unsupported representations and does not establish validity.
+    pub fn slot_checksum_mismatch(&mut self) -> bool {
+        verify_envelope(&self.output, &mut self.payload) == Some(false)
+    }
+}
+
+fn unpack<'a>(
+    bytes: &[u8],
+    scratch: &'a mut Vec<u8>,
+) -> Option<Checkpoint<&'a str, Recording<'a>>> {
+    if !verify_envelope(bytes, scratch)? {
         return None;
     }
     // Only split the exact suffix written by encode_into. Deserialize the

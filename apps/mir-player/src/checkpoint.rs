@@ -186,7 +186,7 @@ impl Slot {
                     return false;
                 }
                 if incomplete_envelope(bytes) {
-                    damaged = Some(index);
+                    damaged = Some((index, "Incomplete"));
                 } else {
                     replacement = Some((index, digest));
                 }
@@ -208,25 +208,50 @@ impl Slot {
                 let Ok(bytes) = self.encoder.read_slot(file) else { return false };
                 if checkpoint::slot_digest(bytes) != digest { return false; }
             }
-            let Some((generation, point)) = replay.try_replacement(
+            if let Some((generation, point)) = replay.try_replacement(
                 project, &self.game, minimum, live, &mut self.trace, &mut self.encoder,
-            ) else { return false };
-            self.published = [None; 2];
-            self.published[index] = Some((generation, point));
-            self.fingerprints[index] = Some(digest);
-            self.last = Some((index, generation));
-            self.record_error = None;
-            return true;
+            ) {
+                self.published = [None; 2];
+                self.published[index] = Some((generation, point));
+                self.fingerprints[index] = Some(digest);
+                self.last = Some((index, generation));
+                self.record_error = None;
+                return true;
+            }
+            if !self.encoder.slot_checksum_mismatch() {
+                return false;
+            }
+            damaged = Some((index, "Checksum mismatch in"));
         }
         let Some((latest, _)) = self.last else { return false };
         if self.published[latest].is_none() { return false; }
         let index = if available[latest].is_some() { latest } else { 1 - latest };
-        let Some((generation, point)) = available[index] else { return false };
-        if !replay.try_restore(project, live, &mut self.trace, point, &mut self.encoder) {
-            return false;
-        }
-        if let Some(broken) = damaged {
-            let _ = writeln!(io::stderr().lock(), "Recovered checkpoint generation {generation}. Incomplete slot {broken}.");
+        let generation = if let Some((generation, point)) = available[index] {
+            if !replay.try_restore(project, live, &mut self.trace, point, &mut self.encoder) {
+                return false;
+            }
+            generation
+        } else {
+            // After reopening, only the latest generation has a bookmark.
+            // An older recording need not be its prefix. Verify the unchanged
+            // survivor independently before discarding the current trace.
+            if index == latest || self.protected[index]
+                || damaged.is_some_and(|(broken, _)| broken != latest)
+            {
+                return false;
+            }
+            let Some(expected) = self.fingerprints[index] else { return false };
+            let Ok(file) = File::open(self.publication.path(index)) else { return false };
+            let Ok(bytes) = self.encoder.read_slot(file) else { return false };
+            if checkpoint::slot_digest(bytes) != expected { return false; }
+            let Some((generation, point)) = replay.try_replacement(
+                project, &self.game, 1, live, &mut self.trace, &mut self.encoder,
+            ) else { return false };
+            available[index] = Some((generation, point));
+            generation
+        };
+        if let Some((broken, reason)) = damaged {
+            let _ = writeln!(io::stderr().lock(), "Recovered checkpoint generation {generation}. {reason} slot {broken}.");
         }
         // A later generation on the discarded branch is no longer a prefix.
         if index != latest {
@@ -442,6 +467,43 @@ mod tests {
         let (again, restored) = Slot::open(dir.path().into(), &project).unwrap();
         assert_eq!(again.last, Some((1, 5)));
         assert!(restored.unwrap().options.debug);
+    }
+
+    #[test]
+    fn checksum_recovery_uses_verified_survivor_before_and_after_reopen() {
+        let project = Project::new("Recover".into(), "empty").unwrap();
+        for reopen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+            let mut live = Runtime::new(&project).unwrap();
+            live.prepare_deployment().unwrap();
+            slot.prepare_replay(&project, &live).unwrap();
+            slot.save(&live).unwrap();
+            slot.record(Action::ToggleDebug);
+            live.toggle_debug();
+            slot.save(&live).unwrap();
+            if reopen {
+                drop(slot);
+                let (mut again, restored) = Slot::open(dir.path().into(), &project).unwrap();
+                live = restored.unwrap();
+                live.prepare_deployment().unwrap();
+                again.prepare_replay(&project, &live).unwrap();
+                slot = again;
+            }
+            assert!(live.options.debug);
+            let mut bad = fs::read(slot.path(1)).unwrap();
+            bad[16] = if bad[16] == b'a' { b'b' } else { b'a' };
+            fs::write(slot.path(1), &bad).unwrap();
+            assert!(slot.restore_published(&project, &mut live));
+            assert_eq!(slot.last, Some((0, 1)));
+            assert!(!live.options.debug);
+            assert_eq!(fs::read(slot.path(1)).unwrap(), bad);
+            slot.save(&live).unwrap();
+            drop(slot);
+            let (again, restored) = Slot::open(dir.path().into(), &project).unwrap();
+            assert_eq!(again.last, Some((1, 2)));
+            assert!(!restored.unwrap().options.debug);
+        }
     }
 
     #[test]
