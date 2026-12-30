@@ -149,8 +149,17 @@ fn incomplete_envelope(bytes: &[u8]) -> bool {
 }
 
 impl Slot {
-    pub fn prepare_replay(&mut self, project: &Project) -> Result<(), String> {
+    pub fn prepare_replay(&mut self, project: &Project, live: &Runtime) -> Result<(), String> {
+        self.encoder.prepare_worlds(live);
         self.replay = checkpoint::ReplayWorld::prepare(project)?;
+        // Slot::open verified this generation before starting the player. Reuse
+        // the validated trace even before the first save of the new session.
+        if self.replay.is_some()
+            && let Some((index, generation)) = self.last
+            && self.encoder.encode(&self.game, generation, &self.trace, live).is_ok()
+        {
+            self.published[index] = self.encoder.replay_point().map(|point| (generation, point));
+        }
         Ok(())
     }
 
@@ -199,10 +208,6 @@ impl Slot {
         self.last = Some((index, generation));
         self.record_error = None;
         true
-    }
-
-    pub fn prepare_worlds(&mut self, runtime: &Runtime) {
-        self.encoder.prepare_worlds(runtime);
     }
 
     pub fn open(directory: PathBuf, project: &Project) -> Result<(Self, Option<Runtime>), String> {
@@ -392,8 +397,7 @@ mod tests {
         let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
         let mut live = Runtime::new(&project).unwrap();
         live.prepare_deployment().unwrap();
-        slot.prepare_worlds(&live);
-        slot.prepare_replay(&project).unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
         let first = checkpoint::state_hash(&live).unwrap();
         slot.save(&live).unwrap();
         let frame = live.input_frame(&Default::default());
@@ -412,9 +416,18 @@ mod tests {
         assert!(slot.load(&project).unwrap().is_some());
         assert_eq!(slot.last, Some((1, 2)));
         drop(slot);
-        let (again, reopened) = Slot::open(dir.path().into(), &project).unwrap();
+        let (mut again, reopened) = Slot::open(dir.path().into(), &project).unwrap();
         assert_eq!(again.last, Some((1, 2)));
-        assert!(reopened.is_some());
+        let mut live = reopened.unwrap();
+        live.prepare_deployment().unwrap();
+        again.prepare_replay(&project, &live).unwrap();
+        let expected = checkpoint::state_hash(&live).unwrap();
+        again.record(Action::ToggleDebug);
+        live.toggle_debug();
+        assert!(again.restore_published(&project, &mut live));
+        assert!(!live.options.debug);
+        assert_eq!(checkpoint::state_hash(&live).unwrap(), expected);
+        assert_eq!(fs::read(again.path(1)).unwrap(), newer);
     }
 
     const CHILD_PROJECT: &str = "MIR_CHECKPOINT_TEST_PROJECT";

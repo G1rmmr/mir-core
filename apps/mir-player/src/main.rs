@@ -2192,8 +2192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     runtime.prepare_deployment()?;
     if let Some(slot) = &mut checkpoint {
-        slot.prepare_worlds(&runtime);
-        slot.prepare_replay(&project)?;
+        slot.prepare_replay(&project, &runtime)?;
     }
     runtime.options.set_audio_available(cfg!(feature = "audio"));
     #[cfg(feature = "audio")]
