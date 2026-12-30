@@ -14,7 +14,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 /// Most times one timer may fire in a tick: the scale cap of 4 crossing a 1-tick period.
-pub(super) const MAX_CROSSINGS: u32 = 4;
+pub(crate) const MAX_CROSSINGS: u32 = 4;
 
 /// Ordered script requests between tween steps, independent of the active tween limit.
 const MAX_TWEEN_REQUESTS: usize = 1024;

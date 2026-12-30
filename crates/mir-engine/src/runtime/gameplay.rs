@@ -153,6 +153,8 @@ pub(super) fn segment_aabb_fraction(
 
 #[derive(Clone, Copy, Serialize)]
 struct SpriteInstance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining: Option<u16>,
     id: Uuid,
     position: [f32; 2],
     velocity: [f32; 2],
@@ -171,6 +173,11 @@ struct PoolPart {
 }
 
 struct Pool {
+    lifetime: Option<u16>,
+    replace_oldest: bool,
+    active: usize,
+    peak: usize,
+    rejections: u64,
     prototype: Uuid,
     parts: Vec<PoolPart>,
     slots: Vec<Option<SpriteInstance>>,
@@ -210,7 +217,14 @@ impl Pool {
             indices.insert(member.id, parts.len());
             parts.push(PoolPart { template, template_slot, parent, relative });
         }
-        Self { prototype: root.id, parts, slots: vec![None; usize::from(root.gameplay.spawn_capacity)] }
+        Self {
+            prototype: root.id, parts, slots: vec![None; usize::from(root.gameplay.spawn_capacity)],
+            lifetime: (root.gameplay.spawn_lifetime_ticks != 0).then_some(root.gameplay.spawn_lifetime_ticks),
+            replace_oldest: root.gameplay.replace_oldest_effect,
+            active: 0,
+            peak: 0,
+            rejections: 0,
+        }
     }
 
     fn id(instance: SpriteInstance, part: usize) -> Uuid {
@@ -417,6 +431,9 @@ impl Gameplay {
         self.commands.clear();
         for pool in &mut self.pools {
             pool.slots.fill(None);
+            pool.active = 0;
+            pool.peak = 0;
+            pool.rejections = 0;
         }
     }
 
@@ -524,9 +541,18 @@ impl Gameplay {
         position: [f32; 2],
         velocity: [f32; 2],
         authored: &Scene,
+        events: &mut super::events::TickEvents,
     ) -> Option<Uuid> {
         let pool = self.pools.iter_mut().find(|pool| pool.prototype == prototype)?;
-        let slot = pool.slots.iter_mut().find(|slot| slot.is_none())?;
+        let index = if let Some(index) = pool.slots.iter().position(Option::is_none) {
+            index
+        } else if pool.replace_oldest {
+            pool.slots.iter().enumerate().min_by_key(|(_, slot)| slot.unwrap().id)?.0
+        } else {
+            pool.rejections = pool.rejections.saturating_add(1);
+            return None;
+        };
+        let slot = &mut pool.slots[index];
         let count = pool.parts.len() as u64;
         let id = loop {
             let first = self.next_id.checked_add(1)?;
@@ -537,13 +563,35 @@ impl Gameplay {
                 break Uuid::from_u128(start);
             }
         };
+        if let Some(old) = slot {
+            events.gameplay(Event::Despawned { entity: old.id });
+        } else {
+            pool.active += 1;
+        }
         *slot = Some(SpriteInstance {
+            remaining: pool.lifetime,
             id,
             position,
             velocity,
             travel: [0.; 2],
         });
+        pool.peak = pool.peak.max(pool.active);
         Some(id)
+    }
+
+    pub(super) fn expire_sprites(&mut self, events: &mut super::events::TickEvents) {
+        for pool in self.pools.iter_mut().filter(|p| p.lifetime.is_some()) {
+            for slot in &mut pool.slots {
+                if let Some(instance) = slot && let Some(left) = &mut instance.remaining {
+                    *left -= 1;
+                    if *left == 0 {
+                        events.gameplay(Event::Despawned { entity: instance.id });
+                        *slot = None;
+                        pool.active -= 1;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn advance(&mut self, dt: f32) {
@@ -611,6 +659,7 @@ impl Gameplay {
             if let Some(slot) = pool.slots.iter_mut().find(|slot| slot.is_some_and(|instance| {
                 entity.as_u128().checked_sub(instance.id.as_u128()).is_some_and(|index| index < members)
             })) {
+                pool.active -= 1;
                 return slot.take().map(|instance| instance.id);
             }
         }
@@ -828,6 +877,15 @@ impl Runtime {
         std::mem::swap(&mut gameplay.overlaps, &mut gameplay.next_overlaps);
     }
 
+    /// Sprite copies become active and return synchronously.
+    pub fn sprite_pressure(&self, prototype: Uuid) -> Option<super::PoolPressure> {
+        let pool = self.gameplay.pools.iter().find(|p| p.prototype == prototype)?;
+        Some(super::PoolPressure {
+            prefab: prototype, active: pool.active, reserved: 0,
+            returning: 0, peak: pool.peak, rejections: pool.rejections,
+        })
+    }
+
     pub(super) fn apply_gameplay_command(&mut self, command: Command) {
         match command {
             Command::ApplyForce { entity, force } => {
@@ -841,15 +899,20 @@ impl Runtime {
                 offset,
                 velocity,
             } if valid_vector(offset, 100_000.) && valid_vector(velocity, 1000.) => {
-                if let Some(position) = self.entity_position_2d(prototype)
-                    && let Some(entity) = self.gameplay.spawn(
+                let Some(position) = self.entity_position_2d(prototype) else { return };
+                if let Some(entity) = self.gameplay.spawn(
                         prototype,
                         [position[0] + offset[0], position[1] + offset[1]],
                         velocity,
                         &self.authored,
+                        &mut self.events,
                     )
                 {
                     self.events.gameplay(Event::Spawned { prototype, entity });
+                } else if let Some(pool) = self.sprite_pressure(prototype) {
+                    self.pressure.record(super::CapacityFault {
+                        tick: self.telemetry.tick, reason_id: "sprite_capacity", pool: Some(pool), dropped: 1,
+                    });
                 }
             }
             Command::Despawn { entity } => {
@@ -1172,6 +1235,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sprite_lifetime_reopens_and_releases_before_reuse_without_stale_ids() {
+        let mut project = Project::new("Lifetime".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut shot = Entity::sprite("Shot", [0.; 3], [1.; 3], [1.; 4]);
+        shot.gameplay.spawn_capacity = 1;
+        shot.gameplay.spawn_lifetime_ticks = 2;
+        let prototype = shot.id;
+        project.scene.entities.push(shot);
+        let game = crate::package::GamePackage::new(project);
+        let reopened = crate::package::GamePackage::from_json(&game.to_json().unwrap()).unwrap();
+        let mut rt = Runtime::new(&reopened.project).unwrap();
+        let spawn = Command::Spawn { prototype, offset: [0.; 2], velocity: [0.; 2] };
+        rt.apply_gameplay_command(spawn);
+        let old = rt.gameplay.pools[0].slots[0].unwrap().id;
+        rt.step(1. / 60., Input::default());
+        rt.apply_gameplay_command(spawn);
+        assert_eq!(rt.sprite_pressure(prototype).unwrap().rejections, 1);
+        assert_eq!(rt.capacity_faults().0[0].reason_id, "sprite_capacity");
+        assert!(rt.gameplay.position(old).is_some());
+        rt.step(1. / 60., Input::default());
+        assert_eq!(rt.sprite_pressure(prototype).unwrap().active, 0);
+        rt.apply_gameplay_command(spawn);
+        assert_ne!(rt.gameplay.pools[0].slots[0].unwrap().id, old);
+        rt.apply_gameplay_command(Command::Despawn { entity: old });
+        assert_eq!(rt.sprite_pressure(prototype).unwrap().active, 1);
+    }
+
+    #[test]
+    fn effects_recycle_by_serial_not_slot_and_refuse_sensor_layers() {
+        let mut project = Project::new("Effects".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut fx = Entity::sprite("FX", [0.; 3], [1.; 3], [1.; 4]);
+        fx.gameplay.spawn_capacity = 2;
+        fx.gameplay.replace_oldest_effect = true;
+        let prototype = fx.id;
+        project.scene.entities.push(fx);
+        let mut rt = Runtime::new(&project).unwrap();
+        let spawn = Command::Spawn { prototype, offset: [0.; 2], velocity: [0.; 2] };
+        rt.apply_gameplay_command(spawn);
+        rt.apply_gameplay_command(spawn);
+        let first = rt.gameplay.pools[0].slots[0].unwrap().id;
+        let second = rt.gameplay.pools[0].slots[1].unwrap().id;
+        rt.apply_gameplay_command(Command::Despawn { entity: first });
+        rt.apply_gameplay_command(spawn);
+        let third = rt.gameplay.pools[0].slots[0].unwrap().id;
+        rt.apply_gameplay_command(spawn);
+        assert!(rt.gameplay.position(second).is_none());
+        assert!(rt.gameplay.position(third).is_some());
+        let pressure = rt.sprite_pressure(prototype).unwrap();
+        assert_eq!((pressure.active, pressure.peak, pressure.rejections), (2, 2, 0));
+        let mut sensor = Entity::empty("Target", [0.; 3]);
+        sensor.gameplay.sensor = Some(Sensor { size: [1.; 2], mask: 1 });
+        project.scene.entities.push(sensor);
+        assert!(project.validate().unwrap_err().contains("visual effects"));
     }
 
     #[test]

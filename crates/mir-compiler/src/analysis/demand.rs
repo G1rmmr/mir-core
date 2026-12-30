@@ -15,7 +15,11 @@ pub struct Demand {
     pub repeated_requests: usize,
     pub repeating_producers: usize,
     pub wait_cycle: bool,
+    /// Concurrent requests before any optional visual replacement.
     pub maximum_requests: Option<usize>,
+    pub lifetime_ticks: Option<u16>,
+    pub repeated_per_tick: usize,
+    pub replaces_oldest_effect: bool,
     pub first_short_batch: Option<usize>,
     pub missing_slots: Option<usize>,
     pub risk_id: Option<&'static str>,
@@ -79,19 +83,56 @@ pub(super) fn collect(
         } else {
             group.len() - repeated_requests
         };
-        let maximum_requests = (!dynamic && repeated_requests == 0).then_some(one_shot_requests);
+        let settings = first
+            .scene
+            .and_then(|id| project.scenes().find(|s| s.id == id))
+            .filter(|_| first.operation == "spawn_prototype")
+            .and_then(|scene| {
+                scene
+                    .entities
+                    .iter()
+                    .find(|e| Some(e.id) == first.target_id)
+            })
+            .map(|entity| entity.gameplay);
+        let lifetime_ticks = settings.map(|s| s.spawn_lifetime_ticks).filter(|&n| n != 0);
+        let replaces_oldest_effect = settings.is_some_and(|s| s.replace_oldest_effect);
+        // Each sequence cursor runs once per host tick. Graph cycles can resume
+        // past several waits. Expiration precedes the next tick's producers.
+        let repeated_per_tick = group
+            .iter()
+            .copied()
+            .filter(repeats)
+            .map(|source| {
+                if source.wait_cycle {
+                    mir_engine::logic_graph::MAX_NODE_VISITS_PER_TICK
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>();
+        let maximum_requests = if dynamic {
+            None
+        } else if repeated_requests == 0 {
+            Some(one_shot_requests)
+        } else {
+            lifetime_ticks
+                .and_then(|ticks| repeated_per_tick.checked_mul(usize::from(ticks)))
+                .and_then(|n| n.checked_add(one_shot_requests))
+        };
         let risk_id = if dynamic {
             Some("dynamic_spawn_demand_unproven")
+        } else if replaces_oldest_effect && capacity.is_some_and(|n| n > 0) {
+            None
+        } else if let Some(maximum) = maximum_requests {
+            capacity
+                .is_none_or(|n| n < maximum)
+                .then_some("spawn_capacity_exceeded")
         } else if wait_cycle {
             Some("spawn_wait_cycle")
-        } else if repeated_requests > 0 {
-            Some("spawn_demand_unproven")
-        } else if capacity.is_none_or(|n| n < one_shot_requests) {
-            Some("spawn_capacity_exceeded")
         } else {
-            None
+            Some("spawn_demand_unproven")
         };
-        let shortage = capacity.and_then(|n| {
+        let shortage = capacity.filter(|_| risk_id.is_some()).and_then(|n| {
             if one_shot_requests > n {
                 return Some((1, one_shot_requests - n));
             }
@@ -117,6 +158,9 @@ pub(super) fn collect(
                 repeating_producers,
                 wait_cycle,
                 maximum_requests,
+                lifetime_ticks,
+                repeated_per_tick,
+                replaces_oldest_effect,
                 first_short_batch: shortage.map(|s| s.0),
                 missing_slots: shortage.map(|s| s.1),
                 risk_id,
@@ -204,6 +248,25 @@ mod tests {
             (Some(11), Some(1))
         );
         assert_eq!(repeated.maximum_requests, None);
+        let index = project
+            .scene
+            .entities
+            .iter()
+            .position(|e| e.id == prototype)
+            .unwrap();
+        project.scene.entities[index].gameplay.spawn_lifetime_ticks = 11;
+        let short = analyze(&project);
+        assert_eq!(
+            (short.maximum_requests, short.missing_slots),
+            (Some(33), Some(1))
+        );
+        project.scene.entities[index].gameplay.spawn_lifetime_ticks = 10;
+        let safe = analyze(&project);
+        assert_eq!(
+            (safe.maximum_requests, safe.risk_id, safe.first_short_batch),
+            (Some(30), None, None)
+        );
+        project.scene.entities[index].gameplay.spawn_lifetime_ticks = 0;
         project.scene.logic_graphs[0].repeat = false;
         let finite = analyze(&project);
         assert_eq!((finite.maximum_requests, finite.risk_id), (Some(3), None));
@@ -219,5 +282,11 @@ mod tests {
         let cycle = analyze(&project);
         assert_eq!((cycle.one_shot_requests, cycle.repeated_requests), (1, 2));
         assert_eq!(cycle.risk_id, Some("spawn_wait_cycle"));
+        project.scene.entities[index].gameplay.spawn_lifetime_ticks = 3;
+        let bounded = analyze(&project);
+        assert_eq!(
+            (bounded.maximum_requests, bounded.risk_id),
+            (Some(31), None)
+        );
     }
 }

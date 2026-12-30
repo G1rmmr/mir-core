@@ -26,6 +26,13 @@ pub struct EntitySettings {
     /// runtime; 0 (the default) makes it not spawnable. Only static sprites qualify.
     #[serde(skip_serializing_if = "is_zero")]
     pub spawn_capacity: u16,
+    /// Host ticks before release at the next input boundary, including paused ticks.
+    /// Zero preserves explicit despawn only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub spawn_lifetime_ticks: u16,
+    /// Allow a full, visual-only sprite pool to recycle its oldest effect.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replace_oldest_effect: bool,
     /// Whether physical contacts involving this entity are reported to gameplay rules.
     /// Defaults to false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -47,6 +54,8 @@ impl Default for EntitySettings {
             layer: 0,
             sensor: None,
             spawn_capacity: 0,
+            spawn_lifetime_ticks: 0,
+            replace_oldest_effect: false,
             collision_mask: u32::MAX,
             report_contacts: false,
             persist: false,
@@ -371,6 +380,17 @@ pub(crate) fn validate_scene(scene: &Scene, max_entities: usize) -> Result<usize
                 "{}: the sensor needs a size and at least one layer",
                 entity.name
             ));
+        }
+        if settings.spawn_capacity == 0 && (settings.spawn_lifetime_ticks != 0 || settings.replace_oldest_effect) {
+            return Err(format!("{}: a spawn lifetime or replacement policy requires a pool", entity.name));
+        }
+        if settings.replace_oldest_effect && (entity.group || entity.body.is_some()
+            || entity.collider.is_some() || entity.script.is_some() || !entity.components.is_empty()
+            || settings.persist || settings.report_contacts || settings.sensor.is_some()
+            || scene.entities.iter().any(|other| other.gameplay.sensor
+                .is_some_and(|sensor| sensor.mask & settings.layer_bit() != 0)))
+        {
+            return Err(format!("{}: only independent visual effects outside sensor masks may replace the oldest instance", entity.name));
         }
         if settings.spawn_capacity > 0 && entity.group {
             let parts = crate::composition::subtree(scene, entity.id)?;

@@ -239,6 +239,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
     ),
     system("input_events", Input, &[], |rt, cx| {
         rt.events.begin(&cx.input);
+        rt.gameplay.expire_sprites(&mut rt.events);
         Continue
     }),
     system("spawn_boundary", Input, &[], |rt, _| {
