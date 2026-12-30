@@ -159,6 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [command, game, output] if command == "pack" => {
             let game = GamePackage::from_json(&read(Path::new(game), MAX_PACKAGE_BYTES)?)?;
+            mir_compiler::analysis::check_repack(&game)?;
             let bytes = AuthorityPackage::from_game(game)?.encode()?;
             save_new(Path::new(output), |file| file.write_all(&bytes))?;
         }

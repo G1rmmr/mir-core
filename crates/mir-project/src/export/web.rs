@@ -30,6 +30,15 @@ pub fn web(
     runtime: &Path,
     output: &Path,
 ) -> Result<PathBuf, String> {
+    write_site(document, root, runtime, output, true)
+}
+
+/// Diagnostic loopback site. Its game data lacks the distribution pool plan.
+pub fn web_preview(document: &Project, root: &Path, runtime: &Path, output: &Path) -> Result<PathBuf, String> {
+    write_site(document, root, runtime, output, false)
+}
+
+fn write_site(document: &Project, root: &Path, runtime: &Path, output: &Path, distribution: bool) -> Result<PathBuf, String> {
     let span = tracing::info_span!("mir.web_export", output = %output.display());
     let _scope = span.enter();
     let name = output.file_name().ok_or("Choose a web export directory")?;
@@ -61,7 +70,10 @@ pub fn web(
     let atlas = mir_engine::package::web_player_reads_atlas(&wasm, &javascript);
     #[cfg(target_arch = "wasm32")]
     let atlas = false;
-    let (game, _) = PackagePlan::for_web(document, atlas)?.build(root)?;
+    let (game, report) = PackagePlan::for_web(document, atlas)?.build(root)?;
+    if distribution {
+        report.analysis.check_distribution()?;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     mir_engine::package::check_web_player_features(&game.project, &wasm, &javascript)?;
     let staging = tempfile::Builder::new()

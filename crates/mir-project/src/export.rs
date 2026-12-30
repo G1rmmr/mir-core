@@ -1,6 +1,6 @@
 mod publication;
 mod web;
-pub use web::web;
+pub use web::{web, web_preview};
 
 use crate::{
     compiler::{BuildReport, Cancellation, PackagePlan},
@@ -132,6 +132,7 @@ pub(crate) fn game_json_with_runtime_layout(
     };
     let (mut game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
         .build_with_cancellation(root, cancellation)?;
+    report.analysis.check_distribution()?;
     game.record_pool_plan()?;
     let bytes = game.to_json()?;
     report.record_portable_size(bytes.len());
@@ -178,7 +179,7 @@ pub fn patch_game_json(
         return Err("Patch payload digest does not match the verified release".into());
     }
     let game = GamePackage::from_json(&bytes)?;
-    game.validate()?;
+    mir_compiler::analysis::check_repack(&game)?;
     publication::Publication::begin_from(output, game.project.id, Some(base))?
         .publish(&bytes, cancellation)
 }
@@ -200,7 +201,8 @@ pub fn windows_to(
     if template.len() as u64 > MAX_PLAYER_BYTES {
         return Err("Player template exceeds the 256 MiB budget".into());
     }
-    let (game, _) = PackagePlan::for_native(project, template)?.build(root)?;
+    let (game, report) = PackagePlan::for_native(project, template)?.build(root)?;
+    report.analysis.check_distribution()?;
     let customized;
     let template = if !project.settings.game_icons.is_empty() {
         let frames = crate::icon::Frames::load(&game)?.ok_or("The game icon image is missing.")?;
@@ -279,6 +281,78 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_pools_block_publication_until_the_last_risk_is_fixed() {
+        use mir_engine::{Entity, direction::{Action, Cue, Sequence, Trigger}, gameplay::Command};
+        use uuid::Uuid;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let output = root.join("game.json");
+        let mut project = Project::new("Shots".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        game_json_to(&project, root, &output).unwrap();
+        let prior = std::fs::read(&output).unwrap();
+        for name in ["Primary", "Secondary"] {
+            let mut shot = Entity::sprite(name, [0.; 3], [1.; 3], [1.; 4]);
+            shot.gameplay.spawn_capacity = 1;
+            let command = Command::Spawn { prototype: shot.id, offset: [0.; 2], velocity: [1.; 2] };
+            project.scene.entities.push(shot);
+            project.scene.sequences.push(Sequence {
+                id: Uuid::new_v4(), name: name.into(),
+                trigger: Trigger::ActionPressed { action: "jump".into() },
+                repeat: true, condition: None, clock: Default::default(), timing_constraints: vec![],
+                cues: vec![Cue { id: Uuid::new_v4(), tick: 0, action: Action::Gameplay { command }}],
+            });
+        }
+        let mut native = template();
+        native.extend_from_slice(mir_engine::package::PLAYER_GAMEPLAY_RULES.as_bytes());
+        native.extend_from_slice(mir_engine::package::PLAYER_AUTHORING.as_bytes());
+        native.extend_from_slice(mir_engine::package::PLAYER_DIRECTOR_SEQUENCES.as_bytes());
+        let web_runtime = root.join("runtime");
+        std::fs::create_dir(&web_runtime).unwrap();
+        std::fs::write(web_runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+        std::fs::write(web_runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        use crate::platform::{self, Platform};
+        use sha2::{Digest, Sha256};
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let candidate = root.join("candidate.json");
+        let publish = |project: &Project, platform| {
+            let mut template = platform::tests::header(platform);
+            template.extend_from_slice(&native);
+            platform::publish(project, root, platform, root, &template, false)
+        };
+        for count in [2, 1] {
+            let expected = format!("risks={count} ");
+            let (mut preview, _) = PackagePlan::new(&project, crate::compiler::Entry::Play).unwrap().build(root).unwrap();
+            assert!(mir_compiler::analysis::check_repack(&preview).unwrap_err().contains("Rebuild"));
+            preview.record_pool_plan().unwrap();
+            let bytes = preview.to_json().unwrap();
+            std::fs::write(&candidate, &bytes).unwrap();
+            for error in [
+                patch_game_json(&output, &candidate, &sha(&prior), &sha(&bytes), &Cancellation::default()).unwrap_err(),
+                publish(&project, Platform::Mac).unwrap_err(),
+                publish(&project, Platform::Linux).unwrap_err(),
+                mir_compiler::analysis::check_repack(&preview).unwrap_err(),
+                game_json_to(&project, root, &output).unwrap_err(),
+                windows(&project, root, Some(&native)).unwrap_err(),
+                web(&project, root, &web_runtime, &root.join("site")).unwrap_err(),
+            ] {
+                assert!(error.contains(&expected), "{error}");
+            }
+            assert!(!root.join("site").exists());
+            assert_eq!(std::fs::read(&output).unwrap(), prior);
+            project.scene.sequences[count - 1].repeat = false;
+        }
+        game_json_to(&project, root, &output).unwrap();
+        windows(&project, root, Some(&native)).unwrap();
+        publish(&project, Platform::Mac).unwrap();
+        publish(&project, Platform::Linux).unwrap();
+        web(&project, root, &web_runtime, &root.join("site")).unwrap();
+        let after = std::fs::read(&output).unwrap();
+        assert_ne!(after, prior);
+        mir_compiler::analysis::check_repack(&GamePackage::from_json(&after).unwrap()).unwrap();
+    }
+
+    #[test]
     fn patch_rejects_corruption_wrong_base_and_interruption_before_replacing_a_game() {
         use sha2::{Digest, Sha256};
         let folder = tempfile::tempdir().unwrap();
@@ -287,7 +361,9 @@ mod tests {
         let mut document = Project::new("First".into(), "empty").unwrap();
         let original = GamePackage::new(document.clone()).to_json().unwrap();
         document.name = "Second".into();
-        let updated = GamePackage::new(document).to_json().unwrap();
+        let mut candidate_game = GamePackage::new(document);
+        candidate_game.record_pool_plan().unwrap();
+        let updated = candidate_game.to_json().unwrap();
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         std::fs::write(&output, &original).unwrap();
         std::fs::write(&candidate, &updated[..updated.len() / 2]).unwrap();

@@ -48,7 +48,7 @@ impl Preview {
         session: &Path,
     ) -> Result<TempDir> {
         let dir = tempfile::tempdir_in(session).map_err(|e| e.to_string())?;
-        mir_project::export::web(project, root, &self.runtime, &dir.path().join("site"))?;
+        mir_project::export::web_preview(project, root, &self.runtime, &dir.path().join("site"))?;
         Ok(dir)
     }
 

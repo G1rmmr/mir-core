@@ -628,10 +628,13 @@ fn play(args: Args) -> Result<()> {
         None => (None, replay_length),
     };
     let player = find_player(args.value("--player").map(PathBuf::from))?;
+    // Running an unverified preview must never overwrite the last good export.
+    let preview;
     let package = if target.is_dir() {
-        open(&target)?;
-        let output = target.join(".mir/export/game.json");
-        compiler::compile_saved_project(&target, &output)?;
+        preview = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let output = preview.path().join("game.json");
+        let game = load_game(&target)?;
+        std::fs::write(&output, game.to_json()?).map_err(|e| e.to_string())?;
         output
     } else {
         target

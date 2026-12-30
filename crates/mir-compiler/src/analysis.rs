@@ -1,6 +1,8 @@
 //! Build-time reference and producer evidence shared by Play and export.
 //! Reservations describe the current world layout, not a proof of bounded demand.
 mod demand;
+mod distribution;
+pub use distribution::check_repack;
 pub mod regions;
 mod spawns;
 pub use demand::Demand;
