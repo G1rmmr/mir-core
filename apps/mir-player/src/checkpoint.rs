@@ -255,7 +255,7 @@ impl Slot {
                 eprintln!("Recovered checkpoint generation {generation}. {error}");
             }
             self.last = Some((index, generation));
-            self.trace = trace;
+            self.trace.replace_recording(trace);
             if !self.progress_mode {
                 self.trace.reserve_recording_capacity();
             }

@@ -92,6 +92,18 @@ impl Trace {
         self.runs.reserve_exact(MAX_RUNS.saturating_sub(self.runs.len()));
     }
 
+    /// Install a verified recording without dropping the live player's run buffer.
+    /// On cold start, take the incoming buffer when the runs would not fit.
+    pub fn replace_recording(&mut self, restored: Self) {
+        if self.runs.capacity() < restored.runs.len() {
+            *self = restored;
+        } else {
+            self.runs.clear();
+            self.runs.extend(restored.runs);
+            self.ticks = restored.ticks;
+        }
+    }
+
     /// Appends an action, merging a tick identical to the previous one into its run.
     /// A tick's movement axes are stored as the game reads them, clamped to -1..1 with NaN as
     /// 0, so every recorded trace replays.
@@ -848,6 +860,30 @@ fn restore_legacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_recording_reuses_capacity_and_discards_the_previous_tail() {
+        let mut live = Trace::default();
+        live.reserve_recording_capacity();
+        let original = live.runs.as_ptr();
+        for x in [0., 1., 0.] {
+            live.record(Action::Tick(Input { move_x: x, ..Default::default() })).unwrap();
+        }
+        let mut saved = Trace::default();
+        saved.record(Action::Tick(Input::default())).unwrap();
+        let expected = serde_json::to_vec(&saved).unwrap();
+        let counts = allocation_counter::measure(|| {
+            live.replace_recording(saved);
+            live.reserve_recording_capacity();
+        });
+        assert_eq!(counts.count_total, 0);
+        assert_eq!(live.runs.as_ptr(), original);
+        assert_eq!(serde_json::to_vec(&live).unwrap(), expected);
+        live.replace_recording(Trace::default());
+        assert_eq!(live.ticks, 0);
+        assert!(live.runs.is_empty());
+        assert_eq!(live.runs.as_ptr(), original);
+    }
 
     #[test]
     fn slot_reads_reuse_encoder_storage_even_for_oversized_input() {
