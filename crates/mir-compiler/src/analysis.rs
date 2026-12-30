@@ -1,7 +1,9 @@
 //! Build-time reference and producer evidence shared by Play and export.
 //! Reservations describe the current world layout, not a proof of bounded demand.
+mod demand;
 pub mod regions;
 mod spawns;
+pub use demand::Demand;
 
 use super::{Cancellation, Project};
 use mir_engine::{Entity, authoring::Trigger, direction::Action, effects::GraphicsEffect};
@@ -16,6 +18,7 @@ pub struct ProjectAnalysis {
     pub input_sha256: String,
     /// Stable feature IDs mapped to authoring locations, including inactive scenes.
     pub features: BTreeMap<String, BTreeSet<String>>,
+    pub demand: BTreeMap<String, Demand>,
     pub spawn_sources: BTreeSet<SpawnSource>,
     pub pools: mir_engine::scene_graph::PoolPlan,
     pub scene_rows: BTreeMap<Uuid, usize>,
@@ -124,6 +127,7 @@ pub(super) fn collect(
         version: 1,
         input_sha256,
         features: BTreeMap::new(),
+        demand: BTreeMap::new(),
         spawn_sources: spawns::collect(project),
         pools: mir_engine::scene_graph::PoolPlan::calculate(project)?,
         scene_rows: BTreeMap::new(),
@@ -248,6 +252,7 @@ pub(super) fn collect(
             }
         }
     }
+    result.demand = demand::collect(project, &mut result.spawn_sources);
     result.regions = regions;
     Ok(result)
 }

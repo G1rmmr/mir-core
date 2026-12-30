@@ -1,0 +1,223 @@
+//! Bounds on authored requests before any successful hit or optional despawn.
+//! A finite reservation alone says nothing about the number of future requests.
+use super::SpawnSource;
+use mir_engine::{Project, logic_graph::Graph};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct Demand {
+    pub sources: BTreeSet<String>,
+    pub capacity: Option<usize>,
+    pub one_shot_requests: usize,
+    /// Upper bound per activation of all repeating producers, assuming no returns.
+    pub repeated_requests: usize,
+    pub repeating_producers: usize,
+    pub wait_cycle: bool,
+    pub maximum_requests: Option<usize>,
+    pub first_short_batch: Option<usize>,
+    pub missing_slots: Option<usize>,
+    pub risk_id: Option<&'static str>,
+}
+
+// A wait elsewhere in a graph must not turn a one-shot branch into a loop.
+pub(super) fn revisits(graph: &Graph, start: Uuid) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(node) = graph.nodes.iter().find(|n| n.id == id) {
+            for next in [node.next, node.otherwise].into_iter().flatten() {
+                if next == start {
+                    return true;
+                }
+                pending.push(next);
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn collect(
+    project: &Project,
+    sources: &mut BTreeSet<SpawnSource>,
+) -> BTreeMap<String, Demand> {
+    let mut groups: BTreeMap<String, Vec<&SpawnSource>> = BTreeMap::new();
+    for source in sources.iter().filter(|s| s.unresolved_reason_id.is_some()) {
+        let key = match (source.scene, source.target_id) {
+            (Some(scene), Some(target)) => format!("{scene}/{}/{target}", source.operation),
+            _ => source.id.clone(),
+        };
+        groups.entry(key).or_default().push(source);
+    }
+    let mut reports = BTreeMap::new();
+    let mut verdicts = BTreeMap::new();
+    for (key, group) in groups {
+        let first = group[0];
+        let capacity = first.reserved_instances.map(usize::from);
+        let dynamic = first.target_id.is_none();
+        let persistent =
+            first.operation == "spawn_prefab"
+                && project.settings.save.as_ref().is_some_and(|save| {
+                    first.target_id.is_some_and(|id| save.prefabs.contains(&id))
+                });
+        let wait_cycle = group.iter().any(|s| s.wait_cycle);
+        let repeats = |s: &&SpawnSource| s.repeats || s.wait_cycle || persistent;
+        let repeated_requests = group.iter().copied().filter(repeats).count();
+        let repeating_producers = group
+            .iter()
+            .copied()
+            .filter(repeats)
+            .filter_map(|s| s.producer)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let one_shot_requests = if dynamic {
+            0
+        } else {
+            group.len() - repeated_requests
+        };
+        let maximum_requests = (!dynamic && repeated_requests == 0).then_some(one_shot_requests);
+        let risk_id = if dynamic {
+            Some("dynamic_spawn_demand_unproven")
+        } else if wait_cycle {
+            Some("spawn_wait_cycle")
+        } else if repeated_requests > 0 {
+            Some("spawn_demand_unproven")
+        } else if capacity.is_none_or(|n| n < one_shot_requests) {
+            Some("spawn_capacity_exceeded")
+        } else {
+            None
+        };
+        let shortage = capacity.and_then(|n| {
+            if one_shot_requests > n {
+                return Some((1, one_shot_requests - n));
+            }
+            if repeated_requests == 0 {
+                return None;
+            }
+            let remaining = n - one_shot_requests;
+            Some((
+                remaining / repeated_requests + 1,
+                repeated_requests - remaining % repeated_requests,
+            ))
+        });
+        for s in &group {
+            verdicts.insert(s.id.clone(), risk_id);
+        }
+        reports.insert(
+            key,
+            Demand {
+                sources: group.iter().map(|s| s.id.clone()).collect(),
+                capacity,
+                one_shot_requests,
+                repeated_requests,
+                repeating_producers,
+                wait_cycle,
+                maximum_requests,
+                first_short_batch: shortage.map(|s| s.0),
+                missing_slots: shortage.map(|s| s.1),
+                risk_id,
+            },
+        );
+    }
+    *sources = std::mem::take(sources)
+        .into_iter()
+        .map(|mut s| {
+            if let Some(reason) = verdicts.get(&s.id) {
+                s.unresolved_reason_id = *reason;
+            }
+            s
+        })
+        .collect();
+    reports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mir_engine::{
+        Entity,
+        direction::Trigger,
+        game_state::Value,
+        gameplay::Command,
+        logic_graph::{LOCALS, Node, Operation},
+    };
+    #[test]
+    fn misses_and_wait_cycles_are_not_bounded_by_the_pool() {
+        let mut project = Project::new("Shots".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut shot = Entity::sprite("Projectile", [0.; 3], [1.; 3], [1.; 4]);
+        shot.gameplay.spawn_capacity = 32;
+        let prototype = shot.id;
+        project.scene.entities.push(shot);
+        let id = Uuid::from_u128;
+        let nodes = (1..=3)
+            .map(|n| Node {
+                id: id(n),
+                position: [0; 2],
+                operation: Operation::Command {
+                    command: Command::Spawn {
+                        prototype,
+                        offset: [0.; 2],
+                        velocity: [1.; 2],
+                    },
+                },
+                next: (n < 3).then(|| id(n + 1)),
+                otherwise: None,
+            })
+            .collect();
+        let button = Entity::ui_control(mir_engine::UiKind::Button, [0.; 3]);
+        let trigger = Trigger::ButtonPressed { entity: button.id };
+        project.scene.entities.push(button);
+        project.scene.logic_graphs.push(Graph {
+            id: id(5),
+            name: "Fire".into(),
+            trigger,
+            repeat: true,
+            entry: id(1),
+            locals: [Value::Number(0.); LOCALS],
+            nodes,
+            clock: Default::default(),
+        });
+        let analyze = |p: &Project| {
+            p.validate().unwrap();
+            let mut sources = super::super::spawns::collect(p);
+            let d = collect(p, &mut sources).into_values().next().unwrap();
+            assert!(
+                sources
+                    .iter()
+                    .filter(|s| s.producer.is_some())
+                    .all(|s| s.unresolved_reason_id == d.risk_id)
+            );
+            d
+        };
+        let repeated = analyze(&project);
+        assert_eq!(
+            (repeated.repeating_producers, repeated.repeated_requests),
+            (1, 3)
+        );
+        assert_eq!(
+            (repeated.first_short_batch, repeated.missing_slots),
+            (Some(11), Some(1))
+        );
+        assert_eq!(repeated.maximum_requests, None);
+        project.scene.logic_graphs[0].repeat = false;
+        let finite = analyze(&project);
+        assert_eq!((finite.maximum_requests, finite.risk_id), (Some(3), None));
+        let graph = &mut project.scene.logic_graphs[0];
+        graph.nodes[2].next = Some(id(4));
+        graph.nodes.push(Node {
+            id: id(4),
+            position: [0; 2],
+            operation: Operation::Wait { ticks: 2 },
+            next: Some(id(2)),
+            otherwise: None,
+        });
+        let cycle = analyze(&project);
+        assert_eq!((cycle.one_shot_requests, cycle.repeated_requests), (1, 2));
+        assert_eq!(cycle.risk_id, Some("spawn_wait_cycle"));
+    }
+}

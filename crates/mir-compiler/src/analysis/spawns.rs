@@ -18,6 +18,10 @@ pub struct SpawnSource {
     /// Location in the authored document, using IDs for entries in lists.
     pub location: String,
     pub operation: String,
+    pub scene: Option<Uuid>,
+    pub producer: Option<Uuid>,
+    pub repeats: bool,
+    pub wait_cycle: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<Uuid>,
     /// Declared instance slots. A slot can contain a whole subtree.
@@ -36,6 +40,10 @@ impl SpawnSource {
             id: format!("{location}:{operation}"),
             location,
             operation: operation.to_owned(),
+            scene: None,
+            producer: None,
+            repeats: false,
+            wait_cycle: false,
             target_id,
             reserved_instances: slots,
             button_entity: None,
@@ -103,7 +111,12 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
         }
         // Command locations point at the actual node or cue, even if several producers use
         // the same target pool. Graph cycles and repeated triggers are analyzed separately.
-        let mut command_source = |command, button_entity, location: &dyn Fn() -> String| {
+        let mut command_source = |command,
+                                  button_entity,
+                                  producer,
+                                  repeats,
+                                  wait_cycle,
+                                  location: &dyn Fn() -> String| {
             let (operation, target, slots, unresolved) = match command {
                 Command::Spawn { prototype, .. } => (
                     "spawn_prototype",
@@ -131,6 +144,10 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
                 _ => return,
             };
             let mut source = SpawnSource::new(location(), operation, Some(target), slots);
+            source.scene = Some(scene.id);
+            source.producer = Some(producer);
+            source.repeats = repeats;
+            source.wait_cycle = wait_cycle;
             source.button_entity = button_entity;
             source.unresolved_reason_id = unresolved;
             sources.insert(source);
@@ -138,24 +155,38 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
         for graph in &scene.logic_graphs {
             for node in &graph.nodes {
                 if let Operation::Command { command } = node.operation {
-                    command_source(command, button(&graph.trigger), &|| {
-                        format!(
-                            "scenes/{}/logic_graphs/{}/nodes/{}",
-                            scene.id, graph.id, node.id
-                        )
-                    });
+                    command_source(
+                        command,
+                        button(&graph.trigger),
+                        graph.id,
+                        graph.repeat,
+                        super::demand::revisits(graph, node.id),
+                        &|| {
+                            format!(
+                                "scenes/{}/logic_graphs/{}/nodes/{}",
+                                scene.id, graph.id, node.id
+                            )
+                        },
+                    );
                 }
             }
         }
         for sequence in &scene.sequences {
             for cue in &sequence.cues {
                 if let Action::Gameplay { command } = cue.action {
-                    command_source(command, button(&sequence.trigger), &|| {
-                        format!(
-                            "scenes/{}/sequences/{}/cues/{}",
-                            scene.id, sequence.id, cue.id
-                        )
-                    });
+                    command_source(
+                        command,
+                        button(&sequence.trigger),
+                        sequence.id,
+                        sequence.repeat,
+                        false,
+                        &|| {
+                            format!(
+                                "scenes/{}/sequences/{}/cues/{}",
+                                scene.id, sequence.id, cue.id
+                            )
+                        },
+                    );
                 }
             }
         }
