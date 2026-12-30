@@ -272,6 +272,18 @@ mod enabled {
 
 pub(crate) use enabled::{Scope, finish, start};
 
+/// Keep process-wide recording live until both producer groups are quiescent.
+/// A failed join must neither skip the other shutdown nor leave recording armed.
+pub(crate) fn finish_after_shutdown(
+    render: impl FnOnce() -> Result<(), &'static str>,
+    audio: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let rendered = render();
+    let stopped = audio();
+    let measured = finish();
+    rendered.and(stopped).and(measured)
+}
+
 #[cfg(feature = "audio")]
 pub(crate) use enabled::audio_cues;
 

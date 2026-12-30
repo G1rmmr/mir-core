@@ -1,4 +1,4 @@
-use super::{Scope, Stage, finish, start, thread_sample, totals};
+use super::{Scope, Stage, finish_after_shutdown, start, thread_sample, totals};
 use std::{hint::black_box, process::Command, sync::Barrier, thread};
 
 fn inject() {
@@ -29,6 +29,9 @@ fn allocator_controls() {
         ("error", "tick"),
         ("first-cache-miss", "render"),
         ("shutdown-wait", "render"),
+        ("late-prefetch", "other"),
+        ("late-audio", "other"),
+        ("shutdown-error", "other"),
     ] {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -44,7 +47,7 @@ fn allocator_controls() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let samples = usize::from(bucket != "other") + usize::from(case == "shutdown-wait");
-        let counts = if case == "clean" {
+        let counts = if matches!(case, "clean" | "shutdown-error") {
             "calls=0 bytes=0"
         } else {
             "calls=1 bytes=37"
@@ -63,7 +66,7 @@ fn run_control(case: &str) {
         threads.spawn(|| {
             sync.wait();
             sync.wait();
-            if case == "worker" {
+            if matches!(case, "worker" | "late-prefetch" | "late-audio") {
                 inject();
             }
             sync.wait();
@@ -72,11 +75,16 @@ fn run_control(case: &str) {
         sync.wait();
         inject(); // Before initial loading completes.
         start();
+        let release = || {
+            sync.wait();
+            sync.wait();
+        };
         let local;
         {
             let tick = Scope::enter(Stage::Tick);
-            sync.wait();
-            sync.wait();
+            if !matches!(case, "late-prefetch" | "late-audio") {
+                release();
+            }
             local = thread_sample();
             match case {
                 "tick" => inject(),
@@ -121,11 +129,33 @@ fn run_control(case: &str) {
             let _wait = Scope::enter(Stage::Render);
             inject();
         }
-        let result = finish();
+        let mut audio_stopped = false;
+        let result = finish_after_shutdown(
+            || {
+                if case == "late-prefetch" {
+                    release();
+                }
+                if case == "shutdown-error" {
+                    return Err("worker failed");
+                }
+                Ok(())
+            },
+            || {
+                if case == "late-audio" {
+                    release();
+                }
+                audio_stopped = true;
+                Ok(())
+            },
+        );
+        assert!(audio_stopped);
         sync.wait();
         inject(); // After the measurement fence.
         assert_eq!(local, Some((0, 0)));
-        if case == "clean" {
+        if case == "shutdown-error" {
+            assert_eq!(result, Err("worker failed"));
+            assert_eq!(totals(), (0, 0));
+        } else if case == "clean" {
             assert_eq!(result, Ok(()));
             assert_eq!(totals(), (0, 0));
         } else {

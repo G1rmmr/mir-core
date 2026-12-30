@@ -2168,6 +2168,19 @@ impl Renderer {
         self.tile_stream.as_ref().map(|stream| stream.metrics)
     }
 
+    /// Cancel pending tile requests and wait for any in-flight PNG decode to finish.
+    ///
+    /// Call before ending the allocation audit. Returns true if a worker was joined,
+    /// false if none was running or it was already joined, and an error if it panicked.
+    /// Tiles remain available through synchronous decoding until the next package load.
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    pub fn shutdown_tile_prefetch(&mut self) -> Result<bool, &'static str> {
+        match &mut self.tile_stream {
+            Some(stream) => stream.shutdown_prefetch(),
+            None => Ok(false),
+        }
+    }
+
     // Fixed capacity for the runtime HUD, collision wires and particle pool.
     const EXTRA_RENDER_ROWS: usize = crate::authoring::GameOptions::PANEL_ELEMENTS
         + crate::authoring::GameOptions::GRAPHICS_API_ELEMENTS

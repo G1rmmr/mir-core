@@ -12,12 +12,13 @@ cargo test --locked -j 4 -p mir-player --features allocation-audit --test alloca
 Each child starts with fresh counters. The clean child makes requests before
 start and after finish only. Each positive child adds one 37-byte box during
 measurement or creates a 37-byte owned error message. A positive result requires one call, 37 bytes in the expected
-bucket and rejection by finish. The worker is already running when the audit
-starts and is released only after it ends.
+bucket and rejection by finish. The worker is running before measurement begins. The late controls release it
+inside each shutdown step. The error control verifies that a failed render
+shutdown still drains audio and closes the counters.
 
 | Path | What the counter observes | What remains unverified |
 | --- | --- | --- |
-| Loading and shutdown | start follows renderer setup, IME sync and damaged-save reporting. finish follows the event loop and GPU wait. Requests outside the interval are excluded. | Later worker completion, audio teardown and player destruction |
+| Loading and shutdown | start follows renderer setup, IME sync and damaged-save reporting. finish follows GPU wait, prefetch join and audio stream shutdown. | Player destruction, driver internals and unrelated process threads |
 | Simulation | Tick, restart and transition share a scope classified after the step. | Game-specific paths and failure messages |
 | Between ticks | Unscoped requests reach other without incrementing sample count. | Attribution to a specific callback or cache miss |
 | Worker during a tick | Other receives the request. The initiating thread's tick sample stays empty. | Actual scheduler and streaming job lifetime |
@@ -69,22 +70,39 @@ synthetic operations. Follow up on the real diagnostic formatting in
 prefetch in `render/tile_stream.rs::TileStream::decode`. The control does
 not certify these paths as allocation-free.
 
-## Shutdown coverage gap
+## Shutdown coverage
 
-The final wait drains GPU work. The Rust audit then stops accepting requests
-and waits only for allocator hooks already recording. It does not wait for
-all producers to exit. The tile prefetch worker in `render/tile_stream.rs`
-can still decode a PNG. Its thread handle is detached and dropping the queue
-owner signals closure without joining the worker. The audio output stream in
-`audio.rs` also outlives the measurement window. Its late callbacks and
-teardown may request memory after recording ends.
+With allocation-audit enabled, the player waits for GPU submission, closes
+the prefetch queue, releases the lock and joins its worker. A decode already
+in progress may complete without publishing its result. Replaced queues
+also join on drop. The editor stdin debugger is disabled during verification.
 
-Treat both paths as **unmeasured after the fence**. A successful exit covers
-the observed window only. Before certifying shutdown, establish a worker
-completion barrier and audio quiescence, then inject one request on each
-path during teardown. The synthetic final wait does not exercise either.
+Resident and decoder streams close before the counter stops. The player
+checks that Rodio no longer accepts a source and that the bus and voice
+references were released. Decoder failures persist across scene changes.
+A surviving source fails verification even when the allocator count is zero.
+A failed render shutdown still runs audio shutdown and finishes recording.
+This measures Rust requests through the shutdown checks. It does not
+certify OS driver cleanup or callbacks after a failed shutdown.
 
-## Windows x64 verification
+The tile_prefetch line distinguishes a joined worker from a missing one.
+mixed_pcm_frames reports the change since recording began. A zero delta
+cannot establish playback. Audio-disabled builds report disabled separately.
+To run the engine controls as well as the player controls above, use
+
+```sh
+cargo test --locked -p mir-engine --features native-audio,render-allocation-audit --lib -- audio::deployed::tests:: render::tile_stream::tests::
+```
+
+On Windows x64, isolated probes at shutdown compared allocator calls against
+an independent producer-thread counter. A one-pixel PNG published before
+queue closure counted 11 requests (28,712 bytes). When closure prevented
+publication the decode counted 10 (28,168 bytes). The silent mixer injection
+counted one 37-byte request. The clean bus counted zero. A separate silent
+output stream mixed frames and stopped without a new Rust allocation.
+These are controlled schedules and do not establish production frequency.
+
+## Earlier Windows x64 verification
 
 Rust 1.100.1, working changes on the baseline above, locked dependencies,
 `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0`. The in-tree player
@@ -101,7 +119,7 @@ immediately after the baseline and exactly one additional buffer request
 after creation. This was offscreen, with no player window. Other operating
 systems and interactive presentation have not been verified here.
 
-## macOS arm64 verification
+## Earlier macOS arm64 verification
 
 On macOS 26.7.3 with Rust 1.100.1 and an Apple M4, both commands above
 passed with the updated coverage checks. The Rust control ran 14 children.
@@ -109,5 +127,5 @@ The Wasmtime control exercised the clean, heap, growth, refused growth,
 unhooked, unexported and opaque cases. A missing hook or missing export
 now rejects the audit even in isolation. With `WGPU_BACKEND=metal`, the
 offscreen counter started at zero and detected one buffer creation.
-This verifies the instrumented window only. Late audio and prefetch work
-remain outside it.
+These measurements predate the shutdown changes. Repeat on Metal and
+CoreAudio before claiming macOS shutdown coverage.
