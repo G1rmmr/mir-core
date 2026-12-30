@@ -24,7 +24,7 @@ struct Source {
 }
 
 enum Png {
-    Encoded(Vec<u8>),
+    Encoded(Result<Vec<u8>, String>),
     Archived(TileArchive, Uuid),
 }
 
@@ -66,7 +66,7 @@ impl TileStream {
                 } else {
                     Png::Encoded(GamePackage::decode_texture_bytes(
                         game.textures.get(&id).ok_or("Missing tile texture data")?,
-                    )?)
+                    ))
                 };
                 Ok((
                     id,
@@ -77,13 +77,35 @@ impl TileStream {
                 ))
             })
             .collect::<Result<_, String>>()?;
+        // Inline tiles that fit the existing cache can prepare their pixels
+        // before the first frame. Disk archives must retain lazy reads. A bad
+        // offscreen tile must never prevent rendering a working camera view.
+        let mut cache = DecodedCache {
+            textures: VecDeque::with_capacity(sources.len()), bytes: 0,
+        };
+        let fits = sources.values().try_fold(CACHE_BYTES, |room, source| {
+            if !matches!(source.png, Png::Encoded(_)) {
+                return None;
+            }
+            let pixels = (source.asset.width as usize).checked_mul(source.asset.height as usize)?;
+            room.checked_sub(pixels.checked_mul(4)?)
+        });
+        if fits.is_some() {
+            for (&id, source) in &sources {
+                if let Png::Encoded(Ok(bytes)) = &source.png
+                    && let Ok(texture) = source.asset.decode(bytes)
+                {
+                    cache.insert(id, Arc::new(texture));
+                }
+            }
+        }
         let sources = Arc::new(sources);
         let prefetch = (!sources.is_empty())
             .then(|| Prefetch::start(sources.clone()))
             .flatten();
         Ok(Self {
             png_bytes: png_buffer(&sources),
-            cache: DecodedCache { textures: VecDeque::with_capacity(sources.len()), bytes: 0 },
+            cache,
             sources,
             indices: game
                 .project
@@ -246,7 +268,7 @@ fn png_buffer(sources: &Sources) -> Vec<u8> {
 
 fn decode(source: &Source, scratch: &mut Vec<u8>) -> Result<DecodedTexture, String> {
     let bytes = match &source.png {
-        Png::Encoded(png) => png.as_slice(),
+        Png::Encoded(png) => png.as_deref().map_err(Clone::clone)?,
         Png::Archived(archive, id) => {
             archive.read_into(*id, scratch)?;
             scratch.as_slice()
@@ -497,6 +519,29 @@ mod tests {
     }
 
     #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn inline_tile_errors_are_deferred_and_first_valid_decode_reuses_pixels() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut game = GamePackage::new(Project::new("Tiles".into(), "empty").unwrap());
+        let png = crate::texture::test_png();
+        let good = Uuid::new_v4();
+        let bad = Uuid::new_v4();
+        for id in [good, bad] {
+            game.project.textures.insert(id, TextureAsset::from_png(format!("{id}.png"), &png).unwrap());
+        }
+        game.textures.insert(good, STANDARD.encode(&png));
+        game.textures.insert(bad, "corrupt".into());
+        let mut stream = TileStream::new(&game, BTreeSet::from([good, bad])).unwrap();
+        let allocations = allocation_counter::measure(|| {
+            let image = stream.decode(good).unwrap();
+            assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+        });
+        assert_eq!(allocations.count_total, 0);
+        let last = stream.decode(good).unwrap();
+        assert!(stream.decode(bad).is_err());
+        assert!(Arc::ptr_eq(&last, &stream.decode(good).unwrap()));
+    }
+
     #[test]
     fn dropping_replaced_prefetch_joins_the_worker() {
         let sources = Arc::new(Sources::new());
