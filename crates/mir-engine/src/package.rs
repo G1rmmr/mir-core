@@ -530,7 +530,7 @@ impl GamePackage {
     /// Include a checked layout for players that support pool metadata.
     pub fn record_pool_plan(&mut self) -> Result<(), String> {
         self.project.validate()?;
-        self.pool_plan = Some(crate::scene_graph::PoolPlan::calculate(&self.project)?);
+        self.pool_plan = Some(crate::scene_graph::PoolPlan::for_deployment(&self.project)?);
         Ok(())
     }
 
@@ -565,7 +565,7 @@ impl GamePackage {
         }
         self.project.validate()?;
         if let Some(plan) = &self.pool_plan
-            && *plan != crate::scene_graph::PoolPlan::calculate(&self.project)?
+            && *plan != crate::scene_graph::PoolPlan::for_deployment(&self.project)?
         {
             return Err("Package pool plan does not match project. Rebuild from source.".into());
         }
@@ -2023,6 +2023,41 @@ fn read_legacy_game<R: Read + Seek>(reader: &mut R, size: u64) -> Result<Option<
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn component_pool_checks_reserved_prefab_instances_without_changing_source_limits() {
+        let mut project = Project::new("Pool".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.components.insert("Health".into(), crate::ComponentDefinition {
+            fields: Default::default(),
+        });
+        let mut entity = crate::Entity::sprite("Unit", [0.; 3], [1.; 3], [1.; 4]);
+        entity.components.insert("Health".into(), Default::default());
+        let id = uuid::Uuid::from_u128(42);
+        project.prefabs.insert(id, crate::Prefab {
+            id, name: "Unit".into(), max_instances: 3, entities: vec![entity],
+        });
+        for limit in [None, Some(4), Some(3), Some(2)] {
+            project.settings.max_component_instances = limit.into_iter()
+                .map(|limit| ("Health".to_owned(), limit)).collect();
+            project.validate().unwrap();
+            let mut game = GamePackage::new(project.clone());
+            let result = game.record_pool_plan();
+            assert_eq!(game.project.settings.max_component_instances, project.settings.max_component_instances);
+            if limit == Some(2) {
+                assert!(result.unwrap_err().contains("Health needs 3 reserved instances"));
+                assert!(game.pool_plan().is_none());
+                // Even a matching serialized plan cannot bypass the limit.
+                game.pool_plan = Some(crate::scene_graph::PoolPlan::calculate(&game.project).unwrap());
+                assert!(game.validate_playback().unwrap_err().contains("configured 2"));
+            } else {
+                result.unwrap();
+                let reopened = GamePackage::from_json(&game.to_json().unwrap()).unwrap();
+                assert_eq!(reopened.pool_plan(), game.pool_plan());
+                assert_eq!(reopened.project.settings.max_component_instances, project.settings.max_component_instances);
+            }
+        }
+    }
 
     #[test]
     fn released_game_formats_remain_readable() {

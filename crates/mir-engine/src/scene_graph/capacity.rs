@@ -104,6 +104,25 @@ pub struct PoolPlan {
 }
 
 impl PoolPlan {
+    /// Keep analysis available to the editor even when deployment is blocked.
+    /// Only packages carrying a plan opt in to checking all reserved rows.
+    pub(crate) fn for_deployment(project: &Project) -> Result<Self, String> {
+        let plan = Self::calculate(project)?;
+        for scene in project.scenes() {
+            let pools = &plan.scenes[&scene.id];
+            for (name, &limit) in &project.settings.max_component_instances {
+                let required = pools.component_attachments.get(name).copied().unwrap_or(0);
+                if required > limit {
+                    return Err(format!(
+                        "{}: component {name} needs {required} reserved instances, configured {limit}. Raise the instance limit or reduce reservations.",
+                        scene.name
+                    ));
+                }
+            }
+        }
+        Ok(plan)
+    }
+
     /// Compute from the validated project. Each cached scene owns its own pools.
     pub fn calculate(project: &Project) -> Result<Self, String> {
         let mut plan = Self {
