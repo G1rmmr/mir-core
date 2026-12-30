@@ -184,6 +184,12 @@ jobs:
           echo "$smoke"
           grep -q "MIR smoke passed: project=Pressure Plate Room" <<< "$smoke"
           rm -rf "$work"
+      # Build the instrumented player only after exporting with the ordinary template.
+      - name: Player allocation controls (Rust, Wasmtime and software Vulkan)
+        if: runner.os == 'Linux'
+        env:
+          WGPU_BACKEND: vulkan
+        run: cargo test --locked -p mir-player --features allocation-audit --bin mir-player --test allocation_controls -- allocator_controls --include-ignored --nocapture
       # Reuse the acquired macOS runner and its build directory for strict allocation
       # checks. A failure in any of these steps still fails the platforms job.
       - name: Zero allocations per simulation tick

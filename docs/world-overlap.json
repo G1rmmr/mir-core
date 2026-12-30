@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "regions": {
+    "harbour": {"origin": [0, 0], "size": [100, 50], "features": [], "refs": ["guard-01"]},
+    "forest": {"origin": [100, 0], "size": [100, 50], "features": ["bloom"], "refs": ["guard-01"]}
+  },
+  "entities": {
+    "guard-01": {"source": "authored", "lifetime": "persistent", "features": ["physics"]}
+  },
+  "ticks": [
+    {"tick": 9, "visible": ["harbour"], "physics": ["harbour"], "remote": ["forest"],
+     "resident": ["harbour", "forest"], "world": [100, 25], "owner": "forest", "local": [0, 25]},
+    {"tick": 10, "visible": ["harbour", "forest"], "physics": ["harbour", "forest"], "remote": [],
+     "resident": ["harbour", "forest"], "world": [99, 25], "owner": "harbour", "local": [99, 25]},
+    {"tick": 11, "visible": ["harbour"], "physics": ["harbour"], "remote": [],
+     "resident": ["harbour"], "world": [98, 25], "owner": "harbour", "local": [98, 25]}
+  ],
+  "expected": {"features": ["bloom", "physics"], "peak_entities": 1, "peak_regions": 2}
+}

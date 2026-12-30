@@ -888,6 +888,14 @@ impl VmEngine {
         let mut linker = Linker::new(&engine);
         register_imports(&mut linker).expect("MIR host import names are unique");
         register_v2_imports(&mut linker).expect("MIR host import names are unique");
+        #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+        linker
+            .func_wrap(
+                "mir_audit_v1",
+                "heap_request",
+                crate::wasm_allocation_audit::heap_request,
+            )
+            .expect("unique audit hook");
         Self {
             engine,
             linker: Rc::new(linker),
@@ -1032,6 +1040,8 @@ impl Program {
             }
         }
         Ok(ScriptVm {
+            #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+            audit: crate::wasm_allocation_audit::Guest::new(&self.module),
             store,
             entity,
             system,
@@ -1059,6 +1069,8 @@ fn resettable_global(ty: &wasmi::GlobalType) -> bool {
 }
 
 pub(crate) struct ScriptVm {
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    audit: crate::wasm_allocation_audit::Guest,
     store: Store<Host>,
     entity: Option<Entry>,
     system: Option<Entry>,
@@ -1200,6 +1212,8 @@ impl ScriptVm {
                 memory
                     .grow(&mut self.store, pages)
                     .map_err(|e| e.to_string())?;
+                #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+                crate::wasm_allocation_audit::growth(memory.data_size(&self.store) - current);
             }
             let data = memory.data_mut(&mut self.store);
             let (start, tail) = data.split_at_mut(carried.memory.len().min(data.len()));
@@ -1297,7 +1311,10 @@ impl ScriptVm {
         if let Some((global, saved)) = &mut self.stack_pointer {
             *saved = global.get(&mut self.store);
         }
-        self.store.set_fuel(fuel).map_err(|e| e.to_string())
+        self.store.set_fuel(fuel).map_err(|e| e.to_string())?;
+        #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+        self.audit.begin(self.memory.map(|m| m.data_size(&self.store)));
+        Ok(())
     }
 
     /// A trap and a command rejected after WebAssembly returns both cancel the
@@ -1311,6 +1328,8 @@ impl ScriptVm {
     }
 
     fn end_call(&mut self, result: Result<(), Error>) -> Result<(), String> {
+        #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+        self.audit.end(self.memory.map(|m| m.data_size(&self.store)));
         if let Err(error) = result {
             self.discard_commands();
             if let Some((global, saved)) = &self.stack_pointer {

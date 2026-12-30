@@ -257,7 +257,10 @@ struct SceneClips {
 }
 
 struct Mixer {
+    #[cfg(not(feature = "render-allocation-audit"))]
     _output: Option<OutputStream>,
+    #[cfg(feature = "render-allocation-audit")]
+    output: Option<(OutputStream, rodio::OutputStreamHandle)>,
     buses: BTreeMap<Format, Voices>,
     wet: Arc<AtomicU32>,
     cutoff: Arc<AtomicU32>,
@@ -331,6 +334,31 @@ pub struct GameAudio {
     mixer: Mixer,
     decoder_player: Option<SceneAudio>,
     script_sounds: bool,
+    #[cfg(feature = "render-allocation-audit")]
+    decoder_shutdown_failed: bool,
+    #[cfg(feature = "render-allocation-audit")]
+    shutdown: Option<Result<(), &'static str>>,
+}
+
+#[cfg(feature = "render-allocation-audit")]
+fn release_output(output: Option<(OutputStream, rodio::OutputStreamHandle)>) -> bool {
+    let Some((stream, handle)) = output else { return true };
+    // Do not hold a bus lock while CPAL stops the render callback. Rodio 0.20's
+    // handle is weak. Its empty source must fail before queueing anything once
+    // both the stream and the device callback have released the mixer.
+    drop(stream);
+    matches!(
+        handle.play_raw(rodio::source::Empty::<f32>::new()),
+        Err(rodio::PlayError::NoDevice)
+    )
+}
+
+#[cfg(feature = "render-allocation-audit")]
+fn release_decoder(player: Option<SceneAudio>) -> bool {
+    let Some(mut player) = player else { return true };
+    release_output(player.output.take())
+        && player.autoplay.iter_mut().chain(&mut player.cue_voices)
+            .all(|voice| Arc::get_mut(&mut voice.controls).is_some())
 }
 
 impl GameAudio {
@@ -451,6 +479,8 @@ impl GameAudio {
                         ))
                         .ok()?;
                 }
+                #[cfg(feature = "render-allocation-audit")]
+                let stream = (stream, handle);
                 Some(stream)
             });
         if open_device && output.is_none() {
@@ -476,8 +506,15 @@ impl GameAudio {
             decoder_authored_rows,
             decoder_player: None,
             script_sounds,
+            #[cfg(feature = "render-allocation-audit")]
+            decoder_shutdown_failed: false,
+            #[cfg(feature = "render-allocation-audit")]
+            shutdown: None,
             mixer: Mixer {
+                #[cfg(not(feature = "render-allocation-audit"))]
                 _output: output,
+                #[cfg(feature = "render-allocation-audit")]
+                output,
                 buses,
                 wet: Default::default(),
                 cutoff: Default::default(),
@@ -516,8 +553,21 @@ impl GameAudio {
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
         resuming: bool,
     ) -> Vec<Diagnostic> {
+        #[cfg(feature = "render-allocation-audit")]
+        if self.shutdown.is_some() {
+            return Vec::new();
+        }
         self.mixer.stop();
-        self.decoder_player = None;
+        #[cfg(feature = "render-allocation-audit")]
+        {
+            // Keep the next scene playable even if a previous decoder outlived
+            // its stream. The audit must remember that gap until shutdown.
+            self.decoder_shutdown_failed |= !release_decoder(self.decoder_player.take());
+        }
+        #[cfg(not(feature = "render-allocation-audit"))]
+        {
+            self.decoder_player = None;
+        }
         let Some(prepared) = self.scenes.get_mut(&scene.id) else {
             let authored = self.decoder_authored_rows.get(&scene.id).copied()
                 .unwrap_or(scene.entities.len());
@@ -555,6 +605,10 @@ impl GameAudio {
     /// Updates playing voices from the runtime's listener and starts the sound cues of the
     /// current tick. Returns the number of cues started.
     pub fn update_mix(&mut self, runtime: &Runtime) -> usize {
+        #[cfg(feature = "render-allocation-audit")]
+        if self.shutdown.is_some() {
+            return 0;
+        }
         if let Some(player) = self.decoder_player.as_mut() {
             return player.update_mix(runtime);
         }
@@ -614,6 +668,34 @@ impl GameAudio {
         submitted
     }
 
+    /// Permanently closes both output streams and checks that their callbacks
+    /// released the mixer and its sources. Call on the game thread before ending
+    /// an allocation audit. A surviving callback, including a decoder from a
+    /// previous scene, makes the audit incomplete.
+    ///
+    /// Further scene entries and mix updates are inert. Repeated calls return the
+    /// original result. The final [mixed frame count](Self::mixed_frames) is retained.
+    #[cfg(feature = "render-allocation-audit")]
+    pub fn shutdown(&mut self) -> Result<(), &'static str> {
+        if let Some(result) = self.shutdown {
+            return result;
+        }
+        let resident = release_output(self.mixer.output.take());
+        let decoded = release_decoder(self.decoder_player.take());
+        // Every resident Bus holds the counter and each decoder source holds its
+        // voice controls. Check ownership after closing *both* streams, even on error.
+        let result = if !resident || Arc::get_mut(&mut self.mixer.mixed).is_none() {
+            Err("Resident audio callback survived stream shutdown")
+        } else if !decoded || self.decoder_shutdown_failed {
+            Err("Decoder audio callback survived stream shutdown")
+        } else {
+            self.mixer.stop();
+            Ok(())
+        };
+        self.shutdown = Some(result);
+        result
+    }
+
     /// Returns the number of PCM frames the resident output buses have mixed from playing
     /// voices so far, summed over buses. The decoder-backed player is not counted.
     pub fn mixed_frames(&self) -> u64 {
@@ -625,6 +707,58 @@ impl GameAudio {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn shutdown_preserves_frames_and_rejects_surviving_audio_sources() {
+        let project = Project::new("Silent".into(), "empty").unwrap();
+        let prepare = || GameAudio::prepare(&project, |_| unreachable!(), false);
+        let mut audio = prepare();
+        audio.mixer.mixed.store(32, Ordering::Relaxed);
+        assert_eq!(audio.shutdown(), Ok(()));
+        assert_eq!(audio.shutdown(), Ok(()));
+        assert_eq!(audio.mixed_frames(), 32);
+        let mut resident = prepare();
+        let bus = Bus::new(
+            Format { rate: 48000, channels: 2 },
+            Default::default(),
+            resident.mixer.mixed.clone(),
+            resident.mixer.epoch.clone(),
+        );
+        let error = resident.shutdown().unwrap_err();
+        assert!(error.contains("Resident"));
+        drop(bus);
+        assert_eq!(resident.shutdown(), Err(error));
+        let mut decoded = prepare();
+        let mut scene = SceneAudio::default();
+        scene.autoplay.push(CueVoice::default());
+        let controls = scene.autoplay[0].controls.clone();
+        decoded.decoder_player = Some(scene);
+        assert!(decoded.shutdown().unwrap_err().contains("Decoder"));
+        assert_eq!(Arc::strong_count(&controls), 1);
+    }
+
+    #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn decoder_shutdown_failure_survives_later_scene_changes_without_stopping_playback() {
+        let project = Project::new("Silent".into(), "empty").unwrap();
+        let mut audio = GameAudio::prepare(&project, |_| unreachable!(), false);
+        let mut scene = SceneAudio::default();
+        scene.cue_voices.push(CueVoice::default());
+        let controls = scene.cue_voices[0].controls.clone();
+        audio.decoder_player = Some(scene);
+        // Force two subsequent decoder-backed entries, including one successful release.
+        audio.scenes.clear();
+        for _ in 0..2 {
+            assert!(audio.enter(&project.scene, |_| unreachable!()).is_empty());
+            assert!(audio.decoder_player.is_some());
+        }
+        drop(controls);
+        assert!(audio.shutdown().unwrap_err().contains("Decoder"));
+        assert!(audio.decoder_player.is_none());
+        assert!(audio.enter(&project.scene, |_| unreachable!()).is_empty());
+        assert!(audio.decoder_player.is_none());
+    }
+
     #[test]
     fn resident_bus_loops_stereo_and_discards_old_scene_at_a_channel_boundary() {
         let format = Format {
@@ -635,7 +769,10 @@ mod tests {
         let mixed = Arc::new(AtomicU64::new(0));
         let epoch = Arc::new(AtomicU64::new(0));
         let mut mixer = Mixer {
+            #[cfg(not(feature = "render-allocation-audit"))]
             _output: None,
+            #[cfg(feature = "render-allocation-audit")]
+            output: None,
             buses: [(format, voices.clone())].into(),
             wet: Default::default(),
             cutoff: Default::default(),

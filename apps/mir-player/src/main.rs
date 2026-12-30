@@ -123,6 +123,10 @@ struct Player {
     verify_no_allocations: bool,
     #[cfg(feature = "allocation-audit")]
     playback_heap: Option<(usize, usize)>,
+    #[cfg(feature = "allocation-audit")]
+    wasm_baseline: Option<mir_engine::wasm_allocation_audit::Counts>,
+    #[cfg(all(feature = "audio", feature = "allocation-audit"))]
+    pcm_baseline: Option<u64>,
     #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
     playback_native_heap: Option<(usize, usize)>,
 }
@@ -670,7 +674,12 @@ impl Player {
                 self.last = Instant::now();
                 self.last_presentation = self.last;
                 if self.verify_no_allocations {
+                    #[cfg(feature = "allocation-audit")]
+                    self.wasm_baseline
+                        .get_or_insert_with(mir_engine::wasm_allocation_audit::Counts::snapshot);
                     allocation_audit::start();
+                    #[cfg(all(feature = "audio", feature = "allocation-audit"))]
+                    self.pcm_baseline.get_or_insert_with(|| self.audio.mixed_frames());
                 }
             }
             Err(e) => {
@@ -2217,7 +2226,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let mut player = Player {
-        debugger: debugger::Debugger::connect(options.dev_session.as_deref()),
+        // The editor pipe owns a detached stdin reader that cannot be drained.
+        debugger: if options.verify_no_allocations {
+            None
+        } else {
+            debugger::Debugger::connect(options.dev_session.as_deref())
+        },
         dev,
         graphics_preferences: graphics::GraphicsPreferences::load(project.id),
         checkpoint,
@@ -2229,6 +2243,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify_no_allocations: options.verify_no_allocations,
         #[cfg(feature = "allocation-audit")]
         playback_heap: None,
+        #[cfg(feature = "allocation-audit")]
+        wasm_baseline: None,
+        #[cfg(all(feature = "audio", feature = "allocation-audit"))]
+        pcm_baseline: None,
         #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
         playback_native_heap: None,
         #[cfg(feature = "audio")]
@@ -2295,19 +2313,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         graphics::check_capture_adapter(player.graphics_api, player.graphics_preferences.saved())?;
     }
     let event_result = EventLoop::new()?.run_app(&mut player);
+    #[cfg(feature = "allocation-audit")]
+    let mut prefetch = "no_renderer";
     let allocations = if player.verify_no_allocations {
-        if let Some(renderer) = &player.renderer {
-            let _render = AllocationScope::enter(AllocationStage::Render);
-            renderer.wait_for_gpu();
-        }
-        allocation_audit::finish()
+        allocation_audit::finish_after_shutdown(
+            || {
+                if let Some(renderer) = &mut player.renderer {
+                    let _render = AllocationScope::enter(AllocationStage::Render);
+                    renderer.wait_for_gpu();
+                    #[cfg(feature = "allocation-audit")]
+                    {
+                        prefetch = match renderer.shutdown_tile_prefetch() {
+                            Ok(true) => "joined",
+                            Ok(false) => "no_worker",
+                            Err(error) => {
+                                prefetch = "failed";
+                                return Err(error);
+                            }
+                        };
+                    }
+                }
+                Ok(())
+            },
+            || {
+                #[cfg(all(feature = "audio", feature = "allocation-audit"))]
+                {
+                    let _audio = AllocationScope::enter(AllocationStage::Audio);
+                    player.audio.shutdown()?;
+                }
+                Ok(())
+            },
+        )
     } else {
         Ok(())
     };
-    #[cfg(feature = "audio")]
+    #[cfg(feature = "allocation-audit")]
     if player.verify_no_allocations {
-        println!("MIR allocation audit mixed_pcm_frames={}", player.audio.mixed_frames());
+        println!("MIR allocation audit shutdown tile_prefetch={prefetch}");
+        #[cfg(feature = "audio")]
+        {
+            let mixed = player.pcm_baseline.map_or(0, |before| {
+                player.audio.mixed_frames().saturating_sub(before)
+            });
+            println!("MIR allocation audit mixed_pcm_frames={mixed}");
+            if mixed == 0 {
+                println!("MIR allocation audit resident_pcm=not_exercised");
+            }
+        }
+        #[cfg(not(feature = "audio"))]
+        println!("MIR allocation audit resident_pcm=disabled");
     }
+    #[cfg(feature = "allocation-audit")]
+    let wasm_counts = player.wasm_baseline.map(|baseline| {
+        let counts = baseline.elapsed();
+        println!("MIR Wasm allocation audit callbacks={} unhooked_callbacks={} no_memory_export={} reported_heap_requests={} reported_heap_bytes={} observed_growth_bytes={}",
+            counts.callbacks, counts.unhooked_callbacks, counts.no_memory_export,
+            counts.heap_requests, counts.heap_bytes, counts.growth_bytes);
+        if counts.callbacks == 0 && counts.growth_bytes == 0 {
+            println!("MIR Wasm allocation audit coverage=not_exercised");
+        } else if counts.unhooked_callbacks != 0 || counts.no_memory_export != 0 {
+            println!("MIR Wasm allocation audit coverage=incomplete");
+        }
+        counts
+    });
     #[cfg(feature = "allocation-audit")]
     if player.verify_no_allocations && let Some(renderer) = &player.renderer {
         if let Some((calls, bytes)) = player.playback_heap {
@@ -2365,6 +2433,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Allocation verification did not present a game frame".into());
     }
     allocations?;
+    #[cfg(feature = "allocation-audit")]
+    if player.verify_no_allocations {
+        wasm_counts.ok_or("Missing Wasm allocation audit baseline")?.verify()?;
+    }
     if let Some(recording) = player.recording {
         recording.finish()?;
     }
