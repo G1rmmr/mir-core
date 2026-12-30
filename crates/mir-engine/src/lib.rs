@@ -101,6 +101,8 @@ pub mod logic_graph;
 pub mod scene;
 pub mod scene_graph;
 pub(crate) mod script_vm;
+#[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+pub mod wasm_allocation_audit;
 pub mod storage;
 pub mod texture;
 pub mod tilemap;

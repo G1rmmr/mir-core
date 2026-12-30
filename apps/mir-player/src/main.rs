@@ -123,6 +123,8 @@ struct Player {
     verify_no_allocations: bool,
     #[cfg(feature = "allocation-audit")]
     playback_heap: Option<(usize, usize)>,
+    #[cfg(feature = "allocation-audit")]
+    wasm_baseline: Option<mir_engine::wasm_allocation_audit::Counts>,
     #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
     playback_native_heap: Option<(usize, usize)>,
 }
@@ -670,6 +672,9 @@ impl Player {
                 self.last = Instant::now();
                 self.last_presentation = self.last;
                 if self.verify_no_allocations {
+                    #[cfg(feature = "allocation-audit")]
+                    self.wasm_baseline
+                        .get_or_insert_with(mir_engine::wasm_allocation_audit::Counts::snapshot);
                     allocation_audit::start();
                 }
             }
@@ -2229,6 +2234,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify_no_allocations: options.verify_no_allocations,
         #[cfg(feature = "allocation-audit")]
         playback_heap: None,
+        #[cfg(feature = "allocation-audit")]
+        wasm_baseline: None,
         #[cfg(all(feature = "allocation-audit", target_os = "macos"))]
         playback_native_heap: None,
         #[cfg(feature = "audio")]
@@ -2304,6 +2311,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Ok(())
     };
+    #[cfg(feature = "allocation-audit")]
+    let wasm_counts = player.wasm_baseline.map(|baseline| {
+        let counts = baseline.elapsed();
+        println!("MIR Wasm allocation audit callbacks={} unhooked_callbacks={} no_memory_export={} reported_heap_requests={} reported_heap_bytes={} observed_growth_bytes={}",
+            counts.callbacks, counts.unhooked_callbacks, counts.no_memory_export,
+            counts.heap_requests, counts.heap_bytes, counts.growth_bytes);
+        if counts.callbacks == 0 && counts.growth_bytes == 0 {
+            println!("MIR Wasm allocation audit coverage=not_exercised");
+        } else if counts.unhooked_callbacks != 0 || counts.no_memory_export != 0 {
+            println!("MIR Wasm allocation audit coverage=incomplete");
+        }
+        counts
+    });
     #[cfg(feature = "audio")]
     if player.verify_no_allocations {
         println!("MIR allocation audit mixed_pcm_frames={}", player.audio.mixed_frames());
@@ -2365,6 +2385,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Allocation verification did not present a game frame".into());
     }
     allocations?;
+    #[cfg(feature = "allocation-audit")]
+    if player.verify_no_allocations {
+        wasm_counts.ok_or("Missing Wasm allocation audit baseline")?.verify()?;
+    }
     if let Some(recording) = player.recording {
         recording.finish()?;
     }

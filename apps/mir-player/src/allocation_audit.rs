@@ -277,3 +277,6 @@ pub(crate) use enabled::audio_cues;
 
 #[cfg(feature = "allocation-audit")]
 pub(crate) use enabled::{thread_sample, totals};
+
+#[cfg(all(test, feature = "allocation-audit"))]
+mod tests;
