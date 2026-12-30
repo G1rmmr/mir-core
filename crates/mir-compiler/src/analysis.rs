@@ -17,6 +17,7 @@ pub struct ProjectAnalysis {
     /// Stable feature IDs mapped to authoring locations, including inactive scenes.
     pub features: BTreeMap<String, BTreeSet<String>>,
     pub spawn_sources: BTreeSet<SpawnSource>,
+    pub pools: mir_engine::scene_graph::PoolPlan,
     pub scene_rows: BTreeMap<Uuid, usize>,
     /// A dynamic writer may select any one of these, even without a static reference.
     pub dynamic_textures: BTreeSet<Uuid>,
@@ -124,6 +125,7 @@ pub(super) fn collect(
         input_sha256,
         features: BTreeMap::new(),
         spawn_sources: spawns::collect(project),
+        pools: mir_engine::scene_graph::PoolPlan::calculate(project)?,
         scene_rows: BTreeMap::new(),
         dynamic_textures: BTreeSet::new(),
         regions: None,
@@ -131,10 +133,9 @@ pub(super) fn collect(
     for scene in project.scenes() {
         cancellation.checkpoint()?;
         let scope = format!("scenes/{}", scene.id);
-        result.scene_rows.insert(
-            scene.id,
-            mir_engine::scene_graph::world_capacity(project, scene).rows(),
-        );
+        result
+            .scene_rows
+            .insert(scene.id, result.pools.scenes[&scene.id].world_rows());
         result.entities(project, &scope, &scene.entities);
         for effect in [
             GraphicsEffect::Bloom,
@@ -249,4 +250,96 @@ pub(super) fn collect(
     }
     result.regions = regions;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mir_engine::{ComponentDefinition, Prefab, SystemDefinition, scene_graph::PoolPlan};
+
+    #[test]
+    fn shared_definitions_and_distinct_slot_phases() {
+        let mut project = Project::new("Pools".into(), "empty").unwrap();
+        project.scene.entities.clear();
+        project.components.insert(
+            "Health".into(),
+            ComponentDefinition {
+                fields: BTreeMap::new(),
+            },
+        );
+        project.systems.push(SystemDefinition {
+            name: "Damage".into(),
+            script: "damage.rs".into(),
+            query: vec!["Health".into()],
+            enabled: true,
+            while_paused: false,
+        });
+        for _ in 0..100 {
+            let mut entity = Entity::empty("Unit", [0.; 3]);
+            entity.components.insert("Health".into(), BTreeMap::new());
+            project.scene.entities.push(entity);
+        }
+        project.scene.entities[0].gameplay.persist = true;
+        let mut away = project.scene.clone();
+        away.id = Uuid::from_u128(42);
+        away.entities.clear();
+        project.flow.scenes.push(away);
+        let root = Entity::empty("Root", [0.; 3]);
+        let mut child = Entity::empty("Child", [0.; 3]);
+        child.parent = Some(root.id);
+        let id = Uuid::from_u128(7);
+        project.prefabs.insert(
+            id,
+            Prefab {
+                id,
+                name: "Pair".into(),
+                max_instances: 3,
+                entities: vec![root, child],
+            },
+        );
+        let pools = PoolPlan::calculate(&project).unwrap();
+        assert_eq!(
+            (
+                pools.component_definitions,
+                pools.peak_component_attachments
+            ),
+            (1, 100)
+        );
+        assert_eq!(
+            (pools.system_definitions, pools.system_instances_per_world),
+            (1, 1)
+        );
+        assert_eq!(pools.peak_entity_slots, 106);
+        let other = &pools.scenes[&Uuid::from_u128(42)];
+        assert_eq!(other.component_attachments["Health"], 1);
+        assert_eq!(
+            (
+                other.persistent_rows,
+                other.prefab_rows[&id],
+                other.entity_slots()
+            ),
+            (1, 6, 7)
+        );
+        let mut world: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../../docs/world-overlap.json")).unwrap();
+        world["entities"]["new"] = serde_json::json!({"features":[],"pool":"effects"});
+        world["entities"]["old"] = serde_json::json!({"features":[],"pool":"effects"});
+        world["ticks"][0]["reserved"] = serde_json::json!(["new", "old"]);
+        world["ticks"][0]["returning"] = serde_json::json!(["old"]);
+        let regions = regions::from_json(&serde_json::to_vec(&world).unwrap()).unwrap();
+        let first = &regions.occupancy[0];
+        assert_eq!(
+            (
+                first.reserved,
+                first.active,
+                first.returning,
+                first.resident_regions
+            ),
+            (1, 1, 1, 2)
+        );
+        assert_eq!(
+            (regions.peak_entities, regions.pool_peaks["effects"]),
+            (3, 2)
+        );
+    }
 }

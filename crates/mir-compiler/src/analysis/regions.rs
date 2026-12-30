@@ -13,6 +13,19 @@ pub struct RegionAnalysis {
     pub peak_entities: usize,
     /// Maximum number of distinct resident regions in a sample.
     pub peak_regions: usize,
+    pub occupancy: Vec<Occupancy>,
+    /// Distinct slots needed by each independent static pool across samples.
+    pub pool_peaks: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Occupancy {
+    pub tick: u64,
+    pub reserved: usize,
+    pub active: usize,
+    pub returning: usize,
+    pub resident_regions: usize,
+    pub pools: BTreeMap<String, usize>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +44,8 @@ struct Region {
 
 #[derive(Deserialize)]
 struct Entity {
+    #[serde(default)]
+    pool: Option<String>,
     features: BTreeSet<String>,
 }
 
@@ -42,6 +57,10 @@ struct Sample {
     remote: BTreeSet<String>,
     resident: BTreeSet<String>,
     owner: String,
+    #[serde(default)]
+    reserved: BTreeSet<String>,
+    #[serde(default)]
+    returning: BTreeSet<String>,
 }
 
 /// Report startup features from every region and its dependencies, and observed
@@ -87,6 +106,8 @@ pub fn from_json(bytes: &[u8]) -> Result<RegionAnalysis, String> {
 
     let mut peak_entities = 0;
     let mut peak_regions = 0;
+    let mut occupancy = Vec::new();
+    let mut pool_peaks = BTreeMap::<String, usize>::new();
     for sample in &world.ticks {
         for id in sample
             .visible
@@ -103,12 +124,45 @@ pub fn from_json(bytes: &[u8]) -> Result<RegionAnalysis, String> {
                 ));
             }
         }
-        let resident_entities = sample
+        // During a handoff one ID can still appear in both resident lists.
+        // Retirement takes precedence until the callback has finished.
+        let mut ids = sample
             .resident
             .iter()
             .flat_map(|id| &world.regions[id].refs)
             .collect::<BTreeSet<_>>();
-        peak_entities = peak_entities.max(resident_entities.len());
+        ids.extend(&sample.reserved);
+        ids.extend(&sample.returning);
+        let mut pools = BTreeMap::<String, usize>::new();
+        for id in &ids {
+            let entity = world
+                .entities
+                .get(*id)
+                .ok_or_else(|| format!("Tick {} references unknown entity {id}", sample.tick))?;
+            let pool = entity.pool.as_deref().unwrap_or("entities");
+            *pools.entry(pool.to_owned()).or_default() += 1;
+            for feature in &entity.features {
+                features
+                    .entry(feature.clone())
+                    .or_default()
+                    .insert(format!("entities/{id}"));
+            }
+        }
+        for (pool, count) in &pools {
+            let high = pool_peaks.entry(pool.clone()).or_default();
+            *high = (*high).max(*count);
+        }
+        let returning = sample.returning.len();
+        let reserved = sample.reserved.difference(&sample.returning).count();
+        occupancy.push(Occupancy {
+            tick: sample.tick,
+            reserved,
+            active: ids.len() - reserved - returning,
+            returning,
+            resident_regions: sample.resident.len(),
+            pools,
+        });
+        peak_entities = peak_entities.max(ids.len());
         peak_regions = peak_regions.max(sample.resident.len());
     }
     Ok(RegionAnalysis {
@@ -116,6 +170,8 @@ pub fn from_json(bytes: &[u8]) -> Result<RegionAnalysis, String> {
         features,
         peak_entities,
         peak_regions,
+        occupancy,
+        pool_peaks,
     })
 }
 
