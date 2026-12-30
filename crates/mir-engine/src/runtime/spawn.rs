@@ -89,6 +89,9 @@ impl InstanceSlot {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(crate) struct PendingSpawn {
+    // Rollback must restore the free slot's previous replay hash as well as its state.
+    #[serde(skip)]
+    prior_serial: u64,
     pub slot: u32,
     pub position: [f32; 2],
     pub rotation: f32,
@@ -110,6 +113,7 @@ pub(crate) struct SpawnPrefab {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SpawnMark {
     spawns: usize,
+    last_reserved: Option<Uuid>,
     despawns: usize,
     next_id: u64,
     /// Request and generation of each additive scene; additive sets come first in
@@ -482,10 +486,12 @@ impl Spawner {
         };
         stack.pop();
         let entry = &mut self.slots[slot as usize];
+        let prior_serial = entry.serial;
         entry.state = SlotState::Reserved;
         entry.serial = serial;
         self.index.push((serial, slot));
         self.pending_spawn.push(PendingSpawn {
+            prior_serial,
             slot,
             position,
             rotation,
@@ -504,6 +510,7 @@ impl Spawner {
         }
         SpawnMark {
             spawns: self.pending_spawn.len(),
+            last_reserved: self.last_reserved,
             despawns: self.pending_despawn.len(),
             next_id,
             additive,
@@ -517,6 +524,7 @@ impl Spawner {
             let pending = self.pending_spawn.pop().expect("longer than the mark");
             let slot = &mut self.slots[pending.slot as usize];
             slot.state = SlotState::Free;
+            slot.serial = pending.prior_serial;
             if let Some(at) = self.index.iter().rposition(|&(_, s)| s == pending.slot) {
                 self.index.remove(at);
             }
@@ -526,9 +534,15 @@ impl Spawner {
             let slot = self.pending_despawn.pop().expect("longer than the mark");
             let entry = &mut self.slots[slot as usize];
             if entry.state == SlotState::Despawning {
-                entry.state = SlotState::Live;
+                // A previous callback may have reserved this slot earlier in this tick.
+                entry.state = if self.pending_spawn.iter().any(|request| request.slot == slot) {
+                    SlotState::Reserved
+                } else {
+                    SlotState::Live
+                };
             }
         }
+        self.last_reserved = mark.last_reserved;
         for (set, &(pending, generation)) in self.fixed.iter_mut().zip(&mark.additive) {
             if set.kind == FixedKind::Additive {
                 set.pending = pending;
@@ -1065,6 +1079,7 @@ impl Runtime {
         let slot = spawner.reserve_restored(prefab, serial, rows)?;
         self.activate(
             PendingSpawn {
+                prior_serial: 0,
                 slot,
                 position: [0.; 2],
                 rotation: 0.,
@@ -1552,6 +1567,26 @@ mod tests {
         for result in [game.validate(), game.validate_playback()] {
             assert!(result.unwrap_err().contains("protected RGBA pixels changed"));
         }
+    }
+
+    #[test]
+    fn rejected_callback_preserves_earlier_reservation_and_replay_state() {
+        let (project, prefab, _) = shooter();
+        let mut runtime = Runtime::new(&project).unwrap();
+        let earlier = runtime.request_spawn(prefab, [0.; 2], 0., None).unwrap();
+        let before = checkpoint::state_hash(&runtime).unwrap();
+        let spawner = runtime.spawner.as_mut().unwrap();
+        let next = runtime.gameplay.next_id_mut();
+        let mark = spawner.mark(*next);
+        assert!(spawner.request_despawn(earlier));
+        let second = spawner.reserve(0, [0.; 2], 0., None, next).unwrap();
+        assert!(spawner.reserve(0, [0.; 2], 0., None, next).is_err());
+        spawner.rollback(mark, next);
+        assert_eq!(spawner.last_reserved, Some(earlier));
+        assert!(spawner.find(second).is_none());
+        assert_eq!(checkpoint::state_hash(&runtime).unwrap(), before);
+        runtime.spawn_boundary();
+        assert!(spawned(&runtime).iter().any(|e| e.id == earlier));
     }
 
     #[test]
