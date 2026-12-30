@@ -40,6 +40,11 @@ These rules apply to the core engine and player. Editor-only changes belong to t
 - When device-dependent acceptance criteria are unverified, keep the issue open/in review and do not merge on the basis of CI alone unless the user explicitly approves the deferral. Record the scope, reason, and remaining checks in the designated GitHub issue/project, not by duplicating task status in this file.
 - Preserve deterministic replay/checkpoint hashes and the runtime zero-allocation policy where affected. Run the tests appropriate to the changed path, and remove only temporary outputs created by the current verification.
 
+## Dependency updates
+
+- Keep scheduled Dependabot version PRs disabled for the Cargo workspace, the standalone headless runner and GitHub Actions. Set `open-pull-requests-limit: 0` for those entries in `.github/dependabot.yml`. Preserve security updates and the web runtime's npm configuration.
+- For routine updates, open a maintainer PR for review. Sign each commit and include the author's DCO sign-off. Refresh affected lockfiles and generated notices as described in CONTRIBUTING.md.
+
 ## Commit and release signing
 
 - Use both Developer Certificate of Origin sign-off and cryptographic signing for every new contribution commit (`git commit -s -S`). These are distinct requirements.

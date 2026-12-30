@@ -105,6 +105,14 @@ impl TileStream {
         !self.sources.is_empty()
     }
 
+    #[cfg(feature = "render-allocation-audit")]
+    pub(super) fn shutdown_prefetch(&mut self) -> Result<bool, &'static str> {
+        match self.prefetch.take() {
+            Some(mut worker) => worker.shutdown(),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn recycle_plan(&mut self, mut plan: FramePlan) -> Vec<bool> {
         let visible = std::mem::take(&mut plan.visible);
         self.spare = plan;
@@ -353,6 +361,8 @@ impl Queue {
 
 struct Prefetch {
     queue: Arc<(Mutex<Queue>, Condvar)>,
+    #[cfg(feature = "render-allocation-audit")]
+    thread: Option<std::thread::JoinHandle<()>>,
     wanted: Vec<Uuid>,
     spare: Vec<Uuid>,
 }
@@ -362,7 +372,7 @@ impl Prefetch {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let shared = queue.clone();
         let capacity = sources.len();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("mir-tile-png".into())
             .spawn(move || {
                 let (lock, wake) = &*shared;
@@ -394,11 +404,32 @@ impl Prefetch {
                 }
             })
             .ok()?;
+        #[cfg(not(feature = "render-allocation-audit"))]
+        drop(thread);
         Some(Self {
             queue,
+            #[cfg(feature = "render-allocation-audit")]
+            thread: Some(thread),
             wanted: Vec::with_capacity(capacity),
             spare: Vec::with_capacity(capacity),
         })
+    }
+
+    fn close(&self) {
+        // Release the queue lock before joining. An in-flight decoder needs it
+        // to discard its result, clear busy and observe the close request.
+        self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.queue.1.notify_one();
+    }
+
+    #[cfg(feature = "render-allocation-audit")]
+    fn shutdown(&mut self) -> Result<bool, &'static str> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(false);
+        };
+        self.close();
+        thread.join().map_err(|_| "Tile PNG prefetch worker panicked")?;
+        Ok(true)
     }
 
     fn take(&self, id: Uuid) -> Option<DecodedTexture> {
@@ -429,8 +460,11 @@ impl Prefetch {
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
-        self.queue.0.lock().unwrap().closed = true;
-        self.queue.1.notify_one();
+        // Audit builds must also join workers replaced during renderer recovery.
+        #[cfg(feature = "render-allocation-audit")]
+        let _ = self.shutdown();
+        #[cfg(not(feature = "render-allocation-audit"))]
+        self.close();
     }
 }
 
@@ -438,6 +472,27 @@ impl Drop for Prefetch {
 mod tests {
     use super::*;
     use crate::{Project, tilemap::Tile};
+
+    #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn prefetch_shutdown_joins_once_and_releases_sources() {
+        let sources = Arc::new(Sources::new());
+        let mut worker = Prefetch::start(sources.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&sources), 2);
+        assert_eq!(worker.shutdown(), Ok(true));
+        assert_eq!(Arc::strong_count(&sources), 1);
+        assert!(worker.queue.0.lock().unwrap().closed);
+        assert_eq!(worker.shutdown(), Ok(false));
+    }
+
+    #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn dropping_replaced_prefetch_joins_the_worker() {
+        let sources = Arc::new(Sources::new());
+        let worker = Prefetch::start(sources.clone()).unwrap();
+        drop(worker);
+        assert_eq!(Arc::strong_count(&sources), 1);
+    }
 
     #[test]
     fn revisits_negative_and_maximum_grid_chunks_with_the_current_texture() {
@@ -480,6 +535,8 @@ mod tests {
     fn reversing_the_request_retains_wanted_results_and_discards_late_decodes() {
         let mut worker = Prefetch {
             queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            #[cfg(feature = "render-allocation-audit")]
+            thread: None,
             wanted: Vec::new(),
             spare: Vec::new(),
         };
