@@ -163,15 +163,11 @@ impl Slot {
         Ok(())
     }
 
-    // Only the current recording's published prefixes can be reused. Unknown
-    // replacements must go through normal compatibility checks and recovery.
+    // Reuse a known prefix or validate one complete replacement in the spare
+    // world. Ambiguous changes still need the full two-slot compatibility scan.
     pub fn restore_published(&mut self, project: &Project, live: &mut Runtime) -> bool {
-        let (Some((latest, _)), Some(replay)) = (self.last, self.replay.as_mut()) else {
-            return false;
-        };
-        if self.published[latest].is_none() {
-            return false;
-        }
+        let Some(replay) = self.replay.as_mut() else { return false };
+        let mut replacement = None;
         let mut available = self.published;
         let mut damaged = None;
         for (index, expected) in self.fingerprints.iter().enumerate() {
@@ -184,14 +180,46 @@ impl Slot {
                 Err(_) => return false,
             };
             let Ok(bytes) = self.encoder.read_slot(file) else { return false };
-            if Some(checkpoint::slot_digest(bytes)) != *expected {
-                if !incomplete_envelope(bytes) || self.protected[index] {
+            let digest = checkpoint::slot_digest(bytes);
+            if Some(digest) != *expected {
+                if self.protected[index] || replacement.is_some() || damaged.is_some() {
                     return false;
                 }
-                damaged = Some(index);
+                if incomplete_envelope(bytes) {
+                    damaged = Some(index);
+                } else {
+                    replacement = Some((index, digest));
+                }
                 available[index] = None;
             }
         }
+        if let Some((index, digest)) = replacement {
+            let minimum = match self.last {
+                None => 1,
+                Some((latest, generation)) if latest == index => generation,
+                Some((_, generation)) => {
+                    let Some(next) = generation.checked_add(1) else { return false };
+                    next
+                }
+            };
+            // The scan may have reused the encoder buffer for the other slot.
+            if index == 0 {
+                let Ok(file) = File::open(self.publication.path(index)) else { return false };
+                let Ok(bytes) = self.encoder.read_slot(file) else { return false };
+                if checkpoint::slot_digest(bytes) != digest { return false; }
+            }
+            let Some((generation, point)) = replay.try_replacement(
+                project, &self.game, minimum, live, &mut self.trace, &mut self.encoder,
+            ) else { return false };
+            self.published = [None; 2];
+            self.published[index] = Some((generation, point));
+            self.fingerprints[index] = Some(digest);
+            self.last = Some((index, generation));
+            self.record_error = None;
+            return true;
+        }
+        let Some((latest, _)) = self.last else { return false };
+        if self.published[latest].is_none() { return false; }
         let index = if available[latest].is_some() { latest } else { 1 - latest };
         let Some((generation, point)) = available[index] else { return false };
         if !replay.try_restore(project, live, &mut self.trace, point, &mut self.encoder) {
@@ -391,6 +419,32 @@ mod tests {
     use mir_engine::{ComponentDefinition, FieldDefinition, FieldType, SystemDefinition};
 
     #[test]
+    fn first_external_replay_can_be_extended_and_reopened() {
+        let project = Project::new("Import".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, initial) = Slot::open(dir.path().into(), &project).unwrap();
+        assert!(initial.is_none());
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+        let first = checkpoint::encode(&slot.game, 4, &Default::default(), &live).unwrap();
+        fs::write(slot.path(0), &first).unwrap();
+        slot.record(Action::ToggleDebug);
+        live.toggle_debug();
+        assert!(slot.restore_published(&project, &mut live));
+        assert!(!live.options.debug);
+        assert_eq!(slot.last, Some((0, 4)));
+        slot.record(Action::ToggleDebug);
+        live.toggle_debug();
+        slot.save(&live).unwrap();
+        assert_eq!(fs::read(slot.path(0)).unwrap(), first);
+        drop(slot);
+        let (again, restored) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(again.last, Some((1, 5)));
+        assert!(restored.unwrap().options.debug);
+    }
+
+    #[test]
     fn prepared_restore_checks_both_generations_and_preserves_an_unknown_replacement() {
         let project = Project::new("Resume".into(), "empty").unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -410,10 +464,12 @@ mod tests {
         assert!(slot.restore_published(&project, &mut live));
         assert_eq!(slot.last, Some((0, 1)));
         assert_eq!(checkpoint::state_hash(&live).unwrap(), first);
-        fs::write(slot.path(1), &newer).unwrap();
+        let foreign = checkpoint::encode("foreign", 2, &Default::default(), &live).unwrap();
+        fs::write(slot.path(1), foreign).unwrap();
         assert!(!slot.restore_published(&project, &mut live));
         assert_eq!(checkpoint::state_hash(&live).unwrap(), first);
-        assert!(slot.load(&project).unwrap().is_some());
+        fs::write(slot.path(1), &newer).unwrap();
+        assert!(slot.restore_published(&project, &mut live));
         assert_eq!(slot.last, Some((1, 2)));
         drop(slot);
         let (mut again, reopened) = Slot::open(dir.path().into(), &project).unwrap();

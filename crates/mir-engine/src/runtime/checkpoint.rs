@@ -1,5 +1,7 @@
 //! Versioned replay checkpoints for a fixed-input single-player session.
 use super::{Input, Runtime};
+
+mod external;
 use crate::Project;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -157,6 +159,29 @@ impl Trace {
         self.replay_until(project, tick, true)
     }
 
+    fn validate_run(run: &Run, tick_count: &mut u32, ticks: u32, action_count: usize) -> Result<(), String> {
+        match &run.action {
+            Action::Tick(_) | Action::Frame(_) if run.repeat > 0 => {
+                match &run.action {
+                    Action::Frame(frame) => frame.validate(action_count)?,
+                    Action::Tick(input) if ![input.move_x, input.move_y]
+                        .into_iter().all(|axis| (-1.0..=1.0).contains(&axis)) =>
+                        return Err("Checkpoint contains an invalid input run".into()),
+                    _ => {}
+                }
+                *tick_count = tick_count
+                    .checked_add(run.repeat)
+                    .filter(|&n| n <= ticks)
+                    .ok_or("Checkpoint tick count is invalid")?;
+            }
+            Action::ToggleSettings | Action::ToggleDebug | Action::PausedControl(_)
+                if run.repeat == 1 => {}
+            action if run.repeat == 1 && action.valid_load() => (),
+            _ => return Err("Checkpoint contains an invalid input run".into()),
+        }
+        Ok(())
+    }
+
     fn replay_until(&self, project: &Project, stop: u32, preview: bool) -> Result<Runtime, String> {
         if self.runs.len() > MAX_RUNS || self.ticks > MAX_TICKS {
             return Err("Checkpoint exceeds the replay limit".into());
@@ -164,25 +189,7 @@ impl Trace {
         let mut tick_count = 0u32;
         let action_count = project.settings.bindings.custom_actions().count();
         for run in &self.runs {
-            match &run.action {
-                Action::Tick(_) | Action::Frame(_) if run.repeat > 0 => {
-                    match &run.action {
-                        Action::Frame(frame) => frame.validate(action_count)?,
-                        Action::Tick(input) if ![input.move_x, input.move_y]
-                            .into_iter().all(|axis| (-1.0..=1.0).contains(&axis)) =>
-                            return Err("Checkpoint contains an invalid input run".into()),
-                        _ => {}
-                    }
-                    tick_count = tick_count
-                        .checked_add(run.repeat)
-                        .filter(|&n| n <= self.ticks)
-                        .ok_or("Checkpoint tick count is invalid")?;
-                }
-                Action::ToggleSettings | Action::ToggleDebug | Action::PausedControl(_)
-                    if run.repeat == 1 => {}
-                action if run.repeat == 1 && action.valid_load() => (),
-                _ => return Err("Checkpoint contains an invalid input run".into()),
-            }
+            Self::validate_run(run, &mut tick_count, self.ticks, action_count)?;
         }
         if tick_count != self.ticks || stop > tick_count {
             return Err("Checkpoint tick count does not match its input".into());
@@ -717,16 +724,11 @@ impl ReplayWorld {
         Ok(Some(Self(Box::new(world))))
     }
 
-    /// Commit only after verification. On failure the caller can still do a cold load.
-    pub fn try_restore(
-        &mut self, project: &Project, live: &mut Runtime, trace: &mut Trace,
-        point: ReplayPoint, encoder: &mut Encoder,
-    ) -> bool {
+    fn reset_for(&mut self, project: &Project, live: &Runtime) -> bool {
         let world = self.0.as_mut();
         if world.project_id != project.id || live.project_id != project.id
             || world.authored.id != project.scene.id || live.authored.id != project.scene.id
             || !live.reusable() || live.scripts_grew() || world.scripts_grew()
-            || point.runs > trace.runs.len() || point.ticks > trace.ticks
         {
             return false;
         }
@@ -744,6 +746,18 @@ impl ReplayWorld {
             let Some(variable) = project.settings.game_variables.get(id) else { return false };
             *value = variable.initial;
         }
+        true
+    }
+
+    /// Commit only after verification. On failure the caller can still do a cold load.
+    pub fn try_restore(
+        &mut self, project: &Project, live: &mut Runtime, trace: &mut Trace,
+        point: ReplayPoint, encoder: &mut Encoder,
+    ) -> bool {
+        if point.runs > trace.runs.len() || point.ticks > trace.ticks || !self.reset_for(project, live) {
+            return false;
+        }
+        let world = self.0.as_mut();
         if Trace::play_runs(world, &trace.runs[..point.runs], point.ticks).is_err()
             || encoder.replay_state(world).ok() != Some(point.state)
         {

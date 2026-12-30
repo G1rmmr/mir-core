@@ -191,7 +191,9 @@ pub(crate) fn serialize<S: Serializer>(frame: &InputFrame, s: S) -> Result<S::Ok
 }
 
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<InputFrame, D::Error> {
-    let input = std::borrow::Cow::<'de, str>::deserialize(d)?;
+    #[derive(Deserialize)]
+    struct Encoded<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+    let Encoded(input) = Encoded::deserialize(d)?;
     let mut buf = [0; MAX_BYTES];
     let n = STANDARD
         .decode_slice(input.as_bytes(), &mut buf)
