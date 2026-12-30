@@ -17,6 +17,9 @@ pub struct Slot {
     game: String,
     last: Option<(usize, u64)>,
     trace: Trace,
+    replay: Option<checkpoint::ReplayWorld>,
+    published: [Option<(u64, checkpoint::ReplayPoint)>; 2],
+    fingerprints: [Option<[u8; 32]>; 2],
     encoder: checkpoint::Encoder,
     record_error: Option<String>,
     progress_mode: bool,
@@ -139,7 +142,65 @@ fn read_import(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// A complete JSON envelope must close its object or sequence. Defer all
+// other decisions, including version and game mismatches, to the engine.
+fn incomplete_envelope(bytes: &[u8]) -> bool {
+    !matches!(bytes.iter().rev().find(|b| !b.is_ascii_whitespace()), Some(b'}' | b']'))
+}
+
 impl Slot {
+    pub fn prepare_replay(&mut self, project: &Project) -> Result<(), String> {
+        self.replay = checkpoint::ReplayWorld::prepare(project)?;
+        Ok(())
+    }
+
+    // Only the current recording's published prefixes can be reused. Unknown
+    // replacements must go through normal compatibility checks and recovery.
+    pub fn restore_published(&mut self, project: &Project, live: &mut Runtime) -> bool {
+        let (Some((latest, _)), Some(replay)) = (self.last, self.replay.as_mut()) else {
+            return false;
+        };
+        if self.published[latest].is_none() {
+            return false;
+        }
+        let mut available = self.published;
+        let mut damaged = None;
+        for (index, expected) in self.fingerprints.iter().enumerate() {
+            let file = match File::open(self.publication.path(index)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    available[index] = None;
+                    continue;
+                }
+                Err(_) => return false,
+            };
+            let Ok(bytes) = self.encoder.read_slot(file) else { return false };
+            if Some(checkpoint::slot_digest(bytes)) != *expected {
+                if !incomplete_envelope(bytes) || self.protected[index] {
+                    return false;
+                }
+                damaged = Some(index);
+                available[index] = None;
+            }
+        }
+        let index = if available[latest].is_some() { latest } else { 1 - latest };
+        let Some((generation, point)) = available[index] else { return false };
+        if !replay.try_restore(project, live, &mut self.trace, point, &mut self.encoder) {
+            return false;
+        }
+        if let Some(broken) = damaged {
+            let _ = writeln!(io::stderr().lock(), "Recovered checkpoint generation {generation}. Incomplete slot {broken}.");
+        }
+        // A later generation on the discarded branch is no longer a prefix.
+        if index != latest {
+            self.fingerprints[latest] = None;
+        }
+        self.published = available;
+        self.last = Some((index, generation));
+        self.record_error = None;
+        true
+    }
+
     pub fn prepare_worlds(&mut self, runtime: &Runtime) {
         self.encoder.prepare_worlds(runtime);
     }
@@ -147,12 +208,17 @@ impl Slot {
     pub fn open(directory: PathBuf, project: &Project) -> Result<(Self, Option<Runtime>), String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let lock = DirectoryLock::acquire(&directory)?;
+        // Initialize the diagnostic stream before the first in-game recovery.
+        drop(io::stderr().lock());
         let mut slot = Self {
             publication: publication::Publication::new(&directory)
                 .map_err(|error| error.to_string())?,
             game: if project.settings.save.is_some() { String::new() } else { checkpoint::game_id(project)? },
             last: None,
             trace: Trace::default(),
+            replay: None,
+            published: [None; 2],
+            fingerprints: [None; 2],
             encoder: checkpoint::Encoder::new(project),
             record_error: None,
             progress_mode: project.settings.save.is_some() || project.settings.save_game_progress,
@@ -205,11 +271,17 @@ impl Slot {
         self.publication
             .publish(index, |file| file.write_all(bytes))
             .map_err(|error| error.to_string())?;
+        if self.replay.is_some() {
+            self.fingerprints[index] = Some(checkpoint::slot_digest(bytes));
+            self.published[index] = self.encoder.replay_point().map(|point| (generation, point));
+        }
         self.last = Some((index, generation));
         Ok(())
     }
 
     pub fn load(&mut self, project: &Project) -> Result<Option<Runtime>, String> {
+        self.published = [None; 2];
+        self.fingerprints = [None; 2];
         // At most one diagnostic and one damaged index per slot.
         let mut errors = [String::new(), String::new()];
         let mut error_count = 0;
@@ -238,6 +310,13 @@ impl Slot {
                     continue;
                 }
             };
+            self.fingerprints[index] = Some(checkpoint::slot_digest(bytes));
+            if incomplete_envelope(bytes) {
+                damaged[damaged_count] = index;
+                damaged_count += 1;
+                let _ = writeln!(io::stderr().lock(), "Incomplete checkpoint: {}", path.display());
+                continue;
+            }
             match checkpoint::restore_slot(project, &self.game, bytes) {
                 Ok((generation, trace, runtime)) => {
                     if best.as_ref().is_none_or(|(old, _, _, _)| generation > *old) {
@@ -282,7 +361,10 @@ impl Slot {
                 let backup = self.publication.backup(damaged).map_err(|error| {
                     format!("Could not back up damaged saves: {error}. {}", errors.join(" | "))
                 })?;
-                eprintln!("Damaged saves moved to {}. Starting with empty slots. {}", backup.display(), errors.join(" | "));
+                let _ = writeln!(io::stderr().lock(), "Damaged saves moved to {}. Starting with empty slots.", backup.display());
+                for error in errors {
+                    let _ = writeln!(io::stderr().lock(), "{error}");
+                }
                 self.recovered = true;
                 self.last = None;
             }
@@ -302,6 +384,38 @@ mod tests {
     use base64::Engine as _;
     use mir_engine::runtime::{events::Event, exposure_trace};
     use mir_engine::{ComponentDefinition, FieldDefinition, FieldType, SystemDefinition};
+
+    #[test]
+    fn prepared_restore_checks_both_generations_and_preserves_an_unknown_replacement() {
+        let project = Project::new("Resume".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_worlds(&live);
+        slot.prepare_replay(&project).unwrap();
+        let first = checkpoint::state_hash(&live).unwrap();
+        slot.save(&live).unwrap();
+        let frame = live.input_frame(&Default::default());
+        slot.record(Action::Frame(frame));
+        live.step_frame(1. / 60., &frame);
+        slot.save(&live).unwrap();
+        let newer = fs::read(slot.path(1)).unwrap();
+        assert!(slot.restore_published(&project, &mut live));
+        fs::write(slot.path(1), &newer[..20]).unwrap();
+        assert!(slot.restore_published(&project, &mut live));
+        assert_eq!(slot.last, Some((0, 1)));
+        assert_eq!(checkpoint::state_hash(&live).unwrap(), first);
+        fs::write(slot.path(1), &newer).unwrap();
+        assert!(!slot.restore_published(&project, &mut live));
+        assert_eq!(checkpoint::state_hash(&live).unwrap(), first);
+        assert!(slot.load(&project).unwrap().is_some());
+        assert_eq!(slot.last, Some((1, 2)));
+        drop(slot);
+        let (again, reopened) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(again.last, Some((1, 2)));
+        assert!(reopened.is_some());
+    }
 
     const CHILD_PROJECT: &str = "MIR_CHECKPOINT_TEST_PROJECT";
     const CHILD_TEST: &str =

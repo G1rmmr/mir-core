@@ -433,20 +433,31 @@ impl Player {
             return;
         };
         let _allocations = AllocationScope::enter(AllocationStage::Restore);
-        let mut restored = match slot.load(&self.project) {
-            Ok(Some(runtime)) => runtime,
-            Ok(None) => {
-                if self.report_damaged_saves() {
+        if !slot.restore_published(&self.project, &mut self.runtime) {
+            let mut restored = match slot.load(&self.project) {
+                Ok(Some(runtime)) => runtime,
+                Ok(None) => {
+                    if self.report_damaged_saves() {
+                        return;
+                    }
+                    self.checkpoint_notice(self.runtime.options.language.text(
+                        "저장된 체크포인트 없음",
+                        "No checkpoint saved",
+                        "保存したチェックポイントはありません",
+                    ));
                     return;
                 }
-                self.checkpoint_notice(self.runtime.options.language.text(
-                    "저장된 체크포인트 없음",
-                    "No checkpoint saved",
-                    "保存したチェックポイントはありません",
-                ));
-                return;
-            }
-            Err(error) => {
+                Err(error) => {
+                    eprintln!("Load checkpoint: {error}");
+                    self.checkpoint_notice(self.runtime.options.language.text(
+                        "체크포인트 복원 실패",
+                        "Checkpoint restore failed",
+                        "チェックポイントの復元に失敗",
+                    ));
+                    return;
+                }
+            };
+            if let Err(error) = restored.prepare_deployment() {
                 eprintln!("Load checkpoint: {error}");
                 self.checkpoint_notice(self.runtime.options.language.text(
                     "체크포인트 복원 실패",
@@ -455,27 +466,18 @@ impl Player {
                 ));
                 return;
             }
-        };
-        if let Err(error) = restored.prepare_deployment() {
-            eprintln!("Load checkpoint: {error}");
-            self.checkpoint_notice(self.runtime.options.language.text(
-                "체크포인트 복원 실패",
-                "Checkpoint restore failed",
-                "チェックポイントの復元に失敗",
-            ));
-            return;
+            self.runtime = restored;
         }
-        restored
+        self.runtime
             .options
             .set_audio_available(cfg!(feature = "audio"));
         #[cfg(feature = "audio")]
         {
             let warnings = self
                 .audio
-                .enter_restored(restored.active_scene(), |path| self.game.sound_bytes(path));
-            restored.diagnostics.extend(warnings);
+                .enter_restored(self.runtime.active_scene(), |path| self.game.sound_bytes(path));
+            self.runtime.diagnostics.extend(warnings);
         }
-        self.runtime = restored;
         self.prepare_scene_frame();
         self.last = Instant::now();
         self.controls.reset();
@@ -2191,6 +2193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.prepare_deployment()?;
     if let Some(slot) = &mut checkpoint {
         slot.prepare_worlds(&runtime);
+        slot.prepare_replay(&project)?;
     }
     runtime.options.set_audio_available(cfg!(feature = "audio"));
     #[cfg(feature = "audio")]

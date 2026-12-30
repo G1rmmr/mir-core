@@ -66,6 +66,14 @@ pub(super) struct Telemetry {
     lines: VecDeque<LogLine>,
 }
 impl Telemetry {
+    pub(super) fn restart_log(&mut self, scene: &std::sync::Arc<str>) {
+        self.lines.clear();
+        let lines = std::mem::take(&mut self.lines);
+        *self = Self { lines, ..Default::default() };
+        self.enter(scene);
+    }
+
+
     fn push(&mut self, message: LogMessage) {
         if self.lines.len() == 32 {
             self.lines.pop_front();

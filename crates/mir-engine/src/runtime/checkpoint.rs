@@ -192,8 +192,13 @@ impl Trace {
         } else {
             Runtime::new(project)?
         };
+        Self::play_runs(&mut runtime, &self.runs, stop)?;
+        Ok(runtime)
+    }
+
+    fn play_runs(runtime: &mut Runtime, runs: &[Run], stop: u32) -> Result<(), String> {
         let mut remaining = stop;
-        for run in &self.runs {
+        for run in runs {
             match &run.action {
                 Action::Tick(_) | Action::Frame(_) => {
                     let frame = match &run.action {
@@ -226,7 +231,7 @@ impl Trace {
                 }
             }
         }
-        Ok(runtime)
+        Ok(())
     }
 }
 
@@ -457,6 +462,7 @@ fn seal(payload: &[u8], output: &mut Vec<u8>, hex: &mut [u8; 64]) -> Result<(), 
 /// The native save slot keeps a serialization scene per authored world. Hidden visuals are
 /// returned after hashing so a closed door or restored label can reuse its owned data.
 pub struct Encoder {
+    replay_point: Option<ReplayPoint>,
     progress: Option<ProgressSource>,
     scenes: Vec<crate::Scene>,
     material_error: Option<String>,
@@ -542,6 +548,7 @@ impl Encoder {
         }).collect::<Vec<_>>();
         let hidden = Vec::with_capacity(scenes.iter().map(|s| s.entities.len()).max().unwrap_or(0));
         Self {
+            replay_point: None,
             progress,
             scenes,
             material_error,
@@ -604,6 +611,7 @@ impl Encoder {
     /// records instead of the trace. Otherwise fails on a material error or a scene outside
     /// the project; both modes fail on output over [`MAX_CHECKPOINT_BYTES`].
     pub fn encode(&mut self, game: &str, generation: u64, trace: &Trace, runtime: &Runtime) -> Result<&[u8], String> {
+        self.replay_point = None;
         if let Some(source) = &self.progress {
             if runtime.project_id != source.project {
                 return Err("Cannot save the runtime of another project".into());
@@ -629,6 +637,23 @@ impl Encoder {
             seal(&self.payload, &mut self.output, &mut [0; 64])?;
             return Ok(&self.output);
         }
+        let state = self.replay_state(runtime)?;
+        encode_into(&mut self.payload, &mut self.output, game, generation, trace, &state)?;
+        self.replay_point = Some(ReplayPoint {
+            state,
+            ticks: trace.ticks,
+            runs: trace.runs.len(),
+            repeat: trace.runs.last().map_or(0, |run| run.repeat),
+        });
+        Ok(&self.output)
+    }
+
+    /// Bookmark of the latest successfully encoded replay. Keep only after publication.
+    pub fn replay_point(&self) -> Option<ReplayPoint> {
+        self.replay_point
+    }
+
+    fn replay_state(&mut self, runtime: &Runtime) -> Result<[u8; 32], String> {
         if let Some(error) = &self.material_error {
             return Err(error.clone());
         }
@@ -655,8 +680,82 @@ impl Encoder {
             scene.entities[saved.index].visual = saved.visual;
             scene.entities[saved.index].ui = saved.ui;
         }
-        encode_into(&mut self.payload, &mut self.output, game, generation, trace, &state?)?;
-        Ok(&self.output)
+        state
+    }
+}
+
+/// Position in an append-only recording, including a possibly coalesced last tick.
+#[derive(Clone, Copy)]
+pub struct ReplayPoint {
+    state: [u8; 32],
+    runs: usize,
+    ticks: u32,
+    repeat: u32,
+}
+
+/// Fingerprint the complete file, including its generation and envelope.
+pub fn slot_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// A separate world for a native player's own, unchanged replay checkpoint.
+/// Progress imports, routing and persistent records use the ordinary loader.
+pub struct ReplayWorld(Box<Runtime>);
+
+impl ReplayWorld {
+    pub fn prepare(project: &Project) -> Result<Option<Self>, String> {
+        if project.flow.has_routing() || project.settings.save.is_some()
+            || project.settings.save_game_progress || !project.settings.state_tables.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut world = Runtime::new(project)?;
+        if !world.reusable() || !world.diagnostics.is_empty() || world.session.room_restart.is_some() {
+            return Ok(None);
+        }
+        world.prepare_deployment()?;
+        Ok(Some(Self(Box::new(world))))
+    }
+
+    /// Commit only after verification. On failure the caller can still do a cold load.
+    pub fn try_restore(
+        &mut self, project: &Project, live: &mut Runtime, trace: &mut Trace,
+        point: ReplayPoint, encoder: &mut Encoder,
+    ) -> bool {
+        let world = self.0.as_mut();
+        if world.project_id != project.id || live.project_id != project.id
+            || world.authored.id != project.scene.id || live.authored.id != project.scene.id
+            || !live.reusable() || live.scripts_grew() || world.scripts_grew()
+            || point.runs > trace.runs.len() || point.ticks > trace.ticks
+        {
+            return false;
+        }
+        world.rewind();
+        if !world.diagnostics.is_empty() {
+            return false;
+        }
+        world.telemetry.restart_log(&world.scene_name);
+        world.options = crate::authoring::GameOptions::with_language(project.settings.localization.default_language);
+        world.session.paused = false;
+        world.session.pause_touched = false;
+        world.scene_generation = 0;
+        world.gameplay.next_id = 0;
+        for (id, value) in &mut world.gameplay.values {
+            let Some(variable) = project.settings.game_variables.get(id) else { return false };
+            *value = variable.initial;
+        }
+        if Trace::play_runs(world, &trace.runs[..point.runs], point.ticks).is_err()
+            || encoder.replay_state(world).ok() != Some(point.state)
+        {
+            return false;
+        }
+        trace.runs.truncate(point.runs);
+        if let Some(last) = trace.runs.last_mut() {
+            last.repeat = point.repeat;
+        }
+        trace.ticks = point.ticks;
+        std::mem::swap(live, world);
+        true
     }
 }
 
@@ -921,6 +1020,54 @@ mod tests {
         assert!(matches!(restore_slot(&project, "other", &bytes), Err(SlotFailure::Protected(_))));
         let truncated = &bytes[..bytes.len() / 2];
         assert!(matches!(restore_slot(&project, &game, truncated), Err(SlotFailure::Damaged(_))));
+    }
+
+    #[test]
+    fn prepared_replay_preserves_live_state_on_failure_and_rewinds_coalesced_runs() {
+        for template in ["empty", "starter-2d"] {
+            let project = Project::new("Replay".into(), template).unwrap();
+            let mut live = Runtime::new(&project).unwrap();
+            live.prepare_deployment().unwrap();
+            let mut storage = None;
+            let init = allocation_counter::measure(|| {
+                storage = ReplayWorld::prepare(&project).unwrap();
+            });
+            println!("replay_memory {template} retained={} peak={} requested={}", init.bytes_current, init.bytes_max, init.bytes_total);
+            let mut storage = storage.unwrap();
+            let mut encoder = Encoder::new(&project);
+            encoder.prepare_worlds(&live);
+            let game = game_id(&project).unwrap();
+            let mut trace = Trace::default();
+            let input = live.input_frame(&Input::default());
+            for _ in 0..3 {
+                trace.record(Action::Frame(input)).unwrap();
+                live.step_frame(1. / 60., &input);
+            }
+            let saved = encoder.encode(&game, 1, &trace, &live).unwrap().to_vec();
+            let point = encoder.replay_point().unwrap();
+            let expected = state_hash(&live).unwrap();
+            for _ in 0..3 {
+                trace.record(Action::Frame(input)).unwrap();
+                live.step_frame(1. / 60., &input);
+                trace.record(Action::ToggleDebug).unwrap();
+                live.toggle_debug();
+                let before = state_hash(&live).unwrap();
+                let mut wrong = point;
+                wrong.state[0] ^= 1;
+                assert!(!storage.try_restore(&project, &mut live, &mut trace, wrong, &mut encoder));
+                assert_eq!(state_hash(&live).unwrap(), before);
+                assert!(live.options.debug);
+                assert_eq!(trace.ticks, 4);
+                let calls = allocation_counter::measure(|| {
+                    assert!(storage.try_restore(&project, &mut live, &mut trace, point, &mut encoder));
+                });
+                println!("prepared_restore {template} calls={} bytes={}", calls.count_total, calls.bytes_total);
+                assert_eq!(calls.count_total, 0);
+                assert!(!live.options.debug);
+                assert_eq!(state_hash(&live).unwrap(), expected);
+                assert_eq!(encoder.encode(&game, 1, &trace, &live).unwrap(), saved);
+            }
+        }
     }
 
     #[test]
