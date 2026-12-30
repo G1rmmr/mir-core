@@ -450,6 +450,7 @@ pub struct Encoder {
     material_error: Option<String>,
     hidden: Vec<super::HiddenPresentation>,
     spawn_rows: SpawnRows,
+    component_spares: BTreeMap<Uuid, super::ComponentSpares>,
     payload: Vec<u8>,
     output: Vec<u8>,
 }
@@ -534,8 +535,45 @@ impl Encoder {
             material_error,
             hidden,
             spawn_rows: SpawnRows::default(),
+            component_spares: BTreeMap::new(),
             payload: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
             output: Vec::with_capacity(MAX_CHECKPOINT_BYTES + 2),
+        }
+    }
+
+    /// Prepare replay snapshot rows for each world before gameplay starts.
+    /// Progress saves never copy a presentation scene. The on-demand path
+    /// remains available to hosts that do not cache all worlds.
+    pub fn prepare_worlds(&mut self, runtime: &Runtime) {
+        if self.progress.is_some() || runtime.gameplay.save_game_progress {
+            return;
+        }
+        for world in runtime.prepared_worlds() {
+            let Some(scene) = self.scenes.iter_mut().find(|s| s.id == world.active_scene().id) else {
+                continue;
+            };
+            let start = scene.entities.len();
+            if let Some(rows) = world.authored.entities.get(start..) {
+                scene.entities.extend_from_slice(rows);
+            }
+            self.hidden.reserve(scene.entities.len());
+            // Inactive rows do not carry a live component map. Seed them
+            // from the template before the first activation, as for display.
+            for (row, template) in scene.entities[world.authored_count..].iter_mut().zip(&world.row_templates) {
+                row.components.clone_from(&template.components);
+            }
+            if world.component_spares.is_ready() {
+                let spares = world.components.prepare_maps(
+                    &world.component_definitions,
+                    scene.entities.iter_mut().map(|row| &mut row.components),
+                );
+                self.component_spares.insert(scene.id, spares);
+            }
+            if world.spawner.is_some() {
+                let slots = world.authored.entities.len().saturating_sub(world.authored_count);
+                self.spawn_rows.dormant.reserve_exact(slots);
+                self.spawn_rows.moved_from.reserve_exact(slots);
+            }
         }
     }
 
@@ -593,12 +631,9 @@ impl Encoder {
             // Every row may be hidden once.
             self.hidden.reserve(scene.entities.len());
         }
-        runtime.write_snapshot(
-            scene,
-            None,
-            Some(&mut self.hidden),
-            &mut super::ComponentSpares::default(),
-        );
+        let mut fallback = super::ComponentSpares::default();
+        let spares = self.component_spares.get_mut(&scene.id).unwrap_or(&mut fallback);
+        runtime.write_snapshot(scene, None, Some(&mut self.hidden), spares);
         let state = if runtime.spawner.is_some() {
             self.spawn_rows.with_live(scene, |live| hash_scene(runtime, live))
         } else {

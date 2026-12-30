@@ -2160,7 +2160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.save_slot.is_some() && project.settings.save.is_none() {
         return Err("--save-slot requires a project save schema".into());
     }
-    let (checkpoint, restored) = match options.checkpoint_dir {
+    let (mut checkpoint, restored) = match options.checkpoint_dir {
         // A game-input replay always starts from the authored state. Never
         // open a save slot or enable F6/F9 during recording.
         _ if options.dev_session.is_some() || recording.is_some() || (options.profile_inputs.is_some() && options.save_replay_tick.is_none() && options.checkpoint_dir.is_none()) => (None, None),
@@ -2189,6 +2189,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Runtime::new(&project)?,
     };
     runtime.prepare_deployment()?;
+    if let Some(slot) = &mut checkpoint {
+        slot.prepare_worlds(&runtime);
+    }
     runtime.options.set_audio_available(cfg!(feature = "audio"));
     #[cfg(feature = "audio")]
     let mut audio = mir_engine::audio::GameAudio::new(&project, |path| game.sound_bytes(path));

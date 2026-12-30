@@ -133,6 +133,7 @@ fn run(rows: usize, mode: &str) {
     let game = checkpoint::game_id(&project).unwrap();
     let mut trace = Trace::default();
     let mut world = Runtime::new(&project).unwrap();
+    let initial = Runtime::new(&project).unwrap();
     for _ in 0..3 {
         trace
             .record(checkpoint::Action::Tick(Input::default()))
@@ -152,6 +153,7 @@ fn run(rows: usize, mode: &str) {
     );
     let reference = checkpoint::encode(&game, 1, &trace, &world).unwrap();
     let mut reused = Encoder::new(&project);
+    reused.prepare_worlds(&initial);
     assert_eq!(reused.encode(&game, 1, &trace, &world).unwrap(), reference);
     const SAMPLES: usize = 20;
     let mut samples = [[(0, 0, 0); SAMPLES]; 3];
@@ -160,8 +162,10 @@ fn run(rows: usize, mode: &str) {
         assert_eq!(once, reference);
         samples[0][i] = stats;
         let mut first = Encoder::new(&project);
+        first.prepare_worlds(&initial);
         let (bytes, stats) = measure(|| first.encode(&game, 1, &trace, &world).unwrap());
         assert_eq!(bytes, reference);
+        assert_eq!(stats.0, 0, "first prepared save, rows={rows}, mode={mode}");
         samples[1][i] = stats;
         let (bytes, stats) = measure(|| reused.encode(&game, 1, &trace, &world).unwrap());
         assert_eq!(bytes, reference);

@@ -140,6 +140,10 @@ fn read_import(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 impl Slot {
+    pub fn prepare_worlds(&mut self, runtime: &Runtime) {
+        self.encoder.prepare_worlds(runtime);
+    }
+
     pub fn open(directory: PathBuf, project: &Project) -> Result<(Self, Option<Runtime>), String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let lock = DirectoryLock::acquire(&directory)?;
