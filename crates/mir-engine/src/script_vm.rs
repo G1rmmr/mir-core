@@ -163,7 +163,7 @@ pub(crate) fn plays_sounds(bytes: &[u8]) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn imports_host(bytes: &[u8], uses: impl Fn(&str) -> bool) -> bool {
+fn imports_host(bytes: &[u8], mut uses: impl FnMut(&str) -> bool) -> bool {
     use wasmtime::wasmparser::{Parser, Payload};
 
     Parser::new(0).parse_all(bytes).any(|part| {
@@ -174,6 +174,27 @@ fn imports_host(bytes: &[u8], uses: impl Fn(&str) -> bool) -> bool {
             is_host_module(import.module) && uses(import.name)
         })
     })
+}
+
+/// Host operations referenced by a compiled guest. The compiler records these
+/// before asset selection. No exports need to run to discover indirect calls.
+pub fn script_host_imports(bytes: &[u8]) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    imports_host(bytes, |name| {
+        names.insert(name.to_owned());
+        false
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut config = Config::default();
+        config.enforced_limits(EnforcedLimits::strict());
+        let module = Module::new(&Engine::new(&config), bytes).map_err(|e| e.to_string())?;
+        for import in module.imports().filter(|i| is_host_module(i.module())) {
+            names.insert(import.name().to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// Checks that a module can be reset in place for reuse on a spawnable prefab: it must

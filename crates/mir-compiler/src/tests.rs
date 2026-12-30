@@ -559,14 +559,29 @@ fn textures_selected_only_by_scripts_survive_compilation() {
     let (unused, report, cache) = build(&inputs, &PackageCache::default());
     assert!(!unused.project.textures.contains_key(&id));
     assert_eq!(report.unused_textures, [id]);
+    let initial = report.analysis;
+    assert!(initial.dynamic_textures.is_empty());
     inputs.guest = Some(wat::parse_str(r#"(module
         (import "mir_v2" "set_field_texture"
             (func (param i64 i64 i32 i32 i32 i32 i32 i64 i64)))
+        (import "mir_v2" "spawn"
+            (func (param i64 i64 f32 f32 f32 f32 f32) (result i32)))
         (func (export "mir_start") (param f32 f32 f32 i32 i32)))"#).unwrap());
     let (used, report, cache) = build(&inputs, &cache);
     assert!(report.unused_textures.is_empty());
     assert_eq!(used.texture_bytes(id).unwrap(), inputs.legacy.texture_bytes(id).unwrap());
-    assert_eq!(build(&inputs, &cache).0.to_json().unwrap(), used.to_json().unwrap());
+    let analysis = &report.analysis;
+    assert_ne!(initial.input_sha256, analysis.input_sha256);
+    assert_eq!(analysis.dynamic_textures, BTreeSet::from([id]));
+    assert!(analysis.features["host/set_field_texture"].contains(path));
+    let source = analysis.spawn_sources.iter().find(|s| s.operation == "spawn").unwrap();
+    assert_eq!(source.location, path);
+    assert_eq!(source.unresolved_reason_id, Some("dynamic_spawn_demand_unproven"));
+    let (warm, warm_report, _) = build(&inputs, &cache);
+    assert_eq!(warm.to_json().unwrap(), used.to_json().unwrap());
+    assert_eq!(analysis, &warm_report.analysis);
+    let (_, cold_report, _) = build(&inputs, &PackageCache::default());
+    assert_eq!(analysis, &cold_report.analysis);
 }
 
 #[test]
@@ -1087,4 +1102,35 @@ fn canonical_layout_applies_to_additional_scenes_without_erasing_routes() {
     let (routed, _, _) = build(&moved, &cache);
     assert_ne!(routed.to_json().unwrap(), base.to_json().unwrap());
     assert_eq!(Runtime::new(&routed.project).unwrap().active_scene().id, other_id);
+}
+
+#[test]
+fn analysis_tracks_ui_region_and_document_inputs_without_changing_game_data() {
+    let inputs = MemoryInputs::load();
+    let mut project = inputs.legacy.project.clone();
+    let run = |project: &Project, cache: &PackageCache, region: bool| {
+        let mut plan = PackagePlan::new(project, Target::portable(Entry::Play)).unwrap();
+        if region {
+            plan = plan.with_world_overlap(include_bytes!("../../../docs/world-overlap.json")).unwrap();
+        }
+        plan.build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let (game, initial, cache) = run(&project, &PackageCache::default(), false);
+    let (same, report, cache) = run(&project, &cache, true);
+    assert_eq!(game.to_json().unwrap(), same.to_json().unwrap());
+    assert_ne!(initial.analysis.input_sha256, report.analysis.input_sha256);
+    let analysis = report.analysis;
+    assert_eq!(analysis.version, 1);
+    assert!(analysis.features["bloom"].contains("regions/forest"));
+    assert_eq!(analysis.regions.as_ref().unwrap().peak_entities, 1);
+    assert_eq!(analysis.scene_rows.len(), project.scenes().count());
+    let link = &project.flow.links[0];
+    let Trigger::Button(button) = link.trigger else { panic!("expected title button") };
+    let at = format!("scenes/{}/entities/{button}/ui", link.from);
+    assert!(analysis.features[&format!("scene/{}", link.to)].contains(&at));
+    let (_, warm, _) = run(&project, &cache, true);
+    assert_eq!(serde_json::to_vec(&analysis).unwrap(), serde_json::to_vec(&warm.analysis).unwrap());
+    project.name.push('!');
+    let (_, edited, _) = run(&project, &cache, true);
+    assert_ne!(analysis.input_sha256, edited.analysis.input_sha256);
 }

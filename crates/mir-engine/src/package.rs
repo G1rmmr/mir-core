@@ -856,6 +856,8 @@ fn script_with_imports(project: &Project, matches: impl Fn(&[u8]) -> bool) -> Op
     })
 }
 
+pub use crate::script_vm::script_host_imports;
+
 /// Whether a compiled script may assign any project texture to another entity's field.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn script_writes_texture_fields(bytes: &[u8]) -> bool {
