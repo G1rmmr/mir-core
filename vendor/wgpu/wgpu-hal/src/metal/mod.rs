@@ -695,6 +695,33 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Initialize a shared, single-layer MIR tile before its first submission.
+    ///
+    /// # Safety
+    /// The caller must own the texture initialization lock and exclude GPU use.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn initialize_shared_plane(&self, bytes: &[u8]) -> bool {
+        if self.raw.storage_mode() != metal::MTLStorageMode::Shared
+            || self.format != wgt::TextureFormat::Rgba8UnormSrgb
+            || self.raw_type != metal::MTLTextureType::D2
+            || self.array_layers != 1 || self.mip_levels != 1
+        {
+            return false;
+        }
+        let width = self.raw.width();
+        let height = self.raw.height();
+        if bytes.len() as u64 != width * height * 4 {
+            return false;
+        }
+        self.raw.replace_region(
+            metal::MTLRegion::new_2d(0, 0, width, height),
+            0,
+            bytes.as_ptr().cast(),
+            width * 4,
+        );
+        true
+    }
+
     /// # Safety
     ///
     /// - The texture handle must not be manually destroyed

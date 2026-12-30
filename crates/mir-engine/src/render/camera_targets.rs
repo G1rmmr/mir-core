@@ -243,7 +243,7 @@ impl Renderer {
         primary: &View,
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::FrameError> {
         let mut views: [Option<View>; MAX_SCREEN_CAMERAS] = std::array::from_fn(|_| None);
         let mut first = primary.clone();
         first.overlays.fill(None);

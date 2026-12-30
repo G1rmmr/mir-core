@@ -72,6 +72,7 @@ struct Player {
     shader_watch: Option<mir_engine::render::shader_reload::ShaderWatch>,
     graphics_api: Option<graphics::GraphicsApi>,
     renderer_recovery_attempted: bool,
+    failed_tile: Option<uuid::Uuid>,
     graphics_preferences: graphics::GraphicsPreferences,
     graphics_baseline: bool,
     redraw_dirty: bool,
@@ -1218,7 +1219,7 @@ impl ApplicationHandler for Player {
                             // Core Animation keeps the last presented image visible.
                             return Ok(());
                         }
-                        let result = renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels);
+                        let result = renderer.try_present_game(scene, &view, unchanged, retain_matching_pixels);
                         #[cfg(feature = "render-profiling")]
                         renderer.poll_render_profile(|_| {});
                         result
@@ -1236,7 +1237,15 @@ impl ApplicationHandler for Player {
                 } else if self.text_entry.field.is_some() {
                     self.set_ui_focus(None);
                 }
-                if let Err(error) = result {
+                if let Err(mir_engine::render::FrameError::Tile(id, message)) = &result {
+                    if self.failed_tile != Some(*id) {
+                        eprintln!("Tile {id}: {message}");
+                        self.failed_tile = Some(*id);
+                    }
+                    return;
+                }
+                self.failed_tile = None;
+                if let Err(mir_engine::render::FrameError::Renderer(error)) = result {
                     if let Err(error) = self.recover_renderer(error) {
                         eprintln!("Render failed: {error}");
                         self.failure = Some(error);
@@ -2061,6 +2070,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_PLANAR_SHAPES,
                 mir_engine::package::PLAYER_VECTOR_PATHS,
                 mir_engine::package::PLAYER_TILE_ARCHIVE,
+                mir_engine::package::PLAYER_TILE_PLANES,
                 mir_engine::package::PLAYER_EXPOSURE_TIMING,
                 mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,
                 mir_engine::package::PLAYER_EXPOSURE_EVENTS,
@@ -2268,6 +2278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shader_watch,
         graphics_api: options.graphics_api,
         renderer_recovery_attempted: false,
+        failed_tile: None,
         graphics_baseline: options.graphics_baseline,
         redraw_dirty: true,
         scheduled_redraw: false,

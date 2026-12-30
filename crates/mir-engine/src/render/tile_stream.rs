@@ -47,8 +47,17 @@ pub(super) struct TileStream {
     spare: FramePlan,
     cache: DecodedCache,
     png_bytes: Vec<u8>,
+    planes: Option<PlaneSlots>,
+    pub(super) upload_batch: usize,
     prefetch: Option<Prefetch>,
     pub(super) metrics: TileStreamMetrics,
+}
+
+// V2 reserves one immutable-size slot per tile ID. Only the largest
+// visible upload needs CPU scratch. Returning to a loaded tile does no I/O.
+struct PlaneSlots {
+    loaded: BTreeMap<Uuid, bool>,
+    scratch: Vec<u8>,
 }
 
 impl TileStream {
@@ -99,12 +108,20 @@ impl TileStream {
                 }
             }
         }
+        let planes = (!sources.is_empty() && sources.iter().all(|(&id, source)| {
+            matches!(&source.png, Png::Archived(archive, _) if archive.outline(id).is_some())
+        })).then(|| PlaneSlots {
+            loaded: sources.keys().map(|&id| (id, false)).collect(),
+            scratch: vec![0; sources.values().map(|s| s.asset.width as usize * s.asset.height as usize * 4).max().unwrap_or(0)],
+        });
         let sources = Arc::new(sources);
-        let prefetch = (!sources.is_empty())
+        let prefetch = (planes.is_none() && !sources.is_empty())
             .then(|| Prefetch::start(sources.clone()))
             .flatten();
         Ok(Self {
-            png_bytes: png_buffer(&sources),
+            png_bytes: if planes.is_some() { Vec::new() } else { png_buffer(&sources) },
+            planes,
+            upload_batch: usize::MAX,
             cache,
             sources,
             indices: game
@@ -120,6 +137,44 @@ impl TileStream {
             prefetch,
             metrics: Default::default(),
         })
+    }
+
+    pub(super) fn plane_slots(&self) -> impl Iterator<Item = (Uuid, [u32; 2], &[[f32; 2]])> {
+        self.planes.iter().flat_map(|slots| slots.loaded.keys()).map(|&id| {
+            let source = &self.sources[&id];
+            let Png::Archived(archive, _) = &source.png else { unreachable!() };
+            (id, [source.asset.width, source.asset.height], archive.outline(id).unwrap())
+        })
+    }
+
+    pub(super) fn zero_plane(&self, len: usize) -> &[u8] {
+        &self.planes.as_ref().expect("prepared tile slots").scratch[..len]
+    }
+
+    pub(super) fn uses_planes(&self) -> bool {
+        self.planes.is_some()
+    }
+
+    pub(super) fn fill_planes(
+        &mut self, required: &[Uuid], mut upload: impl FnMut(Uuid, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), (Uuid, &'static str)> {
+        let slots = self.planes.as_mut().expect("prepared tile slots");
+        for id in required {
+            let loaded = slots.loaded.get_mut(id).ok_or((*id, "Unreserved tile slot"))?;
+            if *loaded { continue; }
+            let source = &self.sources[id];
+            let Png::Archived(archive, _) = &source.png else { unreachable!() };
+            let len = source.asset.width as usize * source.asset.height as usize * 4;
+            let rgba = &mut slots.scratch[..len];
+            archive.read_plane(*id, rgba).map_err(|error| (*id, error))?;
+            upload(*id, rgba).map_err(|error| (*id, error))?;
+            *loaded = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_plan(&mut self, plan: FramePlan) {
+        self.spare = plan;
     }
 
     pub(super) fn has_streamed_images(&self) -> bool {

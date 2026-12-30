@@ -1,4 +1,5 @@
-//! Native payload: contiguous raw PNGs in UUID order, a JSON manifest, and a fixed footer.
+//! Native payload: PNGs in UUID order, optional v2 RGBA planes in the same
+//! order, a JSON manifest and a fixed footer. Keep PNGs for exact re-export.
 //! The manifest checksum detects copy damage. Each PNG is checked against its asset SHA-256.
 use super::{GamePackage, MAX_PACKAGE_BYTES, MAX_PACKAGED_TEXTURE_BYTES, checksum};
 use crate::texture::MAX_TEXTURE_BYTES;
@@ -14,8 +15,10 @@ use std::{
     },
 };
 use uuid::Uuid;
+use sha2::{Digest, Sha256};
 
 pub(super) const MAGIC: &[u8; 16] = b"MIR_TILE_DATA_1\0";
+pub(super) const PLANES: &[u8; 16] = b"MIR_TILE_DATA_2\0";
 const FOOTER: u64 = 40;
 
 #[derive(Serialize, Deserialize)]
@@ -23,12 +26,24 @@ const FOOTER: u64 = 40;
 struct Manifest {
     game: GamePackage,
     lengths: BTreeMap<Uuid, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    planes: BTreeMap<Uuid, Plane>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plane {
+    digest: [u8; 32],
+    outline: Vec<[f32; 2]>,
+    #[serde(skip)]
+    range: Range<usize>,
 }
 
 #[derive(Debug)]
 pub(super) struct Index {
     pub(super) ranges: BTreeMap<Uuid, Range<usize>>,
     start: u64,
+    planes: BTreeMap<Uuid, Plane>,
 }
 
 impl Index {
@@ -67,12 +82,15 @@ struct Disk {
 
 impl TileArchive {
     pub(super) fn new(file: File, index: Index) -> Self {
-        Self(Arc::new(Disk {
+        let archive = Self(Arc::new(Disk {
             input: Mutex::new(file),
             index,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
-        }))
+        }));
+        // Some platforms lazily allocate the native lock on first use.
+        drop(archive.0.input.lock().expect("new tile archive lock"));
+        archive
     }
 
     pub(super) fn index(&self) -> &Index {
@@ -106,6 +124,30 @@ impl TileArchive {
         Ok(())
     }
 
+    #[cfg(any(feature = "render", test))]
+    pub(crate) fn outline(&self, id: Uuid) -> Option<&[[f32; 2]]> {
+        Some(&self.index().planes.get(&id)?.outline)
+    }
+
+    #[cfg(any(feature = "render", test))]
+    pub(crate) fn read_plane(&self, id: Uuid, dest: &mut [u8]) -> Result<(), &'static str> {
+        let plane = self.index().planes.get(&id).ok_or("Missing tile plane")?;
+        if plane.range.len() != dest.len() {
+            return Err("Invalid tile plane buffer size");
+        }
+        {
+            let mut input = self.0.input.lock().map_err(|_| "Tile archive lock is poisoned")?;
+            input.seek(SeekFrom::Start(self.index().start + plane.range.start as u64))
+                .and_then(|_| input.read_exact(dest)).map_err(|_| "Cannot read tile plane")?;
+        }
+        self.0.reads.fetch_add(1, Ordering::Relaxed);
+        self.0.bytes.fetch_add(dest.len() as u64, Ordering::Relaxed);
+        if <[u8; 32]>::from(Sha256::digest(dest)) != plane.digest {
+            return Err("Damaged tile plane");
+        }
+        Ok(())
+    }
+
     pub(super) fn reads(&self) -> (u64, u64) {
         (
             self.0.reads.load(Ordering::Relaxed),
@@ -114,7 +156,7 @@ impl TileArchive {
     }
 }
 
-pub(super) fn encode(game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn encode(game: &GamePackage, planes: bool) -> Result<Option<Vec<u8>>, String> {
     if !game.project.settings.two_dimensional {
         return Ok(None);
     }
@@ -128,6 +170,7 @@ pub(super) fn encode(game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
     let mut manifest = Manifest {
         game: game.clone(),
         lengths: BTreeMap::new(),
+        planes: BTreeMap::new(),
     };
     let mut output = Vec::new();
     for id in tiles {
@@ -135,6 +178,20 @@ pub(super) fn encode(game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
         manifest.game.textures.remove(&id);
         manifest.lengths.insert(id, bytes.len() as u32);
         output.extend_from_slice(&bytes);
+    }
+    if planes {
+        for &id in manifest.lengths.keys() {
+            let image = game.project.textures[&id].decode(&game.texture_bytes(id)?)?;
+            if image.rgba.len() > MAX_PACKAGE_BYTES.saturating_sub(output.len()) {
+                return Err("Native tile planes exceed the 64 MiB payload budget".into());
+            }
+            let outline = crate::effects::alpha_outline(image.width, image.height, &image.rgba)
+                .into_iter().map(|p| p.to_array()).collect();
+            manifest.planes.insert(id, Plane {
+                digest: Sha256::digest(&image.rgba).into(), outline, range: 0..0,
+            });
+            output.extend_from_slice(&image.rgba);
+        }
     }
     let data_len = output.len();
     let json = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
@@ -145,7 +202,7 @@ pub(super) fn encode(game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
     output.extend_from_slice(&(data_len as u64).to_le_bytes());
     output.extend_from_slice(&(json.len() as u64).to_le_bytes());
     output.extend_from_slice(&checksum(&json).to_le_bytes());
-    output.extend_from_slice(MAGIC);
+    output.extend_from_slice(if planes { PLANES } else { MAGIC });
     Ok(Some(output))
 }
 
@@ -161,14 +218,15 @@ pub(super) fn read_manifest(
         .map_err(|e| e.to_string())?;
     let mut footer = [0; FOOTER as usize];
     input.read_exact(&mut footer).map_err(|e| e.to_string())?;
-    if &footer[24..] != MAGIC {
+    let has_planes = &footer[24..] == PLANES;
+    if !has_planes && &footer[24..] != MAGIC {
         return Ok(None);
     }
     let data_len = u64::from_le_bytes(footer[..8].try_into().unwrap());
     let manifest_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
     let expected = u64::from_le_bytes(footer[16..24].try_into().unwrap());
     if data_len == 0
-        || data_len > MAX_PACKAGED_TEXTURE_BYTES as u64
+        || data_len > MAX_PACKAGE_BYTES as u64
         || manifest_len == 0
         || manifest_len > MAX_PACKAGE_BYTES as u64
         || data_len + manifest_len > (size - FOOTER).min(MAX_PACKAGE_BYTES as u64)
@@ -184,7 +242,7 @@ pub(super) fn read_manifest(
     if checksum(&json) != expected {
         return Err("Native tile manifest checksum mismatch".into());
     }
-    let Manifest { game, lengths } = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+    let Manifest { game, lengths, mut planes } = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
     let (_, eligible) = game.project.render_texture_sets();
     if !game.project.settings.two_dimensional || lengths.is_empty() {
         return Err("Native tile payload has no 2D tile resources".into());
@@ -206,10 +264,28 @@ pub(super) fn read_manifest(
         ranges.insert(id, end..end + len);
         end += len;
     }
+    if end > MAX_PACKAGED_TEXTURE_BYTES || has_planes != !planes.is_empty()
+        || (has_planes && !planes.keys().eq(ranges.keys()))
+    {
+        return Err("Invalid native tile plane index".into());
+    }
+    for (id, plane) in &mut planes {
+        let asset = &game.project.textures[id];
+        let len = (asset.width as usize).checked_mul(asset.height as usize)
+            .and_then(|n| n.checked_mul(4)).ok_or("Invalid tile plane dimensions")?;
+        if len == 0 || len > data_len as usize - end
+            || plane.outline.len() > 4 * crate::texture::MAX_TEXTURE_SIDE as usize
+            || !plane.outline.iter().flatten().all(|v| (-0.5..=0.5).contains(v))
+        {
+            return Err("Invalid tile plane bounds".into());
+        }
+        plane.range = end..end + len;
+        end += len;
+    }
     if end != data_len as usize {
         return Err("Native tile texture lengths do not cover the data".into());
     }
-    Ok(Some((game, Index { ranges, start })))
+    Ok(Some((game, Index { ranges, start, planes })))
 }
 
 #[cfg(test)]
@@ -227,7 +303,7 @@ mod tests {
     #[test]
     fn reading_different_tile_sizes_reuses_the_same_buffer() {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let index = Index { ranges: BTreeMap::from([(a, 0..2), (b, 2..5)]), start: 1 };
+        let index = Index { ranges: BTreeMap::from([(a, 0..2), (b, 2..5)]), start: 1, planes: BTreeMap::new() };
         let mut file = Cursor::new(b"Xabxyz");
         let mut bytes = Vec::with_capacity(3);
         let measured = allocation_counter::measure(|| {
@@ -275,6 +351,42 @@ mod tests {
         let mut game = GamePackage::new(project);
         game.textures = combined;
         (game, tile_id, shared_id)
+    }
+
+    #[test]
+    fn planes_read_lazily_into_fixed_storage_and_keep_the_original_png() {
+        let (game, id, _) = fixture();
+        let bytes = game.texture_bytes(id).unwrap();
+        let expected = game.project.textures[&id].decode(&bytes).unwrap();
+        let data = crate::package::native_tile_data(crate::package::PLAYER_TILE_PLANES.as_bytes(), &game)
+            .unwrap().unwrap();
+        assert!(data.ends_with(PLANES));
+        assert_eq!(read_game(&mut Cursor::new(&data)).unwrap().unwrap().to_json().unwrap(), game.to_json().unwrap());
+        let path = std::env::temp_dir().join(format!("mir-plane-{}.mir", Uuid::new_v4()));
+        std::fs::write(&path, &data).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let lazy = read_native_game(&mut file).unwrap().unwrap();
+        let archive = lazy.archived_texture(id).unwrap();
+        assert!(archive.outline(id).is_some());
+        assert_eq!(archive.reads(), (0, 0));
+        let mut storage = vec![0; expected.rgba.len()];
+        let calls = allocation_counter::measure(|| {
+            archive.read_plane(id, &mut storage).unwrap();
+            assert_eq!(storage, expected.rgba);
+            assert!(archive.read_plane(id, &mut []).is_err());
+        });
+        assert_eq!(calls.count_total, 0, "{calls:?}");
+        assert_eq!(archive.reads(), (1, storage.len() as u64));
+        assert_eq!(lazy.texture_bytes(id).unwrap(), bytes);
+        let mut bad = data;
+        bad[archive.index().planes[&id].range.start] ^= 1;
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(allocation_counter::measure(|| {
+            assert_eq!(archive.read_plane(id, &mut storage), Err("Damaged tile plane"));
+        }).count_total, 0);
+        drop(lazy);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

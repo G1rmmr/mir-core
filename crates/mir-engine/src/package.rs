@@ -337,6 +337,8 @@ fn uses_vector_paths(project: &Project) -> bool {
 pub const PLAYER_TEXTURE_ATLAS: &str = "MIR_TEXTURE_ATLAS_1";
 /// Player marker for disk-backed tile archives that load PNGs on demand.
 pub const PLAYER_TILE_ARCHIVE: &str = "MIR_PLAYER_TILE_ARCHIVE_1";
+/// Native players that reserve GPU slots and stream verified RGBA planes.
+pub const PLAYER_TILE_PLANES: &str = "MIR_PLAYER_TILE_PLANES_2";
 /// Player marker for extended rigidbody properties and player controllers.
 pub const PLAYER_RIGIDBODY_CAPABILITY: &str = "MIR_PLAYER_RIGIDBODY2D_1";
 /// Game package format version this build writes. Older versions are upgraded when read
@@ -777,13 +779,14 @@ pub fn decode_ui_fonts(paths: &[String], assets: &BTreeMap<String, String>) -> R
 
 /// Build native bundle data when the player understands disk-backed tile resources.
 pub fn native_tile_data(template: &[u8], game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
-    if !template
+    let planes = template.windows(PLAYER_TILE_PLANES.len()).any(|part| part == PLAYER_TILE_PLANES.as_bytes());
+    if !planes && !template
         .windows(PLAYER_TILE_ARCHIVE.len())
         .any(|part| part == PLAYER_TILE_ARCHIVE.as_bytes())
     {
         return Ok(None);
     }
-    tile_archive::encode(game)
+    tile_archive::encode(game, planes)
 }
 
 /// Open an embedded game while keeping its archived tile PNGs on disk until requested.
@@ -1976,7 +1979,7 @@ fn payload_end(reader: &mut (impl Read + Seek)) -> Result<u64, String> {
             break;
         }
         let magic = &tail[split - 16..split];
-        if [MAGIC, MAGIC_V2, tile_archive::MAGIC].iter().any(|expected| magic == *expected) {
+        if [MAGIC, MAGIC_V2, tile_archive::MAGIC, tile_archive::PLANES].iter().any(|expected| magic == *expected) {
             return Ok(certificate - padding as u64);
         }
     }

@@ -431,7 +431,14 @@ impl crate::Device for super::Device {
             descriptor.set_mipmap_level_count(desc.mip_level_count as u64);
             descriptor.set_pixel_format(mtl_format);
             descriptor.set_usage(conv::map_texture_usage(desc.format, desc.usage));
-            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            let shared_plane = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && desc.memory_flags.contains(crate::MemoryFlags::PREFER_COHERENT)
+                && self.shared.private_caps.has_unified_memory == Some(true);
+            descriptor.set_storage_mode(if shared_plane {
+                metal::MTLStorageMode::Shared
+            } else {
+                metal::MTLStorageMode::Private
+            });
 
             #[cfg(feature = "resource-audit")]
             crate::resource_audit::record(crate::resource_audit::Request::MetalTexture);

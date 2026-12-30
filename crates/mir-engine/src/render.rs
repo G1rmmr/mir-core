@@ -156,6 +156,12 @@ struct DeviceRenderOptions {
 /// Largest single write of quads, the size the vendored wgpu still serves from its
 /// reserved upload pool.
 const UPLOAD_CHUNK: usize = 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn direct_tile_upload(backend: wgpu::Backend) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && backend == wgpu::Backend::Metal
+}
+
 /// Quad chunks [`Renderer::prepare_deployment`] reserves; see there.
 #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
 const MAX_QUAD_CHUNKS: usize = 4;
@@ -245,6 +251,8 @@ struct TextureBinding<'a> {
 
 #[derive(Clone)]
 struct GpuTexture {
+    #[cfg(not(target_arch = "wasm32"))]
+    storage: wgpu::Texture,
     quality: Option<Box<sprite_quality::Filtered>>,
     view: wgpu::TextureView,
     parameter_view: wgpu::TextureView,
@@ -563,6 +571,31 @@ pub struct UiMsdfStats {
     pub caption_texture_bytes: u64,
     /// MSDF caption texture uploads since the font cache was reset.
     pub caption_uploads: u64,
+}
+
+/// Native players may retain the last frame on a failed tile read without
+/// restarting a healthy graphics device or formatting a message every tick.
+#[derive(Debug)]
+pub enum FrameError {
+    Tile(Uuid, &'static str),
+    Renderer(String),
+}
+
+impl From<String> for FrameError {
+    fn from(error: String) -> Self { Self::Renderer(error) }
+}
+
+impl From<&'static str> for FrameError {
+    fn from(error: &'static str) -> Self { Self::Renderer(error.to_owned()) }
+}
+
+impl FrameError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Tile(id, message) => format!("{message}: {id}"),
+            Self::Renderer(error) => error,
+        }
+    }
 }
 
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
@@ -1642,7 +1675,7 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MIR Sprite texture"),
+            label: Some(if rgba.is_empty() { "MIR tile plane" } else { "MIR Sprite texture" }),
             size,
             mip_level_count: 1 + u32::from(half.is_some()),
             sample_count: 1,
@@ -1651,21 +1684,24 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: views.formats(),
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        // A reserved streamed slot receives pixels only on first visibility.
+        if !rgba.is_empty() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                size,
+            );
+        }
         if let Some(bytes) = half {
             let width = (width / 2).max(1);
             queue.write_texture(
@@ -1716,6 +1752,8 @@ impl Renderer {
             })
         };
         GpuTexture {
+            #[cfg(not(target_arch = "wasm32"))]
+            storage: texture,
             quality: None,
             bind_group: bind(sampler),
             smooth_bind_group: smooth_sampler.map(bind),
@@ -2148,9 +2186,47 @@ impl Renderer {
             }
             self.set_texture(id, &game.texture_bytes(id)?)?;
         }
+        let mut pixels = self.gpu_pixels();
+        let mut count = self.gpu_textures();
+        for (id, [width, height], _) in stream.plane_slots() {
+            if !self.textures.contains_key(&id) {
+                count += 1;
+                pixels += u64::from(width) * u64::from(height);
+            }
+        }
+        if count > crate::texture::MAX_TEXTURES || pixels > crate::texture::MAX_TEXTURE_PIXELS {
+            return Err("GPU texture budget exceeded while reserving tile slots".into());
+        }
+        for (id, dimensions, outline) in stream.plane_slots() {
+            // Wgpu clears partially written textures on demand. Initialize
+            // split-copy destinations now using the still-empty CPU scratch.
+            let [width, height] = dimensions;
+            let padded = (width * 4).next_multiple_of(256) as usize * height as usize;
+            let blank = if padded > UPLOAD_CHUNK && !direct_tile_upload(self.adapter_backend) {
+                stream.zero_plane(width as usize * height as usize * 4)
+            } else {
+                &[]
+            };
+            let texture = Self::upload_texture(
+                &self.device, &self.queue,
+                TextureBinding {
+                    layout: &self.texture_layout, views: self.sprite_views,
+                    sampler: &self.sampler, smooth_sampler: Some(&self.transport_sampler),
+                },
+                dimensions, blank, false,
+            );
+            self.textures.insert(id, texture);
+            self.silhouettes.insert(id, outline.iter().copied().map(glam::Vec2::from_array).collect());
+        }
         self.occluders.regions.prepare(&game.project);
         self.preload_material_maps(&game.project);
         self.tile_stream = Some(stream);
+        #[cfg(feature = "zero-alloc")]
+        if self.surface.is_none() && self.tile_stream.as_ref().is_some_and(|s| s.uses_planes()) {
+            self.queue.submit([]);
+            self.wait_for_gpu();
+            self.reserve_render_resources(game.project.scenes().any(|s| s.graphics.gi || s.graphics.ao))?;
+        }
         Ok(())
     }
 
@@ -2463,7 +2539,7 @@ impl Renderer {
         &mut self,
         scene: &Scene,
         view: &View,
-    ) -> Result<Option<Vec<bool>>, String> {
+    ) -> Result<Option<Vec<bool>>, FrameError> {
         let resident_pixels = self.gpu_pixels();
         let resident_textures = self.gpu_textures();
         let Some(stream) = self.tile_stream.as_mut() else {
@@ -2471,6 +2547,49 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height as f32;
         let plan = stream.plan(scene, view, aspect);
+        if stream.uses_planes() {
+            let batch = stream.upload_batch;
+            let mut writes = 0;
+            let result = stream.fill_planes(&plan.required, |id, rgba| {
+                let slot = self.textures.get(&id).ok_or("Missing reserved tile texture")?;
+                let [width, height] = slot.dimensions;
+                // Bound each padded copy by the vendored upload pool's 1 MiB limit.
+                let row = width * 4;
+                let rows = if direct_tile_upload(self.adapter_backend) {
+                    height
+                } else {
+                    UPLOAD_CHUNK as u32 / row.next_multiple_of(256)
+                };
+                for (i, chunk) in rgba.chunks((rows * row) as usize).enumerate() {
+                    if writes == batch {
+                        self.queue.submit([]);
+                        let _ = self.device.poll(wgpu::Maintain::Wait);
+                        writes = 0;
+                    }
+                    let y = i as u32 * rows;
+                    let mut copy = slot.storage.as_image_copy();
+                    copy.origin.y = y;
+                    self.queue.write_texture(
+                        copy, chunk,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0, bytes_per_row: Some(row), rows_per_image: None,
+                        },
+                        wgpu::Extent3d { width, height: rows.min(height - y), depth_or_array_layers: 1 },
+                    );
+                    writes += 1;
+                }
+                Ok(())
+            });
+            if let Err((id, message)) = result {
+                stream.cancel_plan(plan);
+                return Err(FrameError::Tile(id, message));
+            }
+            let active = plan.required.iter().map(|id| self.textures[id].pixels).sum();
+            let reserved = self.textures.iter().filter(|(id, _)| stream.manages(**id))
+                .map(|(_, texture)| texture.pixels).sum();
+            stream.publish(&plan, active, reserved);
+            return Ok(Some(stream.recycle_plan(plan)));
+        }
         let mut staged = Vec::new();
         let mut staging_pixels = resident_pixels;
         let mut peak_managed = self
@@ -2747,7 +2866,7 @@ impl Renderer {
                         self.render_scene(&scene, &view, None, RenderMode::Game {
                             quad_slot: Some(slot),
                             retain_matching_pixels: false,
-                        })?;
+                        }).map_err(FrameError::into_message)?;
                     }
                     Ok(())
                 } else {
@@ -2772,7 +2891,7 @@ impl Renderer {
     }
 
     #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
-    fn reserve_render_resources(&self, transport_expected: bool) -> Result<(), String> {
+    fn reserve_render_resources(&mut self, transport_expected: bool) -> Result<(), String> {
         let transport_upload = if transport_expected || self.transport.is_some() {
             #[cfg(test)]
             let rows = self.transport_rows;
@@ -2804,6 +2923,24 @@ impl Renderer {
         if let Some(field) = &self.radiance_cascades {
             slots.push(field.upload_capacity_bytes());
             slots.extend([64; 4]); // each cascade and resolve parameter uniform
+        }
+        if let Some(stream) = &mut self.tile_stream
+            && stream.uses_planes()
+        {
+            slots.retain(|size| *size != 0);
+            let mut largest = 0;
+            let mut writes = 0;
+            for (_, [width, height], _) in stream.plane_slots() {
+                let pitch = (width * 4).next_multiple_of(256) as usize;
+                largest = largest.max((pitch * height as usize).min(UPLOAD_CHUNK));
+                writes += (height as usize).div_ceil(UPLOAD_CHUNK / pitch);
+            }
+            let batch = writes.min(slots.remaining_capacity());
+            if batch == 0 {
+                return Err("No upload capacity for streamed tiles".into());
+            }
+            stream.upload_batch = batch;
+            slots.extend(std::iter::repeat_n(largest as u64, batch));
         }
         self.device.reserve_frame_resources(2, self.draw.order.capacity(), &slots)
     }
@@ -2942,6 +3079,18 @@ impl Renderer {
         unchanged: bool,
         retain_matching_pixels: bool,
     ) -> Result<(), String> {
+        self.try_present_game(scene, view, unchanged, retain_matching_pixels)
+            .map_err(FrameError::into_message)
+    }
+
+    /// Present a game frame with distinct errors for unavailable tile data.
+    pub fn try_present_game(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        unchanged: bool,
+        retain_matching_pixels: bool,
+    ) -> Result<(), FrameError> {
         if self.is_device_lost() {
             return Err("Graphics device lost".into());
         }
@@ -3151,7 +3300,7 @@ impl Renderer {
             view,
             selected.and_then(|id| id.parse().ok()),
             RenderMode::Game { quad_slot: None, retain_matching_pixels: false },
-        )
+        ).map_err(FrameError::into_message)
     }
 
     /// Draw authored geometry and materials. The editor composites its own guides after this pass.
@@ -3162,7 +3311,7 @@ impl Renderer {
         selected: Option<Uuid>,
         hidden: &[Uuid],
     ) -> Result<(), String> {
-        self.render_scene(scene, view, selected, RenderMode::Editor { hidden })
+        self.render_scene(scene, view, selected, RenderMode::Editor { hidden }).map_err(FrameError::into_message)
     }
 
     /// Allows comparison with the authored built-in material on the same device.
@@ -3332,7 +3481,7 @@ impl Renderer {
         view: &View,
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         if let Some(profiler) = &mut self.profiler {
             profiler.cpu = profiling::CpuRenderProfile {
@@ -3398,7 +3547,7 @@ impl Renderer {
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
         camera_output: Option<(&wgpu::Texture, &wgpu::TextureView)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         // Camera textures alternate bind groups with each completed composition.
         // Reuse preloaded bundles or record directly for these views.
         let bundle_compilation = if self.bundle_compilation == draw_bundle::Compilation::Adaptive
@@ -6190,7 +6339,8 @@ mod tests {
             tilemap::{Layer, Tile},
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        const SIDE: usize = 128;
+        // Exercise the unaligned row and split-upload path under the allocation audit.
+        const SIDE: usize = if cfg!(feature = "render-allocation-audit") { 513 } else { 128 };
         let [left, near, far, shared] = std::array::from_fn(|_| Uuid::new_v4());
         let mut project = Project::new("Streamed tiles".into(), "empty").unwrap();
         project.settings.two_dimensional = true;
@@ -6293,6 +6443,68 @@ mod tests {
         assert_eq!(recovery.tile_stream_metrics().unwrap().prepared_frames, 1);
         recovery.render(scene, &camera(-31.5), None).unwrap();
         assert_eq!(recovery.pixels().unwrap(), preserved);
+
+        // Version 2 loads the original sprite and reserves the three tile
+        // slots without reading a single plane. Camera reversals reuse them.
+        let mut data = crate::package::native_tile_data(
+            crate::package::PLAYER_TILE_PLANES.as_bytes(), &game,
+        ).unwrap().unwrap();
+        let path = std::env::temp_dir().join(format!("mir-stream-{}.mir", Uuid::new_v4()));
+        std::fs::write(&path, &data).unwrap();
+        let disk = crate::package::read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let mut planes = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        planes.load_streamed_textures(&disk).unwrap();
+        assert_eq!(disk.archived_texture_reads(), Some((0, 0)));
+        let slots = [left, near, far].map(|id| planes.textures[&id].storage.clone());
+        for x in [-31.5, 64.5, -7.5, -31.5, 64.5] {
+            let view = camera(x);
+            eager.render(scene, &view, None).unwrap();
+            #[cfg(feature = "render-allocation-audit")]
+            {
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = planes.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    planes.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                assert_eq!(sample.count_total, 0);
+                let after = wgpu::hal::resource_audit::snapshot();
+                let requests = std::array::from_fn::<_, 19, _>(|i| after[i] - before[i]);
+                println!("plane_upload x={x} calls={} bytes={} hal={requests:?}", sample.count_total, sample.bytes_total);
+            }
+            planes.render(scene, &view, None).unwrap();
+            assert_eq!(planes.pixels().unwrap(), eager.pixels().unwrap());
+            assert_eq!(slots, [left, near, far].map(|id| planes.textures[&id].storage.clone()));
+        }
+        assert_eq!(disk.archived_texture_reads(), Some((3, (3 * SIDE * SIDE * 4) as u64)));
+        drop(planes);
+        drop(disk);
+
+        let mut ids = [left, near, far];
+        ids.sort_unstable();
+        let start: usize = ids.iter().map(|&id| game.texture_bytes(id).unwrap().len()).sum();
+        data[start + ids.binary_search(&far).unwrap() * SIDE * SIDE * 4] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        let disk = crate::package::read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let mut planes = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        planes.load_streamed_textures(&disk).unwrap();
+        planes.render(scene, &camera(-31.5), None).unwrap();
+        let previous = planes.pixels().unwrap();
+        let broken_view = camera(64.5);
+        let failure = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                assert!(matches!(planes.prepare_streamed_tiles(scene, &broken_view),
+                    Err(FrameError::Tile(id, "Damaged tile plane")) if id == far));
+            }
+        });
+        assert_eq!(failure.count_total, 0);
+        assert!(planes.render(scene, &broken_view, None).is_err());
+        assert_eq!(planes.pixels().unwrap(), previous);
+        planes.render(scene, &camera(-31.5), None).unwrap();
+        assert_eq!(planes.pixels().unwrap(), previous);
+        drop(planes);
+        drop(disk);
+        std::fs::remove_file(path).unwrap();
+
     }
 
     #[test]

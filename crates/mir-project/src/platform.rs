@@ -434,7 +434,7 @@ pub(crate) mod tests {
     #[test]
     fn native_bundles_store_tile_resources_on_disk_with_capable_templates() {
         use mir_engine::{
-            package::{PLAYER_MAP_FX_CAPABILITY, PLAYER_TILE_ARCHIVE, read_native_game},
+            package::{PLAYER_MAP_FX_CAPABILITY, PLAYER_TILE_ARCHIVE, PLAYER_TILE_PLANES, read_native_game},
             texture::TextureAsset,
             tilemap::{Layer, Tile},
         };
@@ -455,14 +455,15 @@ pub(crate) mod tests {
             texture: Some(id),
             region: None,
         });
-        for (platform, path) in [
-            (Platform::Linux, "Game/game.mir"),
-            (Platform::Mac, "Game.app/Contents/Resources/game.mir"),
+        for (platform, path, capability) in [
+            (Platform::Linux, "Game/game.mir", PLAYER_TILE_ARCHIVE),
+            (Platform::Linux, "Game/game.mir", PLAYER_TILE_PLANES),
+            (Platform::Mac, "Game.app/Contents/Resources/game.mir", PLAYER_TILE_PLANES),
         ] {
             let destination = tempfile::tempdir().unwrap();
             let mut player = header(platform);
             player.extend_from_slice(PLAYER_MAP_FX_CAPABILITY.as_bytes());
-            player.extend_from_slice(PLAYER_TILE_ARCHIVE.as_bytes());
+            player.extend_from_slice(capability.as_bytes());
             let output = publish(
                 &project,
                 source.path(),
