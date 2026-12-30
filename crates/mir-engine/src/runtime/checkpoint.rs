@@ -679,14 +679,41 @@ pub fn restore(
     game: &str,
     bytes: &[u8],
 ) -> Result<(u64, Trace, Runtime), String> {
-    let envelope = read_envelope(bytes)?;
+    restore_slot(project, game, bytes).map_err(|failure| match failure {
+        SlotFailure::Damaged(message) | SlotFailure::Protected(message) => message,
+    })
+}
+
+/// Only an invalid outer envelope can be moved to a damaged-save backup.
+/// A valid envelope may contain a newer or otherwise incompatible game.
+#[derive(Debug)]
+pub enum SlotFailure {
+    Damaged(String),
+    Protected(String),
+}
+
+/// Check the envelope once and retain its classification even when replay fails.
+pub fn restore_slot(
+    project: &Project,
+    game: &str,
+    bytes: &[u8],
+) -> Result<(u64, Trace, Runtime), SlotFailure> {
+    let envelope = read_envelope(bytes).map_err(SlotFailure::Damaged)?;
+    restore_payload(project, game, &envelope.payload).map_err(SlotFailure::Protected)
+}
+
+fn restore_payload(
+    project: &Project,
+    game: &str,
+    payload: &str,
+) -> Result<(u64, Trace, Runtime), String> {
     let parse = |error: serde_json::Error| error.to_string();
-    let header: Header = serde_json::from_str(&envelope.payload).map_err(parse)?;
+    let header: Header = serde_json::from_str(payload).map_err(parse)?;
     if header.version == SAVE_VERSION {
-        let progress: super::progress::Progress = serde_json::from_str(&envelope.payload).map_err(parse)?;
+        let progress: super::progress::Progress = serde_json::from_str(payload).map_err(parse)?;
         return Ok((progress.generation, Trace::default(), progress.restore(project)?));
     }
-    restore_legacy(project, game, &envelope.payload, header.version)
+    restore_legacy(project, game, payload, header.version)
 }
 
 /// Migrates an existing legacy-layout checkpoint to an explicitly supplied CanonicalV1 project.
@@ -883,6 +910,17 @@ mod tests {
         assert_eq!(live.ticks, 0);
         assert!(live.runs.is_empty());
         assert_eq!(live.runs.as_ptr(), original);
+    }
+
+    #[test]
+    fn slot_failure_protects_intact_but_incompatible_payloads() {
+        let project = Project::new("Recovery".into(), "empty").unwrap();
+        let game = game_id(&project).unwrap();
+        let world = Runtime::new(&project).unwrap();
+        let bytes = encode(&game, 1, &Trace::default(), &world).unwrap();
+        assert!(matches!(restore_slot(&project, "other", &bytes), Err(SlotFailure::Protected(_))));
+        let truncated = &bytes[..bytes.len() / 2];
+        assert!(matches!(restore_slot(&project, &game, truncated), Err(SlotFailure::Damaged(_))));
     }
 
     #[test]

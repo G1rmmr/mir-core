@@ -210,8 +210,11 @@ impl Slot {
     }
 
     pub fn load(&mut self, project: &Project) -> Result<Option<Runtime>, String> {
-        let mut errors = Vec::new();
-        let mut damaged = Vec::new();
+        // At most one diagnostic and one damaged index per slot.
+        let mut errors = [String::new(), String::new()];
+        let mut error_count = 0;
+        let mut damaged = [0; 2];
+        let mut damaged_count = 0;
         let mut protected = [false; 2];
         let mut best = None;
         for index in 0..2 {
@@ -220,7 +223,8 @@ impl Slot {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    errors.push(format!("{}: {error}", path.display()));
+                    errors[error_count] = format!("{}: {error}", path.display());
+                    error_count += 1;
                     protected[index] = true;
                     continue;
                 }
@@ -228,27 +232,37 @@ impl Slot {
             let bytes = match self.encoder.read_slot(file) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    errors.push(format!("{}: {error}", path.display()));
+                    errors[error_count] = format!("{}: {error}", path.display());
+                    error_count += 1;
                     protected[index] = true;
                     continue;
                 }
             };
-            match checkpoint::restore(project, &self.game, bytes) {
+            match checkpoint::restore_slot(project, &self.game, bytes) {
                 Ok((generation, trace, runtime)) => {
                     if best.as_ref().is_none_or(|(old, _, _, _)| generation > *old) {
                         best = Some((generation, index, trace, runtime));
                     }
                 }
-                Err(error) => {
-                    errors.push(format!("{}: {error}", path.display()));
-                    if checkpoint::is_damaged(bytes) {
-                        damaged.push(index);
-                    } else {
-                        protected[index] = true;
-                    }
+                Err(failure) => {
+                    let error = match failure {
+                        checkpoint::SlotFailure::Damaged(error) => {
+                            damaged[damaged_count] = index;
+                            damaged_count += 1;
+                            error
+                        }
+                        checkpoint::SlotFailure::Protected(error) => {
+                            protected[index] = true;
+                            error
+                        }
+                    };
+                    errors[error_count] = format!("{}: {error}", path.display());
+                    error_count += 1;
                 }
             }
         }
+        let errors = &errors[..error_count];
+        let damaged = &damaged[..damaged_count];
         self.protected = protected;
         if let Some((generation, index, trace, runtime)) = best {
             for error in errors {
@@ -265,7 +279,7 @@ impl Slot {
             Err(format!("No compatible save. {}", errors.join(" | ")))
         } else {
             if !damaged.is_empty() {
-                let backup = self.publication.backup(&damaged).map_err(|error| {
+                let backup = self.publication.backup(damaged).map_err(|error| {
                     format!("Could not back up damaged saves: {error}. {}", errors.join(" | "))
                 })?;
                 eprintln!("Damaged saves moved to {}. Starting with empty slots. {}", backup.display(), errors.join(" | "));
