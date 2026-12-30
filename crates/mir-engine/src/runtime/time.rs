@@ -502,9 +502,11 @@ impl Time {
     /// a timer's crossings in one tick go out together before the next timer's. One-shot
     /// timers end; repeating ones move their due time by whole periods.
     fn expire(&mut self, events: &mut events::TickEvents) {
-        let mut index = 0;
-        while index < self.timers.len() {
-            let timer = self.timers[index];
+        // The write cursor never overtakes the reader. Keep firing in start order,
+        // moving each survivor at most once, even if every other timer expires.
+        let mut kept = 0;
+        for index in 0..self.timers.len() {
+            let mut timer = self.timers[index];
             let now = self.now(timer.clock);
             let definition = self.defs[usize::from(timer.def)];
             let mut due = timer.due;
@@ -527,13 +529,15 @@ impl Time {
                 }
                 due += timer.period;
             }
-            if ended {
-                self.timers.remove(index);
-            } else {
-                self.timers[index].due = due;
-                index += 1;
+            if !ended {
+                if kept != index || timer.due != due {
+                    timer.due = due;
+                    self.timers[kept] = timer;
+                }
+                kept += 1;
             }
         }
+        self.timers.truncate(kept);
     }
 }
 
@@ -804,8 +808,10 @@ impl Runtime {
             }
         }
         self.time.requests.clear();
-        let mut index = 0;
-        while index < self.time.tweens.len() {
+        // Apply all property writes in their original order, including the final
+        // value of a completed tween, before discarding the unused tail.
+        let mut kept = 0;
+        for index in 0..self.time.tweens.len() {
             let tween = self.time.tweens[index];
             let spec = tween.spec;
             let span = u64::from(spec.ticks) * 1000;
@@ -834,18 +840,21 @@ impl Runtime {
                 }
             }
             let alive = self.write_tween(&tween, value);
-            if done || !alive {
-                self.time.tweens.remove(index);
-            } else {
-                index += 1;
+            if alive && !done {
+                if kept != index {
+                    self.time.tweens[kept] = tween;
+                }
+                kept += 1;
             }
         }
+        self.time.tweens.truncate(kept);
         self.report_time_overflow();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod expiry;
     use super::*;
     use crate::{
         Entity, Project, UiKind,
