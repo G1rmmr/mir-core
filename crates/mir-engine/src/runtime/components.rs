@@ -1,8 +1,8 @@
 //! Runtime storage for user-defined components. Each field has a packed column: typed for
 //! numbers, booleans and strings, JSON values for the structured types (vectors, colors,
 //! references, enums and lists). Prepare string and list capacity at load and keep
-//! inactive rows as spares. Nullable references changing shape and nested list
-//! items removed on shrink can still need new backing storage.
+//! inactive rows as spares. Structured columns park string buffers
+//! when references become null or lists shrink, within the preparation budget.
 //!
 //! Maps of component values (script drafts, carry slots, presentation entities) park the
 //! entries of components an entity lost in a [`ComponentSpares`] pool and take them back
@@ -20,7 +20,7 @@ enum Column {
     Number(Vec<Number>),
     Boolean(Vec<bool>),
     Text(Vec<String>),
-    Json(Vec<Value>),
+    Json(Vec<Value>, Vec<String>),
 }
 
 type Fields = BTreeMap<String, Value>;
@@ -207,13 +207,92 @@ fn copy_value(from: &Value, to: &mut Value) {
     }
 }
 
+// A single field has a single string bound, including each list item.
+// Keep unused buffers outside the JSON value so null and list length remain
+// observable without exposing spare entries to scripts or serialization.
+fn prepare_strings(
+    values: &[Value],
+    kind: &FieldType,
+    idle: &mut Vec<String>,
+    budget: &mut Preparation,
+) {
+    let (item, count) = match kind {
+        FieldType::List { item, max } => (item.as_ref(), usize::from(*max)),
+        FieldType::Entity | FieldType::Asset(_) => (kind, 1),
+        _ => return,
+    };
+    let bytes = match item {
+        FieldType::String => 4096,
+        FieldType::Enum(labels) => labels.iter().map(String::len).max().unwrap_or(0),
+        FieldType::Asset(crate::AssetKind::Sound) => 1024,
+        FieldType::Entity | FieldType::Asset(_) => 36,
+        _ => return,
+    };
+    let total = values.len().saturating_mul(count);
+    let active: usize = values
+        .iter()
+        .map(|v| match v {
+            Value::Array(items) => items.iter().filter(|i| i.is_string()).count(),
+            Value::String(_) => 1,
+            _ => 0,
+        })
+        .sum();
+    let missing = total.saturating_sub(active + idle.len());
+    let slots = total.saturating_sub(idle.capacity());
+    let cost = slots
+        .saturating_mul(size_of::<String>())
+        .saturating_add(missing.saturating_mul(bytes));
+    if budget.spend(cost) {
+        idle.reserve_exact(total.saturating_sub(idle.len()));
+        idle.resize_with(idle.len() + missing, || String::with_capacity(bytes));
+    }
+}
+
+fn park_string(value: Value, idle: &mut Vec<String>) {
+    if let Value::String(mut text) = value
+        && idle.len() < idle.capacity()
+    {
+        text.clear();
+        idle.push(text);
+    }
+}
+
+fn truncate_entries(entries: &mut Vec<Value>, len: usize, idle: &mut Vec<String>) {
+    if idle.capacity() == 0 {
+        entries.truncate(len);
+        return;
+    }
+    while entries.len() > len {
+        park_string(entries.pop().unwrap(), idle);
+    }
+}
+
+fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) {
+    match (from, to) {
+        (Value::Array(src), Value::Array(dst)) => {
+            truncate_entries(dst, src.len(), idle);
+            dst.resize(src.len(), Value::Null);
+            for (src, dst) in src.iter().zip(dst) {
+                copy_structured(src, dst, idle);
+            }
+        }
+        (Value::String(src), dst @ Value::Null) => {
+            let mut text = idle.pop().unwrap_or_default();
+            text.push_str(src);
+            *dst = Value::String(text);
+        }
+        (Value::Null, dst @ Value::String(_)) => park_string(dst.take(), idle),
+        (src, dst) => copy_value(src, dst),
+    }
+}
+
 impl Column {
     fn new(kind: &FieldType, rows: usize) -> Self {
         match kind {
             FieldType::Number => Self::Number(Vec::with_capacity(rows)),
             FieldType::Boolean => Self::Boolean(Vec::with_capacity(rows)),
             FieldType::String => Self::Text(Vec::with_capacity(rows)),
-            _ => Self::Json(Vec::with_capacity(rows)),
+            _ => Self::Json(Vec::with_capacity(rows), Vec::new()),
         }
     }
     fn value(&self, row: usize) -> Value {
@@ -221,13 +300,13 @@ impl Column {
             Self::Number(v) => Value::Number(v[row].clone()),
             Self::Boolean(v) => Value::Bool(v[row]),
             Self::Text(v) => Value::String(v[row].clone()),
-            Self::Json(v) => v[row].clone(),
+            Self::Json(v, _) => v[row].clone(),
         }
     }
     fn copy_to(&self, row: usize, out: &mut Value) {
         match (self, &mut *out) {
             (Self::Text(v), Value::String(current)) => current.clone_from(&v[row]),
-            (Self::Json(v), out) => copy_value(&v[row], out),
+            (Self::Json(v, _), out) => copy_value(&v[row], out),
             _ => *out = self.value(row),
         }
     }
@@ -249,14 +328,14 @@ impl Column {
                     v.push(s.clone());
                 }
             }
-            (Self::Json(v), value) => {
+            (Self::Json(v, idle), value) => {
                 if let Some((current, rest)) = v[row..].split_first_mut() {
                     // A new member is appended after the live prefix. For an
                     // update, later rows may still belong to other entities.
                     if inserting {
                         reuse_list(value, current, rest.iter_mut());
                     }
-                    copy_value(value, current);
+                    copy_structured(value, current, idle);
                 } else {
                     v.push(value.clone());
                 }
@@ -276,7 +355,7 @@ impl Column {
                 v.swap_remove(row);
             }
             Self::Text(v) => v.swap(row, live),
-            Self::Json(v) => v.swap(row, live),
+            Self::Json(v, _) => v.swap(row, live),
         }
     }
 }
@@ -291,7 +370,7 @@ impl Table {
         for (key, column) in &self.fields {
             if let Some(value) = fields.get_mut(key) {
                 if !spares.is_empty()
-                    && let Column::Json(items) = column
+                    && let Column::Json(items, _) = column
                 {
                     // Match each field independently. One component may hold
                     // several lists with different lengths.
@@ -352,9 +431,9 @@ impl Column {
                     to.extend(from[to.len()..].iter().cloned());
                 }
             }
-            (Self::Json(to), Self::Json(from)) => {
+            (Self::Json(to, idle), Self::Json(from, _)) => {
                 for (from, to) in from.iter().zip(to.iter_mut()) {
-                    copy_value(from, to);
+                    copy_structured(from, to, idle);
                 }
                 if to.len() < from.len() {
                     to.extend(from[to.len()..].iter().cloned());
@@ -498,7 +577,7 @@ impl Components {
                         {
                             v.push(values[key].as_str().unwrap().to_owned());
                         }
-                        Column::Json(v)
+                        Column::Json(v, _)
                             if v.len() < table.prepared_rows
                                 && preparation.spend(payload(&values[key])) =>
                         {
@@ -524,7 +603,7 @@ impl Components {
                             preparation.text(s, 4096);
                         }
                     }
-                    Column::Json(v) => {
+                    Column::Json(v, _) => {
                         let cost = payload(&field.default);
                         while v.len() < table.prepared_rows && preparation.spend(cost) {
                             v.push(field.default.clone());
@@ -534,6 +613,19 @@ impl Components {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        // Spend only what remains after preparing the existing column data.
+        for (name, table) in &mut self.tables {
+            for (key, column) in &mut table.fields {
+                if let Column::Json(values, idle) = column {
+                    prepare_strings(
+                        values,
+                        &definitions[name].fields[key].kind,
+                        idle,
+                        &mut preparation,
+                    );
                 }
             }
         }
@@ -729,7 +821,7 @@ impl Components {
     /// The committed structured value in `component.field` of `handle`.
     pub(crate) fn json(&self, handle: EntityId, component: &str, field: &str) -> Option<&Value> {
         match self.column(handle, component, field)? {
-            (Column::Json(values), row) => Some(&values[row]),
+            (Column::Json(values, _), row) => Some(&values[row]),
             _ => None,
         }
     }
@@ -777,8 +869,8 @@ impl Components {
                 }
             }
             (Column::Boolean(values), FieldValue::Boolean(b)) => values[row] = b,
-            (Column::Json(values), FieldValue::Vec2(v)) => put(&mut values[row], &v),
-            (Column::Json(values), FieldValue::Color(c)) => put(&mut values[row], &c),
+            (Column::Json(values, _), FieldValue::Vec2(v)) => put(&mut values[row], &v),
+            (Column::Json(values, _), FieldValue::Color(c)) => put(&mut values[row], &c),
             _ => return false,
         }
         true
@@ -802,22 +894,25 @@ impl Components {
             let start = start as usize;
             std::str::from_utf8(&text[start..start + usize::from(len)]).expect("validated text")
         };
-        fn put_text(slot: &mut Value, value: &str, kind: &FieldType) {
+        fn put_text(slot: &mut Value, idle: &mut Vec<String>, value: &str, kind: &FieldType) {
             if value.is_empty() && *kind == FieldType::Asset(crate::AssetKind::Sound) {
-                *slot = Value::Null;
+                park_string(slot.take(), idle);
             } else if let Value::String(current) = slot {
                 current.clear();
                 current.push_str(value);
             } else {
-                *slot = Value::String(value.to_owned());
+                let mut text = idle.pop().unwrap_or_default();
+                text.push_str(value);
+                *slot = Value::String(text);
             }
         }
-        fn put_id(slot: &mut Value, id: uuid::Uuid) {
+        fn put_id(slot: &mut Value, idle: &mut Vec<String>, id: uuid::Uuid) {
             if id.is_nil() {
-                *slot = Value::Null;
+                park_string(slot.take(), idle);
             } else {
                 put_text(
                     slot,
+                    idle,
                     id.hyphenated()
                         .encode_lower(&mut uuid::Uuid::encode_buffer()),
                     &FieldType::Entity,
@@ -829,18 +924,33 @@ impl Components {
                 values[row].clear();
                 values[row].push_str(read_text(start, len));
             }
-            (Column::Json(values), FieldValue::Text { start, len }, _) => {
-                put_text(&mut values[row], read_text(start, len), kind);
+            (Column::Json(values, idle), FieldValue::Text { start, len }, _) => {
+                put_text(&mut values[row], idle, read_text(start, len), kind);
             }
-            (Column::Json(values), FieldValue::Reference(id), _) => put_id(&mut values[row], id),
-            (Column::Json(values), FieldValue::ListLength(len), FieldType::List { item, .. }) => {
-                item.resize_list_entries(
-                    values[row].as_array_mut().expect("validated list"),
-                    usize::from(len),
-                );
+            (Column::Json(values, idle), FieldValue::Reference(id), _) => {
+                put_id(&mut values[row], idle, id)
             }
             (
-                Column::Json(values),
+                Column::Json(values, idle),
+                FieldValue::ListLength(len),
+                FieldType::List { item, .. },
+            ) => {
+                let entries = values[row].as_array_mut().expect("validated list");
+                let len = usize::from(len);
+                truncate_entries(entries, len, idle);
+                if matches!(item.as_ref(), FieldType::String | FieldType::Enum(_)) {
+                    while entries.len() < len && !idle.is_empty() {
+                        let mut text = idle.pop().unwrap();
+                        if let FieldType::Enum(options) = item.as_ref() {
+                            text.push_str(&options[0]);
+                        }
+                        entries.push(Value::String(text));
+                    }
+                }
+                item.resize_list_entries(entries, len);
+            }
+            (
+                Column::Json(values, idle),
                 FieldValue::ListItem { index, value },
                 FieldType::List { item, .. },
             ) => {
@@ -849,8 +959,10 @@ impl Components {
                 match value {
                     FieldItem::Number(number) => *slot = Value::from(number),
                     FieldItem::Boolean(boolean) => *slot = Value::Bool(boolean),
-                    FieldItem::Text { start, len } => put_text(slot, read_text(start, len), item),
-                    FieldItem::Reference(id) => put_id(slot, id),
+                    FieldItem::Text { start, len } => {
+                        put_text(slot, idle, read_text(start, len), item)
+                    }
+                    FieldItem::Reference(id) => put_id(slot, idle, id),
                 }
             }
             _ => unreachable!("validated field edit"),
@@ -879,10 +991,147 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn structured_edits_reuse_removed_text_and_nullable_references() {
+        use crate::script_vm::{FieldItem, FieldValue};
+        let list = FieldType::List {
+            item: Box::new(FieldType::String),
+            max: 2,
+        };
+        let definitions = BTreeMap::from([(
+            "Tag".into(),
+            ComponentDefinition {
+                fields: BTreeMap::from([
+                    (
+                        "labels".into(),
+                        FieldDefinition {
+                            kind: list.clone(),
+                            default: json!([]),
+                        },
+                    ),
+                    (
+                        "link".into(),
+                        FieldDefinition {
+                            kind: FieldType::Entity,
+                            default: Value::Null,
+                        },
+                    ),
+                ]),
+            },
+        )]);
+        let mut entity = Entity::ui_control(crate::UiKind::Label, [0.; 3]);
+        entity.components =
+            serde_json::from_value(json!({"Tag":{"labels":[], "link":null}})).unwrap();
+        let mut store = Components::new(
+            std::slice::from_ref(&entity),
+            &definitions,
+            &BTreeMap::new(),
+            true,
+        );
+        let mut ids = GenerationalPool::new(1);
+        let id = ids.insert(()).unwrap();
+        store.replace(id, &entity.components).unwrap();
+        store.prepare_columns(&definitions, &[], true);
+        let text = "x".repeat(4096);
+        let target = entity.id.to_string();
+        let initial = entity.components.clone();
+        let mut full = initial.clone();
+        full.get_mut("Tag")
+            .unwrap()
+            .insert("labels".into(), json!(["one", "two"]));
+        full.get_mut("Tag")
+            .unwrap()
+            .insert("link".into(), json!(target));
+        let sample = allocation_counter::measure(|| {
+            for _ in 0..3 {
+                store.set_structured_field(
+                    id,
+                    "Tag",
+                    "labels",
+                    &list,
+                    FieldValue::ListLength(2),
+                    &[],
+                );
+                for index in 0..2 {
+                    assert_eq!(
+                        store.json(id, "Tag", "labels").unwrap()[usize::from(index)].as_str(),
+                        Some("")
+                    );
+                    store.set_structured_field(
+                        id,
+                        "Tag",
+                        "labels",
+                        &list,
+                        FieldValue::ListItem {
+                            index,
+                            value: FieldItem::Text {
+                                start: 0,
+                                len: 4096,
+                            },
+                        },
+                        text.as_bytes(),
+                    );
+                }
+                store.set_structured_field(
+                    id,
+                    "Tag",
+                    "link",
+                    &FieldType::Entity,
+                    FieldValue::Reference(entity.id),
+                    &[],
+                );
+                assert_eq!(
+                    store.json(id, "Tag", "link").unwrap().as_str(),
+                    Some(target.as_str())
+                );
+                assert_eq!(
+                    store.json(id, "Tag", "labels").unwrap()[1].as_str(),
+                    Some(text.as_str())
+                );
+                store.set_structured_field(
+                    id,
+                    "Tag",
+                    "labels",
+                    &list,
+                    FieldValue::ListLength(0),
+                    &[],
+                );
+                store.set_structured_field(
+                    id,
+                    "Tag",
+                    "link",
+                    &FieldType::Entity,
+                    FieldValue::Reference(uuid::Uuid::nil()),
+                    &[],
+                );
+                assert!(store.json(id, "Tag", "link").unwrap().is_null());
+                assert!(
+                    store
+                        .json(id, "Tag", "labels")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+                store.replace(id, &full).unwrap();
+                assert_eq!(
+                    store.json(id, "Tag", "labels").unwrap(),
+                    &full["Tag"]["labels"]
+                );
+                store.replace(id, &initial).unwrap();
+            }
+        });
+        eprintln!(
+            "allocations={} bytes={}",
+            sample.count_total, sample.bytes_total
+        );
+        assert_eq!(sample.count_total, 0);
+    }
+
+    #[test]
     fn list_reuse_never_takes_a_buffer_from_another_live_row() {
         let short = json!(["a"]);
         let long = json!(["b", "keep"]);
-        let mut column = Column::Json(vec![short.clone(), long.clone()]);
+        let mut column = Column::Json(vec![short.clone(), long.clone()], Vec::new());
         // The next row has the desired length but is still live.
         column.write(0, &json!(["x", "y"]), false);
         assert_eq!(column.value(1), long);
@@ -892,7 +1141,7 @@ mod tests {
         column.remove(0, 1);
         column.remove(0, 0);
         let second_buffer = |column: &Column, row: usize| {
-            let Column::Json(values) = column else {
+            let Column::Json(values, _) = column else {
                 unreachable!()
             };
             values[row][1].as_str().unwrap().as_ptr()
