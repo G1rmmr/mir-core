@@ -231,6 +231,22 @@ pub enum Command {
         #[serde(default)]
         velocity: [f32; 2],
     },
+    /// Reserve the entire batch at the same location, then deduct the total cost once.
+    /// If funds or slots are insufficient, nothing is charged or spawned.
+    SpawnPaidBatch {
+        prefab: Uuid,
+        count: u16,
+        variable: Uuid,
+        cost: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<Uuid>,
+        #[serde(default)]
+        offset: [f32; 2],
+        #[serde(default)]
+        rotation: f32,
+        #[serde(default)]
+        velocity: [f32; 2],
+    },
     /// Changes an entity's parent at the start of the next tick, keeping its local
     /// transform. Refused for entities with a body, cycles, unknown entities and non-root
     /// nodes of a spawned instance.
@@ -315,7 +331,7 @@ impl Command {
     /// The prefab this command spawns, if any.
     pub fn prefab(&self) -> Option<Uuid> {
         match self {
-            Self::SpawnPrefab { prefab, .. } => Some(*prefab),
+            Self::SpawnPrefab { prefab, .. } | Self::SpawnPaidBatch { prefab, .. } => Some(*prefab),
             _ => None,
         }
     }
@@ -491,6 +507,11 @@ pub(crate) fn validate_command(command: Command, scene: &Scene, project: &Projec
             crate::scene_graph::additive_scenes(project, scene.id).contains(&target)
         }
         Command::SetPaused { .. } => true,
+        Command::SpawnPaidBatch { prefab, count, variable, cost, anchor, offset, rotation, velocity } => {
+            count > 0 && project.prefabs.get(&prefab).is_some_and(|p| count <= p.max_instances)
+                && valid_value(cost) && cost > 0. && project.settings.game_variables.contains_key(&variable)
+                && validate_command(Command::SpawnPrefab { prefab, anchor, offset, rotation, velocity }, scene, project)
+        }
         Command::SpawnPrefab {
             prefab,
             anchor,

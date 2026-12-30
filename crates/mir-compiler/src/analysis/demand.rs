@@ -70,7 +70,12 @@ pub(super) fn collect(
                 });
         let wait_cycle = group.iter().any(|s| s.wait_cycle);
         let repeats = |s: &&SpawnSource| s.repeats || s.wait_cycle || persistent;
-        let repeated_requests = group.iter().copied().filter(repeats).count();
+        let repeated_requests = group
+            .iter()
+            .copied()
+            .filter(repeats)
+            .map(|s| usize::from(s.batch_size))
+            .sum::<usize>();
         let repeating_producers = group
             .iter()
             .copied()
@@ -81,7 +86,11 @@ pub(super) fn collect(
         let one_shot_requests = if dynamic {
             0
         } else {
-            group.len() - repeated_requests
+            group
+                .iter()
+                .map(|s| usize::from(s.batch_size))
+                .sum::<usize>()
+                - repeated_requests
         };
         let settings = first
             .scene
@@ -103,11 +112,12 @@ pub(super) fn collect(
             .copied()
             .filter(repeats)
             .map(|source| {
-                if source.wait_cycle {
-                    mir_engine::logic_graph::MAX_NODE_VISITS_PER_TICK
-                } else {
-                    1
-                }
+                usize::from(source.batch_size)
+                    * if source.wait_cycle {
+                        mir_engine::logic_graph::MAX_NODE_VISITS_PER_TICK
+                    } else {
+                        1
+                    }
             })
             .sum::<usize>();
         let maximum_requests = if dynamic {
@@ -121,7 +131,13 @@ pub(super) fn collect(
         };
         let risk_id = if dynamic {
             Some("dynamic_spawn_demand_unproven")
-        } else if replaces_oldest_effect && capacity.is_some_and(|n| n > 0) {
+        } else if capacity.is_some_and(|n| {
+            n > 0
+                && (replaces_oldest_effect
+                    || group
+                        .iter()
+                        .all(|s| s.atomic_charge && usize::from(s.batch_size) <= n))
+        }) {
             None
         } else if let Some(maximum) = maximum_requests {
             capacity

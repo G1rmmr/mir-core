@@ -1205,7 +1205,7 @@ fn uses_scene_world_targets(project: &Project) -> bool {
         };
         let command_target = |command| match command {
             Command::ApplyForce { entity, .. } | Command::ApplyImpulse { entity, .. } => Some(entity),
-            Command::SpawnPrefab { anchor, .. } => anchor,
+            Command::SpawnPrefab { anchor, .. } | Command::SpawnPaidBatch { anchor, .. } => anchor,
             Command::StartTimer { target, .. } | Command::CancelTimer { target, .. } => target,
             _ => None,
         };

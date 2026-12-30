@@ -20,6 +20,8 @@ pub struct SpawnSource {
     pub operation: String,
     pub scene: Option<Uuid>,
     pub producer: Option<Uuid>,
+    pub batch_size: u16,
+    pub atomic_charge: bool,
     pub repeats: bool,
     pub wait_cycle: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +44,8 @@ impl SpawnSource {
             operation: operation.to_owned(),
             scene: None,
             producer: None,
+            batch_size: 1,
+            atomic_charge: false,
             repeats: false,
             wait_cycle: false,
             target_id,
@@ -124,7 +128,7 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
                     pools.get(&prototype).copied(),
                     Some("spawn_demand_unproven"),
                 ),
-                Command::SpawnPrefab { prefab, .. } => (
+                Command::SpawnPrefab { prefab, .. } | Command::SpawnPaidBatch { prefab, .. } => (
                     "spawn_prefab",
                     prefab,
                     project.prefabs.get(&prefab).map(|pool| pool.max_instances),
@@ -144,6 +148,10 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
                 _ => return,
             };
             let mut source = SpawnSource::new(location(), operation, Some(target), slots);
+            if let Command::SpawnPaidBatch { count, .. } = command {
+                source.batch_size = count;
+                source.atomic_charge = true;
+            }
             source.scene = Some(scene.id);
             source.producer = Some(producer);
             source.repeats = repeats;
@@ -345,6 +353,81 @@ mod tests {
         project.flow.scenes[0].logic_graphs[0].nodes.reverse();
         project.flow.scenes.reverse();
         assert_eq!(collect(&project), sources);
+    }
+
+    #[test]
+    fn paid_batch_requires_all_sources_in_the_same_pool_to_be_safe() {
+        let mut project = Project::new("Costs".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let variable = Uuid::new_v4();
+        let prefab = Uuid::new_v4();
+        project.settings.game_variables.insert(
+            variable,
+            mir_engine::gameplay::Variable {
+                name: "credits".into(),
+                initial: 10.,
+            },
+        );
+        project.prefabs.insert(
+            prefab,
+            Prefab {
+                id: prefab,
+                name: "House".into(),
+                max_instances: 3,
+                entities: vec![Entity::empty("House", [0.; 3])],
+            },
+        );
+        let batch = Command::SpawnPaidBatch {
+            prefab,
+            variable,
+            count: 3,
+            cost: 4.,
+            anchor: None,
+            offset: [0.; 2],
+            rotation: 0.,
+            velocity: [0.; 2],
+        };
+        let cue = |command| Cue {
+            id: Uuid::new_v4(),
+            tick: 0,
+            action: Action::Gameplay { command },
+        };
+        project.scene.sequences.push(Sequence {
+            id: Uuid::new_v4(),
+            name: "Build".into(),
+            trigger: Trigger::ActionPressed {
+                action: "jump".into(),
+            },
+            repeat: true,
+            condition: None,
+            cues: vec![cue(batch)],
+            timing_constraints: vec![],
+            clock: Default::default(),
+        });
+        let demand = |p: &Project| {
+            p.validate().unwrap();
+            super::super::demand::collect(p, &mut collect(p))
+                .into_values()
+                .next()
+                .unwrap()
+        };
+        let safe = demand(&project);
+        assert_eq!((safe.repeated_per_tick, safe.risk_id), (3, None));
+        project.prefabs.get_mut(&prefab).unwrap().max_instances = 2;
+        assert!(project.validate().is_err());
+        project.prefabs.get_mut(&prefab).unwrap().max_instances = 3;
+        project.scene.sequences[0]
+            .cues
+            .push(cue(Command::SpawnPrefab {
+                prefab,
+                anchor: None,
+                offset: [0.; 2],
+                rotation: 0.,
+                velocity: [0.; 2],
+            }));
+        let mixed = demand(&project);
+        assert_eq!((mixed.repeated_per_tick, mixed.missing_slots), (4, Some(1)));
+        assert!(mixed.risk_id.is_some());
     }
 
     #[test]

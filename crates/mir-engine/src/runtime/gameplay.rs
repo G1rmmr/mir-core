@@ -922,6 +922,30 @@ impl Runtime {
                     spawner.request_despawn(entity);
                 }
             }
+            Command::SpawnPaidBatch { prefab, count, variable, cost, anchor, offset, rotation, velocity } => {
+                let Some(&balance) = self.gameplay.values.get(&variable) else { return };
+                let remaining = balance - cost;
+                if count == 0 || !valid_value(cost) || cost <= 0. || remaining < 0. || remaining >= balance {
+                    return;
+                }
+                let origin = match anchor {
+                    None => [0.; 2],
+                    Some(id) => match self.entity_position_2d(id) {
+                        Some(position) => position,
+                        None => return,
+                    },
+                };
+                let position = [origin[0] + offset[0], origin[1] + offset[1]];
+                let Some(spawner) = &self.spawner else { return };
+                let mark = spawner.mark(self.gameplay.next_id);
+                for _ in 0..count {
+                    if self.request_spawn(prefab, position, rotation, (velocity != [0.; 2]).then_some(velocity)).is_none() {
+                        self.spawner.as_mut().unwrap().rollback(mark, &mut self.gameplay.next_id);
+                        return;
+                    }
+                }
+                *self.gameplay.values.get_mut(&variable).unwrap() = remaining;
+            }
             Command::SpawnPrefab {
                 prefab,
                 anchor,

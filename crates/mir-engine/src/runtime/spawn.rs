@@ -1608,6 +1608,43 @@ mod tests {
     }
 
     #[test]
+    fn paid_batch_charges_only_after_all_reservations_and_preserves_prior_slots() {
+        let (mut project, prefab, anchor) = shooter();
+        let variable = Uuid::new_v4();
+        project.settings.game_variables.insert(variable, crate::gameplay::Variable {
+            name: "credits".into(), initial: 4.,
+        });
+        let batch = Command::SpawnPaidBatch {
+            prefab, count: 2, variable, cost: 3., anchor: Some(anchor),
+            offset: [0.; 2], rotation: 0., velocity: [1., 0.],
+        };
+        project.scene.sequences[0].cues[0].action = Action::Gameplay { command: batch };
+        let package = crate::package::GamePackage::new(project);
+        let reopened = crate::package::GamePackage::from_json(&package.to_json().unwrap()).unwrap();
+        let mut rt = Runtime::new(&reopened.project).unwrap();
+        let old = rt.request_spawn(prefab, [0.; 2], 0., None).unwrap();
+        let serial = rt.gameplay.next_id;
+        let count = allocation_counter::measure(|| rt.apply_gameplay_command(batch));
+        assert_eq!(count.count_total, 0);
+        assert_eq!(rt.game_variable(variable), Some(4.));
+        assert_eq!(rt.gameplay.next_id, serial);
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().reserved, 1);
+        assert_eq!(rt.spawner.as_ref().unwrap().last_reserved, Some(old));
+        rt.spawn_boundary();
+        assert!(rt.spawner.as_mut().unwrap().request_despawn(old));
+        rt.spawn_boundary();
+        press(&mut rt, true);
+        assert_eq!(rt.game_variable(variable), Some(1.));
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().reserved, 2);
+        press(&mut rt, false);
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().active, 2);
+        let rejected = rt.prefab_pressure(prefab).unwrap().rejections;
+        rt.apply_gameplay_command(batch);
+        assert_eq!(rt.game_variable(variable), Some(1.));
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().rejections, rejected);
+    }
+
+    #[test]
     fn saturated_pool_keeps_first_fault_and_never_grows() {
         let (mut project, prefab, _) = shooter();
         project.prefabs.get_mut(&prefab).unwrap().max_instances = 1;
