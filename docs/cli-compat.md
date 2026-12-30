@@ -147,3 +147,20 @@ The accompanying notices were 782810 and 801231 bytes respectively.
 This checks file generation only. Review notice contents against the shipped
 template before release. Interactive launch, web preview and live tracing
 are outside these tests.
+
+## macOS arm64 cross-check
+
+The same probe passed on macOS 26.7.3 using Python 3.14.3 and Rust 1.100.1.
+The signed probe revision was `74c0f14aae66dda12359f5baf0052bbede962ecc`.
+The development CLI was built from the same pinned development source
+above with `cargo build --locked -p mir-cli`, incremental compilation off
+and development debug information disabled. The ARM64 release CLI was
+checked against the official v0.8.8 SHA256SUMS before running the test.
+
+| CLI | SHA-256 | Calls | Commands | MCP tools |
+| --- | --- | ---: | ---: | ---: |
+| SDK | `05f56db80ca56fdcb9a9ac7b4fab7b826a27519b55b1f74bd4712ca29304f223` | 61 | 11 | 25 |
+| Development | `0c5fd1de7c226ea3ef8899030a01430be795f138b290ae03e15903448a41c0d6` | 66 | 13 | 25 |
+
+Both sides agreed on replay, input digest, checkpoint and tool names.
+The Windows-only executable export comparison was skipped on macOS.
