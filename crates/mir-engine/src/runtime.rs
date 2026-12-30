@@ -43,6 +43,8 @@ pub(crate) mod session;
 #[cfg(test)]
 pub(crate) use gameplay::COMMAND_CAPACITY;
 pub mod schedule;
+mod pressure;
+pub use pressure::{CapacityFault, PoolPressure};
 use crate::script_vm::{Callback, ScriptCommand as Command, ScriptVm};
 use crate::{scene::*, storage::*};
 use crate::input::InputFrame;
@@ -514,6 +516,7 @@ pub struct Runtime {
     component_definitions: BTreeMap<String, ComponentDefinition>,
     /// Errors and notices reported since the scene started.
     pub diagnostics: Vec<Diagnostic>,
+    pressure: pressure::Pressure,
     elapsed: f32,
     /// Presentation values `mir_v2` scripts set.
     overrides: crate::script_vm::ScriptOverrides,
@@ -766,7 +769,7 @@ impl Runtime {
         if let Some(pads) = &mut self.player_pads {
             pads.reset();
         }
-        self.diagnostics.clear();
+        self.pressure.reset(&mut self.diagnostics);
         self.tick_diagnostics = 0;
         self.scene_refusal_reported = false;
         self.events.reset();
@@ -1264,7 +1267,8 @@ impl Runtime {
             instances: Vec::new(),
             systems: Vec::with_capacity(project.systems.iter().filter(|s| s.enabled).count()),
             component_definitions: project.components.clone(),
-            diagnostics: vec![],
+            diagnostics: Vec::with_capacity(4),
+            pressure: Default::default(),
             tick_diagnostics: 0,
             elapsed: 0.,
             overrides: Default::default(),

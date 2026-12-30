@@ -33,6 +33,12 @@ pub(super) struct Index {
 
 impl Index {
     pub(super) fn read(&self, input: &mut (impl Read + Seek), id: Uuid) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        self.read_into(input, id, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_into(&self, input: &mut (impl Read + Seek), id: Uuid, bytes: &mut Vec<u8>) -> Result<(), String> {
         let range = self
             .ranges
             .get(&id)
@@ -40,11 +46,11 @@ impl Index {
         input
             .seek(SeekFrom::Start(self.start + range.start as u64))
             .map_err(|e| e.to_string())?;
-        let mut bytes = vec![0; range.len()];
+        bytes.resize(range.len(), 0);
         input
-            .read_exact(&mut bytes)
+            .read_exact(bytes)
             .map_err(|e| format!("Cannot read tile texture {id}: {e}"))?;
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -74,19 +80,30 @@ impl TileArchive {
     }
 
     pub(crate) fn read(&self, id: Uuid) -> Result<Vec<u8>, String> {
-        let bytes = {
+        let mut bytes = Vec::new();
+        self.read_into(id, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn encoded_len(&self, id: Uuid) -> usize {
+        self.index().ranges[&id].len()
+    }
+
+    pub(crate) fn read_into(&self, id: Uuid, bytes: &mut Vec<u8>) -> Result<(), String> {
+        {
             let mut input = self
                 .0
                 .input
                 .lock()
                 .map_err(|_| "Tile archive lock is poisoned")?;
-            self.index().read(&mut *input, id)?
+            self.index().read_into(&mut *input, id, bytes)?;
         };
         self.0.reads.fetch_add(1, Ordering::Relaxed);
         self.0
             .bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        Ok(bytes)
+        Ok(())
     }
 
     pub(super) fn reads(&self) -> (u64, u64) {
@@ -206,6 +223,21 @@ mod tests {
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::io::Cursor;
+
+    #[test]
+    fn reading_different_tile_sizes_reuses_the_same_buffer() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let index = Index { ranges: BTreeMap::from([(a, 0..2), (b, 2..5)]), start: 1 };
+        let mut file = Cursor::new(b"Xabxyz");
+        let mut bytes = Vec::with_capacity(3);
+        let measured = allocation_counter::measure(|| {
+            for id in [a, b, a] {
+                index.read_into(&mut file, id, &mut bytes).unwrap();
+                assert_eq!(bytes.as_slice(), if id == a { &b"ab"[..] } else { &b"xyz"[..] });
+            }
+        });
+        assert_eq!(measured.count_total, 0);
+    }
 
     fn fixture() -> (GamePackage, Uuid, Uuid) {
         let mut project = Project::new("Disk chunks".into(), "empty").unwrap();

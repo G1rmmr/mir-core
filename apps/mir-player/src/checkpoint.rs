@@ -211,7 +211,7 @@ impl Slot {
         let mut protected = [false; 2];
         let mut best = None;
         for index in 0..2 {
-            let path = self.path(index);
+            let path = self.publication.path(index);
             let file = match File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -221,13 +221,15 @@ impl Slot {
                     continue;
                 }
             };
-            let mut bytes = Vec::new();
-            let read = file
-                .take((checkpoint::MAX_CHECKPOINT_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|error| error.to_string());
-            let read_failed = read.is_err();
-            match read.and_then(|_| checkpoint::restore(project, &self.game, &bytes)) {
+            let bytes = match self.encoder.read_slot(file) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    errors.push(format!("{}: {error}", path.display()));
+                    protected[index] = true;
+                    continue;
+                }
+            };
+            match checkpoint::restore(project, &self.game, bytes) {
                 Ok((generation, trace, runtime)) => {
                     if best.as_ref().is_none_or(|(old, _, _, _)| generation > *old) {
                         best = Some((generation, index, trace, runtime));
@@ -235,7 +237,7 @@ impl Slot {
                 }
                 Err(error) => {
                     errors.push(format!("{}: {error}", path.display()));
-                    if !read_failed && checkpoint::is_damaged(&bytes) {
+                    if checkpoint::is_damaged(bytes) {
                         damaged.push(index);
                     } else {
                         protected[index] = true;
@@ -270,6 +272,7 @@ impl Slot {
         }
     }
 
+    #[cfg(test)]
     fn path(&self, index: usize) -> &std::path::Path {
         self.publication.path(index)
     }

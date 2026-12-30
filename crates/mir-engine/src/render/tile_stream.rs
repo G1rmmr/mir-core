@@ -24,7 +24,7 @@ struct Source {
 }
 
 enum Png {
-    Encoded(String),
+    Encoded(Vec<u8>),
     Archived(TileArchive, Uuid),
 }
 
@@ -46,6 +46,7 @@ pub(super) struct TileStream {
     indices: Vec<(Uuid, TileIndex)>,
     spare: FramePlan,
     cache: DecodedCache,
+    png_bytes: Vec<u8>,
     prefetch: Option<Prefetch>,
     pub(super) metrics: TileStreamMetrics,
 }
@@ -63,12 +64,9 @@ impl TileStream {
                 let png = if let Some(archive) = game.archived_texture(id) {
                     Png::Archived(archive.clone(), id)
                 } else {
-                    Png::Encoded(
-                        game.textures
-                            .get(&id)
-                            .ok_or("Missing tile texture data")?
-                            .clone(),
-                    )
+                    Png::Encoded(GamePackage::decode_texture_bytes(
+                        game.textures.get(&id).ok_or("Missing tile texture data")?,
+                    )?)
                 };
                 Ok((
                     id,
@@ -84,6 +82,8 @@ impl TileStream {
             .then(|| Prefetch::start(sources.clone()))
             .flatten();
         Ok(Self {
+            png_bytes: png_buffer(&sources),
+            cache: DecodedCache { textures: VecDeque::with_capacity(sources.len()), bytes: 0 },
             sources,
             indices: game
                 .project
@@ -95,7 +95,6 @@ impl TileStream {
                 })
                 .collect(),
             spare: FramePlan::with_capacity(game),
-            cache: Default::default(),
             prefetch,
             metrics: Default::default(),
         })
@@ -163,7 +162,7 @@ impl TileStream {
         }
         let decoded = match self.prefetch.as_ref().and_then(|worker| worker.take(id)) {
             Some(decoded) => decoded,
-            None => decode(&self.sources[&id])?,
+            None => decode(&self.sources[&id], &mut self.png_bytes)?,
         };
         let decoded = Arc::new(decoded);
         self.cache.insert(id, decoded.clone());
@@ -237,12 +236,23 @@ impl DecodedCache {
     }
 }
 
-fn decode(source: &Source) -> Result<DecodedTexture, String> {
+fn png_buffer(sources: &Sources) -> Vec<u8> {
+    let largest = sources.values().filter_map(|source| match &source.png {
+        Png::Archived(archive, id) => Some(archive.encoded_len(*id)),
+        Png::Encoded(_) => None,
+    }).max().unwrap_or(0);
+    Vec::with_capacity(largest)
+}
+
+fn decode(source: &Source, scratch: &mut Vec<u8>) -> Result<DecodedTexture, String> {
     let bytes = match &source.png {
-        Png::Encoded(png) => GamePackage::decode_texture_bytes(png)?,
-        Png::Archived(archive, id) => archive.read(*id)?,
+        Png::Encoded(png) => png.as_slice(),
+        Png::Archived(archive, id) => {
+            archive.read_into(*id, scratch)?;
+            scratch.as_slice()
+        }
     };
-    source.asset.decode(&bytes)
+    source.asset.decode(bytes)
 }
 
 #[derive(Default)]
@@ -347,7 +357,7 @@ struct Queue {
     generation: u64,
     closed: bool,
     busy: bool,
-    pending: Option<Vec<Uuid>>,
+    pending: Vec<Uuid>,
     ready: BTreeMap<Uuid, DecodedTexture>,
 }
 
@@ -369,7 +379,11 @@ struct Prefetch {
 
 impl Prefetch {
     fn start(sources: Arc<Sources>) -> Option<Self> {
-        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let mut scratch = png_buffer(&sources);
+        let mut wanted = Vec::with_capacity(sources.len());
+        let queue = Arc::new((Mutex::new(Queue {
+            pending: Vec::with_capacity(sources.len()), ..Queue::default()
+        }), Condvar::new()));
         let shared = queue.clone();
         let capacity = sources.len();
         let thread = std::thread::Builder::new()
@@ -379,24 +393,24 @@ impl Prefetch {
                 loop {
                     let mut state = wake
                         .wait_while(lock.lock().unwrap(), |state| {
-                            !state.closed && state.pending.is_none()
+                            !state.closed && state.pending.is_empty()
                         })
                         .unwrap();
                     if state.closed {
                         return;
                     }
-                    let wanted = state.pending.take().unwrap();
+                    std::mem::swap(&mut wanted, &mut state.pending);
                     let generation = state.generation;
                     state.busy = true;
                     drop(state);
-                    for id in wanted {
+                    for id in wanted.drain(..) {
                         {
                             let state = lock.lock().unwrap();
                             if state.closed || state.generation != generation {
                                 break;
                             }
                         }
-                        if let Ok(texture) = decode(&sources[&id]) {
+                        if let Ok(texture) = decode(&sources[&id], &mut scratch) {
                             lock.lock().unwrap().put(generation, id, texture);
                         }
                     }
@@ -442,15 +456,12 @@ impl Prefetch {
             return false;
         }
         let mut queue = self.queue.0.lock().unwrap();
-        let cancelled = queue.busy || queue.pending.is_some();
+        let cancelled = queue.busy || !queue.pending.is_empty();
         queue.generation = queue.generation.wrapping_add(1);
         queue.ready.retain(|id, _| wanted.contains(id));
-        let pending: Vec<_> = wanted
-            .iter()
-            .copied()
-            .filter(|id| !queue.ready.contains_key(id))
-            .collect();
-        queue.pending = (!pending.is_empty()).then_some(pending);
+        let Queue { pending, ready, .. } = &mut *queue;
+        pending.clear();
+        pending.extend(wanted.iter().copied().filter(|id| !ready.contains_key(id)));
         std::mem::swap(&mut self.wanted, &mut wanted);
         self.spare = wanted;
         self.queue.1.notify_one();
@@ -557,7 +568,7 @@ mod tests {
         assert!(worker.replace(vec![right, shared]));
         {
             let mut state = worker.queue.0.lock().unwrap();
-            assert_eq!(state.pending.as_deref(), Some(&[right][..]));
+            assert_eq!(state.pending, [right]);
             state.put(left_generation, left, pixels());
             let right_generation = state.generation;
             state.put(right_generation, right, pixels());

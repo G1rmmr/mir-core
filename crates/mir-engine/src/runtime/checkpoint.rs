@@ -535,8 +535,17 @@ impl Encoder {
             hidden,
             spawn_rows: SpawnRows::default(),
             payload: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
-            output: Vec::with_capacity(MAX_CHECKPOINT_BYTES),
+            output: Vec::with_capacity(MAX_CHECKPOINT_BYTES + 2),
         }
+    }
+
+    /// Read one slot into the idle output buffer. Keep one byte beyond the
+    /// limit so restore can distinguish a truncated input from an oversized one.
+    pub fn read_slot(&mut self, input: impl std::io::Read) -> std::io::Result<&[u8]> {
+        use std::io::Read;
+        self.output.clear();
+        input.take((MAX_CHECKPOINT_BYTES + 1) as u64).read_to_end(&mut self.output)?;
+        Ok(&self.output)
     }
 
     /// Serializes the session into the encoder's reused buffer and returns it.
@@ -804,6 +813,20 @@ fn restore_legacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_reads_reuse_encoder_storage_even_for_oversized_input() {
+        let project = Project::new("Read".into(), "empty").unwrap();
+        let mut encoder = Encoder::new(&project);
+        let long = vec![7; MAX_CHECKPOINT_BYTES + 3];
+        let observed = allocation_counter::measure(|| {
+            for input in [&long[..], &long[..5], &[][..]] {
+                let bytes = encoder.read_slot(input).unwrap();
+                assert_eq!(bytes, &input[..input.len().min(MAX_CHECKPOINT_BYTES + 1)]);
+            }
+        });
+        assert_eq!(observed.count_total, 0);
+    }
 
     #[test]
     fn compacted_rows_restore_exact_order_on_hash_error() {
