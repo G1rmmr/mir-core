@@ -130,8 +130,9 @@ pub(crate) fn game_json_with_runtime_layout(
     } else {
         publication::Publication::begin_new(output, project.id)?
     };
-    let (game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
+    let (mut game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
         .build_with_cancellation(root, cancellation)?;
+    game.record_pool_plan()?;
     let bytes = game.to_json()?;
     report.record_portable_size(bytes.len());
     publication.publish(&bytes, cancellation)?;

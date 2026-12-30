@@ -1104,7 +1104,16 @@ impl Runtime {
             .map_or_else(Vec::new, |spawner| spawner.template_rows(project));
         // Every row of the world: authored entities, then reserved spawn rows. Sparse
         // storage is sized for all of them so spawning never grows it.
-        let rows = authored_count + spawn_rows.len();
+        let pools = crate::scene_graph::ScenePools::calculate(project, &project.scene)?;
+        let rows = pools.world_rows();
+        let gameplay = gameplay::Gameplay::new(project);
+        if rows != authored_count + spawn_rows.len()
+            || rows + gameplay.sprite_rows() != pools.entity_slots()
+            || pools.entity_slots() > project.settings.max_entities
+        {
+            return Err(format!("{}: world and sprite pools require {} entity slots, configured {}",
+                project.scene.name, pools.entity_slots(), project.settings.max_entities));
+        }
         let all_entities: std::borrow::Cow<[Entity]> = if spawn_rows.is_empty() {
             std::borrow::Cow::Borrowed(&project.scene.entities)
         } else {
@@ -1126,7 +1135,7 @@ impl Runtime {
             },
             game_paused: false,
             scene_name: std::sync::Arc::from(project.scene.name.as_str()),
-            gameplay: gameplay::Gameplay::new(project),
+            gameplay,
             puzzle: Default::default(),
             options: crate::authoring::GameOptions::with_language(
                 project.settings.localization.default_language,
@@ -1253,7 +1262,7 @@ impl Runtime {
             victory_visibility: SparseSet::new(rows),
             jump_down: false,
             instances: Vec::new(),
-            systems: Vec::new(),
+            systems: Vec::with_capacity(project.systems.iter().filter(|s| s.enabled).count()),
             component_definitions: project.components.clone(),
             diagnostics: vec![],
             tick_diagnostics: 0,

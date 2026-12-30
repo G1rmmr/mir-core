@@ -286,6 +286,11 @@ pub(super) struct Gameplay {
 }
 
 impl Gameplay {
+    pub(super) fn sprite_rows(&self) -> usize {
+        self.pools.iter().map(|pool| pool.parts.len() * pool.slots.len()).sum()
+    }
+
+
     pub(super) fn new(project: &Project) -> Self {
         let mut gameplay = Self {
             values: project

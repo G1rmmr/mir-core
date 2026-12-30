@@ -1134,3 +1134,37 @@ fn analysis_tracks_ui_region_and_document_inputs_without_changing_game_data() {
     let (_, edited, _) = run(&project, &cache, true);
     assert_ne!(analysis.input_sha256, edited.analysis.input_sha256);
 }
+
+#[test]
+fn package_pools_reopen_at_the_limit_and_reject_stale_sizes() {
+    use mir_engine::Entity;
+    let inputs = MemoryInputs::load();
+    let mut project = Project::new("Slot limits".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.settings.max_entities = 4;
+    let mut prototype = Entity::sprite("Shot", [0.; 3], [1.; 3], [1.; 4]);
+    prototype.gameplay.spawn_capacity = 2;
+    project.scene.entities = vec![prototype];
+    for limit in [3, 4, 5] {
+        project.scene.entities[0].gameplay.spawn_capacity = limit - 1;
+        let plan = PackagePlan::new(&project, Target::portable(Entry::Export));
+        if limit == 5 {
+            assert!(plan.is_err());
+            continue;
+        }
+        let (mut game, report, _) = plan.unwrap()
+            .build(&inputs, &PackageCache::default(), &Cancellation::default()).unwrap();
+        assert!(game.pool_plan().is_none());
+        game.record_pool_plan().unwrap();
+        let bytes = game.to_json().unwrap();
+        let reopened = GamePackage::from_json(&bytes).unwrap();
+        assert_eq!(reopened.pool_plan(), Some(&report.analysis.pools));
+        assert_eq!(report.analysis.pools.peak_entity_slots, usize::from(limit));
+        assert_eq!(reopened.project.settings.max_entities, 4);
+        Runtime::new(&reopened.project).unwrap();
+        let mut edited: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        edited["pool_plan"]["peak_entity_slots"] = 1.into();
+        assert!(GamePackage::from_json(&serde_json::to_vec(&edited).unwrap())
+            .unwrap_err().contains("pool plan"));
+    }
+}

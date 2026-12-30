@@ -354,6 +354,9 @@ const FOOTER_BYTES: u64 = 32;
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct GamePackage {
     package_version: u32,
+    /// Older packages derive the same sizes from their project at load time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_plan: Option<crate::scene_graph::PoolPlan>,
     /// Project with animation assets baked into its scenes.
     pub project: Project,
     /// Base64 encoded PNGs, only in distribution packages, never editor history.
@@ -450,6 +453,7 @@ impl GamePackage {
     fn with_baked_project(project: Project) -> Self {
         Self {
             package_version: PACKAGE_VERSION,
+            pool_plan: None,
             project,
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
@@ -521,7 +525,19 @@ impl GamePackage {
         decode_ui_fonts(&self.project.settings.ui_fonts, &self.ui_fonts)
     }
 
+    /// Include a checked layout for players that support pool metadata.
+    pub fn record_pool_plan(&mut self) -> Result<(), String> {
+        self.project.validate()?;
+        self.pool_plan = Some(crate::scene_graph::PoolPlan::calculate(&self.project)?);
+        Ok(())
+    }
+
+    pub fn pool_plan(&self) -> Option<&crate::scene_graph::PoolPlan> {
+        self.pool_plan.as_ref()
+    }
+
     fn has_assets(&self) -> bool {
+        self.pool_plan.is_some() ||
         !self.textures.is_empty() || !self.sounds.is_empty() || !self.ui_fonts.is_empty() || !self.atlas.is_empty()
     }
     /// Maximum size of the JSON written by [Self::to_json] for this package.
@@ -546,6 +562,11 @@ impl GamePackage {
             return Err("Unsupported game package version".into());
         }
         self.project.validate()?;
+        if let Some(plan) = &self.pool_plan
+            && *plan != crate::scene_graph::PoolPlan::calculate(&self.project)?
+        {
+            return Err("Package pool plan does not match project. Rebuild from source.".into());
+        }
         self.ui_font_bytes()?;
         crate::ui_msdf::validate_pages(&self.ui_msdf, self.project.settings.ui_fonts.len())?;
         for path in self.project.scripts.keys().filter(|p| p.ends_with(".rs")) {
