@@ -147,6 +147,7 @@ struct RenderSurface {
 }
 
 struct DeviceRenderOptions {
+    windowed: bool,
     timing: TimingMode,
     enable_visibility: bool,
     distance_field_supported: bool,
@@ -602,6 +603,39 @@ impl FrameError {
     }
 }
 
+#[derive(PartialEq)]
+struct OffscreenDraw {
+    quads: u32,
+    world_end: u32,
+    control: Option<(DrawStyle, wgpu::BindGroup)>,
+}
+
+impl OffscreenDraw {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_batches(
+        batches: &[(std::ops::Range<u32>, DrawStyle)],
+        controls: &BTreeMap<Uuid, control_texture::ControlTextures>,
+        quads: u32,
+    ) -> Option<Self> {
+        // Restrict reuse to plain geometry and at most one immutable control
+        // texture. A different caption can have identical vertices and UUID.
+        let (world_end, rest) = match batches {
+            [(range, style), rest @ ..] if *style == DrawStyle::default() => (range.end, rest),
+            _ => (0, batches),
+        };
+        let control = match rest {
+            [] if world_end == quads => None,
+            [(range, style)] if range.start == world_end && range.end == quads
+                && style.material.is_none() => {
+                let Some(TextureSource::Control(id)) = style.texture else { return None };
+                Some((*style, controls.get(&id)?.active().bind_group.clone()))
+            }
+            _ => return None,
+        };
+        Some(Self { quads, world_end, control })
+    }
+}
+
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
 pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
@@ -627,6 +661,10 @@ pub struct Renderer {
     solid_rasterizer_verified: bool,
     presented_solid_frame: Option<solid_frame::SolidFrame>,
     retained_solid_frames: u64,
+    retained_offscreen_frames: u64,
+    // The vertex and uniform bytes are compared against the existing upload
+    // mirrors. Keep the remaining draw identity, including the actual UI raster.
+    offscreen_draw: Option<OffscreenDraw>,
     metal4_uncertain_coverage_frames: u64,
     repeated_frames: u64,
     game_submissions: Option<[Option<wgpu::SubmissionIndex>; 2]>,
@@ -1121,7 +1159,9 @@ impl Renderer {
         };
         if cfg!(all(feature = "zero-alloc", target_os = "macos", target_arch = "aarch64"))
             && adapter_backend == wgpu::Backend::Metal
-            && surface.is_some()
+            // Preserve the optional GPU visibility path for offscreen renders.
+            && (surface.is_some()
+                || !std::env::var_os("MIR_GPU_VISIBILITY").is_some_and(|value| value == "1"))
         {
             required_features |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
@@ -1204,6 +1244,7 @@ impl Renderer {
                 return Err(format!("Cannot configure the rendering surface: {error}"));
             }
         }
+        let windowed = surface.is_some();
         Self::from_device(
             RenderSurface {
                 surface,
@@ -1214,7 +1255,7 @@ impl Renderer {
             queue,
             device_lost,
             (adapter_name, adapter_backend, sprite_views),
-            DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
+            DeviceRenderOptions { windowed, timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
             None,
         ).await
     }
@@ -1232,7 +1273,7 @@ impl Renderer {
         options: DeviceRenderOptions,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
-        let DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
+        let DeviceRenderOptions { windowed, timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
         let _ = (timing, bindless_requested);
         #[cfg(all(windows, feature = "zero-alloc"))]
         if adapter_backend == wgpu::Backend::Dx12 {
@@ -1244,10 +1285,15 @@ impl Renderer {
         // state, but not a second set of compiled pipelines or a throwaway target.
         let offscreen = (surface.is_none() && previous.is_none())
             .then(|| Self::color_target(&device, &config));
+        let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let mut uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        if shared_quads {
+            uniform_usage |= wgpu::BufferUsages::MAP_WRITE;
+        }
         let camera = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera"),
             contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: uniform_usage,
         });
         let create_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Camera layout"),
@@ -1376,7 +1422,7 @@ impl Renderer {
         let lamp_data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("2D lamp data"),
             contents: bytemuck::cast_slice(&[[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: uniform_usage,
         });
         let create_lamp_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Surface illumination"),
@@ -1473,7 +1519,6 @@ impl Renderer {
             (primitives, overlays)
         };
         let capacity = 1;
-        let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let visibility = if let Some(old) = previous {
             old.visibility.as_ref().map(visibility::Visibility::without_buffers)
         } else if enable_visibility {
@@ -1490,7 +1535,7 @@ impl Renderer {
         };
         let quad_bytes = (capacity * std::mem::size_of::<Quad>()) as u64;
         let quads = Self::create_quad_buffer(&device, quad_bytes, shared_quads, visibility.is_some());
-        let alternate_quads = shared_quads.then(|| Self::create_quad_buffer(&device, quad_bytes, true, false));
+        let alternate_quads = (shared_quads && windowed).then(|| Self::create_quad_buffer(&device, quad_bytes, true, false));
         let depth = Self::make_depth(&device, &config);
         #[cfg(not(target_arch = "wasm32"))]
         let viewport_timer = (matches!(timing, TimingMode::Viewport)
@@ -1549,6 +1594,8 @@ impl Renderer {
             solid_rasterizer_verified: false,
             presented_solid_frame: None,
             retained_solid_frames: 0,
+            retained_offscreen_frames: 0,
+            offscreen_draw: None,
             metal4_uncertain_coverage_frames: 0,
             repeated_frames: 0,
             game_submissions: None,
@@ -1975,6 +2022,17 @@ impl Renderer {
             })
         });
     }
+    // Metal shared buffers can accept a direct CPU copy only when the queue has
+    // no pending writes or submissions using them. Never wait for a busy buffer.
+    fn try_shared_upload(&self, buffer: &wgpu::Buffer, bytes: &[u8]) -> bool {
+        #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
+        if buffer.usage().contains(wgpu::BufferUsages::MAP_WRITE) {
+            return self.queue.try_write_idle_buffer(buffer, bytes);
+        }
+        let _ = (buffer, bytes);
+        false
+    }
+
     fn create_quad_buffer(device: &wgpu::Device, size: u64, shared: bool, storage: bool) -> wgpu::Buffer {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("MIR scene quads"),
@@ -2021,9 +2079,9 @@ impl Renderer {
             self.uploaded_quads
                 .try_reserve_exact(count)
                 .map_err(|e| e.to_string())?;
-            let shared = self.alternate_quads.is_some();
+            let shared = self.quads.usage().contains(wgpu::BufferUsages::MAP_WRITE);
             self.quads = Self::create_quad_buffer(&self.device, bytes, shared, self.visibility.is_some());
-            self.alternate_quads = shared.then(|| Self::create_quad_buffer(&self.device, bytes, true, false));
+            self.alternate_quads = self.alternate_quads.is_some().then(|| Self::create_quad_buffer(&self.device, bytes, true, false));
         }
         Ok(())
     }
@@ -2160,6 +2218,7 @@ impl Renderer {
             self.device.clone(), self.queue.clone(), self.device_lost.clone(),
             (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
             DeviceRenderOptions {
+                windowed: self.surface.is_some(),
                 timing: self.timing_mode,
                 enable_visibility: self.visibility.is_some(),
                 distance_field_supported: self.distance_field_supported,
@@ -3103,6 +3162,9 @@ impl Renderer {
     /// Returns how often a solid composition matched the displayed pixels.
     pub fn retained_solid_frames(&self) -> u64 { self.retained_solid_frames }
 
+    /// Completed offscreen frames that reused identical pixels without a GPU submission.
+    pub fn retained_offscreen_frames(&self) -> u64 { self.retained_offscreen_frames }
+
     /// Metal 4 recordings using GPU projection in place of CPU pixel bounds.
     pub fn metal4_uncertain_coverage_frames(&self) -> u64 { self.metal4_uncertain_coverage_frames }
 
@@ -3188,6 +3250,8 @@ impl Renderer {
         self.surface_image_valid = false;
         self.presented_solid_frame = None;
         self.retained_solid_frames = 0;
+        self.retained_offscreen_frames = 0;
+        self.offscreen_draw = None;
         self.metal4_uncertain_coverage_frames = 0;
     }
     /// Saves the offscreen frame as a PNG at a path that must not already exist.
@@ -3308,6 +3372,7 @@ impl Renderer {
             return;
         }
         self.reflection = None;
+        self.offscreen_draw = None;
         self.camera_targets.resize();
         self.surface_image_valid = false;
         self.config.width = w;
@@ -3560,6 +3625,7 @@ impl Renderer {
             entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some())
         }));
         let result = if composite {
+            self.offscreen_draw = None;
             self.render_composite(scene, view, selected, mode)
         } else {
             if self.camera_targets.active() {
@@ -3611,6 +3677,7 @@ impl Renderer {
         mode: RenderMode<'_>,
         camera_output: Option<(&wgpu::Texture, &wgpu::TextureView)>,
     ) -> Result<(), FrameError> {
+        let previous_draw = self.offscreen_draw.take();
         // Camera textures alternate bind groups with each completed composition.
         // Reuse preloaded bundles or record directly for these views.
         let bundle_compilation = if self.bundle_compilation == draw_bundle::Compilation::Adaptive
@@ -3895,9 +3962,12 @@ impl Renderer {
             let route = if legacy && distance_active { 4 } else { plan.paths[i] as u8 };
             params[i * 3][3] *= f32::from(route + 1);
         }
-        if self.last_lamps != Some(params) {
-            self.queue
-                .write_buffer(&self.lamp_data, 0, bytemuck::cast_slice(&params));
+        let lamps_changed = self.last_lamps != Some(params);
+        if lamps_changed {
+            let bytes = bytemuck::cast_slice(&params);
+            if !self.try_shared_upload(&self.lamp_data, bytes) {
+                self.queue.write_buffer(&self.lamp_data, 0, bytes);
+            }
             self.last_lamps = Some(params);
         }
         let pass = draw_list::EntityPass {
@@ -3921,14 +3991,10 @@ impl Renderer {
         finish_region!(self, entity_geometry, geometry);
         let scan = game && scene.entities.iter().any(|entity| entity.scanlines);
         let grain = game && scene.entities.iter().any(|entity| entity.film_grain);
-        let solid_eligible = camera_output.is_none()
-            && self.solid_rasterizer_verified
-            && self.surface.is_some()
+        let simple_pass = camera_output.is_none()
             && game
             && view.mode == "2d"
             && !clipped
-            && !view.grid
-            && !has_hud_draws
             && light_count == 0
             && !distance_active
             && flags.disabled()
@@ -3937,6 +4003,8 @@ impl Renderer {
             && !scene.monochrome_materials
             && !scan
             && !grain;
+        let solid_eligible = simple_pass && !view.grid && self.solid_rasterizer_verified
+            && self.surface.is_some() && !has_hud_draws;
         let solid_frame = solid_eligible.then(|| {
             solid_frame::SolidFrame::new(&self.draw, projection, self.config.width, self.config.height)
         }).flatten();
@@ -4016,8 +4084,10 @@ impl Renderer {
         let camera = projection.to_cols_array();
         let camera_changed = self.last_camera != Some(camera);
         if camera_changed {
-            self.queue
-                .write_buffer(&self.camera, 0, bytemuck::cast_slice(&camera));
+            let bytes = bytemuck::cast_slice(&camera);
+            if !self.try_shared_upload(&self.camera, bytes) {
+                self.queue.write_buffer(&self.camera, 0, bytes);
+            }
             self.last_camera = Some(camera);
         }
         let mut quads_changed = false;
@@ -4047,7 +4117,9 @@ impl Renderer {
                 self.uploaded_quads.clear();
             } else if uploaded.get(..current.len()) != Some(current) {
                 quads_changed = true;
-                let bytes = if self.visibility.is_some() {
+                let bytes = if self.try_shared_upload(&self.quads, current) {
+                    current.len()
+                } else if self.visibility.is_some() {
                     visibility::upload_changed(&self.queue, &self.quads, &self.uploaded_quads, &self.draw.quads)
                 } else {
                     // Bounded chunks use the reserved upload pool.
@@ -4118,6 +4190,35 @@ impl Renderer {
             quads,
             ..Default::default()
         };
+        // Only reuse the private target for a complete, unprofiled game pass.
+        // The grid, if enabled, is part of the compared vertex data.
+        // Preparation renders into a different scratch target. Never retain it.
+        #[cfg(target_arch = "wasm32")]
+        let offscreen_draw = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let offscreen_draw = if simple_pass
+            && self.adapter_backend == wgpu::Backend::Metal
+            && self.surface.is_none() && self.offscreen.is_some()
+            && self.bundle_compilation == draw_bundle::Compilation::Resident
+            && self.capture_path.is_none() && self.visibility.is_none()
+            && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && !view.has_overlays() && !self.camera_targets.active()
+            && !self.is_device_lost()
+        {
+            OffscreenDraw::from_batches(batches, &self.controls, quads)
+        } else {
+            None
+        };
+        if offscreen_draw.is_some() && previous_draw == offscreen_draw
+            && !camera_changed && !lamps_changed && !quads_changed
+        {
+            self.offscreen_draw = offscreen_draw;
+            self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+            self.presented_frames = self.presented_frames.saturating_add(1);
+            self.frame_stats = FrameStats::default();
+            return Ok(());
+        }
         let frame = if camera_output.is_none() && let Some(surface) = &self.surface {
             self.surface_image_valid = false;
             let Some(frame) = self.acquire(surface)? else { return Ok(()) };
@@ -4641,6 +4742,7 @@ impl Renderer {
             self.save_png(output, &path)?;
         }
         self.finish_frame(frame, submission)?;
+        self.offscreen_draw = offscreen_draw;
         self.presented_solid_frame = solid_frame;
         self.last_camera_effects = view.effects;
         Ok(())
@@ -4887,6 +4989,19 @@ mod tests {
         assert_eq!(&after[1..3], &before[1..3], "texture or view created");
         let prepared = gpu.pixels().unwrap();
         assert_ne!(initial, prepared);
+        if gpu.adapter_backend == wgpu::Backend::Metal && gpu.visibility.is_none() && gpu.bindless.is_none() {
+            let before = wgpu::hal::resource_audit::snapshot();
+            gpu.render(&changed, &view, None).unwrap();
+            gpu.wait_for_gpu();
+            assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
+            assert_eq!(gpu.retained_offscreen_frames(), 1);
+            assert_eq!(gpu.pixels().unwrap(), prepared);
+            gpu.resize(320, 180);
+            gpu.resize(640, 360);
+            gpu.render(&changed, &view, None).unwrap();
+            assert_eq!(gpu.retained_offscreen_frames(), 1);
+            assert_eq!(gpu.pixels().unwrap(), prepared);
+        }
         gpu.render(&original, &view, None).unwrap();
         assert_eq!(initial, gpu.pixels().unwrap());
         gpu.controls.remove(&id);

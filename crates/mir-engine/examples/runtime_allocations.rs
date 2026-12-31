@@ -4041,6 +4041,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let current = wgpu::hal::resource_audit::snapshot();
         let after_first_30 = gpu_after_first_30_frames.unwrap_or(current);
         println!("MIR GPU resource audit rendered_frames={gpu_audit_frames}");
+        if let Some(renderer) = &renderer {
+            println!("Retained offscreen frames: {}", renderer.retained_offscreen_frames());
+        }
         for (index, name) in wgpu::hal::resource_audit::NAMES.into_iter().enumerate() {
             let startup = startup[index];
             let first_30 = after_first_30[index] - startup;

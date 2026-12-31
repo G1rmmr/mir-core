@@ -17,7 +17,7 @@ use core_foundation::runloop::{
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::sel;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSWindow};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
 
 use super::app::override_send_event;
@@ -220,6 +220,12 @@ impl Default for PlatformSpecificEventLoopAttributes {
     }
 }
 
+thread_local! {
+    // The wakeup event carries no window, timestamp or user data. Construct it
+    // once on the AppKit thread, before entering the loop.
+    static STOP_EVENT: Option<Retained<NSEvent>> = dummy_event();
+}
+
 impl<T> EventLoop<T> {
     pub(crate) fn new(
         attributes: &PlatformSpecificEventLoopAttributes,
@@ -245,6 +251,7 @@ impl<T> EventLoop<T> {
 
         autoreleasepool(|_| {
             app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            STOP_EVENT.with(|_| {});
         });
 
         // Override `sendEvent:` on the application to forward to our application state.
@@ -422,7 +429,10 @@ pub(super) fn stop_app_immediately(app: &NSApplication) {
         app.stop(None);
         // To stop event loop immediately, we need to post some event here.
         // See: https://stackoverflow.com/questions/48041279/stopping-the-nsapplication-main-event-loop/48064752#48064752
-        app.postEvent_atStart(&dummy_event().unwrap(), true);
+        STOP_EVENT.with(|event| match event {
+            Some(event) => app.postEvent_atStart(event, true),
+            None => app.postEvent_atStart(&dummy_event().unwrap(), true),
+        });
     });
 }
 
@@ -437,8 +447,13 @@ pub(super) fn stop_app_immediately(app: &NSApplication) {
 /// This ensures that no windows linger on after the event loop has exited,
 /// see <https://github.com/rust-windowing/winit/issues/4135>.
 pub(super) fn notify_windows_of_exit(app: &NSApplication) {
-    for window in app.windows() {
-        window.close();
+    // Keep AppKit's snapshot alive while closing windows. Indexed access avoids
+    // repeatedly decoding the fast-enumeration state struct in debug builds.
+    let windows = app.windows();
+    for index in 0..windows.count() {
+        if let Some(window) = windows.get_retained(index) {
+            window.close();
+        }
     }
 }
 
