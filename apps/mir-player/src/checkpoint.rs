@@ -679,7 +679,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair", "external_named_pair"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "schema_buffer_limit", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair", "external_named_pair"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -705,6 +705,10 @@ mod tests {
             }
             return;
         };
+        if mode == "schema_buffer_limit" {
+            audit_schema_buffer_limit();
+            return;
+        }
         if mode == "external_named_pair" {
             audit_named_replay();
             return;
@@ -804,6 +808,75 @@ mod tests {
         if matches!(mode.as_str(), "variables" | "schema") {
             assert_eq!(live.game_variable(id), Some(3.5));
         }
+    }
+
+    #[cfg(feature = "allocation-audit")]
+    fn audit_schema_buffer_limit() {
+        use crate::allocation_audit::{self, Scope, Stage};
+        use serde_json::json;
+
+        let mut project = Project::new("Expanded component lists".into(), "empty").unwrap();
+        project.components.insert("Profile".into(), serde_json::from_value(json!({
+            "fields": {
+                "labels": {"type": "list", "item": {"type": "string"}, "max": 64, "default": []}
+            }
+        })).unwrap());
+        project.settings.save = Some(serde_json::from_value(json!({
+            "version": 1, "components": ["Profile"]
+        })).unwrap());
+        for row in 0..18 {
+            let mut entity = mir_engine::Entity::empty("Profile", [0.; 3]);
+            entity.id = uuid::Uuid::from_u128(100 + row);
+            entity.components =
+                serde_json::from_value(json!({"Profile": {"labels": ["별"]}})).unwrap();
+            project.scene.entities.push(entity);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+
+        // The saved lists have 1,152 populated entries. Reserving the
+        // declared 4 KiB maximum for every entry exceeds the column budget.
+        let mut saved_project = project.clone();
+        let labels = json!(vec!["a".repeat(1024); 64]);
+        for entity in &mut saved_project.scene.entities {
+            entity.components.get_mut("Profile").unwrap()
+                .insert("labels".into(), labels.clone());
+        }
+        let source = Runtime::new(&saved_project).unwrap();
+        let expected = checkpoint::state_hash(&source).unwrap();
+        assert_ne!(checkpoint::state_hash(&live).unwrap(), expected);
+        let mut encoder = checkpoint::Encoder::new(&project);
+        let bytes = encoder.encode(&slot.game, 3, &Trace::default(), &source).unwrap();
+        fs::write(slot.path(0), bytes).unwrap();
+
+        let restore = |slot: &mut Slot, live: &mut Runtime| {
+            let _scope = Scope::enter(Stage::Restore);
+            if !slot.restore_published(&project, live) {
+                let mut restored = slot.load(&project).unwrap().unwrap();
+                restored.prepare_deployment().unwrap();
+                *live = restored;
+            }
+        };
+        allocation_audit::start();
+        restore(&mut slot, &mut live);
+        assert_eq!(slot.last, Some((0, 3)));
+        {
+            let _scope = Scope::enter(Stage::Save);
+            slot.save(&live).unwrap();
+        }
+        restore(&mut slot, &mut live);
+        let audit = allocation_audit::finish();
+        assert_eq!(slot.last, Some((1, 4)));
+        assert_eq!(checkpoint::state_hash(&live).unwrap(), expected);
+        drop(slot);
+        let (reopened, runtime) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(reopened.last, Some((1, 4)));
+        assert_eq!(checkpoint::state_hash(&runtime.unwrap()).unwrap(), expected);
+        audit.unwrap();
     }
 
     #[cfg(feature = "allocation-audit")]

@@ -252,21 +252,14 @@ fn prepare_string_pool(
         idle.reserve_exact(total.saturating_sub(idle.len()));
         idle.resize_with(idle.len() + missing, || String::with_capacity(bytes));
     } else if partial {
-        // Keep room to park the current strings before spending the
-        // remaining payload budget on spare buffers.
-        let slot_bytes = size_of::<String>();
-        let present = active + idle.len();
-        if !budget.spend(present.saturating_sub(idle.capacity()) * slot_bytes) {
+        // A save can return every string to this pool on the next rewind,
+        // including buffers transferred from the checkpoint scratch.
+        if !budget.spend(slots * size_of::<String>()) {
             return;
         }
-        let free_slots = idle.capacity().saturating_sub(present);
-        let reuse = missing
-            .min(free_slots)
-            .min(budget.0.checked_div(bytes).unwrap_or(missing));
-        let extra = (missing - reuse).min((budget.0 - reuse * bytes) / (bytes + slot_bytes));
-        let additional = reuse + extra;
-        budget.0 -= additional * bytes + extra * slot_bytes;
-        idle.reserve_exact(present + additional - idle.len());
+        let additional = missing.min(budget.0.checked_div(bytes).unwrap_or(missing));
+        budget.0 -= additional * bytes;
+        idle.reserve_exact(total.saturating_sub(idle.len()));
         idle.resize_with(idle.len() + additional, || String::with_capacity(bytes));
     }
 }
@@ -322,7 +315,12 @@ pub(super) fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<Strin
 // Restore a value from its actual size when the column budget did not
 // cover every row at its declared maximum. Keep string buffers available
 // for rewind, including those removed by a shorter list or a null reference.
-fn restore_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) -> Option<()> {
+fn restore_structured(
+    from: &Value,
+    to: &mut Value,
+    idle: &mut Vec<String>,
+    overflow: &mut Vec<String>,
+) -> Option<()> {
     let find_buffer =
         |text: &str, idle: &[String]| idle.iter().rposition(|buf| buf.capacity() >= text.len());
     match (from, to) {
@@ -338,11 +336,11 @@ fn restore_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) -> O
                 truncate_entries(dst, src.len(), idle);
             }
             for (src, dst) in src.iter().zip(dst.iter_mut()) {
-                restore_structured(src, dst, idle)?;
+                restore_structured(src, dst, idle, overflow)?;
             }
             for src in &src[dst.len()..] {
                 let mut entry = Value::Null;
-                restore_structured(src, &mut entry, idle)?;
+                restore_structured(src, &mut entry, idle, overflow)?;
                 dst.push(entry);
             }
         }
@@ -359,6 +357,8 @@ fn restore_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) -> O
         (Value::String(src), dst @ Value::Null) => {
             let mut text = if let Some(slot) = find_buffer(src, idle) {
                 idle.swap_remove(slot)
+            } else if let Some(slot) = find_buffer(src, overflow) {
+                overflow.swap_remove(slot)
             } else if src.is_empty() {
                 String::new()
             } else {
@@ -486,7 +486,14 @@ impl Column {
         }
     }
 
-    fn restore(&mut self, row: usize, value: &Value, inserting: bool, ready: bool) -> Option<()> {
+    fn restore(
+        &mut self,
+        row: usize,
+        value: &Value,
+        inserting: bool,
+        ready: bool,
+        overflow: &mut Vec<String>,
+    ) -> Option<()> {
         if ready {
             self.write(row, value, inserting);
             return Some(());
@@ -505,13 +512,13 @@ impl Column {
             }
             (Self::Json(values, idle), value) => {
                 if let Some(dst) = values.get_mut(row) {
-                    restore_structured(value, dst, idle)?;
+                    restore_structured(value, dst, idle, overflow)?;
                 } else {
                     if row != values.len() || values.len() == values.capacity() {
                         return None;
                     }
                     let mut dst = Value::Null;
-                    restore_structured(value, &mut dst, idle)?;
+                    restore_structured(value, &mut dst, idle, overflow)?;
                     values.push(dst);
                 }
             }
@@ -916,12 +923,39 @@ impl Components {
         Some((table.members.dense_capacity(), table.fields.len()))
     }
 
+    // Count only destinations that can keep the transferred buffers after
+    // shrink/rewind. The column reservation already paid for the Vec slots.
+    pub(super) fn missing_saved_strings(
+        &self,
+        name: &str,
+        definition: &ComponentDefinition,
+    ) -> usize {
+        let Some(table) = self.tables.get(name).filter(|t| !t.saved_ready) else {
+            return 0;
+        };
+        let mut missing = 0;
+        for (key, column) in &table.fields {
+            let Column::Json(values, idle) = column else { continue };
+            let FieldType::List { item, max } = &definition.fields[key].kind else { continue };
+            if !matches!(item.as_ref(), FieldType::String) {
+                continue;
+            }
+            let total = values.len() * usize::from(*max);
+            if idle.capacity() >= total {
+                let active: usize = values.iter().filter_map(Value::as_array).map(Vec::len).sum();
+                missing += total.saturating_sub(active + idle.len());
+            }
+        }
+        missing
+    }
+
     // Values arrive in the same sorted field order as the column map.
     pub(super) fn restore_selected<'a>(
         &mut self,
         handle: EntityId,
         name: &str,
         fields: impl ExactSizeIterator<Item = &'a Value>,
+        overflow: &mut Vec<String>,
     ) -> Option<bool> {
         let table = self.tables.get_mut(name)?;
         if fields.len() != table.fields.len() {
@@ -936,7 +970,7 @@ impl Components {
         // The caller restores into a disposable spare world before commit.
         // Do not publish a new member until all its columns have accepted it.
         for (column, value) in table.fields.values_mut().zip(fields) {
-            column.restore(row, value, inserting, table.saved_ready)?;
+            column.restore(row, value, inserting, table.saved_ready, overflow)?;
         }
         if inserting {
             table.members.insert(handle, ()).ok()?;
@@ -1028,6 +1062,42 @@ impl Components {
                 }
             }
         }
+    }
+
+    /// Serialize selected fields in the same order as the owned component map.
+    pub(super) fn selected<'a>(
+        &'a self,
+        handle: EntityId,
+        names: &'a BTreeSet<String>,
+    ) -> impl serde::Serialize + 'a {
+        use serde::{Serialize, Serializer, ser::SerializeMap};
+
+        struct Record<'a>(&'a Table, usize);
+        impl Serialize for Record<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut fields = serializer.serialize_map(Some(self.0.fields.len()))?;
+                for (key, column) in &self.0.fields {
+                    match column {
+                        Column::Number(v) => fields.serialize_entry(key, &v[self.1])?,
+                        Column::Boolean(v) => fields.serialize_entry(key, &v[self.1])?,
+                        Column::Text(v) => fields.serialize_entry(key, &v[self.1])?,
+                        Column::Json(v, _) => fields.serialize_entry(key, &v[self.1])?,
+                    }
+                }
+                fields.end()
+            }
+        }
+
+        struct Selected<'a>(&'a Components, EntityId, &'a BTreeSet<String>);
+        impl Serialize for Selected<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(self.2.iter().filter_map(|name| {
+                    let table = self.0.tables.get(name)?;
+                    Some((name, Record(table, table.members.index_of(self.1)?)))
+                }))
+            }
+        }
+        Selected(self, handle, names)
     }
 
     /// Whether `handle` carries `component`.
@@ -1411,12 +1481,13 @@ mod tests {
         let full = json!(["한글", "x"]);
         let sparse = json!([null, "y"]);
         let too_long = json!(["가나다라마", null]);
+        let mut overflow = Vec::new();
         let measured = allocation_counter::measure(|| {
             for expected in [&full, &sparse, &full] {
-                assert_eq!(restore_structured(expected, &mut dst, &mut idle), Some(()));
+                assert_eq!(restore_structured(expected, &mut dst, &mut idle, &mut overflow), Some(()));
                 assert_eq!(&dst, expected);
             }
-            assert_eq!(restore_structured(&too_long, &mut dst, &mut idle), None);
+            assert_eq!(restore_structured(&too_long, &mut dst, &mut idle, &mut overflow), None);
             assert_eq!(dst, full);
         });
         assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
@@ -1471,7 +1542,7 @@ mod tests {
         let expanded = save(&project);
         project.scene.entities.last_mut().unwrap().components =
             serde_json::from_value(json!({"Profile":{"labels":["기본값"]}})).unwrap();
-        let needs_more_space = {
+        let dense = {
             let mut large = project.clone();
             let labels = json!(vec!["a".repeat(1024); 64]);
             for entity in &mut large.scene.entities {
@@ -1490,7 +1561,8 @@ mod tests {
         let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
         let mut encoder = Encoder::new(&project);
         encoder.prepare_worlds(&live);
-        for input in [&saved, &expanded, &saved, &expanded] {
+        // Fill both worlds, return the buffers, then fill both again.
+        for input in [&saved, &expanded, &dense, &dense, &saved, &expanded, &dense, &dense] {
             let (_, _, expected) = restore(&project, "", input).unwrap();
             let expected = expected.checkpoint_snapshot();
             let measured = allocation_counter::measure(|| {
@@ -1507,25 +1579,21 @@ mod tests {
             assert_eq!(reopened.checkpoint_snapshot(), expected);
         }
 
-        // A genuinely undersized destination still uses the compatibility
-        // reader. A failed attempt must not change the committed session.
-        assert!(restore(&project, "", &needs_more_space).is_ok());
+        // A late generation mismatch must preserve the live world, including
+        // when the spare just accepted the entire dense snapshot.
         let before = live.checkpoint_snapshot();
-        let measured = allocation_counter::measure(|| {
-            encoder.read_slot(needs_more_space.as_slice()).unwrap();
-            assert_eq!(encoder.schema_generation(&project), Some(3));
-            assert!(!spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
-        });
-        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
-        assert_eq!(live.checkpoint_snapshot(), before);
-
-        // A partial write into the spare must not poison the next rewind.
         let retry = allocation_counter::measure(|| {
             encoder.read_slot(saved.as_slice()).unwrap();
+            assert!(!spare.try_schema_progress(&project, 4, &mut live, &mut encoder));
+        });
+        assert_eq!((retry.count_total, retry.bytes_total), (0, 0));
+        assert_eq!(live.checkpoint_snapshot(), before);
+        let retry = allocation_counter::measure(|| {
             assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
         });
         assert_eq!((retry.count_total, retry.bytes_total), (0, 0));
-        assert_eq!(live.checkpoint_snapshot(), restore(&project, "", &saved).unwrap().2.checkpoint_snapshot());
+        let expected = restore(&project, "", &saved).unwrap().2;
+        assert_eq!(live.checkpoint_snapshot(), expected.checkpoint_snapshot());
     }
 
     #[test]

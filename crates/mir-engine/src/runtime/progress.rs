@@ -20,6 +20,8 @@ pub(super) struct Progress<
     R = BTreeMap<Uuid, Uuid>,
     D = super::direction::SavedDirection,
     L = super::logic_graph::SavedLogic,
+    K = BTreeSet<String>,
+    C = BTreeMap<Uuid, ComponentValues>,
 > {
     pub version: u32,
     pub generation: u64,
@@ -28,8 +30,8 @@ pub(super) struct Progress<
     scene: Uuid,
     variables: V,
     tables: T,
-    component_types: BTreeSet<String>,
-    components: BTreeMap<Uuid, ComponentValues>,
+    component_types: K,
+    components: C,
     visiting: Vec<Uuid>,
     spawns: Vec<Spawn>,
     next_spawn: u64,
@@ -71,11 +73,27 @@ impl Serialize for SelectedVariables<'_> {
     }
 }
 
+struct SelectedComponents<'a> {
+    runtime: &'a Runtime,
+    names: &'a BTreeSet<String>,
+    rows: &'a [(Uuid, usize)],
+}
+
+impl Serialize for SelectedComponents<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.rows.iter().map(|&(id, row)| {
+            let handle = self.runtime.row_handles[row];
+            (id, self.runtime.components.selected(handle, self.names))
+        }))
+    }
+}
+
 // Match the sorted sets and maps of the owned reader without allocating
 // nodes or copying names during the save.
 #[derive(Default)]
 pub(super) struct Scratch {
     pub(super) objects: objects::Scratch,
+    component_rows: Vec<(Uuid, usize)>,
     entities: Vec<Uuid>,
     systems: Vec<usize>,
     reached: Vec<(Uuid, Uuid)>,
@@ -86,10 +104,14 @@ pub(super) struct Scratch {
 impl Scratch {
     pub(super) fn prepare(&mut self, runtime: &Runtime, schema: &Schema) {
         self.objects.prepare(runtime, schema);
+        self.component_rows.clear();
         self.entities.clear();
         self.systems.clear();
         self.reached.clear();
         for world in runtime.prepared_worlds() {
+            if !schema.components.is_empty() {
+                self.component_rows.reserve_exact(world.authored.entities.len());
+            }
             self.direction.reserve(world.authored.sequences.len());
             self.logic.reserve(world.authored.logic_graphs.len());
             self.entities.reserve_exact(world.instances.len());
@@ -126,11 +148,10 @@ impl Progress {
         scratch: &'a mut Scratch,
     ) -> impl Serialize + 'a {
         let mut visiting = Vec::new();
-        let mut components = BTreeMap::new();
+        scratch.component_rows.clear();
         scratch.entities.clear();
         scratch.systems.clear();
         scratch.reached.clear();
-        let mut spares = super::ComponentSpares::default();
         for (row, entity) in runtime.authored.entities.iter().enumerate() {
             if entity.id.is_nil()
                 || row >= runtime.authored_count && !runtime.is_persistent(entity.id)
@@ -148,16 +169,18 @@ impl Progress {
                 }
             }
             if !schema.components.is_empty() {
-                let mut values = ComponentValues::new();
-                runtime.components.write_script_values(
-                    runtime.row_handles[row],
-                    &mut values,
-                    &mut spares,
-                );
-                values.retain(|name, _| schema.components.contains(name));
-                components.insert(entity.id, values);
+                scratch.component_rows.push((entity.id, row));
             }
         }
+        scratch.component_rows.sort_unstable();
+        // The previous map insertion kept the last row for a repeated ID.
+        scratch.component_rows.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            earlier.1 = later.1;
+            true
+        });
         let mut spawns = Vec::new();
         if let Some(spawner) = &runtime.spawner {
             for slot in spawner.persistent_slots() {
@@ -221,8 +244,12 @@ impl Progress {
             scene: runtime.active_scene().id,
             variables: SelectedVariables(schema, &runtime.gameplay.values),
             tables: runtime.gameplay.states.selected_tables(schema),
-            component_types: schema.components.clone(),
-            components,
+            component_types: &schema.components,
+            components: SelectedComponents {
+                runtime,
+                names: &schema.components,
+                rows: &scratch.component_rows,
+            },
             visiting,
             spawns,
             next_spawn: runtime.gameplay.next_id,
@@ -906,7 +933,7 @@ mod tests {
         origin
             .components
             .insert("Inventory".into(), BTreeMap::new());
-        project.scene.entities.extend([destination, origin]);
+        project.scene.entities.extend([origin, destination]);
         let mut runtime = Runtime::new(&project).unwrap();
         let a = runtime.resolve(Uuid::from_u128(1)).unwrap();
         let b = runtime.resolve(Uuid::from_u128(2)).unwrap();
@@ -919,6 +946,12 @@ mod tests {
         let bytes = encoder
             .encode("", 1, &checkpoint::Trace::default(), &runtime)
             .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let payload = envelope["payload"].as_str().unwrap();
+        let owned: Progress = serde_json::from_str(payload).unwrap();
+        assert_eq!(owned.components.len(), 2);
+        assert!(owned.components[&Uuid::from_u128(2)].is_empty());
+        assert_eq!(serde_json::to_string(&owned).unwrap(), payload);
         let (_, _, restored) = measured_restore("component", &project, "", bytes);
         assert!(
             restored

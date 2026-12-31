@@ -14,17 +14,19 @@ struct ColumnSet {
     field_count: usize,
     prepared_bytes: usize,
     streamed: bool,
+    overflow: Vec<String>,
+    funded: usize,
     members: Vec<Uuid>,
     values: Vec<SavedValue>,
 }
 
 impl ColumnSet {
-    fn apply(&self, world: &mut Runtime, name: &str, id: Uuid, row: usize) -> Option<()> {
+    fn apply(&mut self, world: &mut Runtime, name: &str, id: Uuid, row: usize) -> Option<()> {
         if let Some(handle) = world.resolve(id) {
             let start = row * self.field_count;
             let values = self.values.get(start..start + self.field_count)?;
             if world.components.restore_selected(
-                handle, name, values.iter().map(|saved| &saved.value),
+                handle, name, values.iter().map(|saved| &saved.value), &mut self.overflow,
             )? {
                 world.membership_revision += 1;
             }
@@ -120,6 +122,29 @@ impl Scratch {
                 }
             }
         }
+        // Use only unspent staging bytes, after every type has its row storage.
+        // A buffer moves to the destination column and survives rewind there.
+        // Count both worlds, and never reissue a buffer on repeated preparation.
+        for (name, columns) in &mut self.types {
+            let Some(definition) = runtime.component_definitions.get(name) else { continue };
+            let missing: usize = runtime.prepared_worlds()
+                .map(|world| world.components.missing_saved_strings(name, definition))
+                .sum();
+            let wanted = missing.saturating_mul(2).saturating_sub(columns.funded);
+            if wanted == 0 {
+                continue;
+            }
+            let bytes = (budget / wanted).saturating_sub(size_of::<String>()).min(4096);
+            if bytes == 0 {
+                continue;
+            }
+            let cost = wanted * (bytes + size_of::<String>());
+            budget -= cost;
+            columns.prepared_bytes += cost;
+            columns.funded += wanted;
+            columns.overflow.reserve_exact(wanted);
+            columns.overflow.resize_with(columns.overflow.len() + wanted, || String::with_capacity(bytes));
+        }
     }
 
     pub(in crate::runtime) fn read<'de, A: MapAccess<'de>>(
@@ -186,11 +211,12 @@ impl Scratch {
                     return Ok(None);
                 }
             }
-            for (name, columns) in &self.types {
+            for (name, columns) in &mut self.types {
                 if columns.streamed || columns.members.is_empty() {
                     continue;
                 }
-                for (index, &id) in columns.members.iter().enumerate() {
+                for index in 0..columns.members.len() {
+                    let id = columns.members[index];
                     if columns.apply(world, name, id, index).is_none() {
                         return Ok(None);
                     }
