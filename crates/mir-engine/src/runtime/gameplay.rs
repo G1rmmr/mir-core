@@ -1325,6 +1325,49 @@ mod tests {
     }
 
     #[test]
+    fn repeated_effect_expiry_reuses_slots_in_order_and_preserves_a_live_building() {
+        let mut project = Project::new("Expiry".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut building = Entity::sprite("Tower", [0.; 3], [1.; 3], [1.; 4]);
+        building.gameplay.spawn_capacity = 1;
+        let mut effect = Entity::sprite("Flash", [0.; 3], [1.; 3], [1.; 4]);
+        effect.gameplay.spawn_capacity = 2;
+        effect.gameplay.spawn_lifetime_ticks = 1;
+        effect.gameplay.replace_oldest_effect = true;
+        let spawn = |prototype| Command::Spawn { prototype, offset: [0.; 2], velocity: [0.; 2] };
+        let tower = spawn(building.id);
+        let flash = spawn(effect.id);
+        let (building_id, effect_id) = (building.id, effect.id);
+        project.scene.entities.extend([building, effect]);
+        let run = || {
+            let mut rt = Runtime::new(&project).unwrap();
+            rt.prepare_deployment().unwrap();
+            let slot = |rt: &Runtime, prototype, index: usize| {
+                let pool = rt.gameplay.pools.iter().find(|p| p.prototype == prototype).unwrap();
+                pool.slots[index].unwrap().id
+            };
+            rt.apply_gameplay_command(tower);
+            let retained = slot(&rt, building_id, 0);
+            for _ in 0..4 {
+                rt.apply_gameplay_command(tower);
+                rt.apply_gameplay_command(flash);
+                let first = slot(&rt, effect_id, 0);
+                rt.apply_gameplay_command(flash);
+                let second = slot(&rt, effect_id, 1);
+                rt.apply_gameplay_command(flash);
+                assert_ne!(slot(&rt, effect_id, 0), first);
+                assert_eq!(slot(&rt, effect_id, 1), second);
+                rt.step(1. / 60., Input::default());
+                assert_eq!(rt.sprite_pressure(effect_id).unwrap().active, 0);
+                assert_eq!(slot(&rt, building_id, 0), retained);
+            }
+            assert_eq!(rt.sprite_pressure(building_id).unwrap().rejections, 4);
+            crate::runtime::checkpoint::state_hash(&rt).unwrap()
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
     fn sensor_rule_releases_a_sprite_and_preserves_progress_across_scene_save() {
         let mut project = Project::new("Game rules".into(), "empty").unwrap();
         project.settings.two_dimensional = true;
