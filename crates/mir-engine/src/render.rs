@@ -4216,7 +4216,8 @@ impl Renderer {
             self.offscreen_draw = offscreen_draw;
             self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
             self.presented_frames = self.presented_frames.saturating_add(1);
-            self.frame_stats = FrameStats::default();
+            // last_frame_stats describes the image still on the target. No
+            // replacement draw list was submitted, so keep its binding counts too.
             return Ok(());
         }
         let frame = if camera_output.is_none() && let Some(surface) = &self.surface {
@@ -4990,11 +4991,13 @@ mod tests {
         let prepared = gpu.pixels().unwrap();
         assert_ne!(initial, prepared);
         if gpu.adapter_backend == wgpu::Backend::Metal && gpu.visibility.is_none() && gpu.bindless.is_none() {
+            let stats = gpu.last_frame_stats();
             let before = wgpu::hal::resource_audit::snapshot();
             gpu.render(&changed, &view, None).unwrap();
             gpu.wait_for_gpu();
             assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
             assert_eq!(gpu.retained_offscreen_frames(), 1);
+            assert_eq!(gpu.last_frame_stats(), stats);
             assert_eq!(gpu.pixels().unwrap(), prepared);
             gpu.resize(320, 180);
             gpu.resize(640, 360);
