@@ -2858,10 +2858,8 @@ impl Renderer {
             result?;
         }
         self.prepare_game_controls(runtime, fallback);
-        if self.surface.is_none() {
-            return Ok(());
-        }
-        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        if self.surface.is_some()
+            && cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && self.adapter_backend == wgpu::Backend::Metal
             && self.frame_image.is_none()
         {
@@ -2874,8 +2872,12 @@ impl Renderer {
         {
             let target = Self::color_target(&self.device, &self.config);
             let surface = self.surface.take();
-            self.offscreen_view = Some(target.create_view(&Default::default()));
-            self.offscreen = Some(target);
+            // Prime the same command pools for headless deployments. Preserve
+            // the caller's output and keep preparation out of frame profiles.
+            let view = self.offscreen_view.replace(target.create_view(&Default::default()));
+            let output = self.offscreen.replace(target);
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            let profiler = self.profiler.take();
             let result = runtime.prepared_worlds().try_for_each(|world| {
                 let view = if fallback.mode == "2d" {
                     world.play_camera().unwrap_or_else(|| fallback.clone())
@@ -2902,8 +2904,10 @@ impl Renderer {
                 }
             });
             self.wait_for_gpu();
-            self.offscreen_view = None;
-            self.offscreen = None;
+            self.offscreen_view = view;
+            self.offscreen = output;
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            { self.profiler = profiler; }
             self.surface = surface;
             self.reset_frame_sequence();
             result?;
@@ -4820,6 +4824,29 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn offscreen_preparation_preserves_output_and_primes_the_first_frame() {
+        use crate::{Project, package::GamePackage, runtime::Runtime};
+        let game = GamePackage::new(Project::new("Preparation".into(), "starter-2d").unwrap());
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let view = View::default();
+        let scene = runtime.presentation_snapshot_for(&view);
+        let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        let before = gpu.pixels().unwrap();
+        gpu.prepare_deployment(&runtime, &view, false).unwrap();
+        assert_eq!(gpu.presented_frames, 0);
+        assert_eq!(gpu.pixels().unwrap(), before);
+        gpu.render(&scene, &view, None).unwrap();
+        let first = gpu.pixels().unwrap();
+        assert_ne!(first, before);
+        gpu.render(&scene, &view, None).unwrap();
+        assert_eq!(gpu.pixels().unwrap(), first);
+    }
 
     #[test]
     #[cfg(all(not(target_arch = "wasm32"), feature = "render-allocation-audit"))]

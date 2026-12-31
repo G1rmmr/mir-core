@@ -165,8 +165,12 @@ fn rapier_fixture(speed: f32) -> Result<(GamePackage, Vec<Replay>), Box<dyn std:
 fn particle_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use mir_engine::{Emitter, ParticleBurst, ParticleShape2D, ParticleSystem2D};
     let mut project = Project::new("Particle pool allocation fixture".into(), "empty")?;
+    // Keep the emitter seed and replay identity stable across GPU runs.
+    project.id = uuid::Uuid::from_u128(0x2f00);
+    project.scene.id = uuid::Uuid::from_u128(0x2f01);
     project.settings.two_dimensional = true;
     let mut source = Entity::sprite("Emitter", [0.; 3], [0.25, 0.25, 1.], [1.; 4]);
+    source.id = uuid::Uuid::from_u128(0x2f02);
     source.emitter = Some(Emitter {
         speed: 1.,
         lifetime: 0.5,
@@ -3503,6 +3507,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (false, false, false);
     #[cfg(feature = "render")]
     let mut require_zero_render = false;
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let mut require_zero_postload = false;
     #[cfg(feature = "render")]
     let mut require_dynamic_shadow = false;
     let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
@@ -3517,6 +3523,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--profile-render") if cfg!(all(feature = "render-profiling", not(target_arch = "wasm32"))) => {}
             #[cfg(feature = "render")]
             Some("--require-zero-render") => require_zero_render = true,
+            #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+            Some("--require-zero-render-from-load") => {
+                require_zero_render = true;
+                require_zero_postload = true;
+            }
             #[cfg(feature = "render")]
             Some("--require-dynamic-shadow") => require_dynamic_shadow = true,
             Some("--audio") if cfg!(feature = "native-audio") => {}
@@ -3624,6 +3635,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let gpu_startup = require_zero_render.then(wgpu::hal::resource_audit::snapshot);
+    #[cfg(feature = "render")]
+    let mut early_render = Sample::default();
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let (mut gpu_audit_frames, mut gpu_after_first_30_frames) = (0, None);
     #[cfg(feature = "render")]
     let (mut submission, mut completion, mut timings) =
         (Sample::default(), Sample::default(), Vec::new());
@@ -3991,10 +4008,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     completion.record(|| renderer.wait_for_gpu());
                     timings.push(started.elapsed());
                 } else {
-                    renderer.render(scene, &view, None)?;
-                    renderer.wait_for_gpu();
+                    if trace_render {
+                        TRACE_TICK.store(ticks.count + transitions.count, Ordering::Relaxed);
+                    }
+                    let result = early_render.record(|| {
+                        let result = renderer.render(scene, &view, None);
+                        if result.is_ok() {
+                            renderer.wait_for_gpu();
+                        }
+                        result
+                    });
+                    TRACE_TICK.store(0, Ordering::Relaxed);
+                    result?;
+                }
+                #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+                if gpu_startup.is_some() {
+                    gpu_audit_frames += 1;
+                    if gpu_audit_frames == 30 {
+                        gpu_after_first_30_frames = Some(wgpu::hal::resource_audit::snapshot());
+                    }
                 }
             }
+        }
+    }
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let mut gpu_postload_requests = 0;
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    if let Some(startup) = gpu_startup {
+        let current = wgpu::hal::resource_audit::snapshot();
+        let after_first_30 = gpu_after_first_30_frames.unwrap_or(current);
+        println!("MIR GPU resource audit rendered_frames={gpu_audit_frames}");
+        for (index, name) in wgpu::hal::resource_audit::NAMES.into_iter().enumerate() {
+            let startup = startup[index];
+            let first_30 = after_first_30[index] - startup;
+            let after_30 = current[index] - after_first_30[index];
+            let postload = first_30 + after_30;
+            println!(
+                "MIR GPU resource audit {name} startup={startup} postload={postload} first_30_frames={first_30} after_30_frames={after_30}"
+            );
+            gpu_postload_requests += postload;
         }
     }
     #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -4065,6 +4117,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(renderer) = &renderer {
             println!("Particle pool final frame: {:?}", renderer.last_frame_stats());
         }
+    }
+    #[cfg(feature = "render")]
+    if early_render.count != 0 {
+        println!("render warmup incl. GPU fence: {} frames, {} calls, {} requested bytes",
+            early_render.count, early_render.calls, early_render.bytes);
     }
     #[cfg(feature = "render")]
     if !timings.is_empty() {
@@ -4710,6 +4767,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "render")]
     if require_zero_render {
+        #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+        if require_zero_postload && (gpu_postload_requests != 0 || early_render.calls != 0) {
+            return Err(format!(
+                "After deployment preparation: {gpu_postload_requests} GPU resource requests, {} warmup render allocations",
+                early_render.calls
+            )
+            .into());
+        }
         if submission.count == 0 {
             return Err("The replay did not measure any render frames after warmup".into());
         }

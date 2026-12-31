@@ -28,6 +28,22 @@ for allocation auditing. Add `--require-zero-render` to the baseline command
 when the scene is expected to run allocation-free after warmup. The profiler
 does asynchronous reads and drains the remaining samples after the replay.
 
+For a native audit starting immediately after deployment preparation, run
+
+```sh
+cargo run --locked -p mir-engine --features render-allocation-audit --example runtime_allocations -- \
+  --render-growth-fixture --render --print-hash --require-zero-simulation \
+  --require-zero-display --require-zero-render-from-load
+```
+
+This also checks Rust allocations during rendering and fence waits in each
+scene's warmup. The HAL counters cover the whole replay, split at the first
+30 rendered frames across all scenes. Any tracked GPU request after preparation
+fails this check. With the same feature, `--require-zero-render` prints these
+extra measurements while retaining its original post-warmup pass criteria.
+Offscreen runs do not exercise window presentation or count driver-internal
+allocations.
+
 ## Tracy and frame capture
 
 Build the development player with
