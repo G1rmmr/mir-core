@@ -561,7 +561,8 @@ impl Encoder {
         let hidden = Vec::with_capacity(scenes.iter().map(|s| s.entities.len()).max().unwrap_or(0));
         Self {
             table_keys: Vec::with_capacity(project.settings.state_tables.values()
-                .map(|t| usize::from(t.capacity)).max().unwrap_or(0)),
+                .map(|t| usize::from(t.capacity)).max().unwrap_or(0)
+                .max(project.settings.game_variables.len())),
             progress_scene: Uuid::nil(),
             replay_point: None,
             progress,

@@ -1,4 +1,4 @@
-//! Stream canonical saves into an idle world. Layout changes outside the
+//! Stream schema saves into an idle world. Layout changes outside the
 //! supported rename sequence fall back to the owned compatibility reader.
 use super::{
     Encoder, Project, ReplayWorld, Runtime, SAVE_VERSION, Uuid, external::verify_envelope,
@@ -128,6 +128,60 @@ impl<'de> Visitor<'de> for Lifecycle<'_> {
             }
         }
         Ok(true)
+    }
+}
+
+// World restoration depends on section order, while JSON object order is
+// unspecified. Index slices once and feed the existing typed seeds in order.
+const SECTIONS: [&str; 18] = [
+    "version",
+    "generation",
+    "project",
+    "schema",
+    "scene",
+    "variables",
+    "tables",
+    "component_types",
+    "components",
+    "visiting",
+    "spawns",
+    "next_spawn",
+    "started_entities",
+    "started_systems",
+    "achievements",
+    "reached",
+    "direction",
+    "logic",
+];
+
+struct OrderedSections<'de> {
+    values: [&'de [u8]; SECTIONS.len()],
+    index: usize,
+}
+
+impl<'de> MapAccess<'de> for OrderedSections<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some(&key) = SECTIONS.get(self.index) else {
+            return Ok(None);
+        };
+        seed.deserialize(serde::de::value::BorrowedStrDeserializer::new(key))
+            .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let mut decoder = serde_json::Deserializer::from_slice(self.values[self.index]);
+        self.index += 1;
+        let value = seed.deserialize(&mut decoder)?;
+        decoder.end()?;
+        Ok(value)
     }
 }
 
@@ -263,7 +317,7 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
 }
 
 impl Encoder {
-    /// Validate a supported canonical save and return its generation.
+    /// Validate a supported schema save and return its generation.
     /// An unsupported layout requires the compatibility reader.
     pub fn schema_generation(&mut self, project: &Project) -> Option<u64> {
         self.read_schema(project, None)
@@ -282,10 +336,10 @@ impl Encoder {
         if !verify_envelope(&self.output, &mut self.payload)? {
             return None;
         }
-        let mut decoder = serde_json::Deserializer::from_slice(&self.payload);
-        let generation = decoder.deserialize_map(visitor).ok()??;
-        decoder.end().ok()?;
-        Some(generation)
+        let values = super::external::json::fields(&self.payload, SECTIONS.map(str::as_bytes))?;
+        visitor
+            .visit_map(OrderedSections { values, index: 0 })
+            .ok()?
     }
 }
 
@@ -391,6 +445,28 @@ mod tests {
                 bytes
             );
         }
+        // Producers may put version last and escape field names.
+        let mut envelope: super::super::Envelope = serde_json::from_slice(&bytes).unwrap();
+        let (version, rest) = envelope.payload[1..].split_once(',').unwrap();
+        assert!(version.starts_with("\"version\""));
+        envelope.payload = format!(
+            "{{ {} , {} }}",
+            rest.strip_suffix('}').unwrap(),
+            version.replace("version", r"ver\u0073ion")
+        );
+        envelope.sha256 = super::super::sha(envelope.payload.as_bytes());
+        encoder.output.clear();
+        serde_json::to_writer(&mut encoder.output, &envelope).unwrap();
+        let (_, _, cold) = restore(&project, "", &encoder.output).unwrap();
+        live.gameplay.values.insert(score, 99.);
+        let counts = allocation_counter::measure(|| {
+            assert_eq!(encoder.schema_generation(&project), Some(3));
+            assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((counts.count_total, counts.bytes_total), (0, 0));
+        assert_eq!(live.game_variable(score), cold.game_variable(score));
+        assert_eq!(live.game_state(address), cold.game_state(address));
+
         let mut later = project.clone();
         later.settings.save.as_mut().unwrap().version = 2;
         assert_eq!(encoder.schema_generation(&later), None);

@@ -679,7 +679,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -706,7 +706,7 @@ mod tests {
             return;
         };
         if mode.starts_with("external_") {
-            audit_first_external_pair(mode == "external_damaged_pair");
+            audit_first_external_pair(mode.contains("damaged"), mode.contains("formatted"));
             return;
         }
         let mut project = Project::new("Round trip".into(), "empty").unwrap();
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[cfg(feature = "allocation-audit")]
-    fn audit_first_external_pair(damaged: bool) {
+    fn audit_first_external_pair(damaged: bool, formatted: bool) {
         use crate::allocation_audit::{self, Scope, Stage};
 
         let project = Project::new("External pair".into(), "empty").unwrap();
@@ -815,11 +815,15 @@ mod tests {
         slot.prepare_replay(&project, &live).unwrap();
 
         let mut trace = Trace::default();
-        let older = checkpoint::encode(&slot.game, 4, &trace, &live).unwrap();
+        let mut older = checkpoint::encode(&slot.game, 4, &trace, &live).unwrap();
         trace.record(Action::ToggleDebug).unwrap();
         live.toggle_debug();
-        let newer = checkpoint::encode(&slot.game, 5, &trace, &live).unwrap();
+        let mut newer = checkpoint::encode(&slot.game, 5, &trace, &live).unwrap();
         live.toggle_debug();
+        if formatted {
+            older = reformat_replay(&older);
+            newer = reformat_replay(&newer);
+        }
         let (a, b, winner) = if damaged {
             (&newer[..20], older.as_slice(), (1, 4))
         } else {
@@ -853,6 +857,21 @@ mod tests {
         let (reopened, runtime) = Slot::open(dir.path().into(), &project).unwrap();
         assert_eq!(reopened.last, Some(winner));
         assert_eq!(checkpoint::state_hash(&runtime.unwrap()).unwrap(), expected);
+    }
+
+    #[cfg(feature = "allocation-audit")]
+    fn reformat_replay(bytes: &[u8]) -> Vec<u8> {
+        let envelope: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+        let payload = serde_json::to_string_pretty(&record).unwrap();
+        use std::fmt::Write as _;
+        let mut digest = String::new();
+        for byte in checkpoint::slot_digest(payload.as_bytes()) {
+            write!(&mut digest, "{byte:02x}").unwrap();
+        }
+        let payload = serde_json::to_string(&payload).unwrap().replace("\\n", "\\u000a");
+        format!(" {{\n \"pay\\u006coad\" : {payload},\n \"sha256\" : \"{digest}\"\n }}\n").into_bytes()
     }
 
     #[test]
@@ -901,9 +920,9 @@ mod tests {
         let mut source = Runtime::new(&project).unwrap();
         source.toggle_settings();
         let mut trace = Trace::default();
-        let invalid = checkpoint::encode(&slot.game, 4, &trace, &source).unwrap();
+        let invalid = reformat_replay(&checkpoint::encode(&slot.game, 4, &trace, &source).unwrap());
         trace.record(Action::ToggleSettings).unwrap();
-        let valid = checkpoint::encode(&slot.game, 5, &trace, &source).unwrap();
+        let valid = reformat_replay(&checkpoint::encode(&slot.game, 5, &trace, &source).unwrap());
         fs::write(slot.path(0), &valid).unwrap();
         fs::write(slot.path(1), &invalid).unwrap();
 

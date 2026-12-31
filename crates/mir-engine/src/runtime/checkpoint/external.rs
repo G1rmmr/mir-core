@@ -1,24 +1,16 @@
-//! Reuse the encoder's two buffers for an externally published replay. Decode
-//! only the canonical envelope here. The compatibility reader handles all other
-//! encodings and all ambiguous failures.
+//! Read external checkpoints in the encoder's prepared buffers. Layouts
+//! that require migration or ambiguous failures retain the compatibility loader.
+pub(super) mod json;
+
 use super::*;
 use serde::de::{Deserializer, SeqAccess, Visitor};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Metadata<'a> {
-    version: u32,
-    generation: u64,
-    game: &'a str,
-    state_hash: &'a str,
-}
-
 struct Recording<'a> {
     runs: &'a str,
-    ticks: u32,
+    ticks: Option<u32>,
 }
 
-struct Visit<F>(F);
+struct Visit<F>(F, bool);
 impl<'de, F: FnMut(Run) -> bool> Visitor<'de> for Visit<F> {
     type Value = bool;
 
@@ -28,6 +20,31 @@ impl<'de, F: FnMut(Run) -> bool> Visitor<'de> for Visit<F> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<bool, A::Error> {
         let mut count = 0;
+        if self.1 {
+            // V1 stores one input per tick. Match Trace::record normalization
+            // and coalescing without first constructing a Vec<Input>.
+            let mut pending: Option<Run> = None;
+            let mut ticks = 0;
+            while let Some(mut input) = seq.next_element::<Input>()? {
+                ticks += 1;
+                if ticks > MAX_TICKS {
+                    return Ok(false);
+                }
+                input.move_x = crate::runtime::input_axis(input.move_x);
+                input.move_y = crate::runtime::input_axis(input.move_y);
+                let action = Action::Tick(input);
+                if let Some(last) = &mut pending && last.action == action {
+                    last.repeat += 1;
+                    continue;
+                }
+                count += 1;
+                if count > MAX_RUNS || pending.take().is_some_and(|run| !(self.0)(run)) {
+                    return Ok(false);
+                }
+                pending = Some(Run { repeat: 1, action });
+            }
+            return Ok(pending.is_none_or(self.0));
+        }
         while let Some(run) = seq.next_element()? {
             count += 1;
             if count > MAX_RUNS || !(self.0)(run) {
@@ -41,37 +58,30 @@ impl<'de, F: FnMut(Run) -> bool> Visitor<'de> for Visit<F> {
 impl Recording<'_> {
     fn visit(&self, f: impl FnMut(Run) -> bool) -> bool {
         let mut decoder = serde_json::Deserializer::from_str(self.runs);
-        matches!(decoder.deserialize_seq(Visit(f)), Ok(true)) && decoder.end().is_ok()
+        matches!(decoder.deserialize_seq(Visit(f, self.ticks.is_none())), Ok(true)) && decoder.end().is_ok()
     }
 }
 
-// None leaves the decision to the compatibility reader. In particular,
-// escaped digest strings must not be mistaken for a mismatched checksum.
+// None leaves the decision to the compatibility reader. Classify a checksum
+// mismatch only after successfully decoding a complete envelope.
 pub(super) fn verify_envelope(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<bool> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return None;
     }
-    let body = bytes.strip_prefix(br#"{"sha256":""#)?;
-    let (digest, tail) = body.split_at_checked(64)?;
-    if !digest.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let escaped = tail
-        .strip_prefix(br#"","payload":""#)?
-        .strip_suffix(br#""}"#)?;
+    let [digest, payload] = json::fields(bytes, [b"sha256", b"payload"])?;
+    let digest = digest_bytes(digest)?;
     scratch.clear();
-    let mut chars = escaped.iter().copied();
-    while let Some(byte) = chars.next() {
-        match byte {
-            b'\\' => match chars.next()? {
-                b @ (b'\\' | b'"') => scratch.push(b),
-                _ => return None,
-            },
-            b'"' | 0..=31 => return None,
-            _ => scratch.push(byte),
-        }
-    }
+    json::unescape(payload, |part| {
+        scratch.extend_from_slice(part);
+        Some(())
+    })?;
     Some(hex_digest(&Sha256::digest(&*scratch), &mut [0; 64]).as_bytes() == digest)
+}
+
+fn digest_bytes(raw: &[u8]) -> Option<[u8; 64]> {
+    let mut bytes = [0; 64];
+    let text = json::fixed_string(raw, &mut bytes)?;
+    (text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(bytes)
 }
 
 impl Encoder {
@@ -82,12 +92,12 @@ impl Encoder {
         verify_envelope(&self.output, &mut self.payload) == Some(false)
     }
 
-    /// Read the generation of a canonical replay to order candidates. The
+    /// Read the generation of a replay to order candidates. The
     /// recording and state hash still need validation before restoring it.
     pub fn replay_generation(&mut self, game: &str) -> Option<u64> {
         let record = unpack(&self.output, &mut self.payload)?;
-        (matches!(record.version, VERSION | FRAME_VERSION)
-            && record.game == game
+        (matches!(record.version, 1 | VERSION | FRAME_VERSION)
+            && record.game == game.as_bytes()
             && record.generation > 0)
             .then_some(record.generation)
     }
@@ -96,74 +106,73 @@ impl Encoder {
 fn unpack<'a>(
     bytes: &[u8],
     scratch: &'a mut Vec<u8>,
-) -> Option<Checkpoint<&'a str, Recording<'a>>> {
+) -> Option<Checkpoint<[u8; 64], Recording<'a>>> {
     if !verify_envelope(bytes, scratch)? {
         return None;
     }
-    // Only split the exact suffix written by encode_into. Deserialize the
-    // metadata, count and complete array separately so serde never buffers a
-    // nested raw JSON value. Every byte belongs to a token or a fixed delimiter.
-    const TRACE: &str = r#","trace":{"runs":"#;
-    let offset = std::str::from_utf8(scratch).ok()?.find(TRACE)?;
-    scratch[offset] = b'}';
-    let metadata: Metadata = serde_json::from_slice(&scratch[..=offset]).ok()?;
-    let (runs, ticks) = std::str::from_utf8(&scratch[offset + TRACE.len()..])
-        .ok()?
-        .strip_suffix("}}")?
-        .rsplit_once(r#","ticks":"#)?;
+    if let Some([version, generation, game, inputs]) =
+        json::fields(scratch, [b"version", b"generation", b"game", b"inputs"])
+    {
+        if serde_json::from_slice::<u32>(version).ok()? != 1 {
+            return None;
+        }
+        return Some(Checkpoint {
+            version: 1,
+            generation: serde_json::from_slice(generation).ok()?,
+            game: digest_bytes(game)?,
+            state_hash: [0; 64], // V1 predates replay hashes.
+            trace: Recording { runs: std::str::from_utf8(inputs).ok()?, ticks: None },
+        });
+    }
+    let [version, generation, game, state_hash, trace] =
+        json::fields(scratch, [b"version", b"generation", b"game", b"state_hash", b"trace"])?;
+    let version = serde_json::from_slice::<u32>(version).ok()?;
+    if !matches!(version, VERSION | FRAME_VERSION) {
+        return None;
+    }
+    let [runs, ticks] = json::fields(trace, [b"runs", b"ticks"])?;
     Some(Checkpoint {
-        version: metadata.version,
-        generation: metadata.generation,
-        game: metadata.game,
-        state_hash: metadata.state_hash,
+        version,
+        generation: serde_json::from_slice(generation).ok()?,
+        game: digest_bytes(game)?,
+        state_hash: digest_bytes(state_hash)?,
         trace: Recording {
-            runs,
-            ticks: serde_json::from_str(ticks).ok()?,
+            runs: std::str::from_utf8(runs).ok()?,
+            ticks: Some(serde_json::from_slice(ticks).ok()?),
         },
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScalarHeader<'a> {
-    version: u32,
-    generation: u64,
-    game: &'a str,
-    scene: Uuid,
-}
-
-struct Scalars<'a> {
-    project: &'a Project,
-    destination: Option<&'a mut BTreeMap<Uuid, f64>>,
-}
-
-impl<'de> Visitor<'de> for Scalars<'_> {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ordered progress variables")
+fn read_variables(
+    bytes: &[u8],
+    project: &Project,
+    mut destination: Option<&mut BTreeMap<Uuid, f64>>,
+    keys: &mut Vec<Uuid>,
+) -> Option<()> {
+    let expected = &project.settings.game_variables;
+    if keys.capacity() < expected.len() {
+        return None;
     }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
-        // The writer emits a BTreeMap. Checking keys in order rejects missing,
-        // duplicated or unexpected entries without allocating a second map.
-        for expected in self.project.settings.game_variables.keys() {
-            let Some((key, value)) = map.next_entry::<&str, f64>()? else { return Ok(false) };
-            if Uuid::try_parse(key).ok().as_ref() != Some(expected) || !crate::gameplay::valid_value(value) {
-                return Ok(false);
-            }
-            if let Some(values) = &mut self.destination {
-                let Some(slot) = values.get_mut(expected) else { return Ok(false) };
-                *slot = value;
-            }
+    keys.clear();
+    json::object(bytes, expected.len(), |key, raw| {
+        let id = Uuid::try_parse(key).ok()?;
+        let value: f64 = serde_json::from_slice(raw).ok()?;
+        if !expected.contains_key(&id) || !crate::gameplay::valid_value(value) {
+            return None;
         }
-        Ok(map.next_key::<&str>()?.is_none())
-    }
+        if let Some(values) = &mut destination {
+            *values.get_mut(&id)? = value;
+        }
+        keys.push(id);
+        Some(())
+    })?;
+    keys.sort_unstable();
+    keys.iter().eq(expected.keys()).then_some(())
 }
 
 impl Encoder {
-    /// Validate a canonical progress slot without building an owned document.
-    /// Other layouts, schemas and variable orders go through the compatibility reader.
+    /// Validate a progress slot without building an owned document.
+    /// Unsupported schemas go through the compatibility reader.
     pub fn scalar_generation(&mut self, project: &Project, game: &str) -> Option<u64> {
         self.read_scalars(project, game, None)
     }
@@ -179,39 +188,40 @@ impl Encoder {
         {
             return None;
         }
-        const VALUES: &str = r#","values":"#;
-        let offset = std::str::from_utf8(&self.payload).ok()?.find(VALUES)?;
-        self.payload[offset] = b'}';
-        let metadata: ScalarHeader = serde_json::from_slice(&self.payload[..=offset]).ok()?;
         let structured = !project.settings.state_tables.is_empty();
-        let version = if structured { STRUCTURED_PROGRESS_VERSION } else { PROGRESS_VERSION };
-        if metadata.version != version || metadata.game != game
-            || metadata.generation == 0 || !project.scenes().any(|s| s.id == metadata.scene)
+        let (version, generation, owner, scene, values, records) = if structured {
+            let [version, generation, owner, scene, values, records] = json::fields(
+                &self.payload, [b"version", b"generation", b"game", b"scene", b"values", b"records"],
+            )?;
+            (version, generation, owner, scene, values, Some(records))
+        } else {
+            let [version, generation, owner, scene, values] =
+                json::fields(&self.payload, [b"version", b"generation", b"game", b"scene", b"values"])?;
+            (version, generation, owner, scene, values, None)
+        };
+        let version: u32 = serde_json::from_slice(version).ok()?;
+        let generation: u64 = serde_json::from_slice(generation).ok()?;
+        let scene: Uuid = serde_json::from_slice(scene).ok()?;
+        let expected = if structured { STRUCTURED_PROGRESS_VERSION } else { PROGRESS_VERSION };
+        if version != expected || digest_bytes(owner)? != game.as_bytes()
+            || generation == 0 || !project.scenes().any(|candidate| candidate.id == scene)
         {
             return None;
         }
-        let values = self.payload[offset + VALUES.len()..].strip_suffix(b"}")?;
-        let values = if structured {
-            let (scalars, records) = std::str::from_utf8(values).ok()?.split_once(r#","records":"#)?;
-            if !crate::game_state::read_records(
-                records.as_bytes(), project,
+        if let Some(records) = records
+            && !crate::game_state::read_records(
+                records, project,
                 destination.as_deref_mut().map(|world| &mut world.gameplay.states),
                 &mut self.table_keys,
-            ) {
-                return None;
-            }
-            scalars.as_bytes()
-        } else {
-            values
-        };
-        let mut decoder = serde_json::Deserializer::from_slice(values);
-        let destination = destination.map(|world| &mut world.gameplay.values);
-        if !decoder.deserialize_map(Scalars { project, destination }).ok()? {
+            )
+        {
             return None;
         }
-        decoder.end().ok()?;
-        self.progress_scene = metadata.scene;
-        Some(metadata.generation)
+        read_variables(
+            values, project, destination.map(|world| &mut world.gameplay.values), &mut self.table_keys,
+        )?;
+        self.progress_scene = scene;
+        Some(generation)
     }
 }
 
@@ -284,11 +294,11 @@ impl ReplayWorld {
         let mut scratch = std::mem::take(&mut encoder.payload);
         let result = (|| {
             let record = unpack(&encoder.output, &mut scratch)?;
-            if !matches!(record.version, VERSION | FRAME_VERSION)
-                || record.game != game
+            if !matches!(record.version, 1 | VERSION | FRAME_VERSION)
+                || record.game != game.as_bytes()
                 || record.generation == 0
                 || record.generation < minimum_generation
-                || record.trace.ticks > MAX_TICKS
+                || record.trace.ticks.is_some_and(|n| n > MAX_TICKS)
                 || trace.as_ref().is_some_and(|trace| trace.runs.capacity() < MAX_RUNS)
             {
                 return None;
@@ -297,8 +307,8 @@ impl ReplayWorld {
             let actions = project.settings.bindings.custom_actions().count();
             if !record.trace.visit(|run| {
                 (record.version == FRAME_VERSION || !matches!(run.action, Action::Frame(_)))
-                    && Trace::validate_run(&run, &mut ticks, record.trace.ticks, actions).is_ok()
-            }) || ticks != record.trace.ticks
+                    && Trace::validate_run(&run, &mut ticks, record.trace.ticks.unwrap_or(MAX_TICKS), actions).is_ok()
+            }) || record.trace.ticks.is_some_and(|n| n != ticks)
                 || !self.reset_for(project, live)
             {
                 return None;
@@ -313,7 +323,7 @@ impl ReplayWorld {
                 return None;
             }
             let state = encoder.replay_state(&self.0).ok()?;
-            if hex_digest(&state, &mut [0; 64]) != record.state_hash {
+            if record.version != 1 && hex_digest(&state, &mut [0; 64]).as_bytes() != record.state_hash {
                 return None;
             }
             if let Some(trace) = trace {
@@ -345,6 +355,50 @@ impl ReplayWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_progress_reuses_storage_and_rejects_duplicate_variables() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let mut project = Project::new("Formatted progress".into(), "empty").unwrap();
+        project.settings.save_game_progress = true;
+        for (id, name) in [(first, "First"), (second, "Second")] {
+            project.settings.game_variables.insert(
+                id, crate::gameplay::Variable { name: name.into(), initial: 0. },
+            );
+        }
+        let game = game_id(&project).unwrap();
+        let scene = project.scene.id;
+        let payload = |variables: String| format!(
+            "{{\"va\\u006cues\":{{{variables}}},\"game\":\"{game}\",\"scene\":\"{scene}\",\n \"generation\":3,\"version\":3}}"
+        );
+        let first_escaped = format!("\\u0030{}", &first.to_string()[1..]);
+        let valid = payload(format!("\"{second}\":32,\"{first_escaped}\":17"));
+        let duplicate = payload(format!("\"{first}\":17,\"{first_escaped}\":32"));
+        let envelope = |text: &str| {
+            let digest = sha(text.as_bytes());
+            format!(" {{\"payload\":{}, \"sha256\":\"{digest}\"}} ", serde_json::to_string(text).unwrap())
+        };
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let valid = envelope(&valid);
+        encoder.read_slot(valid.as_bytes()).unwrap();
+        let sample = allocation_counter::measure(|| {
+            assert!(spare.try_scalar_progress(&project, &game, 3, &mut live, &mut encoder));
+            assert_eq!(live.game_variable(first), Some(17.));
+            assert_eq!(live.game_variable(second), Some(32.));
+        });
+        assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+        let duplicate = envelope(&duplicate);
+        encoder.read_slot(duplicate.as_bytes()).unwrap();
+        assert!(!spare.try_scalar_progress(&project, &game, 3, &mut live, &mut encoder));
+        assert!(!encoder.slot_checksum_mismatch());
+        assert_eq!(live.game_variable(first), Some(17.));
+        assert_eq!(live.game_variable(second), Some(32.));
+    }
 
     #[test]
     fn scalar_progress_is_verified_before_swapping_the_spare_world() {
@@ -428,6 +482,34 @@ mod tests {
             });
             assert_eq!(sample.count_total, 0, "selected={selected}");
         }
+    }
+
+    #[test]
+    fn legacy_ticks_match_owned_restore_without_an_input_array() {
+        let project = Project::new("Legacy".into(), "empty").unwrap();
+        let game = game_id(&project).unwrap();
+        let moved = Input { move_x: 2., ..Input::default() };
+        let payload = serde_json::json!({
+            "inputs": [moved, moved, Input::default()], "game": game, "generation": 4, "version": 1
+        }).to_string();
+        let bytes = serde_json::to_vec(&Envelope { sha256: sha(payload.as_bytes()), payload }).unwrap();
+        let (_, expected, cold) = restore(&project, &game, &bytes).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut storage = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut trace = Trace::default();
+        trace.reserve_recording_capacity();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let sample = allocation_counter::measure(|| {
+            encoder.read_slot(&bytes[..]).unwrap();
+            assert_eq!(encoder.replay_generation(&game), Some(4));
+            assert!(storage.try_replacement(
+                &project, &game, 4, &mut live, &mut trace, &mut encoder,
+            ).is_some());
+        });
+        assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+        assert_eq!(encode(&game, 4, &trace, &live).unwrap(), encode(&game, 4, &expected, &cold).unwrap());
     }
 
     #[test]
