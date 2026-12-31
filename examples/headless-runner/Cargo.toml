@@ -1,5 +1,5 @@
 # A program outside the MIR workspace that depends only on mir-engine.
-# It builds against the crates.io releases of wgpu, rapier2d and parry2d,
+# It builds against the crates.io releases of wgpu, rapier2d, parry2d and wasmtime,
 # because the workspace's [patch.crates-io] does not reach it.
 [package]
 name = "mir-headless-runner"
@@ -20,6 +20,6 @@ render = ["mir-engine/render"]
 [workspace]
 
 # Only the fontdb compatibility adapter is needed here. This runner still
-# exercises upstream wgpu and physics without MIR's runtime patches.
+# exercises upstream wgpu, physics and Wasmtime without MIR's runtime patches.
 [patch.crates-io]
 fontdb = { path = "../../compat/fontdb" }

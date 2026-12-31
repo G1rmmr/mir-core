@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "64d947f7a7e9d4f7e57514242653738f63d19dce"
+  },
+  "path_in_vcs": "crates/wasmtime"
+}

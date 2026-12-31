@@ -1,9 +1,27 @@
 //! A bounded WebAssembly VM for game scripts. Programs share compiled code, while each
 //! instance keeps its own linear memory, state slots and reusable callback frame.
 mod component_fields;
-#[cfg(not(target_arch = "wasm32"))]
-mod trap_status;
+
 pub(crate) type CallError = std::borrow::Cow<'static, str>;
+
+// Preserve Wasmtime's own trap wording without formatting in the game loop.
+// Wasmtime encodes all guest trap discriminants in a byte.
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+static TRAP_MESSAGES: std::sync::LazyLock<[String; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        wasmtime::Trap::from_u8(index as u8).map(|trap| trap.to_string()).unwrap_or_default()
+    })
+});
+
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+fn callback_result(result: Result<Result<(), wasmtime::Trap>, Error>) -> Result<(), CallError> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(code)) => Err(CallError::Borrowed(&TRAP_MESSAGES[code as u8 as usize])),
+        Err(error) => Err(CallError::Owned(format!("{error:#}"))),
+    }
+}
+
 pub(crate) mod input;
 
 use crate::{
@@ -937,19 +955,8 @@ impl VmEngine {
                 return Err("Wasm start functions are forbidden in MIR scripts.".into());
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let (module, lowered) = {
-            Module::validate(&self.engine, bytes).map_err(|e| e.to_string())?;
-            // Keep the original execution path if engine limits prevent extension.
-            if let Some(copy) = trap_status::lower(bytes)
-                && let Ok(module) = Module::new(&self.engine, &copy)
-            {
-                (module, true)
-            } else {
-                (Module::new(&self.engine, bytes).map_err(|e| e.to_string())?, false)
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        std::sync::LazyLock::force(&TRAP_MESSAGES);
         let module = Module::new(&self.engine, bytes).map_err(|e| e.to_string())?;
         let is_v2 = module
             .imports()
@@ -958,8 +965,6 @@ impl VmEngine {
                 .iter()
                 .any(|lifecycle| module.get_export(lifecycle.export()).is_some());
         Ok(Program {
-            #[cfg(not(target_arch = "wasm32"))]
-            lowered,
             inputs: FrameInputs::for_module(&module),
             is_v2,
             module,
@@ -970,8 +975,6 @@ impl VmEngine {
 }
 
 pub(crate) struct Program {
-    #[cfg(not(target_arch = "wasm32"))]
-    lowered: bool,
     module: Module,
     linker: Rc<Linker<Host>>,
     inputs: FrameInputs,
@@ -982,17 +985,6 @@ type Entry = TypedFunc<(f32, f32, f32, i32), ()>;
 type Entry2 = TypedFunc<(f32, f32, f32, i32, i32), ()>;
 
 impl Program {
-    fn host_entry(&self, name: &'static str) -> std::borrow::Cow<'static, str> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.lowered {
-            let private = format!("{}.{name}", trap_status::STATUS);
-            if self.module.get_export(&private).is_some() {
-                return private.into();
-            }
-        }
-        name.into()
-    }
-
     /// Allocate isolated game state once when an entity or system starts running.
     pub fn instantiate(&self) -> Result<ScriptVm, String> {
         let limits = StoreLimitsBuilder::new()
@@ -1036,7 +1028,7 @@ impl Program {
         let instance = self.linker.instantiate(&mut store, &self.module)
             .map_err(|error| format!("{error:#}"))?;
         let mut entry = |role: Callback| -> Result<Option<Entry>, String> {
-            let name = &*self.host_entry(role.export());
+            let name = role.export();
             instance
                 .get_export(&mut store, name)
                 .map(|_| {
@@ -1050,7 +1042,7 @@ impl Program {
         let system = entry(Callback::System)?;
         let mut lifecycle = [None, None, None, None, None];
         for (slot, kind) in lifecycle.iter_mut().zip(Lifecycle::ALL) {
-            let name = &*self.host_entry(kind.export());
+            let name = kind.export();
             *slot = instance
                 .get_export(&mut store, name)
                 .map(|_| {
@@ -1084,10 +1076,6 @@ impl Program {
         let memory = instance.get_memory(&mut store, "memory");
         let mut globals = Vec::new();
         for export in self.module.exports() {
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.lowered && export.name() == trap_status::STATUS {
-                continue;
-            }
             if let ExternType::Global(ty) = export.ty()
                 && resettable_global(&ty)
                 && let Some(global) = instance.get_global(&mut store, export.name())
@@ -1096,9 +1084,6 @@ impl Program {
             }
         }
         Ok(ScriptVm {
-            #[cfg(not(target_arch = "wasm32"))]
-            trap_flag: self.lowered.then(|| instance.get_global(&mut store, trap_status::STATUS)
-                .expect("private trap status is exported")),
             #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
             audit: crate::wasm_allocation_audit::Guest::new(&self.module),
             store,
@@ -1128,8 +1113,6 @@ fn resettable_global(ty: &wasmi::GlobalType) -> bool {
 }
 
 pub(crate) struct ScriptVm {
-    #[cfg(not(target_arch = "wasm32"))]
-    trap_flag: Option<Global>,
     #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
     audit: crate::wasm_allocation_audit::Guest,
     store: Store<Host>,
@@ -1388,19 +1371,9 @@ impl ScriptVm {
         }
     }
 
-    fn end_call(&mut self, result: Result<(), Error>) -> Result<(), CallError> {
+    fn end_call(&mut self, result: Result<(), CallError>) -> Result<(), CallError> {
         #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
         self.audit.end(self.memory.map(|m| m.data_size(&self.store)));
-        let result = result.map_err(|error| CallError::Owned(format!("{error:#}")));
-        #[cfg(not(target_arch = "wasm32"))]
-        let result = if let Some(flag) = &self.trap_flag
-            && matches!(flag.get(&mut self.store), Val::I32(1))
-        {
-            flag.set(&mut self.store, Val::I32(0)).expect("private mutable i32");
-            Err(CallError::Borrowed("wasm trap: wasm `unreachable` instruction executed"))
-        } else {
-            result
-        };
         if let Err(error) = result {
             self.discard_commands();
             if let Some((global, saved)) = &self.stack_pointer {
@@ -1426,7 +1399,11 @@ impl ScriptVm {
             .cloned()
             .ok_or_else(|| format!("Missing export {}", role.export()))?;
         self.begin_call(role)?;
-        let result = entry.call(&mut self.store, (x, y, dt, flags));
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        let result = callback_result(entry.call_compact(&mut self.store, (x, y, dt, flags)));
+        #[cfg(any(not(feature = "zero-alloc"), target_arch = "wasm32"))]
+        let result = entry.call(&mut self.store, (x, y, dt, flags))
+            .map_err(|error| CallError::Owned(format!("{error:#}")));
         self.end_call(result)
     }
 
@@ -1446,7 +1423,11 @@ impl ScriptVm {
             .clone()
             .ok_or_else(|| format!("Missing export {}", lifecycle.export()))?;
         self.begin_call(role)?;
-        let result = entry.call(&mut self.store, (x, y, dt, flags, index));
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        let result = callback_result(entry.call_compact(&mut self.store, (x, y, dt, flags, index)));
+        #[cfg(any(not(feature = "zero-alloc"), target_arch = "wasm32"))]
+        let result = entry.call(&mut self.store, (x, y, dt, flags, index))
+            .map_err(|error| CallError::Owned(format!("{error:#}")));
         self.end_call(result)
     }
 }
@@ -4192,9 +4173,9 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
     #[test]
-    fn lowered_unreachable_only_returns_to_the_host_and_clears_its_status() {
+    fn compact_traps_unwind_nested_calls_and_restore_the_stack() {
         let mut vm = fixture(r#"(module
             (import "mir_v2" "tick" (func (result i64)))
             (global $sp (export "__stack_pointer") (mut i32) (i32.const 8))
@@ -4214,23 +4195,10 @@ mod tests {
             vm.call(Callback::Entity, 0., 0., 0., 0).unwrap();
             // A nested call cannot simply return to guest code after a trap.
             let nested = vm.call(Callback::System, 0., 0., 0., 0).unwrap_err();
+            assert!(matches!(nested, CallError::Borrowed(_)));
             assert!(nested.contains("unreachable"));
             assert!(matches!(vm.globals[0].get(&mut vm.store), Val::I32(8)));
         }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn guest_cannot_address_or_spoof_private_trap_status() {
-        let invalid = r#"(module (func (export "mir_fixed_update") (param f32 f32 f32 i32)
-            (global.set 0 (i32.const 1)) unreachable))"#;
-        assert!(compile(invalid, &ScriptLimits::default()).is_err());
-        let mut vm = fixture(r#"(module
-            (global (export "__mir_unreachable") (mut i32) (i32.const 1))
-            (func (export "__mir_unreachable.mir_fixed_update") (param f32 f32 f32 i32) unreachable)
-            (func (export "mir_fixed_update") (param f32 f32 f32 i32)))"#);
-        assert!(vm.trap_flag.is_none());
-        vm.call(Callback::Entity, 0., 0., 0., 0).unwrap();
     }
 
     #[test]

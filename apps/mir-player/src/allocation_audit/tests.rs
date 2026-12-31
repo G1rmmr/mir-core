@@ -175,7 +175,7 @@ fn allocator_controls_vm_callbacks() {
 
     const CASE: &str = "MIR_VM_AUDIT_CASE";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["normal", "trap"] {
+        for case in ["normal", "trap", "nested", "oob", "fuel"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", thread::current().name().unwrap(), "--nocapture", "--test-threads=1"])
                 .env(CASE, case)
