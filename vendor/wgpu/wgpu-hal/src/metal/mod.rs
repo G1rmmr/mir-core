@@ -506,6 +506,41 @@ impl crate::Queue for Queue {
             return unsafe { self.submit(&refs, surface_textures, (signal_fence, signal_value)) };
         }
 
+        // A full copy between shared textures can present with the same CPU
+        // ordering as a direct solid upload. Mixed submissions stay on the
+        // normal recorded command path.
+        // wgpu may surround a single copy with empty barrier recordings.
+        let mut copies = command_buffers.iter().filter_map(|buffer| buffer.terminal_copy.as_ref());
+        let standalone = match (copies.next(), copies.next(), surface_textures) {
+            (Some(copy), None, [surface])
+                if !surface.present_with_transaction
+                    && surface.texture.raw.as_ptr() == copy.target.as_ptr()
+                    && command_buffers.iter().all(|buffer| buffer.raw.is_none()) =>
+            {
+                Some((copy, *surface))
+            }
+            _ => None,
+        };
+        if let (Some((copy, surface)), Some(event), Some(modern)) = (
+            standalone,
+            signal_fence.shared_event.as_ref(),
+            self.metal4.get().and_then(Option::as_ref),
+        ) {
+            let previous = signal_fence.pending_command_buffers.last()
+                .map_or(signal_fence.completed_value, |pending| pending.value);
+            let copied = objc::rc::autoreleasepool(|| {
+                modern.lock().submit_shared_copy(copy, surface, event, previous, signal_value)
+            })?;
+            if copied {
+                *surface.frame_ready.lock() = Some((event.clone(), signal_value));
+                signal_fence.pending_command_buffers.push(PendingSubmission {
+                    value: signal_value, classic: None, modern_event: Some(event.clone()),
+                    feedback: ArrayVec::new(),
+                });
+                return Ok(());
+            }
+        }
+
         // An already recorded classic command buffer cannot prepend an event
         // wait. Finish the preceding modern submission before switching queues.
         if let Some(previous) = signal_fence.pending_command_buffers.last()

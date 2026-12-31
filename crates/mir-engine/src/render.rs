@@ -610,6 +610,17 @@ struct OffscreenDraw {
     control: Option<(DrawStyle, wgpu::BindGroup)>,
 }
 
+// A caption can change pixels even when every vertex is identical.
+// Keep the actual bind group and the exact inputs used for the prepared pass.
+struct CaptionFrame {
+    image: FrameImage,
+    draw: OffscreenDraw,
+    geometry: Vec<Quad>,
+    camera: [f32; 16],
+    lamps: [[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2],
+    stats: FrameStats,
+}
+
 impl OffscreenDraw {
     #[cfg(not(target_arch = "wasm32"))]
     fn from_batches(
@@ -665,6 +676,8 @@ pub struct Renderer {
     // The vertex and uniform bytes are compared against the existing upload
     // mirrors. Keep the remaining draw identity, including the actual UI raster.
     offscreen_draw: Option<OffscreenDraw>,
+    caption_frames: Vec<CaptionFrame>,
+    caption_output: Option<wgpu::Texture>,
     metal4_uncertain_coverage_frames: u64,
     repeated_frames: u64,
     game_submissions: Option<[Option<wgpu::SubmissionIndex>; 2]>,
@@ -1596,6 +1609,8 @@ impl Renderer {
             retained_solid_frames: 0,
             retained_offscreen_frames: 0,
             offscreen_draw: None,
+            caption_frames: Vec::new(),
+            caption_output: None,
             metal4_uncertain_coverage_frames: 0,
             repeated_frames: 0,
             game_submissions: None,
@@ -2814,8 +2829,11 @@ impl Renderer {
             .create_view(&Default::default())
     }
     fn color_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
+        Self::named_target(device, config, "Offscreen game view")
+    }
+    fn named_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, label: &str) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Offscreen game view"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: config.width,
                 height: config.height,
@@ -2947,6 +2965,21 @@ impl Renderer {
             self.tile_stream = Some(stream);
             result?;
         }
+        self.caption_frames.clear();
+        // Up to 24 MiB for the initial image and two hints. Other captions, sizes
+        // and complex scenes continue through the regular renderer.
+        let variants = if self.adapter_backend == wgpu::Backend::Metal
+            && self.config.width <= 2048 && self.config.height <= 2048
+            && self.config.width * self.config.height <= 2 * 1024 * 1024
+            && matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                | wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb)
+            && (self.surface.is_none() || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
+            && self.frame_image.is_none() && self.visibility.is_none() && self.bindless.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && self.caption_hints.len() == 1
+        {
+            self.caption_hints.iter().next().map(|(&id, hints)| (id, hints.iter().take(2).cloned().collect::<Vec<_>>()))
+        } else { None };
         self.prepare_game_controls(runtime, fallback);
         if self.surface.is_some()
             && cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -2966,9 +2999,11 @@ impl Renderer {
             // the caller's output and keep preparation out of frame profiles.
             let view = self.offscreen_view.replace(target.create_view(&Default::default()));
             let output = self.offscreen.replace(target);
+            let last_output = self.caption_output.take();
+            let mut prepared = Vec::new();
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
             let profiler = self.profiler.take();
-            let result = runtime.prepared_worlds().try_for_each(|world| {
+            let result: Result<(), String> = runtime.prepared_worlds().try_for_each(|world| {
                 let view = if fallback.mode == "2d" {
                     world.play_camera().unwrap_or_else(|| fallback.clone())
                 } else {
@@ -2988,12 +3023,42 @@ impl Renderer {
                             retain_matching_pixels: false,
                         }).map_err(FrameError::into_message)?;
                     }
-                    Ok(())
                 } else {
-                    self.render(&scene, &view, None)
+                    self.render(&scene, &view, None)?;
                 }
+                if let Some((id, hints)) = &variants
+                    && prepared.is_empty()
+                    && let Some(index) = scene.entities.iter().position(|e| e.id == *id && e.ui.is_some())
+                {
+                    self.bundle_compilation = draw_bundle::Compilation::Resident;
+                    let authored = scene.entities[index].ui.as_ref().unwrap().caption.clone();
+                    for caption in std::iter::once(&authored).chain(hints.iter().filter(|s| **s != authored)) {
+                        scene.entities[index].ui.as_mut().unwrap().caption.clone_from(caption);
+                        let texture = Self::named_target(&self.device, &self.config, "MIR prepared caption");
+                        let image = FrameImage { view: texture.create_view(&Default::default()), texture };
+                        let scratch = self.offscreen.replace(image.texture.clone());
+                        let scratch_view = self.offscreen_view.replace(image.view.clone());
+                        self.offscreen_draw = None;
+                        let rendered = self.render(&scene, &view, None);
+                        self.offscreen = scratch;
+                        self.offscreen_view = scratch_view;
+                        rendered?;
+                        if let Some(draw) = self.offscreen_draw.take()
+                            && draw.control.is_some()
+                            && let Some(geometry) = self.uploaded_quads.get(..draw.quads as usize)
+                            && let (Some(camera), Some(lamps)) = (self.last_camera, self.last_lamps)
+                        {
+                            prepared.push(CaptionFrame {
+                                image, draw, geometry: geometry.to_vec(), camera, lamps, stats: self.frame_stats,
+                            });
+                        }
+                    }
+                }
+                Ok(())
             });
             self.wait_for_gpu();
+            self.caption_output = last_output;
+            self.caption_frames = prepared;
             self.offscreen_view = view;
             self.offscreen = output;
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -3256,7 +3321,7 @@ impl Renderer {
     }
     /// Saves the offscreen frame as a PNG at a path that must not already exist.
     pub fn save_offscreen(&self, path: &std::path::Path) -> Result<(), String> {
-        self.save_png(self.offscreen.as_ref().ok_or("No offscreen frame")?, path)
+        self.save_png(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, path)
     }
     fn save_png(&self, output: &wgpu::Texture, path: &std::path::Path) -> Result<(), String> {
         let rgba = self.read_pixels(output, false)?;
@@ -3291,11 +3356,11 @@ impl Renderer {
     }
     /// Reads back the offscreen frame as RGBA bytes.
     pub fn pixels(&self) -> Result<Vec<u8>, String> {
-        self.read_pixels(self.offscreen.as_ref().ok_or("No offscreen frame")?, false)
+        self.read_pixels(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, false)
     }
     /// GPUI's image atlas consumes BGRA bytes on all platforms.
     pub fn pixels_bgra(&self) -> Result<Vec<u8>, String> {
-        self.read_pixels(self.offscreen.as_ref().ok_or("No offscreen frame")?, true)
+        self.read_pixels(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, true)
     }
     /// Configures experimental distance-field shadows. Returns false if the adapter
     /// cannot support the requested mode; polar shadows remain active in that case.
@@ -3373,6 +3438,8 @@ impl Renderer {
         }
         self.reflection = None;
         self.offscreen_draw = None;
+        self.caption_frames.clear();
+        self.caption_output = None;
         self.camera_targets.resize();
         self.surface_image_valid = false;
         self.config.width = w;
@@ -3650,6 +3717,7 @@ impl Renderer {
         let pixels = u64::from(width) * u64::from(height);
         let color_bytes = u64::from(self.config.format.block_copy_size(None).unwrap_or(0));
         let mut color_pixels = self.camera_output_pixels()
+            + pixels * self.caption_frames.len() as u64
             + pixels * (u64::from(self.offscreen.is_some()) + u64::from(self.frame_image.is_some()));
         if let Some(reflection) = &self.reflection {
             for mip in 0..reflection.levels.len() {
@@ -4003,6 +4071,35 @@ impl Renderer {
             && !scene.monochrome_materials
             && !scan
             && !grain;
+        #[cfg(not(target_arch = "wasm32"))]
+        if simple_pass && !self.caption_frames.is_empty() && self.capture_path.is_none()
+            && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
+            && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && let Some(draw) = OffscreenDraw::from_batches(&self.draw.batches, &self.controls, self.draw.quads.len() as u32)
+            && let Some(cached) = self.caption_frames.iter().find(|item| {
+                item.draw == draw && item.camera == projection.to_cols_array() && item.lamps == params
+                    && bytemuck::cast_slice::<_, u8>(&item.geometry) == bytemuck::cast_slice::<_, u8>(&self.draw.quads)
+            })
+        {
+            let stats = cached.stats;
+            if let Some(surface) = &self.surface {
+                self.surface_image_valid = false;
+                let Some(frame) = self.acquire(surface)? else { return Ok(()) };
+                let mut encoder = self.frame_encoder("MIR prepared caption");
+                cached.image.copy_to(&mut encoder, &frame.texture);
+                let submission = self.submit_frame(encoder);
+                self.finish_frame(Some(frame), submission)?;
+            } else {
+                self.caption_output = Some(cached.image.texture.clone());
+                self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+                self.presented_frames = self.presented_frames.saturating_add(1);
+            }
+            self.frame_stats = stats;
+            self.presented_solid_frame = None;
+            self.last_camera_effects = view.effects;
+            return Ok(());
+        }
         let solid_eligible = simple_pass && !view.grid && self.solid_rasterizer_verified
             && self.surface.is_some() && !has_hud_draws;
         let solid_frame = solid_eligible.then(|| {
@@ -4743,6 +4840,7 @@ impl Renderer {
             self.save_png(output, &path)?;
         }
         self.finish_frame(frame, submission)?;
+        self.caption_output = None;
         self.offscreen_draw = offscreen_draw;
         self.presented_solid_frame = solid_frame;
         self.last_camera_effects = view.effects;
@@ -4983,6 +5081,7 @@ mod tests {
         gpu.caption_hints.insert(id, vec![caption.into()]);
         gpu.prepare_deployment(&runtime, &view, false).unwrap();
         gpu.render(&original, &view, None).unwrap();
+        let initial_stats = gpu.last_frame_stats();
         let initial = gpu.pixels().unwrap();
         let before = wgpu::hal::resource_audit::snapshot();
         gpu.render(&changed, &view, None).unwrap();
@@ -4991,18 +5090,24 @@ mod tests {
         let prepared = gpu.pixels().unwrap();
         assert_ne!(initial, prepared);
         if gpu.adapter_backend == wgpu::Backend::Metal && gpu.visibility.is_none() && gpu.bindless.is_none() {
-            let stats = gpu.last_frame_stats();
-            let before = wgpu::hal::resource_audit::snapshot();
-            gpu.render(&changed, &view, None).unwrap();
-            gpu.wait_for_gpu();
-            assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
-            assert_eq!(gpu.retained_offscreen_frames(), 1);
-            assert_eq!(gpu.last_frame_stats(), stats);
-            assert_eq!(gpu.pixels().unwrap(), prepared);
+            let prepared_stats = gpu.last_frame_stats();
+            for (scene, pixels, stats, retained) in [
+                (&changed, &prepared, prepared_stats, 3),
+                (&original, &initial, initial_stats, 4),
+                (&changed, &prepared, prepared_stats, 5),
+            ] {
+                let before = wgpu::hal::resource_audit::snapshot();
+                gpu.render(scene, &view, None).unwrap();
+                gpu.wait_for_gpu();
+                assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
+                assert_eq!(gpu.retained_offscreen_frames(), retained);
+                assert_eq!(gpu.last_frame_stats(), stats);
+                assert_eq!(gpu.pixels().unwrap().as_slice(), pixels.as_slice());
+            }
             gpu.resize(320, 180);
             gpu.resize(640, 360);
             gpu.render(&changed, &view, None).unwrap();
-            assert_eq!(gpu.retained_offscreen_frames(), 1);
+            assert_eq!(gpu.retained_offscreen_frames(), 5);
             assert_eq!(gpu.pixels().unwrap(), prepared);
         }
         gpu.render(&original, &view, None).unwrap();

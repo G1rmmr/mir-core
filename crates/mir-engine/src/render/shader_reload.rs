@@ -836,6 +836,7 @@ impl Renderer {
         }
         self.hud_draws.invalidate_shaders();
         self.offscreen_draw = None;
+        self.caption_frames.clear();
         self.bundle_compilation = super::draw_bundle::Compilation::Resident;
         Ok(())
     }

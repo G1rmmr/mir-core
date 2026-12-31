@@ -98,6 +98,18 @@ fn shared_upload_preserves_pending_writes_and_initialization() {
 #[test]
 #[ignore = "requires a physical Metal 4 device and a drawable"]
 fn surface_copies_retire_only_after_metal4_completion() {
+    verify_surface_copies(false);
+}
+
+#[cfg(all(feature = "allocation-audit", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires a physical unified-memory Metal 4 device and a drawable"]
+fn shared_caption_copies_preserve_pixels_without_encoders() {
+    verify_surface_copies(true);
+}
+
+#[cfg(feature = "allocation-audit")]
+fn verify_surface_copies(shared: bool) {
     use metal::foreign_types::ForeignType as _;
 
     const SIZE: u32 = 64;
@@ -135,13 +147,14 @@ fn surface_copies_retire_only_after_metal4_completion() {
         depth_or_array_layers: 1,
     };
     let source = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Metal 4 copy source"),
+        label: Some(if shared { "MIR prepared caption" } else { "Metal 4 copy source" }),
         size: extent,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: config.format,
-        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | if shared { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
     });
     let source_view = source.create_view(&Default::default());
@@ -174,8 +187,17 @@ fn surface_copies_retire_only_after_metal4_completion() {
                 ..Default::default()
             });
         }
+        // Leave the clear in flight to check the shared copy waits for the producer.
+        if shared {
+            queue.submit([commands.finish()]);
+            commands = device.create_command_encoder(&Default::default());
+        }
+        let requests = wgpu::hal::resource_audit::snapshot();
         commands.copy_texture_to_texture(source.as_image_copy(), frame.texture.as_image_copy(), extent);
         let copied = queue.submit([commands.finish()]);
+        if shared {
+            assert_eq!(wgpu::hal::resource_audit::snapshot(), requests);
+        }
         first_copy.get_or_insert_with(|| copied.clone());
         device.poll(wgpu::Maintain::WaitForSubmissionIndex(copied));
 
@@ -206,5 +228,5 @@ fn surface_copies_retire_only_after_metal4_completion() {
         frame.present();
     }
     device.poll(wgpu::Maintain::WaitForSubmissionIndex(first_copy.unwrap()));
-    assert_eq!(copy_activity() - before, COUNT as usize);
+    if !shared { assert_eq!(copy_activity() - before, COUNT as usize); }
 }

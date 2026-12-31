@@ -1963,6 +1963,10 @@ impl Global {
         let draws = draws.min(16_384);
         let writes = uploads.len().min(super::MAX_FRAME_UPLOADS);
         let queue = device.get_queue().ok_or(DeviceError::Lost)?;
+        // The first drawable can need a fresh texture ID after deployment
+        // fills the registry with resident resources. Reserve slots only,
+        // without creating textures or consuming any IDs.
+        self.hub.textures.write().map.reserve(frames);
         let native_lists = device.command_allocator.frame_recordings();
         queue.pending_writes.lock().reserve(writes, native_lists)?;
         device

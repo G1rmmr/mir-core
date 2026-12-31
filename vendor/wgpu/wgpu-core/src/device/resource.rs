@@ -950,9 +950,12 @@ impl Device {
             // MIR reserves single-use RGBA upload targets on unified-memory Macs.
             // Use the original descriptor: HAL debug labels may be stripped.
             memory_flags: if cfg!(all(metal, target_os = "macos", target_arch = "aarch64"))
-                && desc.label.as_deref() == Some("MIR tile plane")
-                && desc.usage == (wgt::TextureUsages::TEXTURE_BINDING | wgt::TextureUsages::COPY_DST)
-                && desc.format == wgt::TextureFormat::Rgba8UnormSrgb
+                && ((desc.label.as_deref() == Some("MIR tile plane")
+                    && desc.usage == (wgt::TextureUsages::TEXTURE_BINDING | wgt::TextureUsages::COPY_DST)
+                    && desc.format == wgt::TextureFormat::Rgba8UnormSrgb)
+                    || (desc.label.as_deref() == Some("MIR prepared caption")
+                        && desc.usage == (wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::COPY_SRC | wgt::TextureUsages::COPY_DST)
+                        && matches!(desc.format, wgt::TextureFormat::Bgra8Unorm | wgt::TextureFormat::Bgra8UnormSrgb)))
                 && desc.dimension == wgt::TextureDimension::D2
                 && desc.size.depth_or_array_layers == 1 && desc.mip_level_count == 1 && desc.sample_count == 1
             {
