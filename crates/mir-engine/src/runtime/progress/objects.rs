@@ -1,17 +1,20 @@
 //! Component rows precede their prefab instances on the wire. Stage selected
-//! scalar columns until all handles exist, then release memberships before
+//! prepared columns until all handles exist, then release memberships before
 //! inserting any replacements, even when a table was previously full.
+use super::component_values::SavedValue;
 use super::{Node, Project, Runtime, Schema, Uuid};
 use crate::save::Migration;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Default)]
 struct ColumnSet {
     declared: bool,
+    field_count: usize,
+    prepared_bytes: usize,
     members: Vec<Uuid>,
-    values: Vec<Value>,
+    values: Vec<SavedValue>,
 }
 
 #[derive(Default)]
@@ -28,7 +31,6 @@ impl Scratch {
         for columns in self.types.values_mut() {
             columns.declared = false;
             columns.members.clear();
-            columns.values.clear();
         }
     }
 
@@ -36,13 +38,8 @@ impl Scratch {
         self.clear();
         // Bound the extra staging storage even for projects with many sparse
         // component types. Larger snapshots still use the owned reader.
-        let mut budget = crate::runtime::checkpoint::MAX_CHECKPOINT_BYTES;
-        for columns in self.types.values() {
-            budget = budget.saturating_sub(
-                columns.members.capacity() * size_of::<Uuid>()
-                    + columns.values.capacity() * size_of::<Value>(),
-            );
-        }
+        let retained = self.types.values().map(|columns| columns.prepared_bytes).sum();
+        let mut budget = crate::runtime::checkpoint::MAX_CHECKPOINT_BYTES.saturating_sub(retained);
         for name in &schema.components {
             if !self.types.contains_key(name) {
                 self.types.insert(name.clone(), ColumnSet::default());
@@ -57,17 +54,25 @@ impl Scratch {
             }
             for name in &schema.components {
                 if let Some((capacity, width)) = world.components.saved_capacity(name) {
-                    let columns = self.types.get_mut(name).unwrap();
-                    let extra = capacity.saturating_sub(columns.members.capacity())
-                        * size_of::<Uuid>()
-                        + (capacity * width).saturating_sub(columns.values.capacity())
-                            * size_of::<Value>();
-                    if extra > budget {
+                    let Some(definition) = runtime.component_definitions.get(name) else {
                         continue;
+                    };
+                    let columns = self.types.get_mut(name).unwrap();
+                    let row_bytes = size_of::<Uuid>()
+                        + definition.fields.values()
+                            .map(|field| SavedValue::capacity_cost(&field.kind))
+                            .sum::<usize>();
+                    let current = columns.members.capacity();
+                    let extra_rows = capacity.saturating_sub(current).min(budget / row_bytes);
+                    let rows = current + extra_rows;
+                    budget -= extra_rows * row_bytes;
+                    columns.prepared_bytes += extra_rows * row_bytes;
+                    columns.field_count = width;
+                    columns.members.reserve_exact(rows);
+                    columns.values.reserve_exact(rows * width - columns.values.len());
+                    while columns.values.len() < rows * width {
+                        columns.values.extend(definition.fields.values().map(SavedValue::prepare));
                     }
-                    budget -= extra;
-                    columns.members.reserve_exact(capacity);
-                    columns.values.reserve_exact(capacity * width);
                 }
             }
         }
@@ -129,13 +134,15 @@ impl Scratch {
                 if columns.members.is_empty() {
                     continue;
                 }
-                let width = columns.values.len() / columns.members.len();
+                let width = columns.field_count;
                 for (index, id) in columns.members.iter().enumerate() {
                     let Some(handle) = world.resolve(*id) else {
                         continue;
                     };
                     let values = &columns.values[index * width..(index + 1) * width];
-                    match world.components.restore_selected(handle, name, values) {
+                    match world.components.restore_selected(
+                        handle, name, values.iter().map(|saved| &saved.value),
+                    ) {
                         Some(true) => world.membership_revision += 1,
                         Some(false) => (),
                         None => return Ok(None),
@@ -321,17 +328,15 @@ impl<'de> Visitor<'de> for Section<'_> {
                 // for one row in the existing columns and keep source names on
                 // the stack while checking migration collisions.
                 let mut seen = [""; 32];
-                if width > seen.len() || width > columns.values.capacity() - columns.values.len() {
+                let start = (columns.members.len() - 1) * width;
+                let Some(values) = columns.values.get_mut(start..start + width) else {
+                    return reject_map(map, false);
+                };
+                if width > seen.len() {
                     return reject_map(map, false);
                 }
-                let start = columns.values.len();
-                for field in definition.fields.values() {
-                    match field.kind {
-                        crate::FieldType::Number | crate::FieldType::Boolean => {
-                            columns.values.push(field.default.clone());
-                        }
-                        _ => return reject_map(map, false),
-                    }
+                for (value, field) in values.iter_mut().zip(definition.fields.values()) {
+                    value.reset(field);
                 }
                 let mut count = 0;
                 while let Some(source) = map.next_key::<&str>()? {
@@ -350,15 +355,9 @@ impl<'de> Visitor<'de> for Section<'_> {
                         map.next_value::<IgnoredAny>()?;
                         continue;
                     };
-                    let value = match field.kind {
-                        crate::FieldType::Number => Value::Number(map.next_value()?),
-                        crate::FieldType::Boolean => Value::Bool(map.next_value()?),
-                        _ => unreachable!("selected field kinds validated before the row"),
-                    };
-                    if field.validate_value(&value).is_err() {
+                    if !values[index].read(field, map.next_value::<&RawValue>()?) {
                         return reject_map(map, false);
                     }
-                    columns.values[start + index] = value;
                 }
             }
             Self::Spawn(mut state) => {

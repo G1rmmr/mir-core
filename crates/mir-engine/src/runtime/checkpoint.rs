@@ -1,7 +1,7 @@
 //! Versioned replay checkpoints for a fixed-input single-player session.
 use super::{Input, Runtime};
 
-mod external;
+pub(super) mod external;
 mod schema;
 use crate::Project;
 use serde::{Deserialize, Serialize};

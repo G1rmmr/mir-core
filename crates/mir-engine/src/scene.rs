@@ -2322,7 +2322,7 @@ fn is_canonical_uuid(text: &str) -> bool {
 }
 
 impl FieldType {
-    fn accepts(&self, value: &serde_json::Value) -> bool {
+    pub(crate) fn accepts(&self, value: &serde_json::Value) -> bool {
         use serde_json::Value;
         let number = |v: &Value, range: std::ops::RangeInclusive<f64>| {
             v.as_f64()
@@ -2345,7 +2345,7 @@ impl FieldType {
                 value.is_null()
                     || value
                         .as_str()
-                        .is_some_and(|p| validate_sound_path(p).is_ok())
+                        .is_some_and(|p| validate_sound_path_ref(p).is_ok())
             }
             Self::Enum(options) => value
                 .as_str()

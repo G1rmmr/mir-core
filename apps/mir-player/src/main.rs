@@ -1342,8 +1342,24 @@ impl ApplicationHandler for Player {
             _ => {}
         }
     }
-    #[cfg(feature = "allocation-audit")]
-    fn exiting(&mut self, _: &ActiveEventLoop) {
+    #[cfg(any(target_os = "macos", feature = "allocation-audit"))]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // AppKit Quit delivers LoopExiting but can terminate the process
+        // without returning from run_app. Keep ordinary window closes on the
+        // post-loop path, where the event loop result is available.
+        #[cfg(target_os = "macos")]
+        if !_event_loop.exiting()
+            && !std::thread::panicking()
+            && self.failure.is_none()
+            && self.capture.is_empty()
+            && self.save_replay_tick.is_none()
+            && let Some(recording) = self.recording.take()
+            && let Err(error) = recording.finish()
+        {
+            eprintln!("{error}");
+            self.failure = Some(error);
+        }
+        #[cfg(feature = "allocation-audit")]
         if self.verify_no_allocations
             && let Some(renderer) = &self.renderer
         {

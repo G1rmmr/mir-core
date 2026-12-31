@@ -1,7 +1,7 @@
 //! Read external checkpoints in the encoder's prepared buffers. Layouts
 //! that require migration or ambiguous failures retain the compatibility loader.
 mod inputs;
-pub(super) mod json;
+pub(in crate::runtime) mod json;
 
 use super::*;
 use crate::input::Bindings;
@@ -52,7 +52,8 @@ impl Recording<'_> {
             }
             let (action, names) = inputs::read(raw, bindings, true)?;
             if let Some((last, previous_names)) = &mut pending
-                && last.action == action && *previous_names == names
+                && last.action == action
+                && inputs::same_names(*previous_names, names)
             {
                 last.repeat += 1;
                 return Some(());
@@ -589,21 +590,95 @@ mod tests {
             assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
             assert_eq!(encoder.encode(&game, 5, &trace, &live).unwrap(), rewritten);
 
-            let unknown = payload.replace(r#""M\u0061p""#, "\"Unknown\"");
-            let unknown = serde_json::to_vec(&Envelope {
-                sha256: sha(unknown.as_bytes()), payload: unknown,
+        }
+    }
+
+
+    #[test]
+    fn unbound_legacy_inputs_restore_in_prepared_storage() {
+        let mut project = Project::new("Unbound replay".into(), "empty").unwrap();
+        project.settings.bindings.add("Map").unwrap();
+        let game = game_id(&project).unwrap();
+        let unknown = "🌊".repeat(120);
+        let mixed = Input {
+            move_x: 1.,
+            actions: vec![unknown.clone(), "Map".into(), "unknown".into()],
+            ..Input::default()
+        };
+        let unbound = Input {
+            actions: vec!["unknown".into(), "jump".into()],
+            ..Input::default()
+        };
+        let source_inputs = [mixed.clone(), mixed.clone(), unbound.clone(), Input::default()];
+        let payload = serde_json::json!({
+            "inputs": source_inputs, "game": game, "generation": 4, "version": 1
+        }).to_string().replacen("\"unknown\"", r#""unkn\u006fwn""#, 1);
+        let legacy = serde_json::to_vec(&Envelope { sha256: sha(payload.as_bytes()), payload }).unwrap();
+
+        let mut source = Runtime::new(&project).unwrap();
+        let mut recording = Trace::default();
+        for input in source_inputs {
+            recording.record(Action::Tick(input.clone())).unwrap();
+            source.step(1. / 60., input);
+        }
+        let named = encode(&game, 4, &recording, &source).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut storage = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut trace = Trace::default();
+        trace.reserve_recording_capacity();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        for (version, bytes) in [(1, legacy), (2, named)] {
+            let (generation, original_trace, original) = restore(&project, &game, &bytes).unwrap();
+            let sample = allocation_counter::measure(|| {
+                encoder.read_slot(&bytes[..]).unwrap();
+                assert!(storage.try_replacement(
+                    &project, &game, generation, &mut live, &mut trace, &mut encoder,
+                ).is_some());
+            });
+            eprintln!("unbound replay V{version}: {} calls, {} bytes", sample.count_total, sample.bytes_total);
+            assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+            assert_eq!(trace.runs.len(), original_trace.runs.len());
+            assert_eq!(trace.runs[0].repeat, 2);
+            assert_eq!(trace.runs[1].repeat, 1);
+            assert_eq!(trace.runs[2].repeat, 1);
+            let expected = state_hash(&original).unwrap();
+            assert_eq!(state_hash(&live).unwrap(), expected);
+            let rewritten = encoder.encode(&game, 5, &trace, &live).unwrap().to_vec();
+            let (generation, reopened_trace, reopened) = restore(&project, &game, &rewritten).unwrap();
+            assert_eq!(generation, 5);
+            assert_eq!(reopened_trace.runs.len(), original_trace.runs.len());
+            assert_eq!(state_hash(&reopened).unwrap(), expected);
+            // Check every input prefix so an inadvertently discarded bound action
+            // cannot be hidden by a final tick that has no held actions.
+            for tick in 1..=trace.ticks {
+                let old = original_trace.replay_until(&project, tick, false).unwrap();
+                let new = reopened_trace.replay_until(&project, tick, false).unwrap();
+                assert_eq!(old.last_input(), new.last_input());
+            }
+
+            // A malformed escape near the end of a long discarded name is
+            // still invalid and must not replace the verified recording.
+            let envelope: Envelope = serde_json::from_slice(&bytes).unwrap();
+            let invalid = envelope.payload.replace(&unknown, &format!("{unknown}\\uD800"));
+            assert_ne!(envelope.payload, invalid);
+            let invalid = serde_json::to_vec(&Envelope {
+                sha256: sha(invalid.as_bytes()),
+                payload: invalid,
             }).unwrap();
             let sample = allocation_counter::measure(|| {
-                encoder.read_slot(&unknown[..]).unwrap();
+                encoder.read_slot(&invalid[..]).unwrap();
                 assert!(storage.try_replacement(
                     &project, &game, 4, &mut live, &mut trace, &mut encoder,
                 ).is_none());
             });
             assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
-            assert!(restore(&project, &game, &unknown).is_ok());
+            assert!(restore(&project, &game, &invalid).is_err());
             assert_eq!(encoder.encode(&game, 5, &trace, &live).unwrap(), rewritten);
         }
     }
+
 
     #[test]
     fn external_checkpoint_is_transactional_and_reuses_storage() {

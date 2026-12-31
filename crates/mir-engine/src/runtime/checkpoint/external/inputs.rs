@@ -43,17 +43,29 @@ pub(super) fn read<'a>(
                 json::array(value, |item| {
                     // Binding names contain at most 64 Unicode scalar values.
                     let mut storage = [0; 64 * 4];
-                    let name = json::fixed_string(item, &mut storage)?;
-                    let id = bindings
-                        .custom_actions()
-                        .position(|candidate| candidate == name)?;
-                    if id >= MAX_CUSTOM_ACTIONS {
-                        return None;
+                    let mut len = 0usize;
+                    json::unescape(item, |part| {
+                        let end = len + part.len();
+                        if let Some(slot) = storage.get_mut(len..end) {
+                            slot.copy_from_slice(part);
+                        }
+                        len = end;
+                        Some(())
+                    })?;
+                    // Legacy replay ignores unbound names, including names
+                    // longer than a project's binding limit.
+                    if let Some(name) = storage.get(..len)
+                        && let Some(id) = bindings.custom_actions()
+                            .position(|candidate| candidate.as_bytes() == name)
+                    {
+                        if id >= MAX_CUSTOM_ACTIONS {
+                            return None;
+                        }
+                        actions.insert(id);
                     }
-                    actions.insert(id);
+                    names = Some(value);
                     Some(())
                 })?;
-                names = Some(value);
             }
             _ => unreachable!("checked input field"),
         }
@@ -67,7 +79,7 @@ pub(super) fn read<'a>(
         input.move_y = crate::runtime::input_axis(input.move_y);
     }
     if actions == ActionMask::default() {
-        return Some((Action::Tick(input), None));
+        return Some((Action::Tick(input), names));
     }
     let frame = InputFrame {
         actions,
@@ -79,4 +91,12 @@ pub(super) fn read<'a>(
         ..Default::default()
     };
     Some((Action::Frame(frame), names))
+}
+
+pub(super) fn same_names(first: Option<&[u8]>, second: Option<&[u8]>) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => first == second || json::same_strings(first, second),
+        (None, None) => true,
+        _ => false,
+    }
 }

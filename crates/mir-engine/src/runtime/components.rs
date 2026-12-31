@@ -13,7 +13,7 @@ use crate::{
     storage::{CapacityError, EntityId, GenerationalPool, SparseSet},
 };
 use serde_json::{Number, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone)]
 enum Column {
@@ -52,7 +52,7 @@ impl Preparation {
         }
     }
 
-    fn value(&mut self, value: &mut Value, kind: &FieldType) {
+    pub(super) fn value(&mut self, value: &mut Value, kind: &FieldType) {
         match (value, kind) {
             (Value::String(s), FieldType::String) => self.text(s, 4096),
             (Value::String(s), FieldType::Enum(options)) => {
@@ -210,7 +210,7 @@ fn copy_value(from: &Value, to: &mut Value) {
 // A single field has a single string bound, including each list item.
 // Keep unused buffers outside the JSON value so null and list length remain
 // observable without exposing spare entries to scripts or serialization.
-fn prepare_strings(
+pub(super) fn prepare_strings(
     values: &[Value],
     kind: &FieldType,
     idle: &mut Vec<String>,
@@ -221,12 +221,8 @@ fn prepare_strings(
         FieldType::Entity | FieldType::Asset(_) => (kind, 1),
         _ => return,
     };
-    let bytes = match item {
-        FieldType::String => 4096,
-        FieldType::Enum(labels) => labels.iter().map(String::len).max().unwrap_or(0),
-        FieldType::Asset(crate::AssetKind::Sound) => 1024,
-        FieldType::Entity | FieldType::Asset(_) => 36,
-        _ => return,
+    let Some(bytes) = text_capacity(item) else {
+        return;
     };
     let total = values.len().saturating_mul(count);
     let active: usize = values
@@ -248,7 +244,17 @@ fn prepare_strings(
     }
 }
 
-fn park_string(value: Value, idle: &mut Vec<String>) {
+pub(super) fn text_capacity(kind: &FieldType) -> Option<usize> {
+    match kind {
+        FieldType::String => Some(4096),
+        FieldType::Enum(labels) => labels.iter().map(String::len).max(),
+        FieldType::Asset(crate::AssetKind::Sound) => Some(1024),
+        FieldType::Entity | FieldType::Asset(_) => Some(36),
+        _ => None,
+    }
+}
+
+pub(super) fn park_string(value: Value, idle: &mut Vec<String>) {
     if let Value::String(mut text) = value
         && idle.len() < idle.capacity()
     {
@@ -257,7 +263,7 @@ fn park_string(value: Value, idle: &mut Vec<String>) {
     }
 }
 
-fn truncate_entries(entries: &mut Vec<Value>, len: usize, idle: &mut Vec<String>) {
+pub(super) fn truncate_entries(entries: &mut Vec<Value>, len: usize, idle: &mut Vec<String>) {
     if idle.capacity() == 0 {
         entries.truncate(len);
         return;
@@ -267,7 +273,7 @@ fn truncate_entries(entries: &mut Vec<Value>, len: usize, idle: &mut Vec<String>
     }
 }
 
-fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) {
+pub(super) fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) {
     match (from, to) {
         (Value::Array(src), Value::Array(dst)) => {
             truncate_entries(dst, src.len(), idle);
@@ -287,6 +293,53 @@ fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) {
 }
 
 impl Column {
+    fn prepared_for_save(&self, kind: &FieldType, rows: usize) -> bool {
+        match self {
+            Self::Number(_) | Self::Boolean(_) => true,
+            Self::Text(values) => values
+                .get(..rows)
+                .is_some_and(|values| values.iter().all(|text| text.capacity() >= 4096)),
+            Self::Json(values, idle) => {
+                let Some(values) = values.get(..rows) else {
+                    return false;
+                };
+                let (item, count) = match kind {
+                    FieldType::List { item, max } => (item.as_ref(), usize::from(*max)),
+                    FieldType::Vec2 | FieldType::Color => return true,
+                    _ => (kind, 1),
+                };
+                if matches!(kind, FieldType::List { .. })
+                    && values.iter().any(|v| {
+                        v.as_array().is_none_or(|items| items.capacity() < count)
+                    })
+                {
+                    return false;
+                }
+                let Some(bytes) = text_capacity(item) else {
+                    return true;
+                };
+                let mut active = 0;
+                for value in values.iter().flat_map(|value| {
+                    value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice)
+                }) {
+                    if let Value::String(text) = value {
+                        if text.capacity() < bytes {
+                            return false;
+                        }
+                        active += 1;
+                    }
+                }
+                let total = rows * count;
+                if matches!(kind, FieldType::Enum(_)) {
+                    return active == total;
+                }
+                idle.capacity() >= total
+                    && active + idle.len() >= total
+                    && idle.iter().all(|text| text.capacity() >= bytes)
+            }
+        }
+    }
+
     fn new(kind: &FieldType, rows: usize) -> Self {
         match kind {
             FieldType::Number => Self::Number(Vec::with_capacity(rows)),
@@ -362,10 +415,50 @@ impl Column {
 #[derive(Clone)]
 struct Table {
     prepared_rows: usize,
+    saved_ready: bool,
     members: SparseSet<()>,
     fields: BTreeMap<String, Column>,
 }
 impl Table {
+    fn prepare_values(
+        &mut self,
+        definition: &ComponentDefinition,
+        rows: usize,
+        preparation: &mut Preparation,
+    ) {
+        for (key, column) in &mut self.fields {
+            let field = &definition.fields[key];
+            match column {
+                Column::Text(values) => {
+                    if values.len() < rows {
+                        values.resize_with(rows, String::new);
+                    }
+                    for text in values {
+                        preparation.text(text, 4096);
+                    }
+                }
+                Column::Json(values, _) => {
+                    let cost = payload(&field.default);
+                    while values.len() < rows && preparation.spend(cost) {
+                        values.push(field.default.clone());
+                    }
+                    for value in values {
+                        preparation.value(value, &field.kind);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn prepare_idle(&mut self, definition: &ComponentDefinition, budget: &mut Preparation) {
+        for (key, column) in &mut self.fields {
+            if let Column::Json(values, idle) = column {
+                prepare_strings(values, &definition.fields[key].kind, idle, budget);
+            }
+        }
+    }
+
     fn write_fields(&self, row: usize, fields: &mut Fields, spares: &mut [(String, Fields)]) {
         for (key, column) in &self.fields {
             if let Some(value) = fields.get_mut(key) {
@@ -490,6 +583,7 @@ impl Components {
                     name.clone(),
                     Table {
                         prepared_rows: rows.min(eligible.max(1)),
+                        saved_ready: false,
                         members: SparseSet::with_dense_capacity(entities.len(), rows),
                         fields: definition
                             .fields
@@ -560,6 +654,7 @@ impl Components {
         definitions: &BTreeMap<String, ComponentDefinition>,
         templates: &[Entity],
         writable: bool,
+        saved: Option<&BTreeSet<String>>,
     ) {
         let mut preparation = Preparation::default();
         // A template may have a non-null reference or an array that is not
@@ -588,45 +683,31 @@ impl Components {
                 }
             }
         }
-        if !writable {
-            return;
-        }
-        for (name, table) in &mut self.tables {
-            for (key, column) in &mut table.fields {
-                let field = &definitions[name].fields[key];
-                match column {
-                    Column::Text(v) => {
-                        if v.len() < table.prepared_rows {
-                            v.resize_with(table.prepared_rows, String::new);
-                        }
-                        for s in v {
-                            preparation.text(s, 4096);
-                        }
-                    }
-                    Column::Json(v, _) => {
-                        let cost = payload(&field.default);
-                        while v.len() < table.prepared_rows && preparation.spend(cost) {
-                            v.push(field.default.clone());
-                        }
-                        for value in v {
-                            preparation.value(value, &field.kind);
-                        }
-                    }
-                    _ => {}
-                }
+        if writable {
+            for (name, table) in &mut self.tables {
+                table.prepare_values(&definitions[name], table.prepared_rows, &mut preparation);
+            }
+            for (name, table) in &mut self.tables {
+                table.prepare_idle(&definitions[name], &mut preparation);
             }
         }
-        // Spend only what remains after preparing the existing column data.
-        for (name, table) in &mut self.tables {
-            for (key, column) in &mut table.fields {
-                if let Column::Json(values, idle) = column {
-                    prepare_strings(
-                        values,
-                        &definitions[name].fields[key].kind,
-                        idle,
-                        &mut preparation,
-                    );
-                }
+        // Restore may use every dense slot. Spend what remains after the
+        // existing script reservations, and decline unprepared destinations.
+        let Some(saved) = saved else { return };
+        for name in saved {
+            if let Some(table) = self.tables.get_mut(name) {
+                let rows = table.members.dense_capacity();
+                table.prepare_values(&definitions[name], rows, &mut preparation);
+            }
+        }
+        for name in saved {
+            if let Some(table) = self.tables.get_mut(name) {
+                let definition = &definitions[name];
+                table.prepare_idle(definition, &mut preparation);
+                let rows = table.members.dense_capacity();
+                table.saved_ready = table.fields.iter().all(|(key, column)| {
+                    column.prepared_for_save(&definition.fields[key].kind, rows)
+                });
             }
         }
     }
@@ -703,14 +784,14 @@ impl Components {
     }
 
     // Values arrive in the same sorted field order as the column map.
-    pub(super) fn restore_selected(
+    pub(super) fn restore_selected<'a>(
         &mut self,
         handle: EntityId,
         name: &str,
-        fields: &[Value],
+        fields: impl ExactSizeIterator<Item = &'a Value>,
     ) -> Option<bool> {
         let table = self.tables.get_mut(name)?;
-        if fields.len() != table.fields.len() {
+        if !table.saved_ready || fields.len() != table.fields.len() {
             return None;
         }
         let inserting = table.members.index_of(handle).is_none();
@@ -1057,7 +1138,7 @@ mod tests {
         let mut ids = GenerationalPool::new(1);
         let id = ids.insert(()).unwrap();
         store.replace(id, &entity.components).unwrap();
-        store.prepare_columns(&definitions, &[], true);
+        store.prepare_columns(&definitions, &[], true, None);
         let text = "x".repeat(4096);
         let target = entity.id.to_string();
         let initial = entity.components.clone();
@@ -1205,7 +1286,7 @@ mod tests {
             })
             .collect();
         let initial = store.clone();
-        store.prepare_columns(&definitions, &[], true);
+        store.prepare_columns(&definitions, &[], true, None);
         let mut spares =
             store.prepare_maps(&definitions, scene.iter_mut().map(|e| &mut e.components));
         let blank: ComponentValues = serde_json::from_value(json!({"Stats":{"hp":2}})).unwrap();

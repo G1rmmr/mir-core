@@ -54,7 +54,7 @@ pub(super) fn members<'a>(
     }
 }
 
-pub(super) fn array<'a>(
+pub(in crate::runtime) fn array<'a>(
     text: &'a [u8],
     mut item: impl FnMut(&'a [u8]) -> Option<()>,
 ) -> Option<()> {
@@ -136,44 +136,85 @@ pub(super) fn fixed_string<'a>(raw: &[u8], output: &'a mut [u8]) -> Option<&'a s
 }
 
 /// Decode a complete JSON string into storage supplied by the caller.
-pub(super) fn unescape(raw: &[u8], mut emit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
+pub(in crate::runtime) fn unescape(raw: &[u8], mut emit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
     let mut body = raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     // Validate before decoding. Removing escapes must not make an invalid
     // source UTF-8 sequence appear valid.
     std::str::from_utf8(body).ok()?;
     while let Some(end) = body.iter().position(|b| matches!(b, b'\\' | b'"' | 0..=31)) {
         emit(&body[..end])?;
-        body = body[end..].strip_prefix(b"\\")?;
-        let escape = *body.first()?;
-        body = &body[1..];
-        let byte = match escape {
-            b'"' | b'\\' | b'/' => escape,
-            b'b' => 8,
-            b'f' => 12,
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
-            b'u' => {
-                let first = code_unit(&mut body)?;
-                let scalar = if (0xd800..=0xdbff).contains(&first) {
-                    body = body.strip_prefix(b"\\u")?;
-                    let second = code_unit(&mut body)?;
-                    if !(0xdc00..=0xdfff).contains(&second) {
-                        return None;
-                    }
-                    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
-                } else {
-                    first
-                };
-                let mut utf8 = [0; 4];
-                emit(char::from_u32(scalar)?.encode_utf8(&mut utf8).as_bytes())?;
-                continue;
-            }
-            _ => return None,
-        };
-        emit(&[byte])?;
+        body = &body[end..];
+        emit(decode_escape(&mut body, &mut [0; 4])?)?;
     }
     emit(body)
+}
+
+fn decode_escape<'a>(body: &mut &[u8], utf8: &'a mut [u8; 4]) -> Option<&'a [u8]> {
+    let (escape, rest) = body.strip_prefix(b"\\")?.split_first()?;
+    *body = rest;
+    utf8[0] = match escape {
+        b'"' | b'\\' | b'/' => *escape,
+        b'b' => 8,
+        b'f' => 12,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'u' => {
+            let first = code_unit(body)?;
+            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                *body = body.strip_prefix(b"\\u")?;
+                let second = code_unit(body)?;
+                if !(0xdc00..=0xdfff).contains(&second) {
+                    return None;
+                }
+                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+            } else {
+                first
+            };
+            return Some(char::from_u32(scalar)?.encode_utf8(utf8).as_bytes());
+        }
+        _ => return None,
+    };
+    Some(&utf8[..1])
+}
+
+fn string_bytes(mut body: &[u8]) -> impl Iterator<Item = u8> {
+    let mut decoded = [0; 4];
+    let mut len = 0;
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        if index == len {
+            if body.starts_with(b"\\") {
+                len = decode_escape(&mut body, &mut decoded)?.len();
+                index = 0;
+            } else {
+                let (&byte, tail) = body.split_first()?;
+                body = tail;
+                return Some(byte);
+            }
+        }
+        let byte = decoded[index];
+        index += 1;
+        Some(byte)
+    })
+}
+
+/// Compare arrays whose members the caller validated as JSON strings.
+/// Alternate escape spellings and whitespace do not create new V1 runs.
+pub(super) fn same_strings(first: &[u8], second: &[u8]) -> bool {
+    let Some(mut input) = second.strip_prefix(b"[") else { return false };
+    let mut consumed = false;
+    array(first, |left| {
+        input = trim_start(input);
+        if consumed {
+            input = trim_start(input.strip_prefix(b",")?);
+        }
+        let (right, tail) = input.split_at_checked(string_len(input)?)?;
+        input = tail;
+        consumed = true;
+        (left == right || string_bytes(&left[1..left.len() - 1])
+            .eq(string_bytes(&right[1..right.len() - 1]))).then_some(())
+    }).is_some() && trim_start(input) == b"]"
 }
 
 fn code_unit(body: &mut &[u8]) -> Option<u32> {

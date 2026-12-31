@@ -1634,7 +1634,12 @@ impl Runtime {
         let structured_writes = runtime.systems.iter().map(|system| &system.script)
             .chain(runtime.instances.iter().map(|(_, _, instance)| &instance.script))
             .any(|script| script.inputs().structured_field_writes);
-        runtime.components.prepare_columns(&project.components, &spawn_rows, writable || structured_writes);
+        runtime.components.prepare_columns(
+            &project.components,
+            &spawn_rows,
+            writable || structured_writes,
+            project.settings.save.as_ref().map(|schema| &schema.components),
+        );
         if writable {
             runtime.component_spares = runtime.components.prepare_maps(
                 &project.components,

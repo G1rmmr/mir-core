@@ -32,7 +32,7 @@ hecs = "0.11"
 web-time = "1.1"
 cosmic-text = { version = "0.15", optional = true }
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 glam.workspace = true
 thiserror.workspace = true

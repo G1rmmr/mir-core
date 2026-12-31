@@ -1,6 +1,7 @@
 //! Versioned progress snapshots. Constructing a snapshot or restoring one runs no script.
 
 pub(super) mod cursors;
+mod component_values;
 mod objects;
 use super::Runtime;
 use crate::{ComponentValues, Project, Transform, game_state::SavedRows, save::Schema};

@@ -432,6 +432,115 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_component_migration_reuses_storage_and_reopens() {
+        let mut project = Project::new("Saved profile".into(), "empty").unwrap();
+        project.components.insert(
+            "Profile".into(),
+            serde_json::from_value(json!({"fields":{
+                "title":{"type":"string","default":""},
+                "tags":{"type":"list","item":{"type":"string"},"max":3,"default":[]},
+                "levels":{"type":"list","item":{"type":"number"},"max":3,"default":[]},
+                "mode":{"type":"enum","options":["day","night"],"default":"day"},
+                "point":{"type":"vec2","default":[0,0]},
+                "tint":{"type":"color","default":[0,0,0,1]}
+            }}))
+            .unwrap(),
+        );
+        let mut entity = crate::Entity::empty("Player", [0.; 3]);
+        entity.components = serde_json::from_value(json!({"Profile":{
+            "title":"긴 이름\n\"별\"","tags":["하나","둘","셋"],
+            "levels":[1,2,3],"mode":"night","point":[-1.5,2],"tint":[1,0.5,0,1]
+        }}))
+        .unwrap();
+        let id = entity.id;
+        project.scene.entities.push(entity);
+        project.settings.save = Some(
+            serde_json::from_value(json!({
+                "version":1,"components":["Profile"]
+            }))
+            .unwrap(),
+        );
+        let save = |project: &Project| {
+            let world = Runtime::new(project).unwrap();
+            Encoder::new(project)
+                .encode("", 3, &Trace::default(), &world)
+                .unwrap()
+                .to_vec()
+        };
+        let full = save(&project);
+        let entity = project.scene.entities.last_mut().unwrap();
+        let fields = entity.components.get_mut("Profile").unwrap();
+        fields.insert("tags".into(), json!([]));
+        fields.insert("levels".into(), json!([8]));
+        fields.insert("title".into(), json!("x"));
+        let short = save(&project);
+        let fields = &mut project.components.get_mut("Profile").unwrap().fields;
+        fields.insert(
+            "added".into(),
+            serde_json::from_value(json!({"type":"string","default":"기본값"})).unwrap(),
+        );
+        fields.insert("label".into(), fields["title"].clone());
+        fields.remove("title");
+        let fields = project
+            .scene
+            .entities
+            .last_mut()
+            .unwrap()
+            .components
+            .get_mut("Profile")
+            .unwrap();
+        fields.remove("title");
+        fields.insert("label".into(), json!(""));
+        fields.insert("added".into(), json!(""));
+        project.settings.save = Some(
+            serde_json::from_value(json!({
+                "version":2,"components":["Profile"],"migrations":[
+                    {"from":1,"rename_fields":{"Profile":{"title":"label"}}}
+                ]
+            }))
+            .unwrap(),
+        );
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let record = |world: &Runtime| world.components.read(world.resolve(id).unwrap());
+        for bytes in [&full, &short, &full] {
+            let (_, _, cold) = restore(&project, "", bytes).unwrap();
+            let measured = allocation_counter::measure(|| {
+                encoder.read_slot(bytes.as_slice()).unwrap();
+                assert_eq!(encoder.schema_generation(&project), Some(3));
+                assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+            });
+            eprintln!("dynamic restore {measured:?}");
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+            assert_eq!(record(&live), record(&cold));
+            assert_eq!(record(&live)["Profile"]["added"], "기본값");
+            let saved = encoder.encode("", 4, &Trace::default(), &live).unwrap();
+            let (generation, _, reopened) = restore(&project, "", saved).unwrap();
+            assert_eq!(generation, 4);
+            assert_eq!(record(&reopened), record(&cold));
+        }
+
+        let mut damaged: super::super::Envelope = serde_json::from_slice(&full).unwrap();
+        let mut payload: serde_json::Value = serde_json::from_str(&damaged.payload).unwrap();
+        payload["components"][id.to_string()]["Profile"]["levels"] = json!([1, 2, 3, 4]);
+        damaged.payload = serde_json::to_string(&payload).unwrap();
+        damaged.sha256 = super::super::sha(damaged.payload.as_bytes());
+        let bad = serde_json::to_vec(&damaged).unwrap();
+        assert!(restore(&project, "", &bad).is_err());
+        let before = record(&live);
+        let measured = allocation_counter::measure(|| {
+            encoder.read_slot(bad.as_slice()).unwrap();
+            assert_eq!(encoder.schema_generation(&project), None);
+            assert!(!spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        assert_eq!(record(&live), before);
+    }
+
+    #[test]
     fn renamed_component_fields_restore_in_prepared_world_and_reopen() {
         const OLD: &str = "OldStats";
         const NEW: &str = "NewStats";
