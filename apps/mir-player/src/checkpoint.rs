@@ -859,7 +859,6 @@ mod tests {
         assert_eq!(checkpoint::state_hash(&runtime.unwrap()).unwrap(), expected);
     }
 
-    #[cfg(feature = "allocation-audit")]
     fn reformat_replay(bytes: &[u8]) -> Vec<u8> {
         let envelope: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         let record: serde_json::Value =
