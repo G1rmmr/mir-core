@@ -727,7 +727,8 @@ impl ReplayWorld {
     /// Prepare a spare world for replay or progress, returning None for unsupported layouts.
     pub fn prepare(project: &Project) -> Result<Option<Self>, String> {
         let mut world = Runtime::new(project)?;
-        if !world.reusable() || !world.diagnostics.is_empty() || world.session.room_restart.is_some() {
+        // Deployment also lets a single-room puzzle rewind when a replay restarts it.
+        if !world.reusable() || !world.diagnostics.is_empty() {
             return Ok(None);
         }
         world.prepare_deployment()?;
@@ -1127,6 +1128,67 @@ mod tests {
                 assert_eq!(state_hash(&live).unwrap(), expected);
                 assert_eq!(encoder.encode(&game, 1, &trace, &live).unwrap(), saved);
             }
+        }
+    }
+
+    #[test]
+    fn prepared_replay_restores_and_reopens_a_single_room_restart() {
+        let mut project = Project::new("Pressure Plate Room".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.scene = serde_json::from_str(include_str!(
+            "../../../../examples/pressure-plate-room/scenes/main.mirscene"
+        ))
+        .unwrap();
+        let inputs = super::super::exposure_trace::read_inputs(
+            include_str!("../../../../examples/pressure-plate-room/replay.json").as_bytes(),
+        )
+        .unwrap();
+        let game = game_id(&project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        assert!(live.session.room_restart.is_some());
+        live.prepare_deployment().unwrap();
+        let mut trace = Trace::default();
+        for (tick, input) in inputs.iter().take(154).enumerate() {
+            let frame = live.input_frame(input);
+            trace.record(Action::Frame(frame)).unwrap();
+            live.step_frame(1. / 60., &frame);
+            if tick == 152 {
+                assert!(live.room_won());
+            }
+        }
+        assert_eq!(live.scene_generation, 1);
+        assert!(!live.room_won());
+
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let saved = encoder.encode(&game, 1, &trace, &live).unwrap().to_vec();
+        let point = encoder.replay_point().unwrap();
+        let expected = state_hash(&live).unwrap();
+        let mut reopened = None;
+        let cold = allocation_counter::measure(|| {
+            let (_, recording, mut restored) = restore(&project, &game, &saved).unwrap();
+            restored.prepare_deployment().unwrap();
+            reopened = Some((recording, restored));
+        });
+        let (reopened_trace, reopened) = reopened.unwrap();
+        assert_eq!(state_hash(&reopened).unwrap(), expected);
+        assert_eq!(encoder.encode(&game, 1, &reopened_trace, &reopened).unwrap(), saved);
+
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        for _ in 0..2 {
+            trace.record(Action::ToggleDebug).unwrap();
+            live.toggle_debug();
+            let calls = allocation_counter::measure(|| {
+                assert!(spare.try_restore(&project, &mut live, &mut trace, point, &mut encoder));
+            });
+            println!(
+                "room_restore cold calls={} bytes={} prepared calls={} bytes={}",
+                cold.count_total, cold.bytes_total, calls.count_total, calls.bytes_total,
+            );
+            assert_eq!(state_hash(&live).unwrap(), expected);
+            assert!(!live.options.debug);
+            assert_eq!(encoder.encode(&game, 1, &trace, &live).unwrap(), saved);
+            assert_eq!(calls.count_total, 0);
         }
     }
 

@@ -216,6 +216,16 @@ pub(super) fn prepare_strings(
     idle: &mut Vec<String>,
     budget: &mut Preparation,
 ) {
+    prepare_string_pool(values, kind, idle, budget, false);
+}
+
+fn prepare_string_pool(
+    values: &[Value],
+    kind: &FieldType,
+    idle: &mut Vec<String>,
+    budget: &mut Preparation,
+    partial: bool,
+) {
     let (item, count) = match kind {
         FieldType::List { item, max } => (item.as_ref(), usize::from(*max)),
         FieldType::Entity | FieldType::Asset(_) => (kind, 1),
@@ -241,6 +251,23 @@ pub(super) fn prepare_strings(
     if budget.spend(cost) {
         idle.reserve_exact(total.saturating_sub(idle.len()));
         idle.resize_with(idle.len() + missing, || String::with_capacity(bytes));
+    } else if partial {
+        // Keep room to park the current strings before spending the
+        // remaining payload budget on spare buffers.
+        let slot_bytes = size_of::<String>();
+        let present = active + idle.len();
+        if !budget.spend(present.saturating_sub(idle.capacity()) * slot_bytes) {
+            return;
+        }
+        let free_slots = idle.capacity().saturating_sub(present);
+        let reuse = missing
+            .min(free_slots)
+            .min(budget.0.checked_div(bytes).unwrap_or(missing));
+        let extra = (missing - reuse).min((budget.0 - reuse * bytes) / (bytes + slot_bytes));
+        let additional = reuse + extra;
+        budget.0 -= additional * bytes + extra * slot_bytes;
+        idle.reserve_exact(present + additional - idle.len());
+        idle.resize_with(idle.len() + additional, || String::with_capacity(bytes));
     }
 }
 
@@ -290,6 +317,68 @@ pub(super) fn copy_structured(from: &Value, to: &mut Value, idle: &mut Vec<Strin
         (Value::Null, dst @ Value::String(_)) => park_string(dst.take(), idle),
         (src, dst) => copy_value(src, dst),
     }
+}
+
+// Restore a value from its actual size when the column budget did not
+// cover every row at its declared maximum. Keep string buffers available
+// for rewind, including those removed by a shorter list or a null reference.
+fn restore_structured(from: &Value, to: &mut Value, idle: &mut Vec<String>) -> Option<()> {
+    let find_buffer =
+        |text: &str, idle: &[String]| idle.iter().rposition(|buf| buf.capacity() >= text.len());
+    match (from, to) {
+        (Value::Array(src), Value::Array(dst)) => {
+            if src.len() > dst.capacity() {
+                return None;
+            }
+            if src.len() < dst.len() {
+                let parked = dst[src.len()..].iter().filter(|v| v.is_string()).count();
+                if parked > idle.capacity() - idle.len() {
+                    return None;
+                }
+                truncate_entries(dst, src.len(), idle);
+            }
+            for (src, dst) in src.iter().zip(dst.iter_mut()) {
+                restore_structured(src, dst, idle)?;
+            }
+            for src in &src[dst.len()..] {
+                let mut entry = Value::Null;
+                restore_structured(src, &mut entry, idle)?;
+                dst.push(entry);
+            }
+        }
+        (Value::Array(src), dst @ Value::Null) if src.is_empty() => *dst = Value::Array(Vec::new()),
+        (Value::String(src), Value::String(dst)) => {
+            if src.len() > dst.capacity() {
+                let slot = find_buffer(src, idle)?;
+                std::mem::swap(dst, &mut idle[slot]);
+                idle[slot].clear();
+            }
+            dst.clear();
+            dst.push_str(src);
+        }
+        (Value::String(src), dst @ Value::Null) => {
+            let mut text = if let Some(slot) = find_buffer(src, idle) {
+                idle.swap_remove(slot)
+            } else if src.is_empty() {
+                String::new()
+            } else {
+                return None;
+            };
+            text.push_str(src);
+            *dst = Value::String(text);
+        }
+        (Value::Null, dst @ Value::String(_)) => {
+            if idle.len() == idle.capacity() {
+                return None;
+            }
+            park_string(dst.take(), idle);
+        }
+        (Value::Null, Value::Null) => {}
+        (Value::Bool(src), dst) => *dst = Value::Bool(*src),
+        (Value::Number(src), dst) => *dst = Value::Number(src.clone()),
+        _ => return None,
+    }
+    Some(())
 }
 
 impl Column {
@@ -396,6 +485,40 @@ impl Column {
             _ => unreachable!("component fields are validated before committing to storage"),
         }
     }
+
+    fn restore(&mut self, row: usize, value: &Value, inserting: bool, ready: bool) -> Option<()> {
+        if ready {
+            self.write(row, value, inserting);
+            return Some(());
+        }
+        match (self, value) {
+            (column @ (Self::Number(_) | Self::Boolean(_)), value) => {
+                column.write(row, value, inserting);
+            }
+            (Self::Text(values), Value::String(src)) => {
+                let dst = values.get_mut(row)?;
+                if src.len() > dst.capacity() {
+                    return None;
+                }
+                dst.clear();
+                dst.push_str(src);
+            }
+            (Self::Json(values, idle), value) => {
+                if let Some(dst) = values.get_mut(row) {
+                    restore_structured(value, dst, idle)?;
+                } else {
+                    if row != values.len() || values.len() == values.capacity() {
+                        return None;
+                    }
+                    let mut dst = Value::Null;
+                    restore_structured(value, &mut dst, idle)?;
+                    values.push(dst);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
     /// Removes `row` the way the member set does: the last of the `live` remaining rows
     /// moves into it. Strings and JSON values keep the removed value past the live rows,
     /// where [`Self::write`] reuses it for the next added row.
@@ -451,10 +574,15 @@ impl Table {
         }
     }
 
-    fn prepare_idle(&mut self, definition: &ComponentDefinition, budget: &mut Preparation) {
+    fn prepare_idle(
+        &mut self,
+        definition: &ComponentDefinition,
+        budget: &mut Preparation,
+        partial: bool,
+    ) {
         for (key, column) in &mut self.fields {
             if let Column::Json(values, idle) = column {
-                prepare_strings(values, &definition.fields[key].kind, idle, budget);
+                prepare_string_pool(values, &definition.fields[key].kind, idle, budget, partial);
             }
         }
     }
@@ -688,7 +816,7 @@ impl Components {
                 table.prepare_values(&definitions[name], table.prepared_rows, &mut preparation);
             }
             for (name, table) in &mut self.tables {
-                table.prepare_idle(&definitions[name], &mut preparation);
+                table.prepare_idle(&definitions[name], &mut preparation, false);
             }
         }
         // Restore may use every dense slot. Spend what remains after the
@@ -702,8 +830,13 @@ impl Components {
         }
         for name in saved {
             if let Some(table) = self.tables.get_mut(name) {
+                table.prepare_idle(&definitions[name], &mut preparation, false);
+            }
+        }
+        for name in saved {
+            if let Some(table) = self.tables.get_mut(name) {
                 let definition = &definitions[name];
-                table.prepare_idle(definition, &mut preparation);
+                table.prepare_idle(definition, &mut preparation, true);
                 let rows = table.members.dense_capacity();
                 table.saved_ready = table.fields.iter().all(|(key, column)| {
                     column.prepared_for_save(&definition.fields[key].kind, rows)
@@ -791,16 +924,22 @@ impl Components {
         fields: impl ExactSizeIterator<Item = &'a Value>,
     ) -> Option<bool> {
         let table = self.tables.get_mut(name)?;
-        if !table.saved_ready || fields.len() != table.fields.len() {
+        if fields.len() != table.fields.len() {
             return None;
         }
-        let inserting = table.members.index_of(handle).is_none();
+        let existing = table.members.index_of(handle);
+        let inserting = existing.is_none();
+        if inserting && table.members.is_full() {
+            return None;
+        }
+        let row = existing.unwrap_or_else(|| table.members.len());
+        // The caller restores into a disposable spare world before commit.
+        // Do not publish a new member until all its columns have accepted it.
+        for (column, value) in table.fields.values_mut().zip(fields) {
+            column.restore(row, value, inserting, table.saved_ready)?;
+        }
         if inserting {
             table.members.insert(handle, ()).ok()?;
-        }
-        let row = table.members.index_of(handle)?;
-        for (column, value) in table.fields.values_mut().zip(fields) {
-            column.write(row, value, inserting);
         }
         Some(inserting)
     }
@@ -1261,6 +1400,132 @@ mod tests {
         assert_eq!(column.value(0), short);
         assert_eq!(column.value(1), long);
         assert_eq!(second_buffer(&column, 1), saved);
+    }
+
+    #[test]
+    fn partial_column_reuses_nullable_list_buffers() {
+        let mut idle = Vec::with_capacity(2);
+        idle.push(String::with_capacity(8));
+        idle.push(String::with_capacity(2));
+        let mut dst = Value::Array(Vec::with_capacity(2));
+        let full = json!(["한글", "x"]);
+        let sparse = json!([null, "y"]);
+        let too_long = json!(["가나다라마", null]);
+        let measured = allocation_counter::measure(|| {
+            for expected in [&full, &sparse, &full] {
+                assert_eq!(restore_structured(expected, &mut dst, &mut idle), Some(()));
+                assert_eq!(&dst, expected);
+            }
+            assert_eq!(restore_structured(&too_long, &mut dst, &mut idle), None);
+            assert_eq!(dst, full);
+        });
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn schema_restore_reuses_actual_list_sizes_when_columns_exhaust_preparation() {
+        use crate::{
+            Project,
+            runtime::{
+                Runtime,
+                checkpoint::{Encoder, ReplayWorld, Trace, restore},
+            },
+        };
+
+        let mut project = Project::new("Sparse saved lists".into(), "empty").unwrap();
+        project.components.insert(
+            "Profile".into(),
+            serde_json::from_value(json!({"fields":{
+                "labels":{"type":"list","item":{"type":"string"},"max":64,"default":[]}
+            }}))
+            .unwrap(),
+        );
+        project.settings.save =
+            Some(serde_json::from_value(json!({"version":1,"components":["Profile"]})).unwrap());
+        // Eighteen 64-slot string lists need over 4 MiB at the declared
+        // maximum, while each live list needs only one short string.
+        for row in 0..18 {
+            let mut entity = Entity::empty("Profile", [0.; 3]);
+            entity.id = uuid::Uuid::from_u128(100 + row);
+            entity.components =
+                serde_json::from_value(json!({"Profile":{"labels":["별"]}})).unwrap();
+            project.scene.entities.push(entity);
+        }
+        let save = |project: &Project| {
+            let runtime = Runtime::new(project).unwrap();
+            Encoder::new(project)
+                .encode("", 3, &Trace::default(), &runtime)
+                .unwrap()
+                .to_vec()
+        };
+        let saved = save(&project);
+        project
+            .scene
+            .entities
+            .last_mut()
+            .unwrap()
+            .components
+            .get_mut("Profile")
+            .unwrap()
+            .insert("labels".into(), json!(vec!["많은 문자열".repeat(20); 64]));
+        let expanded = save(&project);
+        project.scene.entities.last_mut().unwrap().components =
+            serde_json::from_value(json!({"Profile":{"labels":["기본값"]}})).unwrap();
+        let needs_more_space = {
+            let mut large = project.clone();
+            let labels = json!(vec!["a".repeat(1024); 64]);
+            for entity in &mut large.scene.entities {
+                entity
+                    .components
+                    .get_mut("Profile")
+                    .unwrap()
+                    .insert("labels".into(), labels.clone());
+            }
+            save(&large)
+        };
+
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        assert!(!live.components.tables["Profile"].saved_ready);
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        for input in [&saved, &expanded, &saved, &expanded] {
+            let (_, _, expected) = restore(&project, "", input).unwrap();
+            let expected = expected.checkpoint_snapshot();
+            let measured = allocation_counter::measure(|| {
+                encoder.read_slot(input.as_slice()).unwrap();
+                assert_eq!(encoder.schema_generation(&project), Some(3));
+                assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+            });
+            eprintln!("sparse saved lists: {measured:?}");
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+            assert_eq!(live.checkpoint_snapshot(), expected);
+            let resaved = encoder.encode("", 4, &Trace::default(), &live).unwrap();
+            let (generation, _, reopened) = restore(&project, "", resaved).unwrap();
+            assert_eq!(generation, 4);
+            assert_eq!(reopened.checkpoint_snapshot(), expected);
+        }
+
+        // A genuinely undersized destination still uses the compatibility
+        // reader. A failed attempt must not change the committed session.
+        assert!(restore(&project, "", &needs_more_space).is_ok());
+        let before = live.checkpoint_snapshot();
+        let measured = allocation_counter::measure(|| {
+            encoder.read_slot(needs_more_space.as_slice()).unwrap();
+            assert_eq!(encoder.schema_generation(&project), Some(3));
+            assert!(!spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        assert_eq!(live.checkpoint_snapshot(), before);
+
+        // A partial write into the spare must not poison the next rewind.
+        let retry = allocation_counter::measure(|| {
+            encoder.read_slot(saved.as_slice()).unwrap();
+            assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((retry.count_total, retry.bytes_total), (0, 0));
+        assert_eq!(live.checkpoint_snapshot(), restore(&project, "", &saved).unwrap().2.checkpoint_snapshot());
     }
 
     #[test]

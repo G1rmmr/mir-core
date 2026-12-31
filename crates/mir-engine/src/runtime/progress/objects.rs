@@ -13,14 +13,32 @@ struct ColumnSet {
     declared: bool,
     field_count: usize,
     prepared_bytes: usize,
+    streamed: bool,
     members: Vec<Uuid>,
     values: Vec<SavedValue>,
+}
+
+impl ColumnSet {
+    fn apply(&self, world: &mut Runtime, name: &str, id: Uuid, row: usize) -> Option<()> {
+        if let Some(handle) = world.resolve(id) {
+            let start = row * self.field_count;
+            let values = self.values.get(start..start + self.field_count)?;
+            if world.components.restore_selected(
+                handle, name, values.iter().map(|saved| &saved.value),
+            )? {
+                world.membership_revision += 1;
+            }
+        }
+        Some(())
+    }
 }
 
 #[derive(Default)]
 pub(in crate::runtime) struct Scratch {
     rows: Vec<Uuid>,
     types: BTreeMap<String, ColumnSet>,
+    migration_targets: BTreeMap<String, usize>,
+    type_group: usize,
     parents: Vec<(Uuid, Uuid)>,
 }
 
@@ -28,6 +46,10 @@ impl Scratch {
     fn clear(&mut self) {
         self.rows.clear();
         self.parents.clear();
+        self.type_group = 0;
+        for group in self.migration_targets.values_mut() {
+            *group = 0;
+        }
         for columns in self.types.values_mut() {
             columns.declared = false;
             columns.members.clear();
@@ -36,8 +58,17 @@ impl Scratch {
 
     pub(super) fn prepare(&mut self, runtime: &Runtime, schema: &Schema) {
         self.clear();
+        for (index, step) in schema.migrations.iter().enumerate() {
+            for renamed in step.rename_components.values() {
+                let target = rename_component(renamed, &schema.migrations[index + 1..]);
+                if !self.migration_targets.contains_key(target) {
+                    self.migration_targets.insert(target.to_owned(), 0);
+                }
+            }
+        }
         // Bound the extra staging storage even for projects with many sparse
-        // component types. Larger snapshots still use the owned reader.
+        // component types. If the widest possible rows would exceed it,
+        // retain the member IDs and a single reusable row instead.
         let retained = self.types.values().map(|columns| columns.prepared_bytes).sum();
         let mut budget = crate::runtime::checkpoint::MAX_CHECKPOINT_BYTES.saturating_sub(retained);
         for name in &schema.components {
@@ -58,19 +89,32 @@ impl Scratch {
                         continue;
                     };
                     let columns = self.types.get_mut(name).unwrap();
-                    let row_bytes = size_of::<Uuid>()
-                        + definition.fields.values()
-                            .map(|field| SavedValue::capacity_cost(&field.kind))
-                            .sum::<usize>();
+                    let payload = definition.fields.values()
+                        .map(|field| SavedValue::capacity_cost(&field.kind))
+                        .sum::<usize>();
                     let current = columns.members.capacity();
-                    let extra_rows = capacity.saturating_sub(current).min(budget / row_bytes);
-                    let rows = current + extra_rows;
-                    budget -= extra_rows * row_bytes;
-                    columns.prepared_bytes += extra_rows * row_bytes;
+                    if capacity <= current {
+                        continue;
+                    }
+                    let ids = (capacity - current) * size_of::<Uuid>();
+                    let full = ids + (capacity - current) * payload;
+                    let streamed = columns.streamed || full > budget;
+                    let cost = if streamed {
+                        ids + if current == 0 { payload } else { 0 }
+                    } else {
+                        full
+                    };
+                    if cost > budget {
+                        continue;
+                    }
+                    budget -= cost;
+                    columns.prepared_bytes += cost;
                     columns.field_count = width;
-                    columns.members.reserve_exact(rows);
-                    columns.values.reserve_exact(rows * width - columns.values.len());
-                    while columns.values.len() < rows * width {
+                    columns.streamed = streamed;
+                    columns.members.reserve_exact(capacity);
+                    let slots = if streamed { width } else { capacity * width };
+                    columns.values.reserve_exact(slots.saturating_sub(columns.values.len()));
+                    while columns.values.len() < slots {
                         columns.values.extend(definition.fields.values().map(SavedValue::prepare));
                     }
                 }
@@ -84,14 +128,18 @@ impl Scratch {
         project: &Project,
         schema: &Schema,
         steps: &[Migration],
+        component_rows: &[u8],
         mut world: Option<&mut Runtime>,
     ) -> Result<Option<u64>, A::Error> {
         self.clear();
+        if self.migration_targets.is_empty() && steps.iter().any(|s| !s.rename_components.is_empty()) {
+            return Ok(None);
+        }
         let mut last = 0;
         if map.next_key::<&str>()? != Some("component_types")
             || !map.next_value_seed(Section::Types(self, schema, steps))?
             || map.next_key::<&str>()? != Some("components")
-            || !map.next_value_seed(Section::Rows(self, project, steps))?
+            || !map.next_value_seed(Section::Rows(self, project, steps, None))?
             || map.next_key::<&str>()? != Some("visiting")
         {
             return Ok(None);
@@ -120,37 +168,48 @@ impl Scratch {
             for id in &self.rows {
                 if let Some(handle) = world.resolve(*id)
                     && world.components.retain_members(handle, |name| {
-                        !schema.components.contains(name)
-                            || self
-                                .types
-                                .get(name)
-                                .is_none_or(|c| c.members.binary_search(id).is_ok())
+                        self.types.get(name).is_none_or(|columns| {
+                            !columns.declared || columns.members.binary_search(id).is_ok()
+                        })
                     })
                 {
                     world.membership_revision += 1;
                 }
             }
+            // Membership removals must precede all insertions. Only wide saves
+            // need another walk over the original, already validated bytes.
+            if self.types.values().any(|c| c.streamed && !c.members.is_empty()) {
+                let mut decoder = serde_json::Deserializer::from_slice(component_rows);
+                if !Section::Rows(self, project, steps, Some(world))
+                    .deserialize(&mut decoder).unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+            }
             for (name, columns) in &self.types {
-                if columns.members.is_empty() {
+                if columns.streamed || columns.members.is_empty() {
                     continue;
                 }
-                let width = columns.field_count;
-                for (index, id) in columns.members.iter().enumerate() {
-                    let Some(handle) = world.resolve(*id) else {
-                        continue;
-                    };
-                    let values = &columns.values[index * width..(index + 1) * width];
-                    match world.components.restore_selected(
-                        handle, name, values.iter().map(|saved| &saved.value),
-                    ) {
-                        Some(true) => world.membership_revision += 1,
-                        Some(false) => (),
-                        None => return Ok(None),
+                for (index, &id) in columns.members.iter().enumerate() {
+                    if columns.apply(world, name, id, index).is_none() {
+                        return Ok(None);
                     }
                 }
             }
         }
         Ok(Some(next))
+    }
+
+    // Two distinct names that merge at any step have the same final name,
+    // which must be a migration target. Track only those names so the set of
+    // retired types can exceed the current project's component capacity.
+    fn mark_type(&mut self, name: &str) -> bool {
+        let Some(group) = self.migration_targets.get_mut(name) else {
+            return true;
+        };
+        let repeated = *group == self.type_group;
+        *group = self.type_group;
+        !repeated
     }
 }
 
@@ -164,14 +223,15 @@ struct Spawns<'a> {
 
 enum Section<'a> {
     Types(&'a mut Scratch, &'a Schema, &'a [Migration]),
-    Rows(&'a mut Scratch, &'a Project, &'a [Migration]),
-    Components(&'a mut Scratch, &'a Project, &'a [Migration], Uuid),
+    Rows(&'a mut Scratch, &'a Project, &'a [Migration], Option<&'a mut Runtime>),
+    Components(&'a mut Scratch, &'a Project, &'a [Migration], Uuid, Option<&'a mut Runtime>),
     Fields(
         &'a mut ColumnSet,
         &'a crate::ComponentDefinition,
         &'a [Migration],
         &'a str,
     ),
+    IgnoredFields(&'a [Migration], &'a str),
     Spawns(Spawns<'a>),
     Spawn(Spawns<'a>),
     Nodes(&'a crate::Prefab, Option<&'a mut Runtime>, usize),
@@ -236,19 +296,23 @@ impl<'de> Visitor<'de> for Section<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         match self {
             Self::Types(scratch, schema, steps) => {
-                for _ in &schema.components {
-                    let Some(source) = seq.next_element::<&str>()? else {
-                        return Ok(false);
-                    };
+                scratch.type_group += 1;
+                while let Some(source) = seq.next_element::<&str>()? {
                     let name = rename_component(source, steps);
-                    let Some(columns) = scratch.types.get_mut(name) else {
-                        return reject_seq(seq);
-                    };
-                    if !schema.components.contains(name) || columns.declared {
+                    if !scratch.mark_type(name) {
                         return reject_seq(seq);
                     }
-                    columns.declared = true;
+                    if schema.components.contains(name) {
+                        let Some(columns) = scratch.types.get_mut(name) else {
+                            return reject_seq(seq);
+                        };
+                        if columns.declared {
+                            return reject_seq(seq);
+                        }
+                        columns.declared = true;
+                    }
                 }
+                return Ok(true);
             }
             Self::Spawns(mut state) => {
                 while let Some(valid) = seq.next_element_seed(Section::Spawn(Spawns {
@@ -288,38 +352,75 @@ impl<'de> Visitor<'de> for Section<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
         match self {
-            Self::Rows(scratch, project, steps) => {
+            Self::Rows(scratch, project, steps, mut apply) => {
+                let restore_memberships = scratch.types.values().any(|columns| columns.declared);
+                let mut previous = None;
                 while let Some(id) = map.next_key::<Uuid>()? {
-                    if scratch.rows.len() == scratch.rows.capacity()
-                        || scratch.rows.last().is_some_and(|&prev| prev >= id)
-                    {
+                    if previous.is_some_and(|prev| prev >= id) {
                         return reject_map(map, true);
                     }
-                    scratch.rows.push(id);
-                    if !map.next_value_seed(Section::Components(scratch, project, steps, id))? {
+                    previous = Some(id);
+                    if restore_memberships && apply.is_none() {
+                        if scratch.rows.len() == scratch.rows.capacity() {
+                            return reject_map(map, true);
+                        }
+                        scratch.rows.push(id);
+                    }
+                    if !map.next_value_seed(Section::Components(scratch, project, steps, id, apply.as_deref_mut()))? {
                         return reject_map(map, false);
                     }
                 }
             }
-            Self::Components(scratch, project, steps, id) => {
+            Self::Components(scratch, project, steps, id, mut apply) => {
+                scratch.type_group += 1;
                 while let Some(source) = map.next_key::<&str>()? {
                     let name = rename_component(source, steps);
-                    let Some(columns) = scratch.types.get_mut(name) else {
-                        return reject_map(map, true);
-                    };
-                    if !columns.declared
-                        || columns.members.len() == columns.members.capacity()
-                        || columns.members.last() == Some(&id)
-                    {
+                    if !scratch.mark_type(name) {
                         return reject_map(map, true);
                     }
-                    columns.members.push(id);
+                    let Some(columns) = scratch.types.get_mut(name).filter(|c| c.declared) else {
+                        if !map.next_value_seed(Section::IgnoredFields(steps, source))? {
+                            return reject_map(map, false);
+                        }
+                        continue;
+                    };
+                    if apply.is_none() {
+                        if columns.members.len() == columns.members.capacity()
+                            || columns.members.last() == Some(&id)
+                        {
+                            return reject_map(map, true);
+                        }
+                        columns.members.push(id);
+                    } else if !columns.streamed {
+                        if !map.next_value_seed(Section::IgnoredFields(steps, source))? {
+                            return reject_map(map, false);
+                        }
+                        continue;
+                    }
                     let Some(definition) = project.components.get(name) else {
                         return reject_map(map, true);
                     };
                     if !map.next_value_seed(Section::Fields(columns, definition, steps, source))? {
                         return reject_map(map, false);
                     }
+                    if let Some(world) = apply.as_deref_mut()
+                        && columns.apply(world, name, id, 0).is_none()
+                    {
+                        return reject_map(map, false);
+                    }
+                }
+            }
+            Self::IgnoredFields(steps, component) => {
+                let mut seen = [""; 32];
+                let mut count = 0;
+                while let Some(source) = map.next_key::<&str>()? {
+                    let name = rename_field(component, source, steps);
+                    if count == seen.len() || seen[..count].contains(&name) {
+                        return reject_map(map, true);
+                    }
+                    seen[count] = name;
+                    count += 1;
+                    map.next_value::<IgnoredAny>()?;
                 }
             }
             Self::Fields(columns, definition, steps, component) => {
@@ -328,7 +429,7 @@ impl<'de> Visitor<'de> for Section<'_> {
                 // for one row in the existing columns and keep source names on
                 // the stack while checking migration collisions.
                 let mut seen = [""; 32];
-                let start = (columns.members.len() - 1) * width;
+                let start = if columns.streamed { 0 } else { (columns.members.len() - 1) * width };
                 let Some(values) = columns.values.get_mut(start..start + width) else {
                     return reject_map(map, false);
                 };

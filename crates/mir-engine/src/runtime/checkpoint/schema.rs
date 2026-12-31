@@ -195,6 +195,7 @@ impl<'de> MapAccess<'de> for OrderedSections<'de> {
 struct Snapshot<'a> {
     project: &'a Project,
     scratch: &'a mut super::super::progress::Scratch,
+    component_rows: &'a [u8],
     target: Option<(&'a mut ReplayWorld, &'a Runtime)>,
     keys: &'a mut Vec<Uuid>,
 }
@@ -282,7 +283,7 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
         let Some(next_id) =
             self.scratch
                 .objects
-                .read(&mut map, project, schema, steps, world.as_deref_mut())?
+                .read(&mut map, project, schema, steps, self.component_rows, world.as_deref_mut())?
         else {
             return Ok(None);
         };
@@ -336,16 +337,21 @@ impl Encoder {
         project: &Project,
         target: Option<(&mut ReplayWorld, &Runtime)>,
     ) -> Option<u64> {
-        let visitor = Snapshot {
-            project,
-            target,
-            scratch: &mut self.progress.as_mut()?.scratch,
-            keys: &mut self.table_keys,
-        };
         if !verify_envelope(&self.output, &mut self.payload)? {
             return None;
         }
         let values = super::external::json::fields(&self.payload, SECTIONS.map(str::as_bytes))?;
+        let progress = self.progress.as_mut()?;
+        if progress.project != project.id || project.settings.save.as_ref() != Some(&progress.schema) {
+            return None;
+        }
+        let visitor = Snapshot {
+            project,
+            component_rows: values[SECTIONS.iter().position(|&key| key == "components")?],
+            target,
+            scratch: &mut progress.scratch,
+            keys: &mut self.table_keys,
+        };
         visitor
             .visit_map(OrderedSections { values, index: 0 })
             .ok()?
@@ -376,6 +382,70 @@ mod tests {
     use crate::gameplay::Variable;
     use crate::runtime::checkpoint::{Trace, restore};
     use serde_json::json;
+
+    #[test]
+    fn wide_saved_rows_reuse_staging_and_reopen() {
+        let mut project = Project::new("Wide rows".into(), "empty").unwrap();
+        project.components.insert(
+            "Tags".into(),
+            serde_json::from_value(json!({"fields":{
+                "names":{"type":"list","item":{"type":"string"},"max":64,"default":[]}
+            }})).unwrap(),
+        );
+        project.components.insert(
+            "Count".into(),
+            serde_json::from_value(json!({"fields":{
+                "values":{"type":"list","item":{"type":"number"},"max":2,"default":[]}
+            }})).unwrap(),
+        );
+        // Full per-row string reservations would exceed 8 MiB.
+        for i in 0..36 {
+            let mut entity = crate::Entity::empty(&format!("Row{i}"), [0.; 3]);
+            entity.id = Uuid::from_u128(100 + i);
+            entity.components = serde_json::from_value(json!({
+                "Tags":{"names":[format!("항목{i}")]}, "Count":{"values":[1, 2]}
+            })).unwrap();
+            project.scene.entities.push(entity);
+        }
+        project.settings.save = Some(serde_json::from_value(json!({
+            "version":1,"components":["Count","Tags"]
+        })).unwrap());
+        let bytes = Encoder::new(&project)
+            .encode("", 3, &Trace::default(), &Runtime::new(&project).unwrap())
+            .unwrap()
+            .to_vec();
+        for entity in &mut project.scene.entities {
+            entity.components = serde_json::from_value(json!({
+                "Tags":{"names":["바뀐 값"]}, "Count":{"values":[0]}
+            })).unwrap();
+        }
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let (_, _, cold) = restore(&project, "", &bytes).unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        for _ in 0..2 {
+            let measured = allocation_counter::measure(|| {
+                encoder.read_slot(bytes.as_slice()).unwrap();
+                if encoder.schema_generation(&project) != Some(3)
+                    || !spare.try_schema_progress(&project, 3, &mut live, &mut encoder)
+                {
+                    live = restore(&project, "", &bytes).unwrap().2;
+                    live.prepare_deployment().unwrap();
+                }
+            });
+            eprintln!("wide saved rows {measured:?}");
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+            let saved = encoder.encode("", 4, &Trace::default(), &live).unwrap();
+            let (generation, _, reopened) = restore(&project, "", saved).unwrap();
+            assert_eq!(generation, 4);
+            for e in &project.scene.entities {
+                let record = |w: &Runtime| w.components.read(w.resolve(e.id).unwrap());
+                assert_eq!(record(&reopened), record(&cold));
+            }
+        }
+    }
 
     #[test]
     fn variable_renames_can_reverse_uuid_order() {
@@ -538,6 +608,118 @@ mod tests {
         });
         assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
         assert_eq!(record(&live), before);
+    }
+
+    #[test]
+    fn changed_component_selection_matches_owned_restore_and_reopens() {
+        let mut project = Project::new("Component selection".into(), "empty").unwrap();
+        for name in ["Removed", "Retired", "OldStats", "Shared"] {
+            project.components.insert(
+                name.into(),
+                serde_json::from_value(json!({
+                    "fields": {"value": {"type": "number", "default": 0}}
+                }))
+                .unwrap(),
+            );
+        }
+        let mut actor = crate::Entity::empty("Actor", [0.; 3]);
+        actor.components = serde_json::from_value(json!({
+            "Removed": {"value": 11}, "Retired": {"value": 22}, "OldStats": {"value": 33}
+        }))
+        .unwrap();
+        let id = actor.id;
+        project.scene.entities.push(actor);
+        project.settings.save = Some(
+            serde_json::from_value(json!({
+                "version": 1, "components": ["Removed", "Retired", "OldStats", "Shared"]
+            }))
+            .unwrap(),
+        );
+        let original = Runtime::new(&project).unwrap();
+        let bytes = Encoder::new(&project)
+            .encode("", 3, &Trace::default(), &original)
+            .unwrap()
+            .to_vec();
+
+        project.components.remove("Removed");
+        let component = project.components.remove("OldStats").unwrap();
+        project.components.insert("Stats".into(), component.clone());
+        project.components.insert("Added".into(), component);
+        project.scene.entities[0].components = serde_json::from_value(json!({
+            "Retired": {"value": 2}, "Stats": {"value": 3},
+            "Shared": {"value": 4}, "Added": {"value": 5}
+        }))
+        .unwrap();
+        let migration = json!({"from": 1, "rename_components": {
+            "OldStats": "Stats", "OldAlias": "Stats", "OldRemoved": "Removed"
+        }, "rename_fields": {"Removed": {"alias": "value"}}});
+        project.components.insert("NeverSaved".into(), project.components["Stats"].clone());
+        for selected in [
+            json!(["Stats", "Shared", "Added"]),
+            json!(["Stats", "Shared", "Retired", "Added", "NeverSaved"]),
+            json!([]),
+        ] {
+            project.settings.save = Some(
+                serde_json::from_value(json!({
+                    "version": 2, "components": selected, "migrations": [migration]
+                }))
+                .unwrap(),
+            );
+            let (_, _, cold) = restore(&project, "", &bytes).unwrap();
+            let mut live = Runtime::new(&project).unwrap();
+            live.prepare_deployment().unwrap();
+            let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+            let mut encoder = Encoder::new(&project);
+            encoder.prepare_worlds(&live);
+            let measured = allocation_counter::measure(|| {
+                encoder.read_slot(bytes.as_slice()).unwrap();
+                assert_eq!(encoder.schema_generation(&project), Some(3));
+                assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+            });
+            eprintln!("component_selection {selected} {measured:?}");
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+            // Verify both saved fields and authored values outside the selection.
+            let read = |world: &Runtime, name| {
+                world.components.number(world.resolve(id).unwrap(), name, "value")
+            };
+            for name in ["Stats", "Shared", "Retired", "Added", "Removed", "NeverSaved"] {
+                assert_eq!(read(&cold, name), read(&live, name), "{name}");
+            }
+            let saved = encoder.encode("", 4, &Trace::default(), &live).unwrap();
+            assert_eq!(
+                saved,
+                Encoder::new(&project)
+                    .encode("", 4, &Trace::default(), &cold)
+                    .unwrap()
+            );
+            let (generation, _, reopened) = restore(&project, "", saved).unwrap();
+            assert_eq!(generation, 4);
+            for name in ["Stats", "Shared", "Retired", "Added", "Removed", "NeverSaved"] {
+                assert_eq!(read(&live, name), read(&reopened, name), "{name}");
+            }
+
+            for (source, duplicate) in [
+                (r#""OldStats","Removed""#, r#""OldAlias","OldStats","Removed""#),
+                (r#""OldStats":"#, r#""OldRemoved":{},"OldStats":"#),
+                (r#""Removed":{"value":"#, r#""Removed":{"alias":12,"value":"#),
+            ] {
+                let mut envelope: super::super::Envelope = serde_json::from_slice(&bytes).unwrap();
+                assert!(envelope.payload.contains(source), "missing {source} in save");
+                envelope.payload = envelope.payload.replacen(source, duplicate, 1);
+                envelope.sha256 = super::super::sha(envelope.payload.as_bytes());
+                let collision = serde_json::to_vec(&envelope).unwrap();
+                assert!(restore(&project, "", &collision).is_err());
+                let measured = allocation_counter::measure(|| {
+                    encoder.read_slot(collision.as_slice()).unwrap();
+                    assert_eq!(encoder.schema_generation(&project), None);
+                    assert!(!spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+                });
+                assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+                for name in ["Stats", "Shared", "Retired", "Added", "Removed", "NeverSaved"] {
+                    assert_eq!(read(&live, name), read(&reopened, name), "{name}");
+                }
+            }
+        }
     }
 
     #[test]
