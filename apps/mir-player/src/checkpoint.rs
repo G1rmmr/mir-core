@@ -262,6 +262,7 @@ impl Slot {
         let mut replacement = None;
         let mut available = self.published;
         let mut damaged = None;
+        let mut changed = None;
         for (index, expected) in self.fingerprints.iter().enumerate() {
             let file = match self.publication.open_slot(index) {
                 Ok(file) => file,
@@ -274,9 +275,13 @@ impl Slot {
             let Ok(bytes) = self.encoder.read_slot(file) else { return false };
             let digest = checkpoint::slot_digest(bytes);
             if Some(digest) != *expected {
-                if self.protected[index] || replacement.is_some() || damaged.is_some() {
+                if self.protected[index] {
                     return false;
                 }
+                if let Some(first) = changed {
+                    return self.restore_external_pair(project, live, [first, digest]);
+                }
+                changed = Some(digest);
                 if incomplete_envelope(bytes) {
                     damaged = Some((index, "Incomplete"));
                 } else {
@@ -350,6 +355,69 @@ impl Slot {
             self.fingerprints[latest] = None;
         }
         self.published = available;
+        self.last = Some((index, generation));
+        self.record_error = None;
+        true
+    }
+
+    // Both slots changed during the session. Order canonical candidates by
+    // generation, then verify the winner in the spare world. Leave uncertain
+    // formats and failures to the compatibility scan without touching live state.
+    fn restore_external_pair(
+        &mut self,
+        project: &Project,
+        live: &mut Runtime,
+        digests: [[u8; 32]; 2],
+    ) -> bool {
+        let Some(replay) = self.replay.as_mut() else { return false };
+        let mut best = None;
+        let mut damaged = None;
+        let read = |index: usize, encoder: &mut checkpoint::Encoder| {
+            let file = self.publication.open_slot(index).ok()?;
+            let bytes = encoder.read_slot(file).ok()?;
+            (checkpoint::slot_digest(bytes) == digests[index]).then(|| incomplete_envelope(bytes))
+        };
+        for index in 0..2 {
+            let Some(incomplete) = read(index, &mut self.encoder) else { return false };
+            if incomplete {
+                damaged = Some(index);
+                continue;
+            }
+            if let Some(generation) = self.encoder.replay_generation(&self.game) {
+                if best.is_none_or(|(_, old)| generation > old) {
+                    best = Some((index, generation));
+                }
+            } else if self.encoder.slot_checksum_mismatch() {
+                damaged = Some(index);
+            } else {
+                return false;
+            }
+        }
+        let Some((index, _)) = best else { return false };
+        let mut buffered = 1;
+        if damaged.is_none() {
+            let other = 1 - index;
+            // A valid header says nothing about replay compatibility. The
+            // compatibility scan protects a losing slot if its replay fails.
+            if (other != buffered && read(other, &mut self.encoder).is_none())
+                || !replay.verify_replacement(project, &self.game, live, &mut self.encoder)
+            {
+                return false;
+            }
+            buffered = other;
+        }
+        if index != buffered && read(index, &mut self.encoder).is_none() {
+            return false;
+        }
+        let Some((generation, point)) = replay.try_replacement(
+            project, &self.game, 1, live, &mut self.trace, &mut self.encoder,
+        ) else { return false };
+        if let Some(broken) = damaged {
+            let _ = writeln!(io::stderr().lock(), "Recovered checkpoint generation {generation}. Damaged slot {broken}.");
+        }
+        self.published = [None; 2];
+        self.published[index] = Some((generation, point));
+        self.fingerprints = digests.map(Some);
         self.last = Some((index, generation));
         self.record_error = None;
         true
@@ -611,7 +679,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -625,15 +693,22 @@ mod tests {
                     .output()
                     .unwrap();
                 let stdout = String::from_utf8_lossy(&output.stdout);
+                let external = mode.starts_with("external_");
+                let restores = if external { 1 } else { 2 };
+                let restore = format!("MIR allocation audit restore samples={restores} calls=0 bytes=0");
                 assert!(
                     output.status.success()
-                        && stdout.lines().any(|l| l == "MIR allocation audit save samples=1 calls=0 bytes=0")
-                        && stdout.lines().any(|l| l == "MIR allocation audit restore samples=2 calls=0 bytes=0"),
+                        && (external || stdout.lines().any(|l| l == "MIR allocation audit save samples=1 calls=0 bytes=0"))
+                        && stdout.lines().any(|l| l == restore),
                     "{mode}: {output:?}"
                 );
             }
             return;
         };
+        if mode.starts_with("external_") {
+            audit_first_external_pair(mode == "external_damaged_pair");
+            return;
+        }
         let mut project = Project::new("Round trip".into(), "empty").unwrap();
         project.settings.save_game_progress = matches!(mode.as_str(), "progress" | "variables" | "table" | "routed_progress");
         let id = uuid::Uuid::new_v4();
@@ -725,6 +800,121 @@ mod tests {
         if matches!(mode.as_str(), "variables" | "schema") {
             assert_eq!(live.game_variable(id), Some(3.5));
         }
+    }
+
+    #[cfg(feature = "allocation-audit")]
+    fn audit_first_external_pair(damaged: bool) {
+        use crate::allocation_audit::{self, Scope, Stage};
+
+        let project = Project::new("External pair".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, initial) = Slot::open(dir.path().into(), &project).unwrap();
+        assert!(initial.is_none());
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+
+        let mut trace = Trace::default();
+        let older = checkpoint::encode(&slot.game, 4, &trace, &live).unwrap();
+        trace.record(Action::ToggleDebug).unwrap();
+        live.toggle_debug();
+        let newer = checkpoint::encode(&slot.game, 5, &trace, &live).unwrap();
+        live.toggle_debug();
+        let (a, b, winner) = if damaged {
+            (&newer[..20], older.as_slice(), (1, 4))
+        } else {
+            (newer.as_slice(), older.as_slice(), (0, 5))
+        };
+        fs::write(slot.path(0), a).unwrap();
+        fs::write(slot.path(1), b).unwrap();
+
+        allocation_audit::start();
+        {
+            let _scope = Scope::enter(Stage::Restore);
+            if !slot.restore_published(&project, &mut live) {
+                live = slot.load(&project).unwrap().unwrap();
+                live.prepare_deployment().unwrap();
+            }
+        }
+        allocation_audit::finish().unwrap();
+        assert_eq!(slot.last, Some(winner));
+        assert_eq!(live.options.debug, !damaged);
+        assert_eq!(fs::read(slot.path(0)).unwrap(), a);
+        assert_eq!(fs::read(slot.path(1)).unwrap(), b);
+        let expected = checkpoint::state_hash(&live).unwrap();
+        if !damaged {
+            fs::remove_file(slot.path(0)).unwrap();
+            assert!(slot.restore_published(&project, &mut live));
+            assert_eq!(slot.last, Some((1, 4)));
+            assert!(!live.options.debug);
+            fs::write(slot.path(0), a).unwrap();
+        }
+        drop(slot);
+        let (reopened, runtime) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(reopened.last, Some(winner));
+        assert_eq!(checkpoint::state_hash(&runtime.unwrap()).unwrap(), expected);
+    }
+
+    #[test]
+    fn externally_replaced_pair_uses_the_latest_generation_present_on_disk() {
+        let project = Project::new("External pair".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+        for _ in 0..3 {
+            slot.save(&live).unwrap();
+        }
+        assert_eq!(slot.last, Some((0, 3)));
+
+        let first = checkpoint::encode(&slot.game, 1, &Trace::default(), &live).unwrap();
+        let mut source = Runtime::new(&project).unwrap();
+        source.toggle_debug();
+        let mut trace = Trace::default();
+        trace.record(Action::ToggleDebug).unwrap();
+        let second = checkpoint::encode(&slot.game, 2, &trace, &source).unwrap();
+        fs::write(slot.path(0), first).unwrap();
+        fs::write(slot.path(1), second).unwrap();
+
+        assert!(slot.restore_published(&project, &mut live));
+        assert_eq!(slot.last, Some((1, 2)));
+        assert!(live.options.debug);
+        slot.save(&live).unwrap();
+        assert_eq!(slot.last, Some((0, 3)));
+        drop(slot);
+        let (again, runtime) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(again.last, Some((0, 3)));
+        assert!(runtime.unwrap().options.debug);
+    }
+
+    #[test]
+    fn external_pair_preserves_a_losing_slot_with_an_invalid_replay() {
+        let project = Project::new("External pair".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+        let before = checkpoint::state_hash(&live).unwrap();
+
+        let mut source = Runtime::new(&project).unwrap();
+        source.toggle_settings();
+        let mut trace = Trace::default();
+        let invalid = checkpoint::encode(&slot.game, 4, &trace, &source).unwrap();
+        trace.record(Action::ToggleSettings).unwrap();
+        let valid = checkpoint::encode(&slot.game, 5, &trace, &source).unwrap();
+        fs::write(slot.path(0), &valid).unwrap();
+        fs::write(slot.path(1), &invalid).unwrap();
+
+        assert!(!slot.restore_published(&project, &mut live));
+        assert_eq!(checkpoint::state_hash(&live).unwrap(), before);
+        let restored = slot.load(&project).unwrap().unwrap();
+        assert_eq!(slot.last, Some((0, 5)));
+        assert!(restored.options.opened);
+        assert!(slot.save(&restored).is_err());
+        assert_eq!(fs::read(slot.path(0)).unwrap(), valid);
+        assert_eq!(fs::read(slot.path(1)).unwrap(), invalid);
     }
 
     #[test]

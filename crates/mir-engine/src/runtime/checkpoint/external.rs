@@ -81,6 +81,16 @@ impl Encoder {
     pub fn slot_checksum_mismatch(&mut self) -> bool {
         verify_envelope(&self.output, &mut self.payload) == Some(false)
     }
+
+    /// Read the generation of a canonical replay to order candidates. The
+    /// recording and state hash still need validation before restoring it.
+    pub fn replay_generation(&mut self, game: &str) -> Option<u64> {
+        let record = unpack(&self.output, &mut self.payload)?;
+        (matches!(record.version, VERSION | FRAME_VERSION)
+            && record.game == game
+            && record.generation > 0)
+            .then_some(record.generation)
+    }
 }
 
 fn unpack<'a>(
@@ -234,6 +244,18 @@ impl ReplayWorld {
 }
 
 impl ReplayWorld {
+    /// Verify an external replay against the spare world without changing
+    /// the live session or its recording.
+    pub fn verify_replacement(
+        &mut self,
+        project: &Project,
+        game: &str,
+        live: &mut Runtime,
+        encoder: &mut Encoder,
+    ) -> bool {
+        self.read_replacement(project, game, 1, live, None, encoder).is_some()
+    }
+
     /// Try a complete replacement read by Encoder::read_slot. The existing
     /// recording and live world are retained until replay and state verification
     /// succeed. Unsupported or ambiguous input falls back to the normal loader.
@@ -246,6 +268,18 @@ impl ReplayWorld {
         trace: &mut Trace,
         encoder: &mut Encoder,
     ) -> Option<(u64, ReplayPoint)> {
+        self.read_replacement(project, game, minimum_generation, live, Some(trace), encoder)
+    }
+
+    fn read_replacement(
+        &mut self,
+        project: &Project,
+        game: &str,
+        minimum_generation: u64,
+        live: &mut Runtime,
+        trace: Option<&mut Trace>,
+        encoder: &mut Encoder,
+    ) -> Option<(u64, ReplayPoint)> {
         if project.settings.save_game_progress { return None; }
         let mut scratch = std::mem::take(&mut encoder.payload);
         let result = (|| {
@@ -255,7 +289,7 @@ impl ReplayWorld {
                 || record.generation == 0
                 || record.generation < minimum_generation
                 || record.trace.ticks > MAX_TICKS
-                || trace.runs.capacity() < MAX_RUNS
+                || trace.as_ref().is_some_and(|trace| trace.runs.capacity() < MAX_RUNS)
             {
                 return None;
             }
@@ -269,7 +303,11 @@ impl ReplayWorld {
             {
                 return None;
             }
+            let mut runs = 0;
+            let mut repeat = 0;
             if !record.trace.visit(|run| {
+                runs += 1;
+                repeat = run.repeat;
                 Trace::play_runs(&mut self.0, std::slice::from_ref(&run), run.repeat).is_ok()
             }) {
                 return None;
@@ -278,22 +316,24 @@ impl ReplayWorld {
             if hex_digest(&state, &mut [0; 64]) != record.state_hash {
                 return None;
             }
-            // Same immutable bytes and the same parser as the validation pass.
-            // Avoid keeping a second MAX_RUNS allocation for the session.
-            trace.runs.clear();
-            assert!(record.trace.visit(|run| {
-                trace.runs.push(run);
-                true
-            }));
-            trace.ticks = ticks;
-            std::mem::swap(live, &mut self.0);
+            if let Some(trace) = trace {
+                // Same immutable bytes and the same parser as the validation pass.
+                // Avoid keeping a second MAX_RUNS allocation for the session.
+                trace.runs.clear();
+                assert!(record.trace.visit(|run| {
+                    trace.runs.push(run);
+                    true
+                }));
+                trace.ticks = ticks;
+                std::mem::swap(live, &mut self.0);
+            }
             Some((
                 record.generation,
                 ReplayPoint {
                     state,
                     ticks,
-                    runs: trace.runs.len(),
-                    repeat: trace.runs.last().map_or(0, |run| run.repeat),
+                    runs,
+                    repeat,
                 },
             ))
         })();
