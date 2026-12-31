@@ -15,7 +15,9 @@ fn package() -> AuthorityPackage {
     let mut project = Project::new("Private project name".into(), "empty").unwrap();
     project.settings.two_dimensional = true;
     project.scene = serde_json::from_str(SCENE).unwrap();
-    AuthorityPackage::from_game(GamePackage::new(project)).unwrap()
+    let mut game = GamePackage::new(project);
+    game.record_pool_plan().unwrap();
+    AuthorityPackage::from_game(game).unwrap()
 }
 
 fn address(port: u16) -> SocketAddr {

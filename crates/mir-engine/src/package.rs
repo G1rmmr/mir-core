@@ -235,6 +235,15 @@ pub const PLAYER_TOUCH_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_3";
 pub const PLAYER_LOCAL_PAD_SLOTS: &str = "MIR_PLAYER_LOCAL_PAD_SLOTS_1";
 /// Player marker for project capacities above 4096 entities, 64 components or 64 systems.
 pub const PLAYER_SIZED_CAPACITY: &str = "MIR_PLAYER_SIZED_CAPACITY_1";
+/// The player understands the optional deployment pool plan.
+pub const PLAYER_POOL_PLAN: &str = "MIR_PLAYER_POOL_PLAN_1";
+
+/// Both halves of the web runtime must advertise the new package field.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn web_player_reads_pool_plan(wasm: &[u8], javascript: &[u8]) -> bool {
+    web_profile(wasm, javascript, PLAYER_POOL_PLAN, "pool_plan_profile")
+}
+
 /// Player marker for PNG game icons.
 pub const PLAYER_GAME_ICON_SLOTS: &str = "MIR_PLAYER_GAME_ICON_SLOTS_1";
 /// Player marker for sprite-derived tile grids on layers.

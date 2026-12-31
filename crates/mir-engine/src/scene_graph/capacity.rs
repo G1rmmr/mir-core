@@ -104,9 +104,9 @@ pub struct PoolPlan {
 }
 
 impl PoolPlan {
-    /// Keep analysis available to the editor even when deployment is blocked.
-    /// Only packages carrying a plan opt in to checking all reserved rows.
-    pub(crate) fn for_deployment(project: &Project) -> Result<Self, String> {
+    /// Check every reserved row before export, even with a legacy player.
+    /// Use calculate for editor analysis that must survive an invalid limit.
+    pub fn for_deployment(project: &Project) -> Result<Self, String> {
         let plan = Self::calculate(project)?;
         for scene in project.scenes() {
             let pools = &plan.scenes[&scene.id];

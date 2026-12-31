@@ -70,9 +70,13 @@ fn write_site(document: &Project, root: &Path, runtime: &Path, output: &Path, di
     let atlas = mir_engine::package::web_player_reads_atlas(&wasm, &javascript);
     #[cfg(target_arch = "wasm32")]
     let atlas = false;
-    let (game, report) = PackagePlan::for_web(document, atlas)?.build(root)?;
+    let (mut game, report) = PackagePlan::for_web(document, atlas)?.build(root)?;
     if distribution {
-        report.analysis.check_distribution()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let reads_plan = mir_engine::package::web_player_reads_pool_plan(&wasm, &javascript);
+        #[cfg(target_arch = "wasm32")]
+        let reads_plan = false;
+        super::prepare_distribution(&mut game, &report, reads_plan)?;
     }
     #[cfg(not(target_arch = "wasm32"))]
     mir_engine::package::check_web_player_features(&game.project, &wasm, &javascript)?;
@@ -134,6 +138,29 @@ mod tests {
             &section(0, &custom),
         ]
         .concat()
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn web_only_marks_distribution_for_a_compatible_player() {
+        use mir_engine::package::{GamePackage, PLAYER_POOL_PLAN};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let project = Project::new("Capacity".into(), "empty").unwrap();
+        let read = |site: PathBuf| {
+            GamePackage::from_json(&fs::read(site.join("game.json")).unwrap()).unwrap()
+        };
+        let glue = path.join("mir_web_runtime.js");
+        let wasm = browser_player("pool_plan_profile", PLAYER_POOL_PLAN);
+        fs::write(path.join("mir_web_runtime_bg.wasm"), wasm).unwrap();
+        fs::write(&glue, b"export default 0;").unwrap();
+        let old = read(web(&project, path, path, &path.join("old")).unwrap());
+        assert!(old.pool_plan().is_none());
+        fs::write(&glue, b"export function pool_plan_profile() {}").unwrap();
+        let preview = read(web_preview(&project, path, path, &path.join("preview")).unwrap());
+        assert!(mir_compiler::analysis::check_repack(&preview).is_err());
+        let release = read(web(&project, path, path, &path.join("release")).unwrap());
+        mir_compiler::analysis::check_repack(&release).unwrap();
     }
 
     #[test]

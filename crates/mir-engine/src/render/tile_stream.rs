@@ -448,7 +448,6 @@ impl Queue {
 
 struct Prefetch {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    #[cfg(feature = "render-allocation-audit")]
     thread: Option<std::thread::JoinHandle<()>>,
     wanted: Vec<Uuid>,
     spare: Vec<Uuid>,
@@ -495,11 +494,8 @@ impl Prefetch {
                 }
             })
             .ok()?;
-        #[cfg(not(feature = "render-allocation-audit"))]
-        drop(thread);
         Some(Self {
             queue,
-            #[cfg(feature = "render-allocation-audit")]
             thread: Some(thread),
             wanted: Vec::with_capacity(capacity),
             spare: Vec::with_capacity(capacity),
@@ -513,7 +509,6 @@ impl Prefetch {
         self.queue.1.notify_one();
     }
 
-    #[cfg(feature = "render-allocation-audit")]
     fn shutdown(&mut self) -> Result<bool, &'static str> {
         let Some(thread) = self.thread.take() else {
             return Ok(false);
@@ -548,11 +543,9 @@ impl Prefetch {
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
-        // Audit builds must also join workers replaced during renderer recovery.
-        #[cfg(feature = "render-allocation-audit")]
+        // Renderer replacement must release the old sources before returning.
+        // shutdown takes the handle once and joins outside the queue lock.
         let _ = self.shutdown();
-        #[cfg(not(feature = "render-allocation-audit"))]
-        self.close();
     }
 }
 
@@ -646,7 +639,6 @@ mod tests {
     fn reversing_the_request_retains_wanted_results_and_discards_late_decodes() {
         let mut worker = Prefetch {
             queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-            #[cfg(feature = "render-allocation-audit")]
             thread: None,
             wanted: Vec::new(),
             spare: Vec::new(),

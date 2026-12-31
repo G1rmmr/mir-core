@@ -410,7 +410,9 @@ mod tests {
         let (target, actor) = (next.id, next.entities[0].id);
         project.flow.start = Some(project.scene.id);
         project.flow.scenes.push(next);
-        let package = AuthorityPackage::from_game(GamePackage::new(project)).unwrap();
+        let mut game = GamePackage::new(project);
+        game.record_pool_plan().unwrap();
+        let package = AuthorityPackage::from_game(game).unwrap();
         let mut sessions = Sessions::new(
             package,
             Config {

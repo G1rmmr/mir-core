@@ -188,8 +188,8 @@ pub fn publish(
     if launch && Platform::host() != Some(platform) {
         return Err("Run a game for this platform on its target OS.".into());
     }
-    let (game, report) = crate::compiler::PackagePlan::for_native(project, template)?.build(root)?;
-    report.analysis.check_distribution()?;
+    let (mut game, report) = crate::compiler::PackagePlan::for_native(project, template)?.build(root)?;
+    crate::export::prepare_native(&mut game, &report, template)?;
     let metadata = bundle_metadata(&game, platform)?;
     let (game, data_name) = match mir_engine::package::native_tile_data(template, &game)? {
         Some(bytes) => (bytes, "game.mir"),

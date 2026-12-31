@@ -2041,6 +2041,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TOUCH_INPUT,
                 mir_engine::package::PLAYER_LOCAL_PAD_SLOTS,
                 mir_engine::package::PLAYER_SIZED_CAPACITY,
+                mir_engine::package::PLAYER_POOL_PLAN,
                 mir_engine::package::PLAYER_GAME_ICON_SLOTS,
                 mir_engine::package::PLAYER_ANIMATION_VOLUMES,
                 mir_engine::package::PLAYER_AUTHORING,

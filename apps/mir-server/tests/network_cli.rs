@@ -107,7 +107,9 @@ fn authority_room() -> AuthorityPackage {
         left_exit,
         Entity::empty("Server-only marker", [0.; 3]),
     ]);
-    AuthorityPackage::from_game(GamePackage::new(project)).unwrap()
+    let mut game = GamePackage::new(project);
+    game.record_pool_plan().unwrap();
+    AuthorityPackage::from_game(game).unwrap()
 }
 
 fn x(snapshot: &Value, player: usize) -> f64 {

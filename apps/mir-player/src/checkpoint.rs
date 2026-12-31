@@ -12,6 +12,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Keep publication failures as native codes. Formatting io::Error itself may
+/// allocate for an OS message, including on a full disk.
+#[derive(Debug)]
+pub enum SaveFailure<'a> {
+    Message(&'a str),
+    Encode(String),
+    Publish(io::Error),
+}
+
+impl std::fmt::Display for SaveFailure<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Encode(message) => f.write_str(message),
+            Self::Publish(error) => {
+                write!(f, "Checkpoint publication failed ({:?}", error.kind())?;
+                if let Some(code) = error.raw_os_error() {
+                    write!(f, ", OS error {code}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
 pub struct Slot {
     publication: publication::Publication,
     game: String,
@@ -307,28 +332,31 @@ impl Slot {
         std::mem::take(&mut self.recovered)
     }
 
-    pub fn save(&mut self, runtime: &Runtime) -> Result<(), String> {
+    pub fn save(&mut self, runtime: &Runtime) -> Result<(), SaveFailure<'_>> {
         if let Some(error) = &self.record_error {
-            return Err(error.clone());
+            return Err(SaveFailure::Message(error));
         }
         let (index, generation) = match self.last {
             Some((index, generation)) => (
                 1 - index,
                 generation
                     .checked_add(1)
-                    .ok_or("Checkpoint generation exhausted")?,
+                    .ok_or(SaveFailure::Message("Checkpoint generation exhausted"))?,
             ),
             None => (0, 1),
         };
         if self.protected[index] {
-            return Err("An unreadable or incompatible slot must be kept. Choose another save directory or slot.".into());
+            return Err(SaveFailure::Message(
+                "An unreadable or incompatible slot must be kept. Choose another save directory or slot.",
+            ));
         }
         let bytes = self
             .encoder
-            .encode(&self.game, generation, &self.trace, runtime)?;
+            .encode(&self.game, generation, &self.trace, runtime)
+            .map_err(SaveFailure::Encode)?;
         self.publication
             .publish(index, |file| file.write_all(bytes))
-            .map_err(|error| error.to_string())?;
+            .map_err(SaveFailure::Publish)?;
         if self.replay.is_some() {
             self.fingerprints[index] = Some(checkpoint::slot_digest(bytes));
             self.published[index] = self.encoder.replay_point().map(|point| (generation, point));
@@ -442,6 +470,73 @@ mod tests {
     use base64::Engine as _;
     use mir_engine::runtime::{events::Event, exposure_trace};
     use mir_engine::{ComponentDefinition, FieldDefinition, FieldType, SystemDefinition};
+
+    // The audit is global, so run this case in its own process like allocator_controls.
+    #[cfg(feature = "allocation-audit")]
+    #[test]
+    fn allocator_controls_failed_save() {
+        use crate::allocation_audit::{self, Scope, Stage};
+        const CHILD: &str = "MIR_PLAYER_SAVE_FAILURE_CONTROL";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env_remove("MIR_ALLOCATION_STACKS")
+                .env_remove("MIR_UNIX_ALLOCATION_STACKS")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "MIR allocation audit save samples=2 calls=0 bytes=0"),
+                "{output:?}"
+            );
+            return;
+        }
+        let project = Project::new("Save failure".into(), "empty").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+        slot.save(&live).unwrap();
+        let original = fs::read(slot.path(0)).unwrap();
+        // Occupy the next destination with a directory. Staging succeeds,
+        // publication fails and the temporary file must be removed.
+        fs::create_dir(slot.path(1)).unwrap();
+        slot.protected[1] = true;
+        let mut messages = io::Cursor::new([0u8; 512]);
+        allocation_audit::start();
+        {
+            let _scope = Scope::enter(Stage::Save);
+            let error = slot.save(&live).unwrap_err();
+            assert!(matches!(error, SaveFailure::Message(_)));
+            writeln!(messages, "{error}").unwrap();
+        }
+        slot.protected[1] = false;
+        {
+            let _scope = Scope::enter(Stage::Save);
+            let error = slot.save(&live).unwrap_err();
+            assert!(matches!(error, SaveFailure::Publish(_)));
+            writeln!(messages, "{error}").unwrap();
+        }
+        allocation_audit::finish().unwrap();
+        assert!(messages.position() > 0);
+        assert_eq!(slot.last, Some((0, 1)));
+        assert_eq!(fs::read(slot.path(0)).unwrap(), original);
+        assert!(slot.path(1).is_dir());
+        assert!(!fs::read_dir(dir.path()).unwrap().any(|item|
+            item.unwrap().path().extension().is_some_and(|ext| ext == "tmp")
+        ));
+        fs::remove_dir(slot.path(1)).unwrap();
+        slot.save(&live).unwrap();
+        assert_eq!(slot.last, Some((1, 2)));
+    }
 
     #[test]
     fn first_external_replay_can_be_extended_and_reopened() {

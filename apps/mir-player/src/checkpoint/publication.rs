@@ -88,7 +88,14 @@ impl Publication {
         let result = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = result.and_then(|()| self.replace(index)) {
+            #[cfg(not(windows))]
             let _ = fs::remove_file(&self.staging.path);
+            #[cfg(windows)]
+            {
+                // Reuse the absolute, NUL-terminated path used by CreateFileW.
+                // remove_file would convert the path to a new UTF-16 buffer.
+                unsafe { windows_sys::Win32::Storage::FileSystem::DeleteFileW(self.staging.wide.as_ptr()) };
+            }
             return Err(error);
         }
         #[cfg(unix)]

@@ -117,6 +117,42 @@ pub fn game_json_with_cancellation(
     game_json_with_runtime_layout(project, root, output, RuntimeLayout::Legacy, cancellation)
 }
 
+/// Apply the same checks before every publication. Older players reject unknown
+/// fields, so validate their reservations without changing their wire format.
+/// A package without a plan cannot be used as a patch or server input.
+pub(crate) fn prepare_distribution(
+    game: &mut GamePackage,
+    report: &BuildReport,
+    reads_plan: bool,
+) -> Result<(), String> {
+    report.analysis.check_distribution()?;
+    if reads_plan {
+        return game.record_pool_plan();
+    }
+    mir_engine::scene_graph::PoolPlan::for_deployment(&game.project)?;
+    // These commands and fields require the new player even if their demand is finite.
+    let uses_lifetime = |e: &mir_engine::Entity| {
+        e.gameplay.spawn_lifetime_ticks != 0 || e.gameplay.replace_oldest_effect
+    };
+    if game.project.scenes().flat_map(|s| &s.entities)
+        .chain(game.project.prefabs.values().flat_map(|p| &p.entities))
+        .any(uses_lifetime)
+        || report.analysis.spawn_sources.iter().any(|s| s.atomic_charge)
+    {
+        return Err("Player lacks spawn lifetime or paid batch support. Rebuild the player.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_native(
+    game: &mut GamePackage,
+    report: &BuildReport,
+    template: &[u8],
+) -> Result<(), String> {
+    let marker = mir_engine::package::PLAYER_POOL_PLAN.as_bytes();
+    prepare_distribution(game, report, template.windows(marker.len()).any(|s| s == marker))
+}
+
 pub(crate) fn game_json_with_runtime_layout(
     project: &Project,
     root: &Path,
@@ -132,8 +168,7 @@ pub(crate) fn game_json_with_runtime_layout(
     };
     let (mut game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
         .build_with_cancellation(root, cancellation)?;
-    report.analysis.check_distribution()?;
-    game.record_pool_plan()?;
+    prepare_distribution(&mut game, &report, true)?;
     let bytes = game.to_json()?;
     report.record_portable_size(bytes.len());
     publication.publish(&bytes, cancellation)?;
@@ -201,8 +236,8 @@ pub fn windows_to(
     if template.len() as u64 > MAX_PLAYER_BYTES {
         return Err("Player template exceeds the 256 MiB budget".into());
     }
-    let (game, report) = PackagePlan::for_native(project, template)?.build(root)?;
-    report.analysis.check_distribution()?;
+    let (mut game, report) = PackagePlan::for_native(project, template)?.build(root)?;
+    prepare_native(&mut game, &report, template)?;
     let customized;
     let template = if !project.settings.game_icons.is_empty() {
         let frames = crate::icon::Frames::load(&game)?.ok_or("The game icon image is missing.")?;
@@ -278,6 +313,48 @@ mod tests {
             }
             assert!(base.len() > 200, "{base}");
         }
+    }
+
+    #[test]
+    fn native_plan_requires_a_capable_player_and_legacy_still_checks_limits() {
+        use mir_engine::{ComponentDefinition, Entity, Prefab, package};
+        let root = tempfile::tempdir().unwrap();
+        let mut project = Project::new("Reservations".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut native = template();
+        let publish = |template: &[u8]| {
+            let output = windows(&project, root.path(), Some(template)).unwrap();
+            let mut file = std::fs::File::open(output["executable"].as_str().unwrap()).unwrap();
+            package::read_game(&mut file).unwrap().unwrap()
+        };
+        assert!(publish(&native).pool_plan().is_none());
+        native.extend_from_slice(package::PLAYER_POOL_PLAN.as_bytes());
+        assert!(publish(&native).pool_plan().is_some());
+
+        project.components.insert("Health".into(), ComponentDefinition {
+            fields: Default::default(),
+        });
+        let mut entity = Entity::sprite("Unit", [0.; 3], [1.; 3], [1.; 4]);
+        entity.components.insert("Health".into(), Default::default());
+        let id = uuid::Uuid::from_u128(42);
+        project.prefabs.insert(id, Prefab {
+            id, name: "Unit".into(), max_instances: 3, entities: vec![entity],
+        });
+        project.settings.max_component_instances.insert("Health".into(), 2);
+        let (mut game, report) = PackagePlan::for_distribution(&project).unwrap()
+            .build(root.path()).unwrap();
+        for player in [template(), native] {
+            let error = prepare_native(&mut game, &report, &player).unwrap_err();
+            assert!(error.contains("Health needs 3 reserved instances"), "{error}");
+            assert!(game.pool_plan().is_none());
+        }
+        let runtime = root.path();
+        std::fs::write(runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+        std::fs::write(runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let site = runtime.join("site");
+        let error = web(&project, runtime, runtime, &site).unwrap_err();
+        assert!(error.contains("Health needs 3 reserved instances"), "{error}");
+        assert!(!site.exists());
     }
 
     #[test]

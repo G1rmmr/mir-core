@@ -32,6 +32,12 @@ pub struct AuthorityTick<E = Vec<Event>> {
 
 impl AuthorityPackage {
     pub fn from_game(game: GamePackage) -> Result<Self, String> {
+        // Validate the complete original package before pruning any source or asset.
+        mir_compiler::analysis::check_repack(&game)?;
+        Self::strip_assets(game)
+    }
+
+    fn strip_assets(game: GamePackage) -> Result<Self, String> {
         let mut project = game.project;
         project.settings.icon = None;
         project.settings.game_icons.clear();
@@ -278,7 +284,9 @@ mod tests {
             project.settings.bindings.add(name).unwrap();
         }
         let mut standalone = Runtime::new(&project).unwrap();
-        let package = AuthorityPackage::from_game(GamePackage::new(project)).unwrap();
+        let mut game = GamePackage::new(project);
+        game.record_pool_plan().unwrap();
+        let package = AuthorityPackage::from_game(game).unwrap();
         let mut authority = package.runtime().unwrap();
         let trace = serde_json::to_vec(&serde_json::json!([
             {"ticks": 3, "move_x": 0., "move_y": 0., "jump": false, "actions": actions},
@@ -345,6 +353,39 @@ mod tests {
         bad.analog[1] = 1;
         assert!(AuthorityTick::advance_frame(&mut runtime, 1, &bad).is_err());
         assert_eq!(state_hash(&runtime).unwrap(), before);
+    }
+
+    #[test]
+    fn authority_rechecks_each_spawn_source_before_pruning() {
+        use mir_engine::{direction::{Action, Cue, Sequence, Trigger}, gameplay::Command};
+        let mut project = Project::new("Authority reservations".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let preview = GamePackage::new(project.clone());
+        assert!(AuthorityPackage::from_game(preview).err().unwrap().contains("Rebuild"));
+        for name in ["First", "Second"] {
+            let mut shot = Entity::sprite(name, [0.; 3], [1.; 3], [1.; 4]);
+            shot.gameplay.spawn_capacity = 1;
+            let command = Command::Spawn {
+                prototype: shot.id, offset: [0.; 2], velocity: [1.; 2],
+            };
+            project.scene.entities.push(shot);
+            project.scene.sequences.push(Sequence {
+                id: uuid::Uuid::new_v4(), name: name.into(),
+                trigger: Trigger::ActionPressed { action: "jump".into() },
+                repeat: true, condition: None, clock: Default::default(), timing_constraints: vec![],
+                cues: vec![Cue {
+                    id: uuid::Uuid::new_v4(), tick: 0, action: Action::Gameplay { command },
+                }],
+            });
+        }
+        let mut game = GamePackage::new(project);
+        game.record_pool_plan().unwrap();
+        for count in [2, 1] {
+            let error = AuthorityPackage::from_game(game.clone()).err().unwrap();
+            assert!(error.contains(&format!("risks={count} ")), "{error}");
+            game.project.scene.sequences[count - 1].repeat = false;
+        }
+        AuthorityPackage::from_game(game).unwrap();
     }
 
     #[test]
@@ -417,7 +458,10 @@ mod tests {
         });
         let game = GamePackage::new(project);
         let mut standalone = Runtime::new(&game.project).unwrap();
-        let package = AuthorityPackage::from_game(game).unwrap();
+        // This fixture intentionally omits the PNGs and audio payloads to test
+        // pruning alone. Such an incomplete package must fail the public entry.
+        assert!(AuthorityPackage::from_game(game.clone()).is_err());
+        let package = AuthorityPackage::strip_assets(game).unwrap();
         assert!(package.project.textures.is_empty());
         assert!(package.project.sprite_sheets.is_empty());
         assert!(
@@ -505,7 +549,9 @@ mod tests {
             }],
             clock: Default::default(),
         });
-        let package = AuthorityPackage::from_game(GamePackage::new(project)).unwrap();
+        let mut game = GamePackage::new(project);
+        game.record_pool_plan().unwrap();
+        let package = AuthorityPackage::from_game(game).unwrap();
         let bytes = package.encode().unwrap();
         let mut server = AuthorityPackage::decode(&bytes).unwrap().runtime().unwrap();
         for tick in 1..=6 {
