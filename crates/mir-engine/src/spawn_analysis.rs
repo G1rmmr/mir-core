@@ -2,6 +2,8 @@
 //! publication or server conversion, never from the fixed-tick runtime.
 mod demand;
 mod spawns;
+#[cfg(test)]
+mod production_tests;
 
 use crate::{Project, package::GamePackage};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
