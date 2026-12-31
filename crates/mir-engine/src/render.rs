@@ -2549,7 +2549,12 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height as f32;
         let plan = stream.plan(scene, view, aspect);
-        if stream.uses_planes() {
+        if stream.resident_pngs() {
+            if let Some(&id) = plan.required.iter().find(|id| !self.textures.contains_key(*id)) {
+                stream.cancel_plan(plan);
+                return Err(FrameError::Tile(id, "Cannot load tile PNG"));
+            }
+        } else if stream.uses_planes() {
             let batch = stream.upload_batch;
             let mut writes = 0;
             let result = stream.fill_planes(&plan.required, |id, rgba| {
@@ -2586,6 +2591,8 @@ impl Renderer {
                 stream.cancel_plan(plan);
                 return Err(FrameError::Tile(id, message));
             }
+        }
+        if stream.uses_planes() || stream.resident_pngs() {
             let active = plan.required.iter().map(|id| self.textures[id].pixels).sum();
             let reserved = self.textures.iter().filter(|(id, _)| stream.manages(**id))
                 .map(|(_, texture)| texture.pixels).sum();
@@ -2831,6 +2838,25 @@ impl Renderer {
         fallback: &View,
         baseline: bool,
     ) -> Result<(), String> {
+        if let Some(mut stream) = self.tile_stream.take() {
+            let result = stream.prepare_pngs(|id, image| {
+                if self.textures.contains_key(&id) {
+                    return Ok(());
+                }
+                let pixels = u64::from(image.width) * u64::from(image.height);
+                if self.gpu_textures() >= crate::texture::MAX_TEXTURES
+                    || self.gpu_pixels() + pixels > crate::texture::MAX_TEXTURE_PIXELS
+                {
+                    return Err("GPU texture budget exceeded while preparing PNG tiles".into());
+                }
+                let outline = crate::effects::alpha_outline(image.width, image.height, &image.rgba);
+                self.silhouettes.insert(id, outline);
+                self.textures.insert(id, self.upload_sprite(image));
+                Ok(())
+            });
+            self.tile_stream = Some(stream);
+            result?;
+        }
         self.prepare_game_controls(runtime, fallback);
         if self.surface.is_none() {
             return Ok(());
@@ -4794,6 +4820,98 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "render-allocation-audit"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn deployed_png_tiles_reuse_gpu_storage_and_preserve_frames_on_failure() {
+        use crate::{Project, package::{GamePackage, PLAYER_TILE_ARCHIVE, native_tile_data, read_native_game},
+            runtime::Runtime, texture::TextureAsset, tilemap::{Tile, Layer}};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        // One RGBA tile exceeds the 8 MiB decoded cache. The small tile
+        // exercises the same physical cameras on a V1 archive without planes.
+        let mut game = GamePackage::new(Project::new("PNG".into(), "empty").unwrap());
+        game.project.settings.two_dimensional = true;
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for (i, side) in [1536usize, 8].into_iter().enumerate() {
+            let mut png = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png, side as u32, side as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header().unwrap()
+                    .write_image_data(&[52, 98, 123 + i as u8 * 70, 255].repeat(side * side)).unwrap();
+            }
+            let id = ids[i];
+            game.project.textures.insert(id, TextureAsset::from_png(format!("tile{i}.png"), &png).unwrap());
+            game.textures.insert(id, STANDARD.encode(png));
+            game.project.scene.tiles.push(Tile {
+                cell: [i as i16 * 64, 0], layer: Layer::Ground, texture: Some(id), region: None,
+            });
+        }
+        game.validate().unwrap();
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let mut eager = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        eager.load_textures(&game).unwrap();
+        let camera = |i: usize| View {
+            center: [0.5 + i as f32 * 64., 0.5, 0.], zoom: 2., grid: false, ..Default::default()
+        };
+        let scene = &game.project.scene;
+        let mut archive = native_tile_data(PLAYER_TILE_ARCHIVE.as_bytes(), &game).unwrap().unwrap();
+        let path = std::env::temp_dir().join(format!("mir-v1-{}.mir", Uuid::new_v4()));
+        std::fs::write(&path, &archive).unwrap();
+        let open = || read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let disk = open();
+        for (mode, source) in [("inline", &game), ("v1", &disk)] {
+            let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+            gpu.load_streamed_textures(source).unwrap();
+            assert_eq!(source.archived_texture_reads().unwrap_or_default(), (0, 0));
+            gpu.prepare_deployment(&runtime, &camera(0), false).unwrap();
+            let reads = source.archived_texture_reads();
+            for i in [0, 1, 0] {
+                let view = camera(i);
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = gpu.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    gpu.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                let after = wgpu::hal::resource_audit::snapshot();
+                println!("png mode={mode} tile={i} calls={} bytes={} textures={}",
+                    sample.count_total, sample.bytes_total, after[1] - before[1]);
+                assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+                assert_eq!(before, after);
+                gpu.render(scene, &view, None).unwrap();
+                eager.render(scene, &view, None).unwrap();
+                assert_eq!(gpu.pixels().unwrap(), eager.pixels().unwrap());
+            }
+            assert_eq!(source.archived_texture_reads(), reads);
+            assert_eq!(gpu.shutdown_tile_prefetch(), Ok(false));
+        }
+        drop(disk);
+        let offset = if ids[1] < ids[0] { 0 } else { game.texture_bytes(ids[0]).unwrap().len() };
+        archive[offset] ^= 1;
+        std::fs::write(&path, archive).unwrap();
+        let damaged = open();
+        let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        gpu.load_streamed_textures(&damaged).unwrap();
+        gpu.prepare_deployment(&runtime, &camera(0), false).unwrap();
+        gpu.render(scene, &camera(0), None).unwrap();
+        let previous = gpu.pixels().unwrap();
+        let view = camera(1);
+        let failed = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                assert!(matches!(gpu.prepare_streamed_tiles(scene, &view),
+                    Err(FrameError::Tile(id, _)) if id == ids[1]));
+            }
+        });
+        assert_eq!((failed.count_total, failed.bytes_total), (0, 0));
+        assert_eq!(gpu.pixels().unwrap(), previous);
+        drop(gpu);
+        drop(damaged);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn mailbox_only_on_supported_windows_nvidia_vulkan_surfaces() {

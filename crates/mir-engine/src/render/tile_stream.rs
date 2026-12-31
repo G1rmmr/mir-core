@@ -48,6 +48,7 @@ pub(super) struct TileStream {
     cache: DecodedCache,
     png_bytes: Vec<u8>,
     planes: Option<PlaneSlots>,
+    resident_pngs: bool,
     pub(super) upload_batch: usize,
     prefetch: Option<Prefetch>,
     pub(super) metrics: TileStreamMetrics,
@@ -133,6 +134,7 @@ impl TileStream {
         Ok(Self {
             png_bytes: if planes.is_some() { Vec::new() } else { png_buffer(&sources) },
             planes,
+            resident_pngs: false,
             upload_batch: usize::MAX,
             cache,
             sources,
@@ -196,6 +198,33 @@ impl TileStream {
         Ok(())
     }
 
+    // V1 archives have no raw planes and large inline PNGs cannot stay in
+    // the decoded cache. Only deployment pins these images. Other consumers
+    // can still use the bounded LRU and speculative reads.
+    pub(super) fn prepare_pngs(
+        &mut self, mut install: impl FnMut(Uuid, &DecodedTexture) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.sources.is_empty() || self.uses_planes() || self.resident_pngs {
+            return Ok(());
+        }
+        self.shutdown_prefetch()?;
+        self.cache = DecodedCache::default();
+        for (&id, source) in self.sources.iter() {
+            // A corrupt offscreen tile must not prevent starting the game.
+            // Only successfully verified images get a GPU slot.
+            if let Ok(image) = decode(source, &mut self.png_bytes) {
+                install(id, &image)?;
+            }
+        }
+        self.png_bytes = Vec::new();
+        self.resident_pngs = true;
+        Ok(())
+    }
+
+    pub(super) fn resident_pngs(&self) -> bool {
+        self.resident_pngs
+    }
+
     pub(super) fn cancel_plan(&mut self, plan: FramePlan) {
         self.spare = plan;
     }
@@ -204,7 +233,6 @@ impl TileStream {
         !self.sources.is_empty()
     }
 
-    #[cfg(feature = "render-allocation-audit")]
     pub(super) fn shutdown_prefetch(&mut self) -> Result<bool, &'static str> {
         match self.prefetch.take() {
             Some(mut worker) => worker.shutdown(),
