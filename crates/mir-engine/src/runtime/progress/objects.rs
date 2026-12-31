@@ -16,17 +16,18 @@ struct ColumnSet {
     streamed: bool,
     overflow: Vec<String>,
     funded: usize,
+    needed: usize,
     members: Vec<Uuid>,
     values: Vec<SavedValue>,
 }
 
 impl ColumnSet {
-    fn apply(&mut self, world: &mut Runtime, name: &str, id: Uuid, row: usize) -> Option<()> {
+    fn apply(&self, world: &mut Runtime, name: &str, id: Uuid, row: usize) -> Option<()> {
         if let Some(handle) = world.resolve(id) {
             let start = row * self.field_count;
             let values = self.values.get(start..start + self.field_count)?;
             if world.components.restore_selected(
-                handle, name, values.iter().map(|saved| &saved.value), &mut self.overflow,
+                handle, name, values.iter().map(|saved| &saved.value),
             )? {
                 world.membership_revision += 1;
             }
@@ -73,11 +74,22 @@ impl Scratch {
         // retain the member IDs and a single reusable row instead.
         let retained = self.types.values().map(|columns| columns.prepared_bytes).sum();
         let mut budget = crate::runtime::checkpoint::MAX_CHECKPOINT_BYTES.saturating_sub(retained);
+        let mut needed = 0usize;
         for name in &schema.components {
             if !self.types.contains_key(name) {
                 self.types.insert(name.clone(), ColumnSet::default());
             }
+            let columns = self.types.get_mut(name).unwrap();
+            let Some(definition) = runtime.component_definitions.get(name) else { continue };
+            let missing: usize = runtime.prepared_worlds()
+                .map(|world| world.components.missing_saved_strings(name, definition))
+                .sum();
+            columns.needed = missing.saturating_mul(2).saturating_sub(columns.funded);
+            needed = needed.saturating_add(columns.needed);
         }
+        // Stream rows when retaining all their values would crowd out
+        // destination buffers. Account for every type before sizing any.
+        let reserve = needed.saturating_mul(4096 + size_of::<String>());
         for world in runtime.prepared_worlds() {
             if !schema.prefabs.is_empty() {
                 self.parents.reserve_exact(world.spawn_slots());
@@ -100,7 +112,7 @@ impl Scratch {
                     }
                     let ids = (capacity - current) * size_of::<Uuid>();
                     let full = ids + (capacity - current) * payload;
-                    let streamed = columns.streamed || full > budget;
+                    let streamed = columns.streamed || full > budget.saturating_sub(reserve);
                     let cost = if streamed {
                         ids + if current == 0 { payload } else { 0 }
                     } else {
@@ -122,25 +134,18 @@ impl Scratch {
                 }
             }
         }
-        // Use only unspent staging bytes, after every type has its row storage.
-        // A buffer moves to the destination column and survives rewind there.
-        // Count both worlds, and never reissue a buffer on repeated preparation.
-        for (name, columns) in &mut self.types {
-            let Some(definition) = runtime.component_definitions.get(name) else { continue };
-            let missing: usize = runtime.prepared_worlds()
-                .map(|world| world.components.missing_saved_strings(name, definition))
-                .sum();
-            let wanted = missing.saturating_mul(2).saturating_sub(columns.funded);
-            if wanted == 0 {
-                continue;
-            }
-            let bytes = (budget / wanted).saturating_sub(size_of::<String>()).min(4096);
-            if bytes == 0 {
-                continue;
-            }
-            let cost = wanted * (bytes + size_of::<String>());
-            budget -= cost;
-            columns.prepared_bytes += cost;
+        // All selected types share the remaining bytes per missing slot.
+        // A transferred buffer stays in a world, so do not fund it twice.
+        if needed == 0 {
+            return;
+        }
+        let bytes = (budget / needed).saturating_sub(size_of::<String>()).min(4096);
+        if bytes == 0 {
+            return;
+        }
+        for columns in self.types.values_mut() {
+            let wanted = columns.needed;
+            columns.prepared_bytes += wanted * (bytes + size_of::<String>());
             columns.funded += wanted;
             columns.overflow.reserve_exact(wanted);
             columns.overflow.resize_with(columns.overflow.len() + wanted, || String::with_capacity(bytes));
@@ -201,6 +206,12 @@ impl Scratch {
                     world.membership_revision += 1;
                 }
             }
+            for (name, columns) in &mut self.types {
+                if columns.funded > 0 && !columns.members.is_empty() {
+                    let Some(definition) = project.components.get(name) else { return Ok(None) };
+                    world.components.supply_saved_strings(name, definition, &mut columns.overflow);
+                }
+            }
             // Membership removals must precede all insertions. Only wide saves
             // need another walk over the original, already validated bytes.
             if self.types.values().any(|c| c.streamed && !c.members.is_empty()) {
@@ -211,12 +222,11 @@ impl Scratch {
                     return Ok(None);
                 }
             }
-            for (name, columns) in &mut self.types {
+            for (name, columns) in &self.types {
                 if columns.streamed || columns.members.is_empty() {
                     continue;
                 }
-                for index in 0..columns.members.len() {
-                    let id = columns.members[index];
+                for (index, &id) in columns.members.iter().enumerate() {
                     if columns.apply(world, name, id, index).is_none() {
                         return Ok(None);
                     }

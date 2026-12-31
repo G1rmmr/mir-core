@@ -679,7 +679,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "schema_buffer_limit", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair", "external_named_pair"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "schema_buffer_limit", "schema_staging_exhausted", "schema_shared_budget", "schema_long_values_last", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair", "external_named_pair"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -705,8 +705,15 @@ mod tests {
             }
             return;
         };
-        if mode == "schema_buffer_limit" {
-            audit_schema_buffer_limit();
+        let dense_lists = match mode.as_str() {
+            "schema_buffer_limit" => Some((18, &["Profile"][..], 1024, 1024)),
+            "schema_staging_exhausted" => Some((31, &["Profile"][..], 1024, 1024)),
+            "schema_shared_budget" => Some((18, &["Archive", "Profile"][..], 1024, 1024)),
+            "schema_long_values_last" => Some((64, &["Profile"][..], 256, 3072)),
+            _ => None,
+        };
+        if let Some((rows, names, first_bytes, last_bytes)) = dense_lists {
+            audit_schema_buffer_limit(rows, names, first_bytes, last_bytes);
             return;
         }
         if mode == "external_named_pair" {
@@ -811,25 +818,29 @@ mod tests {
     }
 
     #[cfg(feature = "allocation-audit")]
-    fn audit_schema_buffer_limit() {
+    fn audit_schema_buffer_limit(rows: usize, names: &[&str], first_bytes: usize, last_bytes: usize) {
         use crate::allocation_audit::{self, Scope, Stage};
         use serde_json::json;
 
         let mut project = Project::new("Expanded component lists".into(), "empty").unwrap();
-        project.components.insert("Profile".into(), serde_json::from_value(json!({
-            "fields": {
-                "labels": {"type": "list", "item": {"type": "string"}, "max": 64, "default": []}
-            }
-        })).unwrap());
+        for &name in names {
+            project.components.insert(name.into(), serde_json::from_value(json!({
+                "fields": {
+                    "labels": {"type": "list", "item": {"type": "string"}, "max": 64, "default": []}
+                }
+            })).unwrap());
+        }
         project.settings.save = Some(serde_json::from_value(json!({
-            "version": 1, "components": ["Profile"]
+            "version": 1, "components": names
         })).unwrap());
-        for row in 0..18 {
-            let mut entity = mir_engine::Entity::empty("Profile", [0.; 3]);
-            entity.id = uuid::Uuid::from_u128(100 + row);
-            entity.components =
-                serde_json::from_value(json!({"Profile": {"labels": ["별"]}})).unwrap();
-            project.scene.entities.push(entity);
+        for (group, &name) in names.iter().enumerate() {
+            for row in 0..rows {
+                let mut entity = mir_engine::Entity::empty(name, [0.; 3]);
+                entity.id = uuid::Uuid::from_u128((100 + group * rows + row) as u128);
+                entity.components =
+                    serde_json::from_value(json!({(name): {"labels": ["별"]}})).unwrap();
+                project.scene.entities.push(entity);
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -838,12 +849,14 @@ mod tests {
         live.prepare_deployment().unwrap();
         slot.prepare_replay(&project, &live).unwrap();
 
-        // The saved lists have 1,152 populated entries. Reserving the
-        // declared 4 KiB maximum for every entry exceeds the column budget.
+        // The prepared world has one short label per entity. The save fills
+        // all 64 positions, with larger labels last in UUID order when sizes differ.
         let mut saved_project = project.clone();
-        let labels = json!(vec!["a".repeat(1024); 64]);
-        for entity in &mut saved_project.scene.entities {
-            entity.components.get_mut("Profile").unwrap()
+        let first = json!(vec!["a".repeat(first_bytes); 64]);
+        let last = json!(vec!["a".repeat(last_bytes); 64]);
+        for (row, entity) in saved_project.scene.entities.iter_mut().enumerate() {
+            let labels = if row % rows >= 50 { &last } else { &first };
+            entity.components.get_mut(names[row / rows]).unwrap()
                 .insert("labels".into(), labels.clone());
         }
         let source = Runtime::new(&saved_project).unwrap();

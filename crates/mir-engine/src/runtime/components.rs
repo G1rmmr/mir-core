@@ -319,7 +319,6 @@ fn restore_structured(
     from: &Value,
     to: &mut Value,
     idle: &mut Vec<String>,
-    overflow: &mut Vec<String>,
 ) -> Option<()> {
     let find_buffer =
         |text: &str, idle: &[String]| idle.iter().rposition(|buf| buf.capacity() >= text.len());
@@ -336,11 +335,11 @@ fn restore_structured(
                 truncate_entries(dst, src.len(), idle);
             }
             for (src, dst) in src.iter().zip(dst.iter_mut()) {
-                restore_structured(src, dst, idle, overflow)?;
+                restore_structured(src, dst, idle)?;
             }
             for src in &src[dst.len()..] {
                 let mut entry = Value::Null;
-                restore_structured(src, &mut entry, idle, overflow)?;
+                restore_structured(src, &mut entry, idle)?;
                 dst.push(entry);
             }
         }
@@ -357,8 +356,6 @@ fn restore_structured(
         (Value::String(src), dst @ Value::Null) => {
             let mut text = if let Some(slot) = find_buffer(src, idle) {
                 idle.swap_remove(slot)
-            } else if let Some(slot) = find_buffer(src, overflow) {
-                overflow.swap_remove(slot)
             } else if src.is_empty() {
                 String::new()
             } else {
@@ -382,6 +379,17 @@ fn restore_structured(
 }
 
 impl Column {
+    fn saved_strings(&self, kind: &FieldType) -> Option<(usize, usize)> {
+        let Self::Json(values, idle) = self else { return None };
+        let FieldType::List { item, max } = kind else { return None };
+        if !matches!(item.as_ref(), FieldType::String) {
+            return None;
+        }
+        let total = values.len() * usize::from(*max);
+        let active: usize = values.iter().filter_map(Value::as_array).map(Vec::len).sum();
+        Some((total, total.saturating_sub(active + idle.len())))
+    }
+
     fn prepared_for_save(&self, kind: &FieldType, rows: usize) -> bool {
         match self {
             Self::Number(_) | Self::Boolean(_) => true,
@@ -492,7 +500,6 @@ impl Column {
         value: &Value,
         inserting: bool,
         ready: bool,
-        overflow: &mut Vec<String>,
     ) -> Option<()> {
         if ready {
             self.write(row, value, inserting);
@@ -512,13 +519,13 @@ impl Column {
             }
             (Self::Json(values, idle), value) => {
                 if let Some(dst) = values.get_mut(row) {
-                    restore_structured(value, dst, idle, overflow)?;
+                    restore_structured(value, dst, idle)?;
                 } else {
                     if row != values.len() || values.len() == values.capacity() {
                         return None;
                     }
                     let mut dst = Value::Null;
-                    restore_structured(value, &mut dst, idle, overflow)?;
+                    restore_structured(value, &mut dst, idle)?;
                     values.push(dst);
                 }
             }
@@ -840,6 +847,20 @@ impl Components {
                 table.prepare_idle(&definitions[name], &mut preparation, false);
             }
         }
+        // Reserve return slots for all selected lists before one partial
+        // column can spend the remaining budget on string payloads.
+        for name in saved {
+            let Some(table) = self.tables.get_mut(name) else { continue };
+            for (key, column) in &mut table.fields {
+                let Some((total, _)) = column.saved_strings(&definitions[name].fields[key].kind)
+                else { continue };
+                if let Column::Json(_, idle) = column
+                    && preparation.spend(total.saturating_sub(idle.capacity()) * size_of::<String>())
+                {
+                    idle.reserve_exact(total.saturating_sub(idle.len()));
+                }
+            }
+        }
         for name in saved {
             if let Some(table) = self.tables.get_mut(name) {
                 let definition = &definitions[name];
@@ -933,20 +954,35 @@ impl Components {
         let Some(table) = self.tables.get(name).filter(|t| !t.saved_ready) else {
             return 0;
         };
-        let mut missing = 0;
-        for (key, column) in &table.fields {
-            let Column::Json(values, idle) = column else { continue };
-            let FieldType::List { item, max } = &definition.fields[key].kind else { continue };
-            if !matches!(item.as_ref(), FieldType::String) {
+        table.fields.iter().filter_map(|(key, column)| {
+            let (total, missing) = column.saved_strings(&definition.fields[key].kind)?;
+            let Column::Json(_, idle) = column else { return None };
+            (idle.capacity() >= total).then_some(missing)
+        }).sum()
+    }
+
+    // Transfer only this world's deficit. The other world must still be
+    // restorable when the player swaps live and spare on the next load.
+    pub(super) fn supply_saved_strings(
+        &mut self,
+        name: &str,
+        definition: &ComponentDefinition,
+        overflow: &mut Vec<String>,
+    ) {
+        let Some(table) = self.tables.get_mut(name).filter(|t| !t.saved_ready) else { return };
+        for (key, column) in &mut table.fields {
+            let Some((total, missing)) = column.saved_strings(&definition.fields[key].kind)
+            else { continue };
+            let Column::Json(_, idle) = column else { continue };
+            if idle.capacity() < total {
                 continue;
             }
-            let total = values.len() * usize::from(*max);
-            if idle.capacity() >= total {
-                let active: usize = values.iter().filter_map(Value::as_array).map(Vec::len).sum();
-                missing += total.saturating_sub(active + idle.len());
-            }
+            let first = overflow.len().saturating_sub(missing);
+            idle.extend(overflow.drain(first..));
+            // restore_structured searches from the end. Keep full-size
+            // buffers for long strings that may occur late in UUID order.
+            idle.sort_unstable_by_key(|s| std::cmp::Reverse(s.capacity()));
         }
-        missing
     }
 
     // Values arrive in the same sorted field order as the column map.
@@ -955,7 +991,6 @@ impl Components {
         handle: EntityId,
         name: &str,
         fields: impl ExactSizeIterator<Item = &'a Value>,
-        overflow: &mut Vec<String>,
     ) -> Option<bool> {
         let table = self.tables.get_mut(name)?;
         if fields.len() != table.fields.len() {
@@ -970,7 +1005,7 @@ impl Components {
         // The caller restores into a disposable spare world before commit.
         // Do not publish a new member until all its columns have accepted it.
         for (column, value) in table.fields.values_mut().zip(fields) {
-            column.restore(row, value, inserting, table.saved_ready, overflow)?;
+            column.restore(row, value, inserting, table.saved_ready)?;
         }
         if inserting {
             table.members.insert(handle, ()).ok()?;
@@ -1481,13 +1516,12 @@ mod tests {
         let full = json!(["한글", "x"]);
         let sparse = json!([null, "y"]);
         let too_long = json!(["가나다라마", null]);
-        let mut overflow = Vec::new();
         let measured = allocation_counter::measure(|| {
             for expected in [&full, &sparse, &full] {
-                assert_eq!(restore_structured(expected, &mut dst, &mut idle, &mut overflow), Some(()));
+                assert_eq!(restore_structured(expected, &mut dst, &mut idle), Some(()));
                 assert_eq!(&dst, expected);
             }
-            assert_eq!(restore_structured(&too_long, &mut dst, &mut idle, &mut overflow), None);
+            assert_eq!(restore_structured(&too_long, &mut dst, &mut idle), None);
             assert_eq!(dst, full);
         });
         assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
