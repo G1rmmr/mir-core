@@ -2927,7 +2927,7 @@ impl Renderer {
             slots.extend([64; 4]); // each cascade and resolve parameter uniform
         }
         if let Some(stream) = &mut self.tile_stream
-            && stream.uses_planes()
+            && stream.plane_slots().next().is_some()
         {
             slots.retain(|size| *size != 0);
             let mut largest = 0;
@@ -6394,7 +6394,7 @@ mod tests {
         let now = std::time::Instant::now();
         streamed.load_streamed_textures(&game).unwrap();
         let stream_load = now.elapsed();
-        assert_eq!(streamed.textures.len(), 1);
+        assert_eq!(streamed.textures.len(), 4);
         let camera = |x| View {
             center: [x, 0.5, 0.],
             zoom: 2.,
@@ -6415,18 +6415,31 @@ mod tests {
             let reference = eager.pixels().unwrap();
             eager_frames.push(now.elapsed());
             let now = std::time::Instant::now();
+            #[cfg(feature = "render-allocation-audit")]
+            {
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = streamed.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    streamed.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                let after = wgpu::hal::resource_audit::snapshot();
+                let requests = std::array::from_fn::<_, 19, _>(|i| after[i] - before[i]);
+                println!("inline_upload x={x} calls={} bytes={} hal={requests:?}", sample.count_total, sample.bytes_total);
+                assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+                assert_eq!(requests, [0; 19]);
+            }
             streamed.render(scene, &view, None).unwrap();
             let pixels = streamed.pixels().unwrap();
             streamed_frames.push(now.elapsed());
             assert_eq!(pixels, reference);
-            assert_eq!(streamed.textures.len(), 2);
+            assert_eq!(streamed.textures.len(), 4);
             assert!(
                 streamed.textures.contains_key(&texture) && streamed.textures.contains_key(&shared)
             );
         }
         let metrics = streamed.tile_stream_metrics().unwrap();
         assert_eq!(metrics.gpu_pixels, (SIDE * SIDE) as u64);
-        assert_eq!(metrics.peak_gpu_pixels, (2 * SIDE * SIDE) as u64);
+        assert_eq!(metrics.peak_gpu_pixels, (3 * SIDE * SIDE) as u64);
         println!(
             "{}: preload eager {eager_load:?}, streamed {stream_load:?}; frame/readback eager {eager_frames:?}, streamed {streamed_frames:?}; tile GPU {metrics:?}",
             streamed.adapter_name

@@ -53,10 +53,11 @@ pub(super) struct TileStream {
     pub(super) metrics: TileStreamMetrics,
 }
 
-// V2 reserves one immutable-size slot per tile ID. Only the largest
-// visible upload needs CPU scratch. Returning to a loaded tile does no I/O.
+// V2 archives and inline tiles within the decoded cache budget reserve
+// immutable-size GPU slots. A loaded tile never needs a second upload.
 struct PlaneSlots {
     loaded: BTreeMap<Uuid, bool>,
+    inline_outlines: BTreeMap<Uuid, Vec<[f32; 2]>>,
     scratch: Vec<u8>,
 }
 
@@ -99,20 +100,31 @@ impl TileStream {
             let pixels = (source.asset.width as usize).checked_mul(source.asset.height as usize)?;
             room.checked_sub(pixels.checked_mul(4)?)
         });
+        let mut inline_outlines = BTreeMap::new();
         if fits.is_some() {
             for (&id, source) in &sources {
                 if let Png::Encoded(Ok(bytes)) = &source.png
                     && let Ok(texture) = source.asset.decode(bytes)
                 {
+                    let outline = crate::effects::alpha_outline(texture.width, texture.height, &texture.rgba);
+                    inline_outlines.insert(id, outline.into_iter().map(|p| p.to_array()).collect());
                     cache.insert(id, Arc::new(texture));
                 }
             }
         }
-        let planes = (!sources.is_empty() && sources.iter().all(|(&id, source)| {
+        let archived = sources.iter().all(|(&id, source)| {
             matches!(&source.png, Png::Archived(archive, _) if archive.outline(id).is_some())
-        })).then(|| PlaneSlots {
-            loaded: sources.keys().map(|&id| (id, false)).collect(),
-            scratch: vec![0; sources.values().map(|s| s.asset.width as usize * s.asset.height as usize * 4).max().unwrap_or(0)],
+        });
+        let planes = (!sources.is_empty() && (archived || fits.is_some())).then(|| {
+            // Corrupt inline tiles have no slot. Fail only if a view requires one.
+            let loaded: BTreeMap<_, _> = sources.keys()
+                .filter(|id| archived || inline_outlines.contains_key(*id))
+                .map(|&id| (id, false)).collect();
+            let largest = loaded.keys().map(|id| {
+                let asset = &sources[id].asset;
+                asset.width as usize * asset.height as usize * 4
+            }).max().unwrap_or(0);
+            PlaneSlots { loaded, inline_outlines, scratch: vec![0; largest] }
         });
         let sources = Arc::new(sources);
         let prefetch = (planes.is_none() && !sources.is_empty())
@@ -140,11 +152,14 @@ impl TileStream {
     }
 
     pub(super) fn plane_slots(&self) -> impl Iterator<Item = (Uuid, [u32; 2], &[[f32; 2]])> {
-        self.planes.iter().flat_map(|slots| slots.loaded.keys()).map(|&id| {
+        self.planes.iter().flat_map(move |slots| slots.loaded.keys().map(move |&id| {
             let source = &self.sources[&id];
-            let Png::Archived(archive, _) = &source.png else { unreachable!() };
-            (id, [source.asset.width, source.asset.height], archive.outline(id).unwrap())
-        })
+            let outline = match &source.png {
+                Png::Archived(archive, _) => archive.outline(id).unwrap(),
+                Png::Encoded(_) => slots.inline_outlines[&id].as_slice(),
+            };
+            (id, [source.asset.width, source.asset.height], outline)
+        }))
     }
 
     pub(super) fn zero_plane(&self, len: usize) -> &[u8] {
@@ -163,11 +178,19 @@ impl TileStream {
             let loaded = slots.loaded.get_mut(id).ok_or((*id, "Unreserved tile slot"))?;
             if *loaded { continue; }
             let source = &self.sources[id];
-            let Png::Archived(archive, _) = &source.png else { unreachable!() };
-            let len = source.asset.width as usize * source.asset.height as usize * 4;
-            let rgba = &mut slots.scratch[..len];
-            archive.read_plane(*id, rgba).map_err(|error| (*id, error))?;
-            upload(*id, rgba).map_err(|error| (*id, error))?;
+            let result = match &source.png {
+                Png::Archived(archive, _) => {
+                    let len = source.asset.width as usize * source.asset.height as usize * 4;
+                    let rgba = &mut slots.scratch[..len];
+                    archive.read_plane(*id, rgba).map_err(|error| (*id, error))?;
+                    upload(*id, rgba)
+                }
+                Png::Encoded(_) => {
+                    let image = self.cache.get(*id).expect("prepared inline tile");
+                    upload(*id, &image.rgba)
+                }
+            };
+            result.map_err(|error| (*id, error))?;
             *loaded = true;
         }
         Ok(())
@@ -585,6 +608,22 @@ mod tests {
             assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
         });
         assert_eq!(allocations.count_total, 0);
+        assert!(stream.prefetch.is_none());
+        let mut uploads = 0;
+        let sample = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                stream.fill_planes(&[good], |id, bytes| {
+                    assert_eq!(id, good);
+                    assert_eq!(&bytes[..4], &[255, 0, 0, 255]);
+                    uploads += 1;
+                    Ok(())
+                }).unwrap();
+                assert_eq!(stream.fill_planes(&[bad], |_, _| unreachable!()),
+                    Err((bad, "Unreserved tile slot")));
+            }
+        });
+        assert_eq!(uploads, 1);
+        assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
         let last = stream.decode(good).unwrap();
         assert!(stream.decode(bad).is_err());
         assert!(Arc::ptr_eq(&last, &stream.decode(good).unwrap()));
