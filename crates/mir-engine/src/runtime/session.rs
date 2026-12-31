@@ -43,6 +43,8 @@ pub(crate) struct Session {
     /// filled between leaving one world and entering the next. [`Runtime::prepare_deployment`]
     /// sizes them, so carrying reuses their buffers.
     pub persist: Vec<CarriedEntity>,
+    /// Diagnostics held across an in-place link back to the same world.
+    pub link_diagnostics: Vec<super::Diagnostic>,
     /// Time and user events kept while a world restarts in place with carrying (see
     /// [`Runtime::prepare_deployment`]).
     pub carry_scratch: Option<Box<(super::time::Time, super::events::TickEvents)>>,
@@ -62,6 +64,7 @@ impl Default for Session {
             visits: [0; MAX_SCENES],
             persist: Vec::new(),
             carry_scratch: None,
+            link_diagnostics: Vec::new(),
             paused: false,
             pause_touched: false,
         }
@@ -1206,6 +1209,81 @@ mod tests {
         // A fresh world and one restarted in place report and deliver the same events.
         assert_eq!(carried[0], carried[1]);
         assert_eq!(carried[2], carried[3]);
+    }
+
+    #[test]
+    fn bounded_world_warnings_follow_links_without_losing_slots() {
+        use crate::authoring::{SceneLink, Trigger};
+        let mut project = Project::new("Room".into(), "empty").unwrap();
+        let lobby = Project::new("Lobby".into(), "empty").unwrap().scene;
+        let (a, b) = (project.scene.id, lobby.id);
+        project.flow.start = Some(a);
+        project.flow.scenes.push(lobby);
+        project.flow.links.push(SceneLink {
+            from: a, to: a, trigger: Trigger::Goal, loading: None,
+        });
+        let mut world = Runtime::new(&project).unwrap();
+        world.prepare_deployment().unwrap();
+        let unknown = Uuid::new_v4();
+        for target in [a, b, a, b, a, b, a, a] {
+            world.tick_diagnostics = world.diagnostics.len();
+            let from = world.active_scene().id;
+            let measured = allocation_counter::measure(|| {
+                world.report_undeclared_scene(unknown);
+                world.follow_link(target, None).unwrap();
+            });
+            assert_eq!(world.diagnostics.len(), 1);
+            assert!(world.first_error().unwrap().message.contains(&from.to_string()));
+            assert_eq!(measured.count_total, 0, "{from} -> {target}: {measured:?}");
+        }
+    }
+
+    #[test]
+    fn linked_script_reports_preserve_both_scenes_budgets() {
+        use crate::authoring::{SceneLink, Trigger};
+        use crate::runtime::pressure::SCRIPT_REPORT_SLOTS;
+
+        let (mut project, log) = log_project("Room");
+        let module = v2_module(log, "", "", &[("mir_fixed_update", "(unreachable)")]);
+        super::super::scripts::tests::scripted(&mut project, "Trap", "scripts/trap.rs", &module);
+        let button = Entity::ui_control(crate::UiKind::Button, [0., 0., 0.2]);
+        let button_id = button.id;
+        project.scene.entities.push(button);
+        let lobby = Project::new("Lobby".into(), "empty").unwrap().scene;
+        let (room, destination) = (project.scene.id, lobby.id);
+        project.flow.start = Some(room);
+        project.flow.scenes.push(lobby);
+        project.flow.links.extend([
+            SceneLink { from: room, to: destination, trigger: Trigger::Button(button_id), loading: None },
+            SceneLink { from: room, to: room, trigger: Trigger::Goal, loading: None },
+        ]);
+        let mut world = Runtime::new(&project).unwrap();
+        world.prepare_deployment().unwrap();
+
+        for (visit, target) in [room, room, destination, destination, room].into_iter().enumerate() {
+            world.tick_diagnostics = world.diagnostics.len();
+            let measured = allocation_counter::measure(|| {
+                for report in 0..SCRIPT_REPORT_SLOTS {
+                    world.pressure.script_error(
+                        &mut world.diagnostics,
+                        world.telemetry.tick,
+                        Some(log),
+                        "scripts/trap.rs",
+                        format_args!("Visit {visit}, trap {report}"),
+                    );
+                }
+                world.follow_link(target, None).unwrap();
+            });
+            assert_eq!(world.diagnostics.len(), SCRIPT_REPORT_SLOTS);
+            for (report, diagnostic) in world.diagnostics.iter().enumerate() {
+                assert_eq!(diagnostic.file, "scripts/trap.rs");
+                assert_eq!(diagnostic.message, format!("Visit {visit}, trap {report}"));
+            }
+            assert_eq!(measured.count_total, 0, "{room} -> {target}: {measured:?}");
+            if target != room {
+                world.enter_scene(room, None).unwrap();
+            }
+        }
     }
 
     #[test]

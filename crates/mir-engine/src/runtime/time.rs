@@ -4,7 +4,7 @@
 //! the game clock gains the time scale (0 to 4000). Timers and tweens compute from these
 //! integers, so they never drift. A scale change waits in `pending` and applies at the next
 //! tick's `clock` system, so every system of a tick sees the same game time.
-use super::{Diagnostic, Runtime, events};
+use super::{Runtime, events};
 use crate::storage::EntityId;
 use crate::time::{
     Clock, DEFAULT_TIME_SCALE_MILLI, Ident, TweenSpec, TweenTarget, atan2, quantize_time_scale,
@@ -571,15 +571,17 @@ impl Runtime {
     fn report_time_overflow(&mut self) {
         if self.time.rejected && !self.time.reported {
             self.time.reported = true;
-            self.diagnostics.push(Diagnostic {
-                severity: crate::runtime::DiagnosticSeverity::Notice,
-                entity: None,
-                file: "time".into(),
-                message: format!(
+            self.pressure.world_report(
+                &mut self.diagnostics,
+                self.telemetry.tick,
+                "time_capacity",
+                "time",
+                None,
+                format_args!(
                     "Timer or tween capacity full ({} timers, {} tweens): further starts are refused in this scene.",
                     self.time.timer_capacity, self.time.tween_capacity
                 ),
-            });
+            );
         }
     }
 

@@ -491,6 +491,8 @@ fn selected_native_player_must_support_the_document_features() {
     ]
     .join(" ");
     let (game, report, _) = build(markers.as_bytes()).unwrap();
+    let (_, changed_player, _) = build(format!("{markers} next").as_bytes()).unwrap();
+    assert_ne!(report.analysis.input_sha256, changed_player.analysis.input_sha256);
     // The released version 2 package, upgraded to the current package and schema.
     assert_eq!(game.to_json().unwrap(), inputs.legacy.to_json().unwrap());
     assert_eq!(
@@ -1105,6 +1107,64 @@ fn canonical_layout_applies_to_additional_scenes_without_erasing_routes() {
 }
 
 #[test]
+fn analysis_preserves_scene_references_and_rechecks_the_target() {
+    use mir_engine::{
+        authoring::AdditiveSet,
+        direction::{Action, Cue, Sequence},
+        gameplay::{Command, SceneMode},
+        logic_graph::Operation,
+    };
+    let inputs = MemoryInputs::load();
+    let mut project = GamePackage::from_json(IDENTITY_BASELINE).unwrap().project;
+    let base = project.scene.id;
+    let overlay = Project::new("Overlay".into(), "empty").unwrap().scene;
+    let id = overlay.id;
+    project.flow.start = Some(base);
+    project.flow.start_loading = Some(id);
+    project.flow.scenes.push(overlay);
+    project.flow.additive.push(AdditiveSet { base, scenes: vec![id] });
+    let graph = &mut project.scene.logic_graphs[0];
+    let node = &mut graph.nodes[1];
+    node.operation = Operation::Command {
+        command: Command::EnterScene { scene: id, mode: SceneMode::Additive },
+    };
+    let node_path = format!("scenes/{base}/logic_graphs/{}/nodes/{}", graph.id, node.id);
+    let sequence = Uuid::new_v4();
+    let cue = Uuid::new_v4();
+    project.scene.sequences.push(Sequence {
+        id: sequence, name: "Dismiss".into(),
+        trigger: mir_engine::direction::Trigger::SceneStarted,
+        repeat: false, condition: None, clock: Default::default(), timing_constraints: vec![],
+        cues: vec![Cue {
+            id: cue, tick: 1,
+            action: Action::Gameplay { command: Command::UnloadScene { scene: id } },
+        }],
+    });
+    let run = |source: &Project, target, cache: &PackageCache| {
+        PackagePlan::new(source, target).unwrap()
+            .build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let target = Target::portable(Entry::Export);
+    let (_, first, cache) = run(&project, target, &PackageCache::default());
+    let key = format!("scene/{id}");
+    let base_refs = &first.analysis.features[&format!("scene/{base}")];
+    assert!(base_refs.contains("flow/start"));
+    assert!(base_refs.contains(&format!("flow/additive/{base}")));
+    assert_eq!(first.analysis.features[&key], BTreeSet::from([
+        "flow/start_loading".to_owned(), format!("flow/additive/{base}"), node_path,
+        format!("scenes/{base}/sequences/{sequence}/cues/{cue}"),
+    ]));
+    let (_, packed, _) = run(&project, target.with_atlas(), &cache);
+    assert_ne!(first.analysis.input_sha256, packed.analysis.input_sha256);
+    let (_, warm, _) = run(&project, target, &cache);
+    assert_eq!(first.analysis, warm.analysis);
+    project.flow.start_loading = None;
+    let (_, edited, _) = run(&project, target, &cache);
+    assert!(!edited.analysis.features[&key].contains("flow/start_loading"));
+    assert_ne!(first.analysis.input_sha256, edited.analysis.input_sha256);
+}
+
+#[test]
 fn analysis_tracks_ui_region_and_document_inputs_without_changing_game_data() {
     let inputs = MemoryInputs::load();
     let mut project = inputs.legacy.project.clone();
@@ -1127,6 +1187,7 @@ fn analysis_tracks_ui_region_and_document_inputs_without_changing_game_data() {
     let link = &project.flow.links[0];
     let Trigger::Button(button) = link.trigger else { panic!("expected title button") };
     let at = format!("scenes/{}/entities/{button}/ui", link.from);
+    assert!(analysis.features[&format!("scene/{}", link.from)].contains(&at));
     assert!(analysis.features[&format!("scene/{}", link.to)].contains(&at));
     let (_, warm, _) = run(&project, &cache, true);
     assert_eq!(serde_json::to_vec(&analysis).unwrap(), serde_json::to_vec(&warm.analysis).unwrap());

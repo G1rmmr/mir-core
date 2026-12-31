@@ -1313,12 +1313,14 @@ impl Runtime {
         }
         self.scene_refusal_reported = true;
         let base = self.authored.id;
-        self.diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity: None,
-            file: "scene graph".into(),
-            message: format!("Scene {scene} is not declared additive for base scene {base}; the request was ignored."),
-        });
+        self.pressure.world_report(
+            &mut self.diagnostics,
+            self.telemetry.tick,
+            "undeclared_additive_scene",
+            "scene graph",
+            None,
+            format_args!("Scene {scene} is not declared additive for base scene {base}; the request was ignored."),
+        );
     }
 
     /// Queues a parent change for the next tick boundary. A full queue drops it and the
@@ -1328,15 +1330,17 @@ impl Runtime {
             self.pending_parent.push((entity, parent));
         } else if !self.parent_overflow {
             self.parent_overflow = true;
-            self.diagnostics.push(Diagnostic {
-                severity: crate::runtime::DiagnosticSeverity::Notice,
-                entity: Some(entity),
-                file: "set_parent".into(),
-                message: format!(
+            self.pressure.world_report(
+                &mut self.diagnostics,
+                self.telemetry.tick,
+                "parent_change_capacity",
+                "set_parent",
+                Some(entity),
+                format_args!(
                     "More than {} parent changes were requested in one tick; the rest were ignored.",
                     self.pending_parent.capacity()
                 ),
-            });
+            );
         }
     }
 

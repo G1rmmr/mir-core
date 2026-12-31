@@ -33,17 +33,35 @@ pub struct CapacityFault {
     pub dropped: u64,
 }
 
+// A link can deliver one of each report before the new scene reports its own.
+const WORLD_FILES: [&str; 4] = ["time", "set_parent", "scene graph", "physics"];
+const WORLD_MESSAGE_BYTES: usize = 192;
+pub(super) const REPORT_SLOTS: usize = 4 + 2 * WORLD_FILES.len();
+
 pub(super) struct Pressure {
     faults: Vec<CapacityFault>,
     missed: u64,
     notices: Vec<Diagnostic>,
     script_reports: Vec<Diagnostic>,
+    link_script_reports: Vec<Diagnostic>,
 }
 
 impl Default for Pressure {
     fn default() -> Self {
-        let mut notices = Vec::with_capacity(4);
+        let mut notices = Vec::with_capacity(REPORT_SLOTS);
         for _ in 0..2 {
+            for file in WORLD_FILES {
+                notices.push(Diagnostic {
+                    severity: if file == "scene graph" {
+                        DiagnosticSeverity::Error
+                    } else {
+                        DiagnosticSeverity::Notice
+                    },
+                    entity: None,
+                    file: file.into(),
+                    message: String::with_capacity(WORLD_MESSAGE_BYTES),
+                });
+            }
             for (file, message) in [
                 (
                     "gameplay events",
@@ -67,6 +85,7 @@ impl Default for Pressure {
             missed: 0,
             notices,
             script_reports: Vec::new(),
+            link_script_reports: Vec::new(),
         }
     }
 }
@@ -86,20 +105,34 @@ impl std::fmt::Write for FixedText<'_> {
 
 const PATH_BYTES: usize = 256;
 const MESSAGE_BYTES: usize = 768;
+pub(super) const SCRIPT_REPORT_SLOTS: usize = crate::MAX_CONSECUTIVE_TRAPS as usize + 1;
+
+fn script_row() -> Diagnostic {
+    Diagnostic {
+        severity: DiagnosticSeverity::Error,
+        entity: None,
+        file: String::with_capacity(PATH_BYTES),
+        message: String::with_capacity(MESSAGE_BYTES),
+    }
+}
 
 impl Pressure {
     pub(super) fn prepare_scripts(&mut self, diagnostics: &mut Vec<Diagnostic>) {
         // A full run of reports plus its disabling notice. A single bounded
         // world pool also covers scripts repeatedly attached to recycled rows.
-        let count = crate::MAX_CONSECUTIVE_TRAPS as usize + 1;
-        diagnostics.reserve_exact(count + 4);
-        self.script_reports.reserve_exact(count);
-        self.script_reports.resize_with(count, || Diagnostic {
-            severity: DiagnosticSeverity::Error,
-            entity: None,
-            file: String::with_capacity(PATH_BYTES),
-            message: String::with_capacity(MESSAGE_BYTES),
-        });
+        diagnostics.reserve_exact(SCRIPT_REPORT_SLOTS + REPORT_SLOTS);
+        self.script_reports.reserve_exact(SCRIPT_REPORT_SLOTS);
+        self.script_reports.resize_with(SCRIPT_REPORT_SLOTS, script_row);
+    }
+
+    pub(super) fn prepare_link_scripts(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+        // Keep the world budget available even when a link brings a full
+        // tick of diagnostics from its source.
+        let total = REPORT_SLOTS + self.script_reports.capacity() + SCRIPT_REPORT_SLOTS;
+        diagnostics.reserve_exact(total.saturating_sub(diagnostics.len()));
+        self.link_script_reports
+            .reserve_exact(SCRIPT_REPORT_SLOTS.saturating_sub(self.link_script_reports.len()));
+        self.link_script_reports.resize_with(SCRIPT_REPORT_SLOTS, script_row);
     }
 
     pub(super) fn script_error(
@@ -133,21 +166,80 @@ impl Pressure {
         });
     }
 
+    pub(super) fn world_report(
+        &mut self,
+        diagnostics: &mut Vec<Diagnostic>,
+        tick: u64,
+        reason_id: &'static str,
+        file: &'static str,
+        entity: Option<Uuid>,
+        message: std::fmt::Arguments<'_>,
+    ) {
+        self.record(CapacityFault { tick, reason_id, pool: None, dropped: 1 });
+        if diagnostics.len() < diagnostics.capacity()
+            && let Some(index) = self.notices.iter().position(|d| d.file == file)
+        {
+            let row = &mut self.notices[index];
+            row.entity = entity;
+            row.message.clear();
+            if std::fmt::write(&mut FixedText(&mut row.message), message).is_ok() {
+                diagnostics.push(self.notices.swap_remove(index));
+            }
+        }
+    }
+
+    fn prepared_notice(row: &Diagnostic) -> bool {
+        (row.severity == DiagnosticSeverity::Notice
+            && matches!(row.file.as_str(), "gameplay events" | "user events"))
+            || (WORLD_FILES.contains(&row.file.as_str())
+                && row.message.capacity() >= WORLD_MESSAGE_BYTES)
+    }
+
+    fn prepared_script(row: &Diagnostic) -> bool {
+        row.severity == DiagnosticSeverity::Error
+            && row.file.capacity() >= PATH_BYTES
+            && row.message.capacity() >= MESSAGE_BYTES
+    }
+
+    // Return an unused slot to the departing world when a diagnostic travels
+    // with a link. Otherwise repeated visits would silently exhaust its rows.
+    pub(super) fn replace_carried(&mut self, next: &mut Self, row: &Diagnostic) {
+        if Self::prepared_notice(row)
+            && self.notices.len() < self.notices.capacity()
+            && let Some(index) = next.notices.iter().position(|d| d.file == row.file)
+        {
+            self.notices.push(next.notices.swap_remove(index));
+        } else if Self::prepared_script(row)
+            && self.script_reports.len() < self.script_reports.capacity()
+            && let Some(replacement) = next.link_script_reports.pop()
+        {
+            self.script_reports.push(replacement);
+        }
+    }
+
+    pub(super) fn replenish_scripts_after_self_link(&mut self) {
+        while self.script_reports.len() < self.script_reports.capacity() {
+            let Some(row) = self.link_script_reports.pop() else {
+                break;
+            };
+            self.script_reports.push(row);
+        }
+    }
+
     pub(super) fn reset(&mut self, diagnostics: &mut Vec<Diagnostic>) {
         self.faults.clear();
         self.missed = 0;
         for diagnostic in diagnostics.drain(..) {
             if self.notices.len() < self.notices.capacity()
-                && diagnostic.severity == DiagnosticSeverity::Notice
-                && matches!(diagnostic.file.as_str(), "gameplay events" | "user events")
+                && Self::prepared_notice(&diagnostic)
             {
                 self.notices.push(diagnostic);
-            } else if self.script_reports.len() < self.script_reports.capacity()
-                && diagnostic.severity == DiagnosticSeverity::Error
-                && diagnostic.file.capacity() >= PATH_BYTES
-                && diagnostic.message.capacity() >= MESSAGE_BYTES
-            {
-                self.script_reports.push(diagnostic);
+            } else if Self::prepared_script(&diagnostic) {
+                if self.script_reports.len() < self.script_reports.capacity() {
+                    self.script_reports.push(diagnostic);
+                } else if self.link_script_reports.len() < self.link_script_reports.capacity() {
+                    self.link_script_reports.push(diagnostic);
+                }
             }
         }
     }

@@ -25,6 +25,14 @@ pub struct ProjectAnalysis {
     pub regions: Option<regions::RegionAnalysis>,
 }
 
+fn referenced_scene(command: mir_engine::gameplay::Command) -> Option<Uuid> {
+    use mir_engine::gameplay::Command;
+    match command {
+        Command::EnterScene { scene, .. } | Command::UnloadScene { scene } => Some(scene),
+        _ => None,
+    }
+}
+
 fn effect_id(effect: GraphicsEffect) -> &'static str {
     match effect {
         GraphicsEffect::Bloom => "bloom",
@@ -185,7 +193,15 @@ pub(super) fn collect(
             }
         }
         for graph in &scene.logic_graphs {
-            result.require("logic_graph", &format!("{scope}/logic_graphs/{}", graph.id));
+            let at = format!("{scope}/logic_graphs/{}", graph.id);
+            result.require("logic_graph", &at);
+            for node in &graph.nodes {
+                if let mir_engine::logic_graph::Operation::Command { command } = node.operation
+                    && let Some(id) = referenced_scene(command)
+                {
+                    result.require(&format!("scene/{id}"), &format!("{at}/nodes/{}", node.id));
+                }
+            }
         }
         for sequence in &scene.sequences {
             let at = format!("{scope}/sequences/{}", sequence.id);
@@ -193,8 +209,25 @@ pub(super) fn collect(
             for cue in &sequence.cues {
                 if let Action::Effect { effect, .. } = cue.action {
                     result.require(effect_id(effect), &format!("{at}/cues/{}", cue.id));
+                } else if let Action::Gameplay { command } = cue.action
+                    && let Some(id) = referenced_scene(command)
+                {
+                    result.require(&format!("scene/{id}"), &format!("{at}/cues/{}", cue.id));
                 }
             }
+        }
+    }
+    if let Some(start) = project.flow.start {
+        result.require(&format!("scene/{start}"), "flow/start");
+    }
+    if let Some(loading) = project.flow.start_loading {
+        result.require(&format!("scene/{loading}"), "flow/start_loading");
+    }
+    for set in &project.flow.additive {
+        let at = format!("flow/additive/{}", set.base);
+        result.require(&format!("scene/{}", set.base), &at);
+        for scene in &set.scenes {
+            result.require(&format!("scene/{scene}"), &at);
         }
     }
     for link in &project.flow.links {
@@ -202,6 +235,7 @@ pub(super) fn collect(
             Trigger::Button(id) => format!("scenes/{}/entities/{id}/ui", link.from),
             Trigger::Goal => format!("scenes/{}/goal", link.from),
         };
+        result.require(&format!("scene/{}", link.from), &at);
         result.require(&format!("scene/{}", link.to), &at);
         if let Some(id) = link.loading {
             result.require(&format!("scene/{id}"), &at);

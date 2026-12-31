@@ -573,6 +573,7 @@ impl<'a> PackagePlan<'a> {
         // Include external inputs, but never cache hits or worker scheduling.
         let input_sha256 = hash_value(&(
             "mir.project-analysis.v1", &source_hash, self.target.entry, self.target.layout,
+            self.target.atlas, self.target.template.map(sha256),
             guests.iter().map(|(path, record)| (path, &record.sha256)).collect::<BTreeMap<_, _>>(),
             sounds.iter().map(|(path, record)| (path, &record.sha256)).collect::<BTreeMap<_, _>>(),
             &game.ui_fonts, self.regions.as_ref().map(|r| &r.input_sha256),

@@ -712,6 +712,18 @@ impl Runtime {
         }
         let mut cached = Vec::new();
         if let Some(catalog) = self.session.router.as_deref() {
+            if catalog.flow.links.iter().any(|link| link.from == link.to) {
+                self.session.link_diagnostics.reserve_exact(
+                    pressure::REPORT_SLOTS + pressure::SCRIPT_REPORT_SLOTS,
+                );
+            }
+            let receives_script_reports = |id| {
+                !catalog.rust_modules.is_empty()
+                    && catalog.flow.links.iter().any(|link| link.loading.unwrap_or(link.to) == id)
+            };
+            if receives_script_reports(self.authored.id) {
+                self.pressure.prepare_link_scripts(&mut self.diagnostics);
+            }
             cached.reserve_exact(1 + catalog.flow.scenes.len());
             let mut source = catalog.clone();
             let mut loader = ScriptLoader::new(&catalog.settings.script_limits);
@@ -720,8 +732,11 @@ impl Runtime {
                     continue;
                 }
                 source.select_scene(scene.id)?;
-                let world = Self::build_scene_with(&source, &mut loader)?;
+                let mut world = Self::build_scene_with(&source, &mut loader)?;
                 if world.reusable {
+                    if receives_script_reports(scene.id) {
+                        world.pressure.prepare_link_scripts(&mut world.diagnostics);
+                    }
                     cached.push(CachedScene {
                         world,
                         visited: false,
@@ -992,9 +1007,12 @@ impl Runtime {
             } else {
                 self.diagnostics.len()
             };
-            let recorded: Vec<_> = self.diagnostics.drain(start..).collect();
+            let mut recorded = std::mem::take(&mut self.session.link_diagnostics);
+            recorded.extend(self.diagnostics.drain(start..));
             self.rewind();
-            self.diagnostics.extend(recorded);
+            self.pressure.replenish_scripts_after_self_link();
+            self.diagnostics.append(&mut recorded);
+            self.session.link_diagnostics = recorded;
             self.diagnostics.extend(stopped);
             if let Some(mut kept) = kept {
                 // The first carry already selected the surviving targets, and the rewind
@@ -1027,7 +1045,16 @@ impl Runtime {
                     entry.world.rewind();
                     entry.world
                 }
-                _ => Self::build_scene(project)?,
+                _ => {
+                    let mut world = Self::build_scene(project)?;
+                    if self.session.cached_scenes.is_some()
+                        && !project.rust_modules.is_empty()
+                        && project.flow.links.iter().any(|link| link.loading.unwrap_or(link.to) == id)
+                    {
+                        world.pressure.prepare_link_scripts(&mut world.diagnostics);
+                    }
+                    world
+                }
             };
             let visit = self.session.enter(index, restart);
             let stopped = self.run_stop_pass(restart);
@@ -1044,7 +1071,10 @@ impl Runtime {
             }
             if link {
                 let start = self.tick_diagnostics.min(self.diagnostics.len());
-                next.diagnostics.extend(self.diagnostics.drain(start..));
+                for row in self.diagnostics.drain(start..) {
+                    self.pressure.replace_carried(&mut next.pressure, &row);
+                    next.diagnostics.push(row);
+                }
             }
             std::mem::swap(&mut next.session, &mut self.session);
             std::mem::swap(&mut next.options, &mut self.options);
@@ -1273,7 +1303,7 @@ impl Runtime {
             instances: Vec::new(),
             systems: Vec::with_capacity(project.systems.iter().filter(|s| s.enabled).count()),
             component_definitions: project.components.clone(),
-            diagnostics: Vec::with_capacity(4),
+            diagnostics: Vec::with_capacity(pressure::REPORT_SLOTS),
             pressure: Default::default(),
             tick_diagnostics: 0,
             elapsed: 0.,

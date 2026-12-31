@@ -338,6 +338,139 @@ fn uuid_like() -> uuid::Uuid {
 }
 
 #[test]
+fn preview_never_publishes_until_both_spawn_risks_are_resolved() {
+    use mir_mcp_core::tools::execute;
+    use mir_engine::{
+        Entity, Project,
+        direction::{Action, Cue, Sequence, Trigger},
+        gameplay::Command as Gameplay,
+        package::GamePackage,
+    };
+    use mir_project::project::ProjectSession;
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Shots");
+    let mut project = Project::new("Shots".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    drop(ProjectSession::create(&root, project.clone()).unwrap());
+    let build = [os("build"), root.as_os_str(), os("--report"), os("--json")];
+    ok(&build);
+    let output = root.join(".mir/export/game.json");
+    let prior = fs::read(&output).unwrap();
+    let site = temp.path().join("site");
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+    fs::write(runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let export = [
+        os("export"),
+        root.as_os_str(),
+        os("--target"),
+        os("web"),
+        os("--runtime"),
+        runtime.as_os_str(),
+        os("-o"),
+        site.as_os_str(),
+    ];
+
+    for name in ["Primary", "Secondary"] {
+        let mut shot = Entity::sprite(name, [0.; 3], [1.; 3], [1.; 4]);
+        shot.gameplay.spawn_capacity = 1;
+        let command = Gameplay::Spawn {
+            prototype: shot.id,
+            offset: [0.; 2],
+            velocity: [1.; 2],
+        };
+        project.scene.entities.push(shot);
+        project.scene.sequences.push(Sequence {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            trigger: Trigger::ActionPressed {
+                action: "jump".into(),
+            },
+            repeat: true,
+            condition: None,
+            clock: Default::default(),
+            timing_constraints: vec![],
+            cues: vec![Cue {
+                id: Uuid::new_v4(),
+                tick: 0,
+                action: Action::Gameplay { command },
+            }],
+        });
+    }
+    for remaining in [2, 1, 0] {
+        if remaining < 2 {
+            project.scene.sequences[remaining].repeat = false;
+        }
+        {
+            let mut session = ProjectSession::open(&root).unwrap();
+            let mut next = session.editor.clone();
+            next.record_file_edit(Uuid::new_v4(), project.clone())
+                .unwrap();
+            session.commit_editor(next).unwrap();
+            session.save().unwrap();
+        }
+        let run = ok(&[
+            os("run"),
+            root.as_os_str(),
+            os("--headless"),
+            os("--ticks"),
+            os("3"),
+        ]);
+        assert!(run.contains("3 ticks"), "{run}");
+        assert_eq!(fs::read(&output).unwrap(), prior);
+        let mcp_site = temp.path().join("mcp-site");
+        let mut session = ProjectSession::open(&root).unwrap();
+        let mcp_build = execute(&mut session, "build", serde_json::json!({})).map(|o| o.value);
+        let mcp_export = execute(
+            &mut session,
+            "export",
+            serde_json::json!({"target":"web", "output":mcp_site, "runtime":runtime}),
+        ).map(|o| o.value);
+        drop(session);
+        if remaining == 0 {
+            mcp_build.unwrap();
+            mcp_export.unwrap();
+            let published = GamePackage::from_json(&fs::read(&output).unwrap()).unwrap();
+            mir_engine::spawn_analysis::check_repack(&published).unwrap();
+            let web = GamePackage::from_json(&fs::read(mcp_site.join("game.json")).unwrap()).unwrap();
+            assert_eq!(web.project.scene.sequences, project.scene.sequences);
+            ok(&build);
+            ok(&export);
+            break;
+        }
+        let expected = format!("risks={remaining} ");
+        for error in [mcp_build.unwrap_err(), mcp_export.unwrap_err()] {
+            assert!(error.contains(&expected), "{error}");
+        }
+        assert!(!mcp_site.exists());
+        assert_eq!(fs::read(&output).unwrap(), prior);
+        let result = mir(&build);
+        assert!(!result.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["error"].as_str().unwrap().contains(&expected),
+            "{report}"
+        );
+        let web = mir(&export);
+        assert!(!web.status.success());
+        let error = String::from_utf8_lossy(&web.stderr);
+        assert!(error.contains(&expected), "{error}");
+        assert!(!site.exists());
+        assert_eq!(fs::read(&output).unwrap(), prior);
+    }
+    let game = GamePackage::from_json(&fs::read(output).unwrap()).unwrap();
+    mir_engine::spawn_analysis::check_repack(&game).unwrap();
+    let web = GamePackage::from_json(&fs::read(site.join("game.json")).unwrap()).unwrap();
+    for package in [game, web] {
+        assert_eq!(package.project.scene.sequences, project.scene.sequences);
+    }
+}
+
+#[test]
 fn web_and_linux_exports_write_the_public_shell_and_bundle() {
     let temp = tempfile::tempdir().unwrap();
     let root = example("pressure-plate-room", temp.path());
