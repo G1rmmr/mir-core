@@ -368,6 +368,15 @@ impl PresentationFrame {
                 .can_restart(&runtime.goals)
                 .then(restart_button);
             let entities = &mut self.scene.as_mut().unwrap().entities;
+            // Cloning authored text drops the spare capacity needed by script overrides.
+            for ((handle, _), entity) in runtime.transforms.iter().zip(entities.iter_mut()) {
+                if let Some(ui) = &mut entity.ui
+                    && let Some((_, text)) = runtime.overrides.captions.get(handle)
+                {
+                    ui.caption
+                        .reserve_exact(text.capacity().saturating_sub(ui.caption.len()));
+                }
+            }
             self.extras.pooled_sprites = runtime.gameplay.prepare_presentation(entities);
             entities.reserve(
                 runtime.particle_ids.len()

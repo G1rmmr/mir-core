@@ -3595,7 +3595,7 @@ pub(super) mod tests {
     fn presentation_overrides_reach_the_snapshot_and_unused_imports_keep_the_hash() {
         let (mut project, log) = log_project("Presentation");
         let mut label = Entity::ui_control(crate::UiKind::Label, [0.; 3]);
-        label.ui.as_mut().unwrap().caption = "Authored".into();
+        label.ui.as_mut().unwrap().caption = "A".into();
         let label_id = label.id;
         let sprite = Entity::sprite("Sprite", [0.; 3], [1.; 3], [1.; 4]);
         let sprite_id = sprite.id;
@@ -3641,7 +3641,16 @@ pub(super) mod tests {
                 checkpoint::state_hash(&plain).unwrap()
             );
         }
+        let mut frame = crate::runtime::PresentationFrame::default();
+        let view = world.play_camera().unwrap_or_default();
+        frame.update(&world, &view);
         world.step(1. / 60., jump());
+        let measured = allocation_counter::measure(|| {
+            let scene = frame.update(&world, &view);
+            let label = scene.entities.iter().find(|e| e.id == label_id).unwrap();
+            assert_eq!(label.ui.as_ref().unwrap().caption, "Hello");
+        });
+        assert_eq!(measured.count_total, 0);
         assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(
             entity_in(&world, sprite_id).visual.unwrap().color,
@@ -3656,7 +3665,7 @@ pub(super) mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(entity_in(&world, label_id).ui.unwrap().caption, "Authored");
+        assert_eq!(entity_in(&world, label_id).ui.unwrap().caption, "A");
     }
 
     fn install_module_text(project: &mut Project, path: &str, module: &str) {
