@@ -313,6 +313,12 @@ fn restart_button() -> Entity {
 }
 
 impl PresentationFrame {
+    /// Last presented scene, independent of subsequent changes to the runtime.
+    /// A consumer can own the frame and return it for the next update.
+    pub fn scene(&self) -> Option<&Scene> {
+        self.scene.as_ref()
+    }
+
     /// Transient particle rows from the last refreshed presentation, or an empty slice.
     /// These rows are transported separately when the renderer is in another process.
     pub fn particle_draws(&self) -> &[ParticleDraw] {
@@ -1950,6 +1956,8 @@ impl Runtime {
         self.presentation_snapshot_for(&self.play_camera().unwrap_or_default())
     }
     /// Presentation copy of the current world for `view`.
+    /// This constructs a fresh document. For repeated ownership transfers, pass
+    /// a prepared [`PresentationFrame`] to the consumer and recycle it on return.
     pub fn presentation_snapshot_for(&self, view: &crate::camera::View) -> Scene {
         let mut scene = self.snapshot();
         self.present(&mut scene, view, None, &mut PresentationExtras::default());

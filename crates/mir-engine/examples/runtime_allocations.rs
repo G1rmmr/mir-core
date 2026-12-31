@@ -3506,10 +3506,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "render")]
     let mut require_dynamic_shadow = false;
     let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
+    let mut compare_snapshot = false;
     for option in &options {
         match option.to_str() {
             Some("--tick-timings") => tick_timings = true,
             Some("--print-hash") => print_hash = true,
+            Some("--compare-snapshot") => compare_snapshot = true,
             Some("--hash-trace") => hash_trace = true,
             Some("--render") if cfg!(feature = "render") => {}
             Some("--profile-render") if cfg!(all(feature = "render-profiling", not(target_arch = "wasm32"))) => {}
@@ -3530,21 +3532,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     preparation.record(|| world.prepare_deployment())?;
     let mut frame_scene = world.active_scene().id;
     let mut frame = PresentationFrame::default();
-    let mut spare_frames: Vec<_> = game
-        .project
-        .scenes()
-        .filter(|scene| scene.id != frame_scene)
-        .map(|scene| (scene.id, PresentationFrame::default()))
-        .collect();
+    // Keep the transferred frame independent of the borrowed display frame.
+    // A single owner returns its storage before the next presentation.
+    let (mut transfer, mut spare_frames) = preparation.record(|| {
+        let spares: Vec<_> = game
+            .project
+            .scenes()
+            .filter(|scene| scene.id != frame_scene)
+            .map(|scene| (scene.id, PresentationFrame::default(), Box::<PresentationFrame>::default()))
+            .collect();
+        (Box::<PresentationFrame>::default(), spares)
+    });
     preparation.record(|| {
         for prepared in world.prepared_worlds() {
             let view = prepared.play_camera().unwrap_or_default();
             let id = prepared.active_scene().id;
             if id == frame_scene {
                 black_box(frame.update(prepared, &view));
-            } else if let Some((_, spare)) = spare_frames.iter_mut().find(|(scene, _)| *scene == id)
+                black_box(transfer.update(prepared, &view));
+            } else if let Some((_, spare, other)) =
+                spare_frames.iter_mut().find(|(scene, ..)| *scene == id)
             {
                 black_box(spare.update(prepared, &view));
+                black_box(other.update(prepared, &view));
             }
         }
     });
@@ -3826,11 +3836,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scene_frames = 0;
                 let next = world.active_scene().id;
                 if next != frame_scene
-                    && let Some((id, spare)) =
-                        spare_frames.iter_mut().find(|(scene, _)| *scene == next)
+                    && let Some((id, spare, other)) =
+                        spare_frames.iter_mut().find(|(scene, ..)| *scene == next)
                 {
                     std::mem::swap(&mut frame_scene, id);
                     std::mem::swap(&mut frame, spare);
+                    std::mem::swap(&mut transfer, other);
                 }
                 #[cfg(feature = "native-audio")]
                 if audio.is_some() {
@@ -3849,7 +3860,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 view
             });
-            owned.record(|| world.presentation_snapshot_for(&view));
+            transfer = owned.record(|| {
+                transfer.update(&world, &view);
+                transfer
+            });
+            let presented = transfer.scene().expect("updated presentation");
+            black_box(presented);
+            if compare_snapshot {
+                // Explicit, allocating reference outside the measured path.
+                // Reusable frames keep dormant spawn slots. Documents omit them.
+                let mut document = presented.clone();
+                document.entities.retain(|entity| !entity.id.is_nil());
+                if document != world.presentation_snapshot_for(&view) {
+                    return Err(format!("Presentation mismatch at tick {}", owned.count).into());
+                }
+            }
             let mut sample = Sample::default();
             let scene = sample.record(|| frame.update(&world, &view));
             black_box(&*scene);
@@ -4654,6 +4679,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if require_zero_display {
+        if owned.count == 0 || owned.calls != 0 {
+            return Err(format!(
+                "Expected zero owned presentation allocations: {} requests across {} frames",
+                owned.calls, owned.count
+            ).into());
+        }
         if warm.count == 0 {
             return Err("The replay did not measure any reused display frames".into());
         }

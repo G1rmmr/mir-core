@@ -9,6 +9,11 @@
 # ---- Third-party code -------------------------------------------------------
 
 [[files]]
+paths = ["vendor/wasmi/**"]
+origin = "crates.io release wasmi 0.47.2 by Robin Freyler, modified as described in vendor/wasmi/UPSTREAM.md"
+license = "MIT OR Apache-2.0"
+
+[[files]]
 paths = ["vendor/wasmtime/**"]
 origin = "crates.io release wasmtime 51.0.2 by the Wasmtime Project Developers, modified as described in vendor/wasmtime/UPSTREAM.md"
 license = "Apache-2.0 WITH LLVM-exception"
