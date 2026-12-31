@@ -57,6 +57,12 @@ struct Tables<'a> {
     // v4 preserves physical slots. v6 only stores occupied rows in UUID order.
     keys: Option<&'a mut Vec<Uuid>>,
 }
+fn discard_remaining<'de, A: MapAccess<'de>>(map: &mut A) -> Result<bool, A::Error> {
+    use serde::de::IgnoredAny;
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(false)
+}
+
 impl<'de> Visitor<'de> for Tables<'_> {
     type Value = bool;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -64,30 +70,39 @@ impl<'de> Visitor<'de> for Tables<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
         let settings = &self.project.settings;
-        for (id, table) in &settings.state_tables {
+        // Renaming can reverse UUID order. Use the destination schema for
+        // lookup, but keep the source ID for each step's column mappings.
+        let mut seen = [Uuid::nil(); MAX_TABLES];
+        let mut count = 0;
+        while let Some(source) = map.next_key::<Uuid>()? {
+            let id = self.steps.iter().fold(source, |key, step| {
+                step.rename_tables.get(&key).copied().unwrap_or(key)
+            });
+            if count == seen.len() || seen[..count].contains(&id) {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                return discard_remaining(&mut map);
+            }
+            seen[count] = id;
+            count += 1;
             if self.keys.is_none()
                 && !settings
                     .save
                     .as_ref()
-                    .is_some_and(|s| s.tables.contains(id))
+                    .is_some_and(|s| s.tables.contains(&id))
             {
-                continue;
+                return Ok(false);
             }
-            let Some(source) = map.next_key::<Uuid>()? else {
+            let Some(table) = settings.state_tables.get(&id) else {
                 return Ok(false);
             };
-            let renamed = self.steps.iter().fold(source, |key, step| {
-                step.rename_tables.get(&key).copied().unwrap_or(key)
-            });
             if table.fields.is_empty()
                 || table.fields.len() > MAX_FIELDS
                 || usize::from(table.capacity) * table.fields.len() > MAX_CELLS
-                || renamed != *id
             {
                 return Ok(false);
             }
             let rows = if let Some(state) = &mut self.destination {
-                let Some(live) = state.0.get_mut(id) else {
+                let Some(live) = state.0.get_mut(&id) else {
                     return Ok(false);
                 };
                 if live.schema != *table {
@@ -108,10 +123,18 @@ impl<'de> Visitor<'de> for Tables<'_> {
                 }))?
             };
             if !valid {
-                return Ok(false);
+                return discard_remaining(&mut map);
             }
         }
-        Ok(map.next_key::<Uuid>()?.is_none())
+        Ok(if self.keys.is_some() {
+            count == settings.state_tables.len()
+        } else {
+            !self.steps.is_empty()
+                || settings
+                    .save
+                    .as_ref()
+                    .is_some_and(|s| count == s.tables.len())
+        })
     }
 }
 
@@ -210,7 +233,6 @@ impl<'de> Visitor<'de> for SelectedRows<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
         let width = self.table.fields.len();
-        let order = field_order(self.table);
         if let Some(rows) = &mut self.rows {
             rows.keys.fill(Uuid::nil());
             for (cell, field) in rows.cells.iter_mut().zip(self.table.fields.iter().cycle()) {
@@ -230,12 +252,11 @@ impl<'de> Visitor<'de> for SelectedRows<'_> {
             });
             if !map.next_value_seed(Map(SelectedFields {
                 table: self.table,
-                order: &order[..width],
                 cells: dest,
                 source: self.source,
                 steps: self.steps,
             }))? {
-                return Ok(false);
+                return discard_remaining(&mut map);
             }
             row += 1;
         }
@@ -244,7 +265,6 @@ impl<'de> Visitor<'de> for SelectedRows<'_> {
 }
 struct SelectedFields<'a> {
     table: &'a Table,
-    order: &'a [usize],
     cells: Option<&'a mut [Value]>,
     source: Uuid,
     steps: &'a [crate::save::Migration],
@@ -255,11 +275,9 @@ impl<'de> Visitor<'de> for SelectedFields<'_> {
         f.write_str("ordered typed fields")
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
-        for &column in self.order {
-            let field = &self.table.fields[column];
-            let Some((id, value)) = map.next_entry::<Uuid, Value>()? else {
-                return Ok(false);
-            };
+        let mut seen = [Uuid::nil(); MAX_FIELDS];
+        let mut count = 0;
+        while let Some((id, value)) = map.next_entry::<Uuid, Value>()? {
             let mut table = self.source;
             let mut id = id;
             for step in self.steps {
@@ -272,14 +290,26 @@ impl<'de> Visitor<'de> for SelectedFields<'_> {
                     id = new;
                 }
             }
-            if field.id != id || !field.default.accepts(value) {
+            if count == seen.len() || seen[..count].contains(&id) {
+                return discard_remaining(&mut map);
+            }
+            seen[count] = id;
+            count += 1;
+            let Some(column) = self.table.fields.iter().position(|field| field.id == id) else {
+                if self.steps.is_empty() {
+                    return Ok(false);
+                }
+                // The owned reader drops retired columns and defaults new ones.
+                continue;
+            };
+            if !self.table.fields[column].default.accepts(value) {
                 return Ok(false);
             }
             if let Some(cells) = &mut self.cells {
                 cells[column] = value;
             }
         }
-        Ok(map.next_key::<Uuid>()?.is_none())
+        Ok(!self.steps.is_empty() || count == self.table.fields.len())
     }
 }
 struct Selected<'a> {
@@ -420,6 +450,82 @@ mod tests {
             let bytes = serde_json::to_vec(&invalid).unwrap();
             assert!(!read_records(&bytes, &project, None, &mut keys));
         }
+    }
+
+    #[test]
+    fn migrated_tables_and_columns_can_change_uuid_order_without_aliasing() {
+        let (mut project, source, id, address) = fixture();
+        let other = Uuid::from_u128(10);
+        let first = Uuid::from_u128(11);
+        let last = Uuid::from_u128(12);
+        let mut table = project.settings.state_tables[&id].clone();
+        table.name = "Other".into();
+        project.settings.state_tables.insert(other, table);
+        let mut steps: Vec<crate::save::Migration> = serde_json::from_value(serde_json::json!([{
+            "from":1, "rename_tables":{first.to_string():id, last.to_string():other},
+            "rename_columns":{id.to_string():{Uuid::from_u128(1).to_string():address.field,
+                address.field.to_string():Uuid::from_u128(1)}}
+        }]))
+        .unwrap();
+        project.settings.save = Some(
+            serde_json::from_value(serde_json::json!({
+                "version":2,"tables":[id,other]
+            }))
+            .unwrap(),
+        );
+        let rows = BTreeMap::from([(
+            address.row,
+            BTreeMap::from([
+                (Uuid::from_u128(1), Value::Integer(42)),
+                (address.field, Value::Boolean(true)),
+            ]),
+        )]);
+        let bytes = serde_json::to_vec(&BTreeMap::from([
+            (first, rows),
+            (last, source.save_table(id)),
+        ]))
+        .unwrap();
+        let mut target = State::new(&project.settings.state_tables);
+        let read = |steps: &[crate::save::Migration], destination: Option<&mut State>| {
+            let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+            decoder
+                .deserialize_map(Tables {
+                    project: &project,
+                    destination,
+                    keys: None,
+                    steps,
+                })
+                .unwrap()
+        };
+        let counts = allocation_counter::measure(|| {
+            assert!(read(&steps, None));
+            assert!(read(&steps, Some(&mut target)));
+        });
+        assert_eq!((counts.count_total, counts.bytes_total), (0, 0));
+        assert_eq!(target.read(address), Some(Value::Integer(42)));
+        assert_eq!(
+            target.read(Address {
+                field: Uuid::from_u128(1),
+                ..address
+            }),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            target.read(Address {
+                table: other,
+                ..address
+            }),
+            Some(Value::Integer(42))
+        );
+        steps[0].rename_tables.insert(last, id);
+        assert!(!read(&steps, None));
+        steps[0].rename_tables.insert(last, other);
+        steps[0]
+            .rename_columns
+            .get_mut(&id)
+            .unwrap()
+            .remove(&address.field);
+        assert!(!read(&steps, None));
     }
 
     #[test]

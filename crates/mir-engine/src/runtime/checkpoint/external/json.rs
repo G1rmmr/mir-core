@@ -23,20 +23,54 @@ pub(super) fn object<'a>(
     count: usize,
     mut field: impl FnMut(&str, &'a [u8]) -> Option<()>,
 ) -> Option<()> {
+    let mut remaining = count;
+    members(text, |key, value| {
+        remaining = remaining.checked_sub(1)?;
+        field(key, value)
+    })?;
+    (remaining == 0).then_some(())
+}
+
+pub(super) fn members<'a>(
+    text: &'a [u8],
+    mut field: impl FnMut(&str, &'a [u8]) -> Option<()>,
+) -> Option<()> {
     let mut input = trim_start(trim_start(text).strip_prefix(b"{")?);
-    if count == 0 {
-        return trim_start(input.strip_prefix(b"}")?).is_empty().then_some(());
+    if let Some(tail) = input.strip_prefix(b"}") {
+        return trim_start(tail).is_empty().then_some(());
     }
-    for index in 0..count {
+    loop {
         let name_len = string_len(input)?;
         let mut key = [0; 64];
         let key = fixed_string(&input[..name_len], &mut key)?;
         input = trim_start(trim_start(&input[name_len..]).strip_prefix(b":")?);
         let len = value_len(input)?;
         field(key, &input[..len])?;
-        input = trim_start(trim_start(&input[len..]).strip_prefix(if index + 1 == count { b"}" } else { b"," })?);
+        let tail = trim_start(&input[len..]);
+        if let Some(tail) = tail.strip_prefix(b"}") {
+            return trim_start(tail).is_empty().then_some(());
+        }
+        input = trim_start(tail.strip_prefix(b",")?);
     }
-    input.is_empty().then_some(())
+}
+
+pub(super) fn array<'a>(
+    text: &'a [u8],
+    mut item: impl FnMut(&'a [u8]) -> Option<()>,
+) -> Option<()> {
+    let mut input = trim_start(trim_start(text).strip_prefix(b"[")?);
+    if let Some(tail) = input.strip_prefix(b"]") {
+        return trim_start(tail).is_empty().then_some(());
+    }
+    loop {
+        let len = value_len(input)?;
+        item(&input[..len])?;
+        let tail = trim_start(&input[len..]);
+        if let Some(tail) = tail.strip_prefix(b"]") {
+            return trim_start(tail).is_empty().then_some(());
+        }
+        input = trim_start(tail.strip_prefix(b",")?);
+    }
 }
 
 fn trim_start(mut input: &[u8]) -> &[u8] {
@@ -84,7 +118,7 @@ fn value_len(input: &[u8]) -> Option<usize> {
             }
         }
         _ => {
-            let len = input.iter().position(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))?;
+            let len = input.iter().position(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))?;
             (len != 0).then_some(len)
         }
     }

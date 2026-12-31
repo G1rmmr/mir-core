@@ -1,64 +1,69 @@
 //! Read external checkpoints in the encoder's prepared buffers. Layouts
 //! that require migration or ambiguous failures retain the compatibility loader.
+mod inputs;
 pub(super) mod json;
 
 use super::*;
-use serde::de::{Deserializer, SeqAccess, Visitor};
+use crate::input::Bindings;
 
 struct Recording<'a> {
-    runs: &'a str,
+    runs: &'a [u8],
     ticks: Option<u32>,
 }
 
-struct Visit<F>(F, bool);
-impl<'de, F: FnMut(Run) -> bool> Visitor<'de> for Visit<F> {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("checkpoint input runs")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<bool, A::Error> {
-        let mut count = 0;
-        if self.1 {
-            // V1 stores one input per tick. Match Trace::record normalization
-            // and coalescing without first constructing a Vec<Input>.
-            let mut pending: Option<Run> = None;
-            let mut ticks = 0;
-            while let Some(mut input) = seq.next_element::<Input>()? {
-                ticks += 1;
-                if ticks > MAX_TICKS {
-                    return Ok(false);
-                }
-                input.move_x = crate::runtime::input_axis(input.move_x);
-                input.move_y = crate::runtime::input_axis(input.move_y);
-                let action = Action::Tick(input);
-                if let Some(last) = &mut pending && last.action == action {
-                    last.repeat += 1;
-                    continue;
-                }
-                count += 1;
-                if count > MAX_RUNS || pending.take().is_some_and(|run| !(self.0)(run)) {
-                    return Ok(false);
-                }
-                pending = Some(Run { repeat: 1, action });
-            }
-            return Ok(pending.is_none_or(self.0));
-        }
-        while let Some(run) = seq.next_element()? {
-            count += 1;
-            if count > MAX_RUNS || !(self.0)(run) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-}
-
 impl Recording<'_> {
-    fn visit(&self, f: impl FnMut(Run) -> bool) -> bool {
-        let mut decoder = serde_json::Deserializer::from_str(self.runs);
-        matches!(decoder.deserialize_seq(Visit(f, self.ticks.is_none())), Ok(true)) && decoder.end().is_ok()
+    fn visit(&self, version: u32, bindings: &Bindings, mut run: impl FnMut(Run) -> bool) -> bool {
+        if version == 1 {
+            return self.visit_legacy_inputs(bindings, run);
+        }
+        let mut count = 0;
+        json::array(self.runs, |raw| {
+            count += 1;
+            if count > MAX_RUNS {
+                return None;
+            }
+            let [repeat, action] = json::fields(raw, [b"repeat", b"action"])?;
+            let repeat = serde_json::from_slice(repeat).ok()?;
+            let action = if let Some([op, input]) = json::fields(action, [b"op", b"input"])
+                && json::fixed_string(op, &mut [0; 32]) == Some("tick")
+            {
+                inputs::read(input, bindings, false)?.0
+            } else {
+                let decoded = serde_json::from_slice(action).ok()?;
+                if version != FRAME_VERSION && matches!(decoded, Action::Frame(_)) {
+                    return None;
+                }
+                decoded
+            };
+            run(Run { repeat, action }).then_some(())
+        }).is_some()
+    }
+
+    fn visit_legacy_inputs(&self, bindings: &Bindings, mut run: impl FnMut(Run) -> bool) -> bool {
+        // V1 stores an input per tick. Keep the original name sequence when
+        // deciding whether ticks can share a run, even if they map to the same actions.
+        let mut pending: Option<(Run, Option<&[u8]>)> = None;
+        let mut count = 0;
+        let mut ticks = 0;
+        json::array(self.runs, |raw| {
+            ticks += 1;
+            if ticks > MAX_TICKS {
+                return None;
+            }
+            let (action, names) = inputs::read(raw, bindings, true)?;
+            if let Some((last, previous_names)) = &mut pending
+                && last.action == action && *previous_names == names
+            {
+                last.repeat += 1;
+                return Some(());
+            }
+            count += 1;
+            if count > MAX_RUNS || pending.take().is_some_and(|(previous, _)| !run(previous)) {
+                return None;
+            }
+            pending = Some((Run { repeat: 1, action }, names));
+            Some(())
+        }).is_some() && pending.is_none_or(|(last, _)| run(last))
     }
 }
 
@@ -121,7 +126,7 @@ fn unpack<'a>(
             generation: serde_json::from_slice(generation).ok()?,
             game: digest_bytes(game)?,
             state_hash: [0; 64], // V1 predates replay hashes.
-            trace: Recording { runs: std::str::from_utf8(inputs).ok()?, ticks: None },
+            trace: Recording { runs: inputs, ticks: None },
         });
     }
     let [version, generation, game, state_hash, trace] =
@@ -137,7 +142,7 @@ fn unpack<'a>(
         game: digest_bytes(game)?,
         state_hash: digest_bytes(state_hash)?,
         trace: Recording {
-            runs: std::str::from_utf8(runs).ok()?,
+            runs,
             ticks: Some(serde_json::from_slice(ticks).ok()?),
         },
     })
@@ -304,10 +309,10 @@ impl ReplayWorld {
                 return None;
             }
             let mut ticks = 0;
-            let actions = project.settings.bindings.custom_actions().count();
-            if !record.trace.visit(|run| {
-                (record.version == FRAME_VERSION || !matches!(run.action, Action::Frame(_)))
-                    && Trace::validate_run(&run, &mut ticks, record.trace.ticks.unwrap_or(MAX_TICKS), actions).is_ok()
+            let bindings = &project.settings.bindings;
+            let actions = bindings.custom_actions().count();
+            if !record.trace.visit(record.version, bindings, |run| {
+                Trace::validate_run(&run, &mut ticks, record.trace.ticks.unwrap_or(MAX_TICKS), actions).is_ok()
             }) || record.trace.ticks.is_some_and(|n| n != ticks)
                 || !self.reset_for(project, live)
             {
@@ -315,7 +320,7 @@ impl ReplayWorld {
             }
             let mut runs = 0;
             let mut repeat = 0;
-            if !record.trace.visit(|run| {
+            if !record.trace.visit(record.version, bindings, |run| {
                 runs += 1;
                 repeat = run.repeat;
                 Trace::play_runs(&mut self.0, std::slice::from_ref(&run), run.repeat).is_ok()
@@ -330,7 +335,7 @@ impl ReplayWorld {
                 // Same immutable bytes and the same parser as the validation pass.
                 // Avoid keeping a second MAX_RUNS allocation for the session.
                 trace.runs.clear();
-                assert!(record.trace.visit(|run| {
+                assert!(record.trace.visit(record.version, bindings, |run| {
                     trace.runs.push(run);
                     true
                 }));
@@ -510,6 +515,94 @@ mod tests {
         });
         assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
         assert_eq!(encode(&game, 4, &trace, &live).unwrap(), encode(&game, 4, &expected, &cold).unwrap());
+    }
+
+    #[test]
+    fn named_legacy_inputs_restore_and_reopen_with_the_same_state() {
+        let mut project = Project::new("Named replay".into(), "empty").unwrap();
+        project.settings.bindings.add("Map").unwrap();
+        project.settings.bindings.add("문열기").unwrap();
+        let game = game_id(&project).unwrap();
+        let input = Input {
+            move_x: 1.,
+            actions: vec!["문열기".into(), "Map".into(), "Map".into()],
+            ..Input::default()
+        };
+        let mut source = Runtime::new(&project).unwrap();
+        let mut recording = Trace::default();
+        for _ in 0..2 {
+            recording.record(Action::Tick(input.clone())).unwrap();
+            source.step(1. / 60., input.clone());
+        }
+        let payload = serde_json::json!({
+            "inputs": [input, input], "game": game, "generation": 4, "version": 1
+        }).to_string();
+        let legacy = serde_json::to_vec(&Envelope { sha256: sha(payload.as_bytes()), payload }).unwrap();
+        let named = encode(&game, 4, &recording, &source).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut storage = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut trace = Trace::default();
+        trace.reserve_recording_capacity();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        for (version, bytes) in [(1, legacy), (2, named)] {
+            let Envelope { payload, .. }: Envelope = serde_json::from_slice(&bytes).unwrap();
+            let payload = payload.replace("\"Map\"", r#""M\u0061p""#);
+            let bytes = serde_json::to_vec(&Envelope {
+                sha256: sha(payload.as_bytes()), payload: payload.clone(),
+            }).unwrap();
+            let (_, _, original) = restore(&project, &game, &bytes).unwrap();
+            let mut restored = false;
+            let sample = allocation_counter::measure(|| {
+                encoder.read_slot(&bytes[..]).unwrap();
+                assert_eq!(encoder.replay_generation(&game), Some(4));
+                restored = storage.try_replacement(
+                    &project, &game, 4, &mut live, &mut trace, &mut encoder,
+                ).is_some();
+            });
+            eprintln!("named replay V{version}: {} calls, {} bytes", sample.count_total, sample.bytes_total);
+            assert!(restored);
+            assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+            assert_eq!(live.last_input(), original.last_input());
+            let expected = state_hash(&original).unwrap();
+            assert_eq!(state_hash(&live).unwrap(), expected);
+            let rewritten = encoder.encode(&game, 5, &trace, &live).unwrap().to_vec();
+            let envelope: Envelope = serde_json::from_slice(&rewritten).unwrap();
+            let header: Header = serde_json::from_str(&envelope.payload).unwrap();
+            assert_eq!(header.version, FRAME_VERSION);
+            let (generation, _, reopened) = restore(&project, &game, &rewritten).unwrap();
+            assert_eq!(generation, 5);
+            assert_eq!(reopened.last_input(), original.last_input());
+            assert_eq!(state_hash(&reopened).unwrap(), expected);
+            let forged = envelope.payload.replacen("\"version\":5", "\"version\":2", 1);
+            assert_ne!(forged, envelope.payload);
+            let forged = serde_json::to_vec(&Envelope {
+                sha256: sha(forged.as_bytes()), payload: forged,
+            }).unwrap();
+            let sample = allocation_counter::measure(|| {
+                encoder.read_slot(&forged[..]).unwrap();
+                assert!(storage.try_replacement(
+                    &project, &game, 5, &mut live, &mut trace, &mut encoder,
+                ).is_none());
+            });
+            assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+            assert_eq!(encoder.encode(&game, 5, &trace, &live).unwrap(), rewritten);
+
+            let unknown = payload.replace(r#""M\u0061p""#, "\"Unknown\"");
+            let unknown = serde_json::to_vec(&Envelope {
+                sha256: sha(unknown.as_bytes()), payload: unknown,
+            }).unwrap();
+            let sample = allocation_counter::measure(|| {
+                encoder.read_slot(&unknown[..]).unwrap();
+                assert!(storage.try_replacement(
+                    &project, &game, 4, &mut live, &mut trace, &mut encoder,
+                ).is_none());
+            });
+            assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+            assert!(restore(&project, &game, &unknown).is_ok());
+            assert_eq!(encoder.encode(&game, 5, &trace, &live).unwrap(), rewritten);
+        }
     }
 
     #[test]

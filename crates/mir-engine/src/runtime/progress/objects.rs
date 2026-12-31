@@ -2,12 +2,14 @@
 //! scalar columns until all handles exist, then release memberships before
 //! inserting any replacements, even when a table was previously full.
 use super::{Node, Project, Runtime, Schema, Uuid};
-use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use crate::save::Migration;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Default)]
 struct ColumnSet {
+    declared: bool,
     members: Vec<Uuid>,
     values: Vec<Value>,
 }
@@ -24,6 +26,7 @@ impl Scratch {
         self.rows.clear();
         self.parents.clear();
         for columns in self.types.values_mut() {
+            columns.declared = false;
             columns.members.clear();
             columns.values.clear();
         }
@@ -40,6 +43,11 @@ impl Scratch {
                     + columns.values.capacity() * size_of::<Value>(),
             );
         }
+        for name in &schema.components {
+            if !self.types.contains_key(name) {
+                self.types.insert(name.clone(), ColumnSet::default());
+            }
+        }
         for world in runtime.prepared_worlds() {
             if !schema.prefabs.is_empty() {
                 self.parents.reserve_exact(world.spawn_slots());
@@ -49,7 +57,7 @@ impl Scratch {
             }
             for name in &schema.components {
                 if let Some((capacity, width)) = world.components.saved_capacity(name) {
-                    let columns = self.types.entry(name.clone()).or_default();
+                    let columns = self.types.get_mut(name).unwrap();
                     let extra = capacity.saturating_sub(columns.members.capacity())
                         * size_of::<Uuid>()
                         + (capacity * width).saturating_sub(columns.values.capacity())
@@ -70,14 +78,15 @@ impl Scratch {
         map: &mut A,
         project: &Project,
         schema: &Schema,
+        steps: &[Migration],
         mut world: Option<&mut Runtime>,
     ) -> Result<Option<u64>, A::Error> {
         self.clear();
         let mut last = 0;
         if map.next_key::<&str>()? != Some("component_types")
-            || !map.next_value_seed(Section::Types(schema))?
+            || !map.next_value_seed(Section::Types(self, schema, steps))?
             || map.next_key::<&str>()? != Some("components")
-            || !map.next_value_seed(Section::Rows(self, project, schema))?
+            || !map.next_value_seed(Section::Rows(self, project, steps))?
             || map.next_key::<&str>()? != Some("visiting")
         {
             return Ok(None);
@@ -147,10 +156,15 @@ struct Spawns<'a> {
 }
 
 enum Section<'a> {
-    Types(&'a Schema),
-    Rows(&'a mut Scratch, &'a Project, &'a Schema),
-    Components(&'a mut Scratch, &'a Project, &'a Schema, Uuid),
-    Fields(&'a mut ColumnSet, &'a crate::ComponentDefinition),
+    Types(&'a mut Scratch, &'a Schema, &'a [Migration]),
+    Rows(&'a mut Scratch, &'a Project, &'a [Migration]),
+    Components(&'a mut Scratch, &'a Project, &'a [Migration], Uuid),
+    Fields(
+        &'a mut ColumnSet,
+        &'a crate::ComponentDefinition,
+        &'a [Migration],
+        &'a str,
+    ),
     Spawns(Spawns<'a>),
     Spawn(Spawns<'a>),
     Nodes(&'a crate::Prefab, Option<&'a mut Runtime>, usize),
@@ -160,11 +174,53 @@ impl<'de> DeserializeSeed<'de> for Section<'_> {
     type Value = bool;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
         match self {
-            Self::Types(_) | Self::Spawns(_) | Self::Nodes(..) => d.deserialize_seq(self),
+            Self::Types(..) | Self::Spawns(_) | Self::Nodes(..) => d.deserialize_seq(self),
             _ => d.deserialize_map(self),
         }
     }
 }
+
+fn rename_component<'a>(mut name: &'a str, steps: &'a [Migration]) -> &'a str {
+    for step in steps {
+        if let Some(renamed) = step.rename_components.get(name) {
+            name = renamed;
+        }
+    }
+    name
+}
+
+fn rename_field<'a>(mut component: &'a str, mut field: &'a str, steps: &'a [Migration]) -> &'a str {
+    for step in steps {
+        if let Some(renamed) = step.rename_components.get(component) {
+            component = renamed;
+        }
+        if let Some(renamed) = step
+            .rename_fields
+            .get(component)
+            .and_then(|rules| rules.get(field))
+        {
+            field = renamed;
+        }
+    }
+    field
+}
+
+// A visitor returning early inside a well-formed container makes serde_json
+// report trailing input and allocate an error. Consume the rest before
+// returning a domain error such as a migration collision.
+fn reject_map<'de, A: MapAccess<'de>>(mut map: A, pending_value: bool) -> Result<bool, A::Error> {
+    if pending_value {
+        map.next_value::<IgnoredAny>()?;
+    }
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(false)
+}
+
+fn reject_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<bool, A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(false)
+}
+
 impl<'de> Visitor<'de> for Section<'_> {
     type Value = bool;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -172,11 +228,19 @@ impl<'de> Visitor<'de> for Section<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         match self {
-            Self::Types(schema) => {
-                for name in &schema.components {
-                    if seq.next_element::<&str>()? != Some(name.as_str()) {
+            Self::Types(scratch, schema, steps) => {
+                for _ in &schema.components {
+                    let Some(source) = seq.next_element::<&str>()? else {
                         return Ok(false);
+                    };
+                    let name = rename_component(source, steps);
+                    let Some(columns) = scratch.types.get_mut(name) else {
+                        return reject_seq(seq);
+                    };
+                    if !schema.components.contains(name) || columns.declared {
+                        return reject_seq(seq);
                     }
+                    columns.declared = true;
                 }
             }
             Self::Spawns(mut state) => {
@@ -210,61 +274,92 @@ impl<'de> Visitor<'de> for Section<'_> {
             }
             _ => return Ok(false),
         }
-        Ok(seq.next_element::<serde::de::IgnoredAny>()?.is_none())
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return reject_seq(seq);
+        }
+        Ok(true)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
         match self {
-            Self::Rows(scratch, project, schema) => {
+            Self::Rows(scratch, project, steps) => {
                 while let Some(id) = map.next_key::<Uuid>()? {
                     if scratch.rows.len() == scratch.rows.capacity()
                         || scratch.rows.last().is_some_and(|&prev| prev >= id)
                     {
-                        return Ok(false);
+                        return reject_map(map, true);
                     }
                     scratch.rows.push(id);
-                    if !map.next_value_seed(Section::Components(scratch, project, schema, id))? {
-                        return Ok(false);
+                    if !map.next_value_seed(Section::Components(scratch, project, steps, id))? {
+                        return reject_map(map, false);
                     }
                 }
             }
-            Self::Components(scratch, project, schema, id) => {
-                while let Some(name) = map.next_key::<&str>()? {
+            Self::Components(scratch, project, steps, id) => {
+                while let Some(source) = map.next_key::<&str>()? {
+                    let name = rename_component(source, steps);
                     let Some(columns) = scratch.types.get_mut(name) else {
-                        return Ok(false);
+                        return reject_map(map, true);
                     };
-                    if !schema.components.contains(name)
+                    if !columns.declared
                         || columns.members.len() == columns.members.capacity()
                         || columns.members.last() == Some(&id)
                     {
-                        return Ok(false);
+                        return reject_map(map, true);
                     }
                     columns.members.push(id);
                     let Some(definition) = project.components.get(name) else {
-                        return Ok(false);
+                        return reject_map(map, true);
                     };
-                    if !map.next_value_seed(Section::Fields(columns, definition))? {
-                        return Ok(false);
+                    if !map.next_value_seed(Section::Fields(columns, definition, steps, source))? {
+                        return reject_map(map, false);
                     }
                 }
             }
-            Self::Fields(columns, definition) => {
-                for (name, field) in &definition.fields {
-                    if map.next_key::<&str>()? != Some(name.as_str())
-                        || columns.values.len() == columns.values.capacity()
-                    {
-                        return Ok(false);
+            Self::Fields(columns, definition, steps, component) => {
+                let width = definition.fields.len();
+                // The project limits each component to 32 fields. Reserve room
+                // for one row in the existing columns and keep source names on
+                // the stack while checking migration collisions.
+                let mut seen = [""; 32];
+                if width > seen.len() || width > columns.values.capacity() - columns.values.len() {
+                    return reject_map(map, false);
+                }
+                let start = columns.values.len();
+                for field in definition.fields.values() {
+                    match field.kind {
+                        crate::FieldType::Number | crate::FieldType::Boolean => {
+                            columns.values.push(field.default.clone());
+                        }
+                        _ => return reject_map(map, false),
                     }
+                }
+                let mut count = 0;
+                while let Some(source) = map.next_key::<&str>()? {
+                    let name = rename_field(component, source, steps);
+                    if count == seen.len() || seen[..count].contains(&name) {
+                        return reject_map(map, true);
+                    }
+                    seen[count] = name;
+                    count += 1;
+                    let Some((index, (_, field))) = definition
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (key, _))| key.as_str() == name)
+                    else {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    };
                     let value = match field.kind {
                         crate::FieldType::Number => Value::Number(map.next_value()?),
                         crate::FieldType::Boolean => Value::Bool(map.next_value()?),
-                        _ => return Ok(false),
+                        _ => unreachable!("selected field kinds validated before the row"),
                     };
                     if field.validate_value(&value).is_err() {
-                        return Ok(false);
+                        return reject_map(map, false);
                     }
-                    columns.values.push(value);
+                    columns.values[start + index] = value;
                 }
-                return Ok(map.next_key::<&str>()?.is_none());
             }
             Self::Spawn(mut state) => {
                 if map.next_key::<&str>()? != Some("prefab") {

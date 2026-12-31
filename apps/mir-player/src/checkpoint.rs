@@ -679,7 +679,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress", "external_pair", "external_damaged_pair", "external_formatted_pair", "external_formatted_damaged_pair", "external_named_pair"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -693,18 +693,22 @@ mod tests {
                     .output()
                     .unwrap();
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                let external = mode.starts_with("external_");
-                let restores = if external { 1 } else { 2 };
+                let restore_only = mode.starts_with("external_") && mode != "external_named_pair";
+                let restores = if restore_only { 1 } else { 2 };
                 let restore = format!("MIR allocation audit restore samples={restores} calls=0 bytes=0");
                 assert!(
                     output.status.success()
-                        && (external || stdout.lines().any(|l| l == "MIR allocation audit save samples=1 calls=0 bytes=0"))
+                        && (restore_only || stdout.lines().any(|l| l == "MIR allocation audit save samples=1 calls=0 bytes=0"))
                         && stdout.lines().any(|l| l == restore),
                     "{mode}: {output:?}"
                 );
             }
             return;
         };
+        if mode == "external_named_pair" {
+            audit_named_replay();
+            return;
+        }
         if mode.starts_with("external_") {
             audit_first_external_pair(mode.contains("damaged"), mode.contains("formatted"));
             return;
@@ -800,6 +804,50 @@ mod tests {
         if matches!(mode.as_str(), "variables" | "schema") {
             assert_eq!(live.game_variable(id), Some(3.5));
         }
+    }
+
+    #[cfg(feature = "allocation-audit")]
+    fn audit_named_replay() {
+        use crate::allocation_audit::{self, Scope, Stage};
+        use mir_engine::runtime::Input;
+
+        let mut project = Project::new("Named replay".into(), "empty").unwrap();
+        project.settings.bindings.add("문열기").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+
+        let mut trace = Trace::default();
+        let mut source = Runtime::new(&project).unwrap();
+        for index in 0..2 {
+            let input = Input { actions: vec!["문열기".into()], ..Input::default() };
+            trace.record(Action::Tick(input.clone())).unwrap();
+            source.step(1. / 60., input);
+            let bytes = checkpoint::encode(&slot.game, index as u64 + 1, &trace, &source).unwrap();
+            fs::write(slot.path(index), reformat_replay(&bytes)).unwrap();
+        }
+        let expected = checkpoint::state_hash(&source).unwrap();
+        allocation_audit::start();
+        {
+            let _scope = Scope::enter(Stage::Restore);
+            assert!(slot.restore_published(&project, &mut live));
+            assert_eq!(slot.last, Some((1, 2)));
+        }
+        {
+            let _scope = Scope::enter(Stage::Save);
+            slot.save(&live).unwrap();
+        }
+        {
+            let _scope = Scope::enter(Stage::Restore);
+            assert!(slot.restore_published(&project, &mut live));
+        }
+        allocation_audit::finish().unwrap();
+        drop(slot);
+        let (reopened, runtime) = Slot::open(dir.path().into(), &project).unwrap();
+        assert_eq!(reopened.last, Some((0, 3)));
+        assert_eq!(checkpoint::state_hash(&runtime.unwrap()).unwrap(), expected);
     }
 
     #[cfg(feature = "allocation-audit")]

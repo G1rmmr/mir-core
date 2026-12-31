@@ -11,6 +11,7 @@ struct Variables<'a> {
     steps: &'a [crate::save::Migration],
     schema: &'a crate::save::Schema,
     destination: Option<&'a mut BTreeMap<Uuid, f64>>,
+    keys: &'a mut Vec<Uuid>,
 }
 
 impl<'de> DeserializeSeed<'de> for Variables<'_> {
@@ -29,24 +30,30 @@ impl<'de> Visitor<'de> for Variables<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
-        for id in &self.schema.variables {
+        self.keys.clear();
+        if self.keys.capacity() < self.schema.variables.len() {
+            return Ok(false);
+        }
+        for _ in &self.schema.variables {
             let Some((mut key, value)) = map.next_entry::<Uuid, f64>()? else {
                 return Ok(false);
             };
             for step in self.steps {
                 key = step.rename_variables.get(&key).copied().unwrap_or(key);
             }
-            if key != *id || !crate::gameplay::valid_value(value) {
+            if !self.schema.variables.contains(&key) || !crate::gameplay::valid_value(value) {
                 return Ok(false);
             }
+            self.keys.push(key);
             if let Some(values) = &mut self.destination {
-                let Some(slot) = values.get_mut(id) else {
+                let Some(slot) = values.get_mut(&key) else {
                     return Ok(false);
                 };
                 *slot = value;
             }
         }
-        Ok(map.next_key::<&str>()?.is_none())
+        self.keys.sort_unstable();
+        Ok(self.keys.iter().eq(&self.schema.variables) && map.next_key::<&str>()?.is_none())
     }
 }
 
@@ -189,6 +196,7 @@ struct Snapshot<'a> {
     project: &'a Project,
     scratch: &'a mut super::super::progress::Scratch,
     target: Option<(&'a mut ReplayWorld, &'a Runtime)>,
+    keys: &'a mut Vec<Uuid>,
 }
 
 impl<'de> Visitor<'de> for Snapshot<'_> {
@@ -229,11 +237,10 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
         let steps = &schema.migrations[schema.migrations.partition_point(|m| m.from < from)..];
         if from == 0
             || schema.version.checked_sub(from) != Some(steps.len() as u32)
-            || steps.iter().enumerate().any(|(i, step)| {
-                step.from != from + i as u32
-                    || !step.rename_components.is_empty()
-                    || !step.rename_fields.is_empty()
-            })
+            || steps
+                .iter()
+                .enumerate()
+                .any(|(i, step)| step.from != from + i as u32)
         {
             return Ok(None);
         }
@@ -258,6 +265,7 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
             steps,
             schema,
             destination: world.as_deref_mut().map(|w| &mut w.gameplay.values),
+            keys: self.keys,
         })? {
             return Ok(None);
         }
@@ -274,7 +282,7 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
         let Some(next_id) =
             self.scratch
                 .objects
-                .read(&mut map, project, schema, world.as_deref_mut())?
+                .read(&mut map, project, schema, steps, world.as_deref_mut())?
         else {
             return Ok(None);
         };
@@ -332,6 +340,7 @@ impl Encoder {
             project,
             target,
             scratch: &mut self.progress.as_mut()?.scratch,
+            keys: &mut self.table_keys,
         };
         if !verify_envelope(&self.output, &mut self.payload)? {
             return None;
@@ -367,6 +376,167 @@ mod tests {
     use crate::gameplay::Variable;
     use crate::runtime::checkpoint::{Trace, restore};
     use serde_json::json;
+
+    #[test]
+    fn variable_renames_can_reverse_uuid_order() {
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let mut project = Project::new("Migrated variables".into(), "empty").unwrap();
+        for (id, name) in [(first, "first"), (second, "second")] {
+            project.settings.game_variables.insert(
+                id,
+                Variable {
+                    name: name.into(),
+                    initial: 0.,
+                },
+            );
+        }
+        project.settings.save = Some(
+            serde_json::from_value(json!({"version": 1, "variables": [first, second]})).unwrap(),
+        );
+        let mut old_world = Runtime::new(&project).unwrap();
+        old_world.gameplay.values.insert(first, 17.);
+        old_world.gameplay.values.insert(second, 29.);
+        let bytes = Encoder::new(&project)
+            .encode("", 3, &Trace::default(), &old_world)
+            .unwrap()
+            .to_vec();
+        let first_var = project.settings.game_variables.remove(&first).unwrap();
+        let second_var = project.settings.game_variables.remove(&second).unwrap();
+        project.settings.game_variables.insert(fourth, first_var);
+        project.settings.game_variables.insert(third, second_var);
+        project.settings.save = Some(
+            serde_json::from_value(json!({
+                "version": 2,
+                "variables": [third, fourth],
+                "migrations": [{"from": 1, "rename_variables": {
+                    (first.to_string()): fourth, (second.to_string()): third
+                }}]
+            }))
+            .unwrap(),
+        );
+        let mut live = Runtime::new(&project).unwrap();
+        live.gameplay.values.insert(third, 99.);
+        live.gameplay.values.insert(fourth, 88.);
+        live.prepare_deployment().unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let measured = allocation_counter::measure(|| {
+            encoder.read_slot(bytes.as_slice()).unwrap();
+            assert_eq!(encoder.schema_generation(&project), Some(3));
+            assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        assert_eq!(live.game_variable(third), Some(29.));
+        assert_eq!(live.game_variable(fourth), Some(17.));
+    }
+
+    #[test]
+    fn renamed_component_fields_restore_in_prepared_world_and_reopen() {
+        const OLD: &str = "OldStats";
+        const NEW: &str = "NewStats";
+        let mut project = Project::new("Migrated components".into(), "empty").unwrap();
+        let old_fields = json!({
+            "a_old": {"type": "number", "default": 0},
+            "z_old": {"type": "number", "default": 0},
+            "retired": {"type": "boolean", "default": false}
+        });
+        project.components.insert(
+            OLD.into(),
+            serde_json::from_value(json!({ "fields": old_fields })).unwrap(),
+        );
+        let mut entity = crate::Entity::empty("Stats", [0.; 3]);
+        entity.components = serde_json::from_value(json!({
+            OLD: {"a_old": 12, "z_old": 34, "retired": true},
+        }))
+        .unwrap();
+        let id = entity.id;
+        project.scene.entities.push(entity);
+        project.settings.save =
+            Some(serde_json::from_value(json!({"version": 1, "components": [OLD]})).unwrap());
+        let old_world = Runtime::new(&project).unwrap();
+        let bytes = Encoder::new(&project)
+            .encode("", 3, &Trace::default(), &old_world)
+            .unwrap()
+            .to_vec();
+
+        project.components.remove(OLD);
+        project.components.insert(
+            NEW.into(),
+            serde_json::from_value(json!({
+                "fields": {
+                    "a_new": {"type": "number", "default": 0},
+                    "z_new": {"type": "number", "default": 0},
+                    "new_field": {"type": "number", "default": 5}
+                }
+            }))
+            .unwrap(),
+        );
+        project.scene.entities.last_mut().unwrap().components =
+            serde_json::from_value(json!({NEW: {"a_new": 1, "z_new": 2, "new_field": 0}})).unwrap();
+        project.settings.save = Some(
+            serde_json::from_value(json!({
+                "version": 3,
+                "components": [NEW],
+                "migrations": [
+                    {"from": 1, "rename_components": {OLD: "Intermediate"},
+                     "rename_fields": {"Intermediate": {"a_old": "z_mid", "z_old": "a_mid"}}},
+                    {"from": 2, "rename_components": {"Intermediate": NEW},
+                     "rename_fields": {NEW: {"z_mid": "z_new", "a_mid": "a_new"}}}
+                ]
+            }))
+            .unwrap(),
+        );
+        let verify = |world: &Runtime| {
+            let handle = world.resolve(id).unwrap();
+            assert_eq!(world.components.number(handle, NEW, "z_new"), Some(12.));
+            assert_eq!(world.components.number(handle, NEW, "a_new"), Some(34.));
+            assert_eq!(world.components.number(handle, NEW, "new_field"), Some(5.));
+        };
+        let (_, _, cold) = restore(&project, "", &bytes).unwrap();
+        verify(&cold);
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let mut encoder = Encoder::new(&project);
+        encoder.prepare_worlds(&live);
+        let measured = allocation_counter::measure(|| {
+            encoder.read_slot(bytes.as_slice()).unwrap();
+            assert_eq!(encoder.schema_generation(&project), Some(3));
+            assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        eprintln!("component_migration {measured:?}");
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        verify(&live);
+
+        // A source field with the same intermediate name as the renamed field
+        // must fail before committing, including on repeated restores.
+        let mut envelope: super::super::Envelope = serde_json::from_slice(&bytes).unwrap();
+        envelope.payload = envelope.payload.replace("\"retired\":true", "\"z_mid\":88");
+        envelope.sha256 = super::super::sha(envelope.payload.as_bytes());
+        let collision = serde_json::to_vec(&envelope).unwrap();
+        assert!(restore(&project, "", &collision).is_err());
+        let measured = allocation_counter::measure(|| {
+            encoder.read_slot(collision.as_slice()).unwrap();
+            assert_eq!(encoder.schema_generation(&project), None);
+            assert!(!spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        });
+        assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        verify(&live);
+
+        encoder.read_slot(bytes.as_slice()).unwrap();
+        assert!(spare.try_schema_progress(&project, 3, &mut live, &mut encoder));
+        let saved = encoder.encode("", 4, &Trace::default(), &live).unwrap();
+        assert_eq!(
+            saved,
+            Encoder::new(&project)
+                .encode("", 4, &Trace::default(), &cold)
+                .unwrap()
+        );
+        let (generation, _, reopened) = restore(&project, "", saved).unwrap();
+        assert_eq!(generation, 4);
+        verify(&reopened);
+    }
 
     #[test]
     fn current_schema_round_trips_selected_state_without_leaking_the_previous_world() {
