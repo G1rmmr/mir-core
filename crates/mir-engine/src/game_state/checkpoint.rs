@@ -31,6 +31,7 @@ pub(crate) fn read_records(
         project,
         destination,
         keys: Some(keys),
+        steps: &[],
     };
     matches!(decoder.deserialize_map(reader), Ok(true)) && decoder.end().is_ok()
 }
@@ -38,16 +39,19 @@ pub(crate) fn read_records(
 pub(crate) fn read_selected_tables<'de, A: MapAccess<'de>>(
     map: &mut A,
     project: &Project,
+    steps: &[crate::save::Migration],
     destination: Option<&mut State>,
 ) -> Result<bool, A::Error> {
     map.next_value_seed(Map(Tables {
         project,
         destination,
         keys: None,
+        steps,
     }))
 }
 
 struct Tables<'a> {
+    steps: &'a [crate::save::Migration],
     project: &'a Project,
     destination: Option<&'a mut State>,
     // v4 preserves physical slots. v6 only stores occupied rows in UUID order.
@@ -69,10 +73,16 @@ impl<'de> Visitor<'de> for Tables<'_> {
             {
                 continue;
             }
+            let Some(source) = map.next_key::<Uuid>()? else {
+                return Ok(false);
+            };
+            let renamed = self.steps.iter().fold(source, |key, step| {
+                step.rename_tables.get(&key).copied().unwrap_or(key)
+            });
             if table.fields.is_empty()
                 || table.fields.len() > MAX_FIELDS
                 || usize::from(table.capacity) * table.fields.len() > MAX_CELLS
-                || map.next_key::<Uuid>()? != Some(*id)
+                || renamed != *id
             {
                 return Ok(false);
             }
@@ -90,7 +100,12 @@ impl<'de> Visitor<'de> for Tables<'_> {
             let valid = if let Some(keys) = self.keys.as_deref_mut() {
                 map.next_value_seed(Map(Records { table, rows, keys }))?
             } else {
-                map.next_value_seed(Map(SelectedRows { table, rows }))?
+                map.next_value_seed(Map(SelectedRows {
+                    table,
+                    rows,
+                    source,
+                    steps: self.steps,
+                }))?
             };
             if !valid {
                 return Ok(false);
@@ -183,6 +198,8 @@ fn field_order(table: &Table) -> [usize; MAX_FIELDS] {
     fields
 }
 struct SelectedRows<'a> {
+    source: Uuid,
+    steps: &'a [crate::save::Migration],
     table: &'a Table,
     rows: Option<&'a mut Rows>,
 }
@@ -211,7 +228,13 @@ impl<'de> Visitor<'de> for SelectedRows<'_> {
                 rows.keys[row] = id;
                 &mut rows.cells[row * width..(row + 1) * width]
             });
-            if !map.next_value_seed(Map(SelectedFields(self.table, &order[..width], dest)))? {
+            if !map.next_value_seed(Map(SelectedFields {
+                table: self.table,
+                order: &order[..width],
+                cells: dest,
+                source: self.source,
+                steps: self.steps,
+            }))? {
                 return Ok(false);
             }
             row += 1;
@@ -219,22 +242,40 @@ impl<'de> Visitor<'de> for SelectedRows<'_> {
         Ok(true)
     }
 }
-struct SelectedFields<'a>(&'a Table, &'a [usize], Option<&'a mut [Value]>);
+struct SelectedFields<'a> {
+    table: &'a Table,
+    order: &'a [usize],
+    cells: Option<&'a mut [Value]>,
+    source: Uuid,
+    steps: &'a [crate::save::Migration],
+}
 impl<'de> Visitor<'de> for SelectedFields<'_> {
     type Value = bool;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ordered typed fields")
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
-        for &column in self.1 {
-            let field = &self.0.fields[column];
+        for &column in self.order {
+            let field = &self.table.fields[column];
             let Some((id, value)) = map.next_entry::<Uuid, Value>()? else {
                 return Ok(false);
             };
+            let mut table = self.source;
+            let mut id = id;
+            for step in self.steps {
+                table = step.rename_tables.get(&table).copied().unwrap_or(table);
+                if let Some(&new) = step
+                    .rename_columns
+                    .get(&table)
+                    .and_then(|rules| rules.get(&id))
+                {
+                    id = new;
+                }
+            }
             if field.id != id || !field.default.accepts(value) {
                 return Ok(false);
             }
-            if let Some(cells) = &mut self.2 {
+            if let Some(cells) = &mut self.cells {
                 cells[column] = value;
             }
         }
@@ -402,6 +443,7 @@ mod tests {
                 project: &project,
                 destination: Some(&mut target),
                 keys: None,
+                steps: &[],
             };
             let mut d = serde_json::Deserializer::from_slice(&bytes);
             assert!(d.deserialize_map(reader).unwrap());

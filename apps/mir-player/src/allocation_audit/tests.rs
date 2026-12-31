@@ -175,7 +175,7 @@ fn allocator_controls_vm_callbacks() {
 
     const CASE: &str = "MIR_VM_AUDIT_CASE";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["normal", "trap", "nested", "oob", "fuel"] {
+        for case in ["normal", "trap", "nested", "oob", "fuel", "timer"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", thread::current().name().unwrap(), "--nocapture", "--test-threads=1"])
                 .env(CASE, case)
@@ -192,11 +192,23 @@ fn allocator_controls_vm_callbacks() {
         "nested" => "call $helper",
         "oob" => "i32.const 65536 i32.load drop",
         "fuel" => "loop br 0 end",
+        // Explicit probe for a host error, separate from guest trap controls.
+        "host" => "i32.const 32 call $state drop",
+        "timer" => "i32.const 0 i32.const 7 i64.const 0 i64.const 0 call $timer drop",
         _ => panic!("unknown VM audit case"),
     };
+    let host = if case == "host" {
+        r#"(import "mir_v1" "state" (func $state (param i32) (result f64)))"#
+    } else if case == "timer" {
+        r#"(import "mir_v2" "timer_remaining" (func $timer (param i32 i32 i64 i64) (result i64)))"#
+    } else {
+        ""
+    };
     let wasm = format!(r#"(module
+        {host}
         (import "mir_v2" "position" (func (param i64 i64 i32) (result f32)))
         (memory (export "memory") 1)
+        (data (i32.const 0) "missing")
         (func $helper unreachable)
         (func (export "mir_fixed_update") (param f32 f32 f32 i32) {body}))"#);
     let mut project = Project::new("VM audit".into(), "empty").unwrap();
@@ -217,5 +229,11 @@ fn allocator_controls_vm_callbacks() {
     }
     let result = super::finish();
     assert_eq!(live.diagnostics.len(), if case == "normal" { 0 } else { 4 });
+    if case == "timer" {
+        assert!(live.diagnostics.iter().any(|d| d.message.contains("Unknown timer: missing")));
+    }
+    if case == "host" {
+        assert!(live.diagnostics.iter().any(|d| d.message.contains("Script state slots")));
+    }
     result.unwrap();
 }

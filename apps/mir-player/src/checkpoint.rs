@@ -611,7 +611,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables", "schema", "table", "routing", "transition", "routed_progress"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "schema_table", "routing", "transition", "routed_progress"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -647,17 +647,27 @@ mod tests {
                 "version": 1, "variables": [id]
             })).unwrap());
         }
-        if mode == "table" {
+        let cell = mir_engine::game_state::Address {
+            table: id,
+            row: uuid::Uuid::new_v4(),
+            field: uuid::Uuid::new_v4(),
+        };
+        if matches!(mode.as_str(), "table" | "schema_table") {
             use mir_engine::game_state::{Field, Table, Value};
+            if mode == "schema_table" {
+                project.settings.save = Some(serde_json::from_value(serde_json::json!({
+                    "version": 1, "tables": [id]
+                })).unwrap());
+            }
             project.settings.state_tables.insert(id, Table {
                 name: "Inventory".into(),
                 capacity: 1,
                 fields: vec![Field {
-                    id: uuid::Uuid::new_v4(),
+                    id: cell.field,
                     name: "Count".into(),
                     default: Value::Integer(7),
                 }],
-                initial_rows: std::collections::BTreeSet::from([uuid::Uuid::new_v4()]),
+                initial_rows: std::collections::BTreeSet::from([cell.row]),
             });
         }
         let transition = matches!(mode.as_str(), "transition" | "routed_progress");
@@ -708,6 +718,9 @@ mod tests {
         allocation_audit::finish().unwrap();
         if transition {
             assert_eq!(live.active_scene().id, id);
+        }
+        if matches!(mode.as_str(), "table" | "schema_table") {
+            assert_eq!(live.game_state(cell), Some(mir_engine::game_state::Value::Integer(7)));
         }
         if matches!(mode.as_str(), "variables" | "schema") {
             assert_eq!(live.game_variable(id), Some(3.5));

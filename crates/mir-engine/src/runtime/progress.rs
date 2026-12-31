@@ -1,6 +1,7 @@
 //! Versioned progress snapshots. Constructing a snapshot or restoring one runs no script.
 
 pub(super) mod cursors;
+mod objects;
 use super::Runtime;
 use crate::{ComponentValues, Project, Transform, game_state::SavedRows, save::Schema};
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,7 @@ impl Serialize for SelectedVariables<'_> {
 // nodes or copying names during the save.
 #[derive(Default)]
 pub(super) struct Scratch {
+    pub(super) objects: objects::Scratch,
     entities: Vec<Uuid>,
     systems: Vec<usize>,
     reached: Vec<(Uuid, Uuid)>,
@@ -81,7 +83,8 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub(super) fn prepare(&mut self, runtime: &Runtime) {
+    pub(super) fn prepare(&mut self, runtime: &Runtime, schema: &Schema) {
+        self.objects.prepare(runtime, schema);
         self.entities.clear();
         self.systems.clear();
         self.reached.clear();
@@ -495,6 +498,56 @@ mod tests {
     use crate::{Entity, Prefab};
     use serde_json::json;
 
+    // The owned loader remains the compatibility oracle. Measure the player’s
+    // generation check and restore together after deployment, including reuse.
+    fn measured_restore(
+        case: &str,
+        project: &Project,
+        game: &str,
+        bytes: &[u8],
+    ) -> (u64, checkpoint::Trace, Runtime) {
+        let (generation, trace, reference) = checkpoint::restore(project, game, bytes).unwrap();
+        let mut live = Runtime::new(project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = checkpoint::ReplayWorld::prepare(project).unwrap().unwrap();
+        let mut encoder = checkpoint::Encoder::new(project);
+        encoder.prepare_worlds(&live);
+        let expected = encoder
+            .encode(game, generation, &trace, &reference)
+            .unwrap()
+            .to_vec();
+        for attempt in 0..3 {
+            encoder.read_slot(bytes).unwrap();
+            let sample = allocation_counter::measure(|| {
+                assert_eq!(encoder.schema_generation(project), Some(generation));
+                assert!(spare.try_schema_progress(project, generation, &mut live, &mut encoder));
+            });
+            if attempt == 0 {
+                println!(
+                    "MIR allocation audit {case} samples=1 calls={} bytes={}",
+                    sample.count_total, sample.bytes_total
+                );
+            }
+            assert_eq!(
+                encoder.encode(game, generation, &trace, &live).unwrap(),
+                expected
+            );
+            assert_eq!(
+                sample.count_total, 0,
+                "{case} attempt {attempt}: {sample:?}"
+            );
+        }
+        // A generation mismatch is detected after decoding the entire save.
+        // Even a populated spare must leave the running world untouched.
+        let mut untouched = Runtime::new(project).unwrap();
+        untouched.prepare_deployment().unwrap();
+        let before = checkpoint::state_hash(&untouched).unwrap();
+        encoder.read_slot(bytes).unwrap();
+        assert!(!spare.try_schema_progress(project, generation + 1, &mut untouched, &mut encoder));
+        assert_eq!(checkpoint::state_hash(&untouched).unwrap(), before);
+        (generation, trace, live)
+    }
+
     #[test]
     fn progress_migrates_after_many_ticks_and_preserves_only_declared_data() {
         let mut project = Project::new("Progress".into(), "empty").unwrap();
@@ -574,7 +627,7 @@ mod tests {
         );
         let build = checkpoint::game_id(&later).unwrap();
         assert_ne!(build, checkpoint::game_id(&project).unwrap());
-        let (generation, _, restored) = checkpoint::restore(&later, &build, bytes).unwrap();
+        let (generation, _, restored) = measured_restore("migration", &later, &build, bytes);
         assert_eq!(generation, 3);
         assert_eq!(restored.game_variable(new), Some(7.));
         assert_eq!(restored.game_variable(transient), Some(0.));
@@ -586,6 +639,22 @@ mod tests {
             }),
             Some(Value::Integer(4))
         );
+        // Selecting an additional variable changes the layout. Keep the
+        // compatibility reader's default rather than consuming a partial row.
+        let mut expanded = later.clone();
+        expanded
+            .settings
+            .save
+            .as_mut()
+            .unwrap()
+            .variables
+            .insert(transient);
+        let mut reader = checkpoint::Encoder::new(&expanded);
+        reader.read_slot(bytes).unwrap();
+        assert_eq!(reader.schema_generation(&expanded), None);
+        let (_, _, fallback) = checkpoint::restore(&expanded, "", bytes).unwrap();
+        assert_eq!(fallback.game_variable(new), Some(7.));
+        assert_eq!(fallback.game_variable(transient), Some(0.));
         later.settings.save.as_mut().unwrap().migrations.clear();
         assert!(
             matches!(checkpoint::restore(&later, "", bytes), Err(error) if error.contains("No save migration"))
@@ -678,7 +747,7 @@ mod tests {
         let bytes = encoder
             .encode("", 1, &checkpoint::Trace::default(), &runtime)
             .unwrap();
-        let (_, _, mut restored) = checkpoint::restore(&project, "", bytes).unwrap();
+        let (_, _, mut restored) = measured_restore("prefab", &project, "", bytes);
         restored.prepare_deployment().unwrap();
         restored.step(1. / 60., Input::default());
         let handle = restored.resolve(root).unwrap();
@@ -849,7 +918,7 @@ mod tests {
         let bytes = encoder
             .encode("", 1, &checkpoint::Trace::default(), &runtime)
             .unwrap();
-        let (_, _, restored) = checkpoint::restore(&project, "", bytes).unwrap();
+        let (_, _, restored) = measured_restore("component", &project, "", bytes);
         assert!(
             restored
                 .components

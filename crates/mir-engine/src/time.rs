@@ -193,7 +193,11 @@ pub struct Ident {
 impl Ident {
     /// Makes an identifier from `name`; fails when `name` is not a valid identifier.
     pub fn new(name: &str) -> Result<Self, String> {
-        validate_identifier(name)?;
+        Self::try_name(name).map_err(String::from)
+    }
+
+    pub(crate) fn try_name(name: &str) -> Result<Self, &'static str> {
+        crate::scene::validate_identifier_ref(name)?;
         let mut bytes = [0; 64];
         bytes[..name.len()].copy_from_slice(name.as_bytes());
         Ok(Self {
@@ -519,25 +523,32 @@ pub(crate) fn arity(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TweenValueError {
+    #[error("tween length must be 1 to {MAX_TIME_TICKS} ticks")]
+    Length,
+    #[error("tween values must be finite and within {0} to {1}")]
+    Range(f32, f32),
+    #[error("a rotation quaternion must not be zero")]
+    ZeroRotation,
+}
+
 /// Checks the tween's length and values against what its target accepts.
-pub(crate) fn check_values(spec: &TweenSpec, arity: Arity) -> Result<(), String> {
+pub(crate) fn check_values(spec: &TweenSpec, arity: Arity) -> Result<(), TweenValueError> {
     if !(1..=MAX_TIME_TICKS).contains(&spec.ticks) {
-        return Err(format!("tween length must be 1 to {MAX_TIME_TICKS} ticks"));
+        return Err(TweenValueError::Length);
     }
     for values in std::iter::once(spec.to).chain(spec.from) {
         if !values[..arity.count]
             .iter()
             .all(|v| v.is_finite() && (arity.min..=arity.max).contains(v))
         {
-            return Err(format!(
-                "tween values must be finite and within {} to {}",
-                arity.min, arity.max
-            ));
+            return Err(TweenValueError::Range(arity.min, arity.max));
         }
         if arity.count == 4 && arity.min == -1. {
             let length: f32 = values.iter().map(|v| v * v).sum();
             if length < 1e-6 {
-                return Err("a rotation quaternion must not be zero".into());
+                return Err(TweenValueError::ZeroRotation);
             }
         }
     }
@@ -599,7 +610,7 @@ pub fn validate_tween(project: &Project, scene: &Scene, spec: &TweenSpec) -> Res
     }
     let arity = arity(&spec.target, project.settings.two_dimensional, field)
         .ok_or_else(|| "only number, vec2 and color component fields can be tweened".to_owned())?;
-    check_values(spec, arity)
+    check_values(spec, arity).map_err(|e| e.to_string())
 }
 
 /// Checks the project's timer definitions: unique non-nil IDs, unique identifier names,

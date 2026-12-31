@@ -697,6 +697,33 @@ impl Components {
             .collect()
     }
     /// The engine validates the entire returned record before committing any field.
+    pub(super) fn saved_capacity(&self, name: &str) -> Option<(usize, usize)> {
+        let table = self.tables.get(name)?;
+        Some((table.members.dense_capacity(), table.fields.len()))
+    }
+
+    // Values arrive in the same sorted field order as the column map.
+    pub(super) fn restore_selected(
+        &mut self,
+        handle: EntityId,
+        name: &str,
+        fields: &[Value],
+    ) -> Option<bool> {
+        let table = self.tables.get_mut(name)?;
+        if fields.len() != table.fields.len() {
+            return None;
+        }
+        let inserting = table.members.index_of(handle).is_none();
+        if inserting {
+            table.members.insert(handle, ()).ok()?;
+        }
+        let row = table.members.index_of(handle)?;
+        for (column, value) in table.fields.values_mut().zip(fields) {
+            column.write(row, value, inserting);
+        }
+        Some(inserting)
+    }
+
     pub fn replace(
         &mut self,
         handle: EntityId,

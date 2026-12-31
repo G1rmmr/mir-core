@@ -1350,6 +1350,10 @@ impl Default for Sound2D {
 }
 /// Checks a sound asset path: at most 1024 bytes of `/`-separated, non-empty components of at most 255 bytes without leading dots, backslashes, colons or control characters, ending in a wav, ogg, mp3 or flac extension.
 pub fn validate_sound_path(path: &str) -> Result<(), String> {
+    validate_sound_path_ref(path).map_err(String::from)
+}
+
+pub(crate) fn validate_sound_path_ref(path: &str) -> Result<(), &'static str> {
     let mut parts = path.split('/');
     if path.len() > 1024
         || !parts.all(|p| {
@@ -1365,7 +1369,7 @@ pub fn validate_sound_path(path: &str) -> Result<(), String> {
                 .any(|e| ext.eq_ignore_ascii_case(e))
         })
     {
-        return Err("Invalid sound asset path".into());
+        return Err("Invalid sound asset path");
     }
     Ok(())
 }
@@ -2297,12 +2301,16 @@ pub struct SystemDefinition {
 
 /// Checks that a name starts with an ASCII letter, contains only ASCII letters, digits and underscores, and is at most 64 bytes.
 pub fn validate_identifier(name: &str) -> Result<(), String> {
+    validate_identifier_ref(name).map_err(String::from)
+}
+
+pub(crate) fn validate_identifier_ref(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.len() > 64
         || !name.as_bytes()[0].is_ascii_alphabetic()
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
-        return Err("Names must start with an ASCII letter and contain only letters, numbers or underscores (max 64)".into());
+        return Err("Names must start with an ASCII letter and contain only letters, numbers or underscores (max 64)");
     }
     Ok(())
 }

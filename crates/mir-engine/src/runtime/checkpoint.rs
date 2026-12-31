@@ -580,7 +580,7 @@ impl Encoder {
     /// remains available to hosts that do not cache all worlds.
     pub fn prepare_worlds(&mut self, runtime: &Runtime) {
         if let Some(source) = &mut self.progress {
-            source.scratch.prepare(runtime);
+            source.scratch.prepare(runtime, &source.schema);
             return;
         }
         if runtime.gameplay.save_game_progress {

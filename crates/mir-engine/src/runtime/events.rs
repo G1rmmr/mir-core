@@ -502,6 +502,14 @@ pub(crate) struct UserEmitter {
     callback_emits: usize,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EmitError {
+    #[error("A callback may emit at most {MAX_USER_EMITS_PER_CALLBACK} user events")]
+    Limit,
+    #[error("User event buffers were not prepared")]
+    Unprepared,
+}
+
 impl UserEmitter {
     /// Takes a restore point and starts a callback's emit count.
     pub(crate) fn mark(&mut self) -> UserMark {
@@ -534,15 +542,13 @@ impl UserEmitter {
         schema: &UserSchema,
         event: u16,
         target: Option<Uuid>,
-    ) -> Result<(), String> {
+    ) -> Result<(), EmitError> {
         if self.callback_emits == MAX_USER_EMITS_PER_CALLBACK {
-            return Err(format!(
-                "A callback may emit at most {MAX_USER_EMITS_PER_CALLBACK} user events"
-            ));
+            return Err(EmitError::Limit);
         }
         let (_, fields) = &schema.events[usize::from(event)];
         if self.staged.len() < schema.staged_slots {
-            return Err("User event buffers were not prepared".into());
+            return Err(EmitError::Unprepared);
         }
         self.callback_emits += 1;
         let mut items = crate::MAX_EVENT_FIELDS;
@@ -626,7 +632,7 @@ impl UserEmitter {
 
     /// Queues the pending event from `sender`. Returns `false` and counts a drop when the
     /// tick's event or payload budget is full.
-    pub(crate) fn send(&mut self, sender: Uuid) -> Result<bool, String> {
+    pub(crate) fn send(&mut self, sender: Uuid) -> Result<bool, &'static str> {
         let pending = self.pending.take().ok_or("No user event was started")?;
         let staged = &self.staged[..pending.fields];
         let slot_bytes = std::mem::size_of::<UserValue>();

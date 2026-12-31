@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/mir-compiler", "crates/mir-project", "crates/mir-mcp-core", "crates/mir-engine", "crates/mir-fxc", "crates/mir-native-io", "crates/mir-editor-core", "crates/mir-script", "apps/mir-cli", "apps/mir-web-runtime", "apps/mir-player", "apps/mir-server"]
-exclude = ["vendor/wasmtime", "compat/fontdb", "examples/headless-runner", "vendor/cpal", "vendor/wgpu/wgpu", "vendor/wgpu/wgpu-core", "vendor/wgpu/wgpu-hal", "vendor/rapier2d", "vendor/parry2d", "vendor/rayon-core", "vendor/winit"]
+exclude = ["vendor/wasmi", "vendor/wasmtime", "compat/fontdb", "examples/headless-runner", "vendor/cpal", "vendor/wgpu/wgpu", "vendor/wgpu/wgpu-core", "vendor/wgpu/wgpu-hal", "vendor/rapier2d", "vendor/parry2d", "vendor/rayon-core", "vendor/winit"]
 resolver = "2"
 
 [workspace.package]
@@ -33,6 +33,7 @@ debug = 1
 opt-level = 2
 
 [patch.crates-io]
+wasmi = { path = "vendor/wasmi" }
 wasmtime = { path = "vendor/wasmtime" }
 fontdb = { path = "compat/fontdb" }
 cpal = { path = "vendor/cpal" }

@@ -1,5 +1,5 @@
-//! Canonical, current-schema saves can populate a spare world directly. Older
-//! versions and layouts that require migration stay with the compatibility reader.
+//! Stream canonical saves into an idle world. Layout changes outside the
+//! supported rename sequence fall back to the owned compatibility reader.
 use super::{
     Encoder, Project, ReplayWorld, Runtime, SAVE_VERSION, Uuid, external::verify_envelope,
 };
@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 struct Variables<'a> {
+    steps: &'a [crate::save::Migration],
     schema: &'a crate::save::Schema,
     destination: Option<&'a mut BTreeMap<Uuid, f64>>,
 }
@@ -29,12 +30,13 @@ impl<'de> Visitor<'de> for Variables<'_> {
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
         for id in &self.schema.variables {
-            let Some((key, value)) = map.next_entry::<&str, f64>()? else {
+            let Some((mut key, value)) = map.next_entry::<Uuid, f64>()? else {
                 return Ok(false);
             };
-            if Uuid::try_parse(key).ok().as_ref() != Some(id)
-                || !crate::gameplay::valid_value(value)
-            {
+            for step in self.steps {
+                key = step.rename_variables.get(&key).copied().unwrap_or(key);
+            }
+            if key != *id || !crate::gameplay::valid_value(value) {
                 return Ok(false);
             }
             if let Some(values) = &mut self.destination {
@@ -166,14 +168,25 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
             return Ok(None);
         }
         let generation = field!("generation", u64);
-        if generation == 0
-            || field!("project", Uuid) != project.id
-            || field!("schema", u32) != schema.version
-            || !schema.components.is_empty()
+        if generation == 0 || field!("project", Uuid) != project.id {
+            return Ok(None);
+        }
+        let from = field!("schema", u32);
+        let steps = &schema.migrations[schema.migrations.partition_point(|m| m.from < from)..];
+        if from == 0
+            || schema.version.checked_sub(from) != Some(steps.len() as u32)
+            || steps.iter().enumerate().any(|(i, step)| {
+                step.from != from + i as u32
+                    || !step.rename_components.is_empty()
+                    || !step.rename_fields.is_empty()
+            })
         {
             return Ok(None);
         }
-        let scene = field!("scene", Uuid);
+        let mut scene = field!("scene", Uuid);
+        for step in steps {
+            scene = step.rename_scenes.get(&scene).copied().unwrap_or(scene);
+        }
         if !project.scenes().any(|candidate| candidate.id == scene) {
             return Ok(None);
         }
@@ -188,6 +201,7 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
         };
         key!("variables");
         if !map.next_value_seed(Variables {
+            steps,
             schema,
             destination: world.as_deref_mut().map(|w| &mut w.gameplay.values),
         })? {
@@ -197,20 +211,19 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
         if !crate::game_state::read_selected_tables(
             &mut map,
             project,
+            steps,
             world.as_deref_mut().map(|w| &mut w.gameplay.states),
         )? {
             return Ok(None);
         }
 
-        // These fields are present even when no entities have been spawned.
-        // Nonempty memberships and live prefab instances require the full reader.
-        field!("component_types", [(); 0]);
-        if !field!("components", BTreeMap<Uuid, ()>).is_empty() {
+        let Some(next_id) =
+            self.scratch
+                .objects
+                .read(&mut map, project, schema, world.as_deref_mut())?
+        else {
             return Ok(None);
-        }
-        field!("visiting", [(); 0]);
-        field!("spawns", [(); 0]);
-        let next_id = field!("next_spawn", u64);
+        };
         key!("started_entities");
         if !map.next_value_seed(Lifecycle::Entities(world.as_deref_mut()))? {
             return Ok(None);
@@ -250,8 +263,8 @@ impl<'de> Visitor<'de> for Snapshot<'_> {
 }
 
 impl Encoder {
-    /// Validate a canonical current-schema save and return its generation.
-    /// An unsupported layout or a migration requires the compatibility reader.
+    /// Validate a supported canonical save and return its generation.
+    /// An unsupported layout requires the compatibility reader.
     pub fn schema_generation(&mut self, project: &Project) -> Option<u64> {
         self.read_schema(project, None)
     }
