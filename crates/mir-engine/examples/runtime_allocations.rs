@@ -569,6 +569,9 @@ fn script_v2_fixture(
     use std::collections::BTreeMap;
     use uuid::Uuid;
     let mut project = Project::new("Script ABI v2 allocation fixture".into(), "empty")?;
+    // Compare the same game and replay hashes across render backends.
+    project.id = Uuid::from_u128(0x2f10);
+    project.scene.id = Uuid::from_u128(0x2f11);
     project.settings.two_dimensional = true;
     project.settings.script_limits.consecutive_traps = 3;
     project.events.insert(

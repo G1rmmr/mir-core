@@ -9,6 +9,8 @@ mod visibility;
 mod vector;
 mod bindless;
 mod control_texture;
+#[cfg(not(target_arch = "wasm32"))]
+mod caption_hints;
 mod solid_frame;
 #[cfg(feature = "render-allocation-audit")]
 pub mod allocation_probe;
@@ -693,6 +695,8 @@ pub struct Renderer {
     tile_stream: Option<tile_stream::TileStream>,
     silhouettes: crate::effects::Silhouettes,
     controls: BTreeMap<Uuid, control_texture::ControlTextures>,
+    #[cfg(not(target_arch = "wasm32"))]
+    caption_hints: BTreeMap<Uuid, Vec<String>>,
     msdf_uploads: u64,
     ui_fonts: Option<crate::ui_raster::GameFonts>,
     draw: DrawList,
@@ -1584,6 +1588,8 @@ impl Renderer {
             tile_stream: None,
             silhouettes: Default::default(),
             controls: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            caption_hints: BTreeMap::new(),
             msdf_uploads: 0,
             ui_fonts: None,
             draw: DrawList {
@@ -2295,6 +2301,10 @@ impl Renderer {
         game: &crate::package::GamePackage,
         all_tiles: bool,
     ) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.caption_hints = caption_hints::collect(&game.project);
+        }
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
         self.set_ui_msdf(&game.ui_msdf)?;
@@ -2774,12 +2784,36 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pin_control(
+        &mut self,
+        id: Uuid,
+        ui: &crate::UiControl,
+        tint: [f32; 4],
+        size: [u32; 2],
+        remaining: &mut usize,
+    ) {
+        let bytes = self.control_texture_budget(ui, size);
+        let focused = ui.kind.focusable().then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
+        for color in std::iter::once(tint).chain(focused) {
+            if bytes > *remaining {
+                return;
+            }
+            if self.controls.get_mut(&id).is_some_and(|e| e.select(ui, color, size, true)) {
+                continue;
+            }
+            self.cache_control_texture(id, ui, color, size, true);
+            *remaining -= bytes;
+        }
+    }
+
     /// Prepare the package's authored controls and the runtime's restart button
     /// while the player is loading. Keep generated, changing HUD text replaceable.
     #[cfg(not(target_arch = "wasm32"))]
     fn prepare_game_controls(&mut self, runtime: &crate::runtime::Runtime, fallback: &View) {
         let aspect = self.config.width as f32 / self.config.height as f32;
         let mut remaining = 16 * 1024 * 1024usize;
+        let mut pending = Vec::new();
         for world in runtime.prepared_worlds() {
             let view = if fallback.mode == "2d" {
                 world.play_camera().unwrap_or_else(|| fallback.clone())
@@ -2798,22 +2832,11 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                let bytes = self.control_texture_budget(ui, size);
-                let focused = ui.kind.focusable()
-                    .then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
-                for color in std::iter::once(visual.color).chain(focused) {
-                    if bytes > remaining {
-                        return;
-                    }
-                    if self
-                        .controls
-                        .get_mut(&entity.id)
-                        .is_some_and(|e| e.select(ui, color, size, true))
-                    {
-                        continue;
-                    }
-                    self.cache_control_texture(entity.id, ui, color, size, true);
-                    remaining -= bytes;
+                self.pin_control(entity.id, ui, visual.color, size, &mut remaining);
+                if ui.kind != crate::UiKind::Panel
+                    && let Some(captions) = self.caption_hints.remove(&entity.id)
+                {
+                    pending.push((entity.id, ui.clone(), visual.color, size, captions));
                 }
             };
             let scene = world.active_scene();
@@ -2825,6 +2848,14 @@ impl Renderer {
             }
             if let Some(button) = world.prepared_restart_control(&view, aspect) {
                 preload(&button, button.transform.matrix());
+            }
+        }
+        // Authored controls in every world take priority over optional script
+        // variants. Dynamic values still go through the normal exact raster match.
+        for (id, mut ui, color, size, captions) in pending {
+            for caption in captions {
+                ui.caption = caption;
+                self.pin_control(id, &ui, color, size, &mut remaining);
             }
         }
     }
@@ -4824,6 +4855,44 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "render-allocation-audit"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn prepared_script_caption_matches_fallback_and_restores_authored_pixels() {
+        use crate::{Entity, Project, UiKind, package::GamePackage, runtime::Runtime};
+        let mut project = Project::new("Captions".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let label = Entity::ui_control(UiKind::Label, [0.; 3]);
+        let id = label.id;
+        project.scene.entities.push(label);
+        let game = GamePackage::new(project);
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let view = runtime.play_camera().unwrap_or_default();
+        let original = runtime.presentation_snapshot_for(&view);
+        let mut changed = original.clone();
+        let caption = "점수 42";
+        changed.entities.iter_mut().find(|e| e.id == id).unwrap()
+            .ui.as_mut().unwrap().caption = caption.into();
+        let mut gpu = pollster::block_on(Renderer::offscreen(640, 360)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        gpu.caption_hints.insert(id, vec![caption.into()]);
+        gpu.prepare_deployment(&runtime, &view, false).unwrap();
+        gpu.render(&original, &view, None).unwrap();
+        let initial = gpu.pixels().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        gpu.render(&changed, &view, None).unwrap();
+        let after = wgpu::hal::resource_audit::snapshot();
+        assert_eq!(&after[1..3], &before[1..3], "texture or view created");
+        let prepared = gpu.pixels().unwrap();
+        assert_ne!(initial, prepared);
+        gpu.render(&original, &view, None).unwrap();
+        assert_eq!(initial, gpu.pixels().unwrap());
+        gpu.controls.remove(&id);
+        gpu.render(&changed, &view, None).unwrap();
+        assert_eq!(prepared, gpu.pixels().unwrap());
+    }
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
