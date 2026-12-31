@@ -422,6 +422,12 @@ impl Gameplay {
         next.next_id = self.next_id;
     }
 
+    pub(super) fn reset_tables(&mut self) {
+        self.states.reset_initial_rows();
+        self.state_revision = 0;
+        Rc::get_mut(&mut self.read).expect("scripts release the read view").state_revision = None;
+    }
+
     pub(super) fn reset_scene(&mut self) {
         self.overlaps.clear();
         self.next_overlaps.clear();

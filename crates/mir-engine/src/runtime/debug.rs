@@ -32,8 +32,35 @@ enum LogMessage {
     Dash,
     Goal,
     Achievement,
-    Warning(String),
+    Warning(WarningText),
 }
+// At most 55 Unicode scalars plus an ellipsis in each preallocated ring entry.
+struct WarningText {
+    chars: [char; 56],
+    len: u8,
+}
+
+impl WarningText {
+    fn capture(chars: impl Iterator<Item = char>) -> Self {
+        let mut text = Self { chars: [' '; 56], len: 0 };
+        for (i, c) in chars.take(56).enumerate() {
+            text.chars[i] = if i == 55 { '\u{2026}' } else { c };
+            text.len += 1;
+        }
+        text
+    }
+}
+
+impl std::fmt::Display for WarningText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for &c in &self.chars[..self.len as usize] {
+            f.write_char(c)?;
+        }
+        Ok(())
+    }
+}
+
 impl LogLine {
     fn caption(&self, language: crate::localization::GameLanguage) -> String {
         let label = |ko, en, ja| language.text(ko, en, ja);
@@ -153,17 +180,13 @@ impl Telemetry {
             }
         }
         for d in &diagnostics[self.diagnostics_read.min(diagnostics.len())..] {
-            let mut chars = d
+            let chars = d
                 .file
                 .chars()
                 .chain(": ".chars())
                 .chain(d.message.chars())
                 .map(|c| if c.is_control() { ' ' } else { c });
-            let mut message: String = chars.by_ref().take(55).collect();
-            if chars.next().is_some() {
-                message.push('…');
-            }
-            self.push(LogMessage::Warning(message));
+            self.push(LogMessage::Warning(WarningText::capture(chars)));
         }
         self.diagnostics_read = diagnostics.len();
     }

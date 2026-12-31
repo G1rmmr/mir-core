@@ -910,6 +910,18 @@ impl TickEvents {
         &self.achieved
     }
 
+    // The prepared reader supplies the sorted set in wire order after reset.
+    pub(super) fn restore_achievement(&mut self, id: Uuid) -> bool {
+        if self.achieved.len() == self.achieved.capacity()
+            || self.achieved.last().is_some_and(|&last| last >= id)
+        {
+            return false;
+        }
+        self.achieved.push(id);
+        self.achievement_set.take();
+        true
+    }
+
     pub(super) fn restore_achievements(&mut self, goals: BTreeSet<Uuid>) {
         self.achieved.clear();
         self.achieved.extend(goals);

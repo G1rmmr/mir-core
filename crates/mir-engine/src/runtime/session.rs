@@ -109,6 +109,12 @@ pub(super) struct CarriedSpawn {
 }
 
 impl Session {
+    // The selected scene occupies the first position of the restored catalog.
+    pub(super) fn restart_visits(&mut self) {
+        self.visits.fill(0);
+        self.visits[0] = 1;
+    }
+
     /// Counts an entry into the scene at `index` in [`Project::scenes`] and returns the
     /// visit number (0 for the first). A restart repeats the current visit's number.
     pub fn enter(&mut self, index: Option<usize>, restart: bool) -> u32 {

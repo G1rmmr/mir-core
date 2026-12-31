@@ -164,3 +164,58 @@ fn run_control(case: &str) {
         }
     });
 }
+
+// Keep the normal and trapped callback in separate processes. #76 also uses
+// this harness with MIR_VM_AUDIT_CASE=nested, oob, or fuel to reproduce
+// engine-generated traps without excluding the provider from measurement.
+#[test]
+fn allocator_controls_vm_callbacks() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use mir_engine::{Entity, Project, runtime::{Input, Runtime}};
+
+    const CASE: &str = "MIR_VM_AUDIT_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["normal", "trap"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture", "--test-threads=1"])
+                .env(CASE, case)
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout)
+                .lines().any(|s| s == "MIR allocation audit tick samples=3 calls=0 bytes=0"),
+                "{case}: {output:?}");
+        }
+        return;
+    };
+    let body = match case.as_str() {
+        "normal" => "",
+        "trap" => "unreachable",
+        "nested" => "call $helper",
+        "oob" => "i32.const 65536 i32.load drop",
+        "fuel" => "loop br 0 end",
+        _ => panic!("unknown VM audit case"),
+    };
+    let wasm = format!(r#"(module
+        (import "mir_v2" "position" (func (param i64 i64 i32) (result f32)))
+        (memory (export "memory") 1)
+        (func $helper unreachable)
+        (func (export "mir_fixed_update") (param f32 f32 f32 i32) {body}))"#);
+    let mut project = Project::new("VM audit".into(), "empty").unwrap();
+    let path = "scripts/probe.rs";
+    let mut entity = Entity::sprite("Actor", [0.; 3], [1.; 3], [1.; 4]);
+    entity.script = Some(path.into());
+    project.scene.entities.push(entity);
+    project.scripts.insert(path.into(), "// probe".into());
+    project.rust_modules.insert(path.into(), STANDARD.encode(wat::parse_str(wasm).unwrap()));
+    let mut live = Runtime::new(&project).unwrap();
+    live.prepare_deployment().unwrap();
+    assert!(live.diagnostics.is_empty());
+
+    start();
+    for _ in 0..3 {
+        let _scope = Scope::enter(Stage::Tick);
+        live.step(1. / 60., Input::default());
+    }
+    let result = super::finish();
+    assert_eq!(live.diagnostics.len(), if case == "normal" { 0 } else { 4 });
+    result.unwrap();
+}

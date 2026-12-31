@@ -2,6 +2,7 @@
 use super::{Input, Runtime};
 
 mod external;
+mod schema;
 use crate::Project;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -469,6 +470,8 @@ fn seal(payload: &[u8], output: &mut Vec<u8>, hex: &mut [u8; 64]) -> Result<(), 
 /// The native save slot keeps a serialization scene per authored world. Hidden visuals are
 /// returned after hashing so a closed door or restored label can reuse its owned data.
 pub struct Encoder {
+    table_keys: Vec<Uuid>,
+    progress_scene: Uuid,
     replay_point: Option<ReplayPoint>,
     progress: Option<ProgressSource>,
     scenes: Vec<crate::Scene>,
@@ -481,6 +484,7 @@ pub struct Encoder {
 }
 
 struct ProgressSource {
+    scratch: super::progress::Scratch,
     project: Uuid,
     schema: crate::save::Schema,
     layouts: BTreeMap<Uuid, Vec<Uuid>>,
@@ -540,6 +544,7 @@ impl Encoder {
     /// The first material bake error is kept and returned by every replay-mode [`Encoder::encode`] call.
     pub fn new(project: &Project) -> Self {
         let progress = project.settings.save.as_ref().map(|schema| ProgressSource {
+            scratch: Default::default(),
             project: project.id,
             schema: schema.clone(),
             layouts: schema.prefabs.iter().filter_map(|id| project.prefabs.get(id)
@@ -555,6 +560,9 @@ impl Encoder {
         }).collect::<Vec<_>>();
         let hidden = Vec::with_capacity(scenes.iter().map(|s| s.entities.len()).max().unwrap_or(0));
         Self {
+            table_keys: Vec::with_capacity(project.settings.state_tables.values()
+                .map(|t| usize::from(t.capacity)).max().unwrap_or(0)),
+            progress_scene: Uuid::nil(),
             replay_point: None,
             progress,
             scenes,
@@ -571,7 +579,11 @@ impl Encoder {
     /// Progress saves never copy a presentation scene. The on-demand path
     /// remains available to hosts that do not cache all worlds.
     pub fn prepare_worlds(&mut self, runtime: &Runtime) {
-        if self.progress.is_some() || runtime.gameplay.save_game_progress {
+        if let Some(source) = &mut self.progress {
+            source.scratch.prepare(runtime);
+            return;
+        }
+        if runtime.gameplay.save_game_progress {
             return;
         }
         for world in runtime.prepared_worlds() {
@@ -619,13 +631,14 @@ impl Encoder {
     /// the project; both modes fail on output over [`MAX_CHECKPOINT_BYTES`].
     pub fn encode(&mut self, game: &str, generation: u64, trace: &Trace, runtime: &Runtime) -> Result<&[u8], String> {
         self.replay_point = None;
-        if let Some(source) = &self.progress {
+        if let Some(source) = &mut self.progress {
             if runtime.project_id != source.project {
                 return Err("Cannot save the runtime of another project".into());
             }
             self.payload.clear();
             let progress = super::progress::Progress::capture(
                 SAVE_VERSION, generation, source.project, &source.schema, &source.layouts, runtime,
+                &mut source.scratch,
             );
             serde_json::to_writer(Limited(&mut self.payload), &progress).map_err(|error| error.to_string())?;
             seal(&self.payload, &mut self.output, &mut [0; 64])?;
@@ -705,18 +718,13 @@ pub fn slot_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// A separate world for native replay and single-scene scalar progress checkpoints.
-/// Routing, save schemas and persistent tables use the ordinary loader.
+/// Spare scene worlds for transactional native replay and progress restoration.
+/// Unsupported layouts and migrations use the compatibility loader.
 pub struct ReplayWorld(Box<Runtime>);
 
 impl ReplayWorld {
-    /// Prepare a spare world for replay or scalar progress, returning None for unsupported layouts.
+    /// Prepare a spare world for replay or progress, returning None for unsupported layouts.
     pub fn prepare(project: &Project) -> Result<Option<Self>, String> {
-        if project.flow.has_routing() || project.settings.save.is_some()
-            || !project.settings.state_tables.is_empty()
-        {
-            return Ok(None);
-        }
         let mut world = Runtime::new(project)?;
         if !world.reusable() || !world.diagnostics.is_empty() || world.session.room_restart.is_some() {
             return Ok(None);
@@ -726,13 +734,45 @@ impl ReplayWorld {
     }
 
     fn reset_for(&mut self, project: &Project, live: &Runtime) -> bool {
+        let start = project.flow.start_loading.or(project.flow.start).unwrap_or(project.scene.id);
+        if !self.reset_for_scene(project, live, start) {
+            return false;
+        }
+        self.0.session.pending_scene = project.flow.start_loading.and(project.flow.start)
+            .map(|id| (id, 0.5));
+        true
+    }
+
+    // Start from a clean cached world without running the previous scene's stop
+    // handlers or carrying its events, entities, timers or persistent progress.
+    fn reset_for_scene(&mut self, project: &Project, live: &Runtime, scene: Uuid) -> bool {
         let world = self.0.as_mut();
         if world.project_id != project.id || live.project_id != project.id
-            || world.authored.id != project.scene.id || live.authored.id != project.scene.id
-            || !live.reusable() || live.scripts_grew() || world.scripts_grew()
+            || !live.reusable() || !world.reusable()
+            || world.prepared_worlds().any(|w| w.scripts_grew()) || live.scripts_grew()
         {
             return false;
         }
+        if world.authored.id != scene {
+            let Some(mut cache) = world.session.cached_scenes.take() else { return false };
+            let Some(entry) = cache.iter_mut().find(|e| e.world.authored.id == scene) else {
+                world.session.cached_scenes = Some(cache);
+                return false;
+            };
+            std::mem::swap(world, &mut entry.world);
+            std::mem::swap(&mut world.session, &mut entry.world.session);
+            entry.visited = true;
+            world.session.cached_scenes = Some(cache);
+        }
+        if let Some(router) = world.session.router.as_deref_mut() {
+            if router.select_scene(scene).is_err() {
+                return false;
+            }
+        }
+        world.session.restart_visits();
+        world.session.pending_scene = None;
+        world.graphics = world.authored.graphics;
+        world.gameplay.reset_tables();
         world.rewind();
         if !world.diagnostics.is_empty() {
             return false;

@@ -1,5 +1,6 @@
 //! Versioned progress snapshots. Constructing a snapshot or restoring one runs no script.
 
+pub(super) mod cursors;
 use super::Runtime;
 use crate::{ComponentValues, Project, Transform, game_state::SavedRows, save::Schema};
 use serde::{Deserialize, Serialize};
@@ -8,25 +9,34 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Progress {
+pub(super) struct Progress<
+    V = BTreeMap<Uuid, f64>,
+    T = BTreeMap<Uuid, SavedRows>,
+    A = BTreeSet<Uuid>,
+    E = BTreeSet<Uuid>,
+    S = BTreeSet<String>,
+    R = BTreeMap<Uuid, Uuid>,
+    D = super::direction::SavedDirection,
+    L = super::logic_graph::SavedLogic,
+> {
     pub version: u32,
     pub generation: u64,
     project: Uuid,
     schema: u32,
     scene: Uuid,
-    variables: BTreeMap<Uuid, f64>,
-    tables: BTreeMap<Uuid, SavedRows>,
+    variables: V,
+    tables: T,
     component_types: BTreeSet<String>,
     components: BTreeMap<Uuid, ComponentValues>,
     visiting: Vec<Uuid>,
     spawns: Vec<Spawn>,
     next_spawn: u64,
-    started_entities: BTreeSet<Uuid>,
-    started_systems: BTreeSet<String>,
-    achievements: BTreeSet<Uuid>,
-    reached: BTreeMap<Uuid, Uuid>,
-    direction: super::direction::SavedDirection,
-    logic: super::logic_graph::SavedLogic,
+    started_entities: E,
+    started_systems: S,
+    achievements: A,
+    reached: R,
+    direction: D,
+    logic: L,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,18 +59,73 @@ struct Node {
     tint: Option<[f32; 4]>,
 }
 
+// The writer borrows the schema and the runtime. Keep the owned representation
+// for migration and the compatibility reader, with one shared wire layout.
+struct SelectedVariables<'a>(&'a Schema, &'a BTreeMap<Uuid, f64>);
+
+impl Serialize for SelectedVariables<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.variables.iter().map(|id| (id, self.1[id])))
+    }
+}
+
+// Match the sorted sets and maps of the owned reader without allocating
+// nodes or copying names during the save.
+#[derive(Default)]
+pub(super) struct Scratch {
+    entities: Vec<Uuid>,
+    systems: Vec<usize>,
+    reached: Vec<(Uuid, Uuid)>,
+    pub(super) direction: super::direction::SavedDirection,
+    pub(super) logic: super::logic_graph::SavedLogic,
+}
+
+impl Scratch {
+    pub(super) fn prepare(&mut self, runtime: &Runtime) {
+        self.entities.clear();
+        self.systems.clear();
+        self.reached.clear();
+        for world in runtime.prepared_worlds() {
+            self.direction.reserve(world.authored.sequences.len());
+            self.logic.reserve(world.authored.logic_graphs.len());
+            self.entities.reserve_exact(world.instances.len());
+            self.systems.reserve_exact(world.systems.len());
+            self.reached.reserve_exact(world.goals.iter().count());
+        }
+    }
+}
+
+struct StartedSystems<'a>(&'a Runtime, &'a [usize]);
+
+impl Serialize for StartedSystems<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.1.iter().map(|&i| &self.0.systems[i].definition.name))
+    }
+}
+
+struct Reached<'a>(&'a [(Uuid, Uuid)]);
+
+impl Serialize for Reached<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().copied())
+    }
+}
+
 impl Progress {
-    pub(super) fn capture(
+    pub(super) fn capture<'a>(
         version: u32,
         generation: u64,
         project: Uuid,
-        schema: &Schema,
+        schema: &'a Schema,
         layouts: &BTreeMap<Uuid, Vec<Uuid>>,
-        runtime: &Runtime,
-    ) -> Self {
+        runtime: &'a Runtime,
+        scratch: &'a mut Scratch,
+    ) -> impl Serialize + 'a {
         let mut visiting = Vec::new();
         let mut components = BTreeMap::new();
-        let mut started_entities = BTreeSet::new();
+        scratch.entities.clear();
+        scratch.systems.clear();
+        scratch.reached.clear();
         let mut spares = super::ComponentSpares::default();
         for (row, entity) in runtime.authored.entities.iter().enumerate() {
             if entity.id.is_nil()
@@ -75,7 +140,7 @@ impl Progress {
             if let Some(index) = runtime.row_script(row) {
                 let instance = &runtime.instances[index].2;
                 if instance.active && !instance.pending_start {
-                    started_entities.insert(entity.id);
+                    scratch.entities.push(entity.id);
                 }
             }
             if !schema.components.is_empty() {
@@ -121,43 +186,48 @@ impl Progress {
                 });
             }
         }
-        Self {
+        scratch.entities.sort_unstable();
+        scratch.systems.extend(
+            runtime
+                .systems
+                .iter()
+                .enumerate()
+                .filter_map(|(i, system)| system.started.then_some(i)),
+        );
+        scratch
+            .systems
+            .sort_unstable_by_key(|&i| &runtime.systems[i].definition.name);
+        scratch.reached.extend(
+            runtime
+                .goals
+                .iter()
+                .filter(|(_, goal)| goal.reached)
+                .map(|(actor, goal)| (*runtime.entity_ids.get(actor).unwrap(), goal.id)),
+        );
+        scratch.reached.sort_unstable();
+        runtime
+            .direction
+            .save(&runtime.authored, &mut scratch.direction);
+        runtime.logic.save(&runtime.authored, &mut scratch.logic);
+        Progress {
             version,
             generation,
             project,
             schema: schema.version,
             scene: runtime.active_scene().id,
-            variables: schema
-                .variables
-                .iter()
-                .map(|&id| (id, runtime.gameplay.values[&id]))
-                .collect(),
-            tables: schema
-                .tables
-                .iter()
-                .map(|&id| (id, runtime.gameplay.states.save_table(id)))
-                .collect(),
+            variables: SelectedVariables(schema, &runtime.gameplay.values),
+            tables: runtime.gameplay.states.selected_tables(schema),
             component_types: schema.components.clone(),
             components,
             visiting,
             spawns,
             next_spawn: runtime.gameplay.next_id,
-            started_entities,
-            started_systems: runtime
-                .systems
-                .iter()
-                .filter(|system| system.started)
-                .map(|system| system.definition.name.clone())
-                .collect(),
-            achievements: runtime.events.achievements().clone(),
-            reached: runtime
-                .goals
-                .iter()
-                .filter(|(_, goal)| goal.reached)
-                .map(|(actor, goal)| (*runtime.entity_ids.get(actor).unwrap(), goal.id))
-                .collect(),
-            direction: runtime.direction.save(&runtime.authored),
-            logic: runtime.logic.save(&runtime.authored),
+            started_entities: &scratch.entities,
+            started_systems: StartedSystems(runtime, &scratch.systems),
+            achievements: runtime.events.achievement_ids(),
+            reached: Reached(&scratch.reached),
+            direction: &scratch.direction,
+            logic: &scratch.logic,
         }
     }
 
@@ -351,8 +421,10 @@ impl Progress {
                 == Some(&goal.id);
         }
         runtime.events.restore_achievements(self.achievements);
-        runtime.direction.restore(&runtime.authored, self.direction);
-        runtime.logic.restore(&runtime.authored, self.logic);
+        runtime
+            .direction
+            .restore(&runtime.authored, &self.direction);
+        runtime.logic.restore(&runtime.authored, &self.logic);
         Ok(runtime)
     }
 }

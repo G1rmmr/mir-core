@@ -8,11 +8,26 @@ use crate::{
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SavedDirection {
     tick: u64,
     real_tick: u64,
-    sequences: BTreeMap<Uuid, SavedSequence>,
+    sequences: super::progress::cursors::Cursors<SavedSequence>,
+}
+
+impl SavedDirection {
+    pub(super) fn reserve(&mut self, count: usize) {
+        self.sequences.reserve(count);
+    }
+
+    pub(super) fn seed<'de>(&mut self) -> impl serde::de::DeserializeSeed<'de, Value = bool> + '_ {
+        super::progress::cursors::Clock {
+            tick: &mut self.tick,
+            real_tick: &mut self.real_tick,
+            key: "sequences",
+            entries: &mut self.sequences,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -86,8 +101,10 @@ fn rule_indices(mut rules: u64) -> impl Iterator<Item = usize> {
 }
 
 impl Direction {
-    pub(super) fn save(&self, scene: &Scene) -> SavedDirection {
-        let sequences = rule_indices(self.active | self.completed)
+    pub(super) fn save(&self, scene: &Scene, saved: &mut SavedDirection) {
+        saved.tick = self.tick;
+        saved.real_tick = self.real_tick;
+        saved.sequences.replace(rule_indices(self.active | self.completed)
             .map(|index| {
                 let sequence = &scene.sequences[index];
                 let cursor = self.cursors[index];
@@ -101,16 +118,10 @@ impl Direction {
                         sensor_target: cursor.sensor_target,
                     },
                 )
-            })
-            .collect();
-        SavedDirection {
-            tick: self.tick,
-            real_tick: self.real_tick,
-            sequences,
-        }
+            }));
     }
 
-    pub(super) fn restore(&mut self, scene: &Scene, saved: SavedDirection) {
+    pub(super) fn restore(&mut self, scene: &Scene, saved: &SavedDirection) {
         self.tick = saved.tick;
         self.real_tick = saved.real_tick;
         for (index, sequence) in scene.sequences.iter().enumerate() {

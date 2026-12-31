@@ -47,7 +47,7 @@ impl Recording<'_> {
 
 // None leaves the decision to the compatibility reader. In particular,
 // escaped digest strings must not be mistaken for a mismatched checksum.
-fn verify_envelope(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<bool> {
+pub(super) fn verify_envelope(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<bool> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return None;
     }
@@ -152,7 +152,7 @@ impl<'de> Visitor<'de> for Scalars<'_> {
 }
 
 impl Encoder {
-    /// Validate a canonical scalar progress slot without building an owned document.
+    /// Validate a canonical progress slot without building an owned document.
     /// Other layouts, schemas and variable orders go through the compatibility reader.
     pub fn scalar_generation(&mut self, project: &Project, game: &str) -> Option<u64> {
         self.read_scalars(project, game, None)
@@ -162,10 +162,9 @@ impl Encoder {
         &mut self,
         project: &Project,
         game: &str,
-        destination: Option<&mut BTreeMap<Uuid, f64>>,
+        mut destination: Option<&mut Runtime>,
     ) -> Option<u64> {
         if !project.settings.save_game_progress || project.settings.save.is_some()
-            || project.flow.has_routing() || !project.settings.state_tables.is_empty()
             || !verify_envelope(&self.output, &mut self.payload)?
         {
             return None;
@@ -174,17 +173,34 @@ impl Encoder {
         let offset = std::str::from_utf8(&self.payload).ok()?.find(VALUES)?;
         self.payload[offset] = b'}';
         let metadata: ScalarHeader = serde_json::from_slice(&self.payload[..=offset]).ok()?;
-        if metadata.version != PROGRESS_VERSION || metadata.game != game
-            || metadata.generation == 0 || metadata.scene != project.scene.id
+        let structured = !project.settings.state_tables.is_empty();
+        let version = if structured { STRUCTURED_PROGRESS_VERSION } else { PROGRESS_VERSION };
+        if metadata.version != version || metadata.game != game
+            || metadata.generation == 0 || !project.scenes().any(|s| s.id == metadata.scene)
         {
             return None;
         }
         let values = self.payload[offset + VALUES.len()..].strip_suffix(b"}")?;
+        let values = if structured {
+            let (scalars, records) = std::str::from_utf8(values).ok()?.split_once(r#","records":"#)?;
+            if !crate::game_state::read_records(
+                records.as_bytes(), project,
+                destination.as_deref_mut().map(|world| &mut world.gameplay.states),
+                &mut self.table_keys,
+            ) {
+                return None;
+            }
+            scalars.as_bytes()
+        } else {
+            values
+        };
         let mut decoder = serde_json::Deserializer::from_slice(values);
+        let destination = destination.map(|world| &mut world.gameplay.values);
         if !decoder.deserialize_map(Scalars { project, destination }).ok()? {
             return None;
         }
         decoder.end().ok()?;
+        self.progress_scene = metadata.scene;
         Some(metadata.generation)
     }
 }
@@ -200,11 +216,16 @@ impl ReplayWorld {
         live: &mut Runtime,
         encoder: &mut Encoder,
     ) -> bool {
-        if !project.settings.save_game_progress || !self.reset_for(project, live) {
+        // A two-slot scan may reread the winning slot. Only trust the scene
+        // selected from the final bytes, never metadata from the other slot.
+        if !project.settings.save_game_progress
+            || encoder.read_scalars(project, game, None) != Some(generation)
+            || !self.reset_for_scene(project, live, encoder.progress_scene)
+        {
             return false;
         }
         let world = self.0.as_mut();
-        if encoder.read_scalars(project, game, Some(&mut world.gameplay.values)) != Some(generation) {
+        if encoder.read_scalars(project, game, Some(world)) != Some(generation) {
             return false;
         }
         std::mem::swap(live, world);
@@ -313,6 +334,60 @@ mod tests {
         assert_eq!(live.game_variable(id), Some(-12.25));
         let (_, _, ordinary) = restore(&project, &game, &bytes).unwrap();
         assert_eq!(state_hash(&live).unwrap(), state_hash(&ordinary).unwrap());
+    }
+
+    #[test]
+    fn restored_table_rows_refresh_the_script_view_after_multiple_swaps() {
+        use crate::game_state::{Address, Field, Table, Value};
+        let address = Address {
+            table: Uuid::new_v4(),
+            row: Uuid::new_v4(),
+            field: Uuid::new_v4(),
+        };
+        for selected in [false, true] {
+            let mut project = Project::new("Inventory".into(), "empty").unwrap();
+            project.settings.state_tables.insert(address.table, Table {
+                name: "Bag".into(),
+                capacity: 2,
+                fields: vec![Field {
+                    id: address.field, name: "Count".into(), default: Value::Integer(0),
+                }],
+                initial_rows: [address.row].into_iter().collect(),
+            });
+            if selected {
+                project.settings.save = Some(serde_json::from_value(serde_json::json!({
+                    "version": 1, "tables": [address.table],
+                })).unwrap());
+            } else {
+                project.settings.save_game_progress = true;
+            }
+            let game = game_id(&project).unwrap();
+            let mut source = Runtime::new(&project).unwrap();
+            let mut live = Runtime::new(&project).unwrap();
+            live.prepare_deployment().unwrap();
+            live.refresh_state_view();
+            let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+            let mut encoder = Encoder::new(&project);
+            let trace = Trace::default();
+            let sample = allocation_counter::measure(|| {
+                for generation in 1..=3 {
+                    let value = Value::Integer(generation as i32);
+                    source.gameplay.states.write(address, value).unwrap();
+                    encoder.encode(&game, generation, &trace, &source).unwrap();
+                    if selected {
+                        assert_eq!(encoder.schema_generation(&project), Some(generation));
+                        assert!(spare.try_schema_progress(&project, generation, &mut live, &mut encoder));
+                    } else {
+                        assert_eq!(encoder.scalar_generation(&project, &game), Some(generation));
+                        assert!(spare.try_scalar_progress(&project, &game, generation, &mut live, &mut encoder));
+                    }
+                    live.refresh_state_view();
+                    assert_eq!(live.game_state(address), Some(value));
+                    assert_eq!(live.gameplay.read.game_state(address), Some(value));
+                }
+            });
+            assert_eq!(sample.count_total, 0, "selected={selected}");
+        }
     }
 
     #[test]

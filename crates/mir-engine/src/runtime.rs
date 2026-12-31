@@ -1597,6 +1597,9 @@ impl Runtime {
                 runtime.component_drafts.iter_mut(),
             );
         }
+        if !runtime.instances.is_empty() || !runtime.systems.is_empty() {
+            runtime.pressure.prepare_scripts(&mut runtime.diagnostics);
+        }
         runtime.reusable = runtime.diagnostics.is_empty()
             && (runtime.physics == crate::PhysicsVersion::V1
                 || runtime.physics_v2.as_ref().is_some_and(|world| world.rewindable()))

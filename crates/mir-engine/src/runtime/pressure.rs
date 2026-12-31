@@ -37,6 +37,7 @@ pub(super) struct Pressure {
     faults: Vec<CapacityFault>,
     missed: u64,
     notices: Vec<Diagnostic>,
+    script_reports: Vec<Diagnostic>,
 }
 
 impl Default for Pressure {
@@ -65,11 +66,73 @@ impl Default for Pressure {
             faults: Vec::with_capacity(32),
             missed: 0,
             notices,
+            script_reports: Vec::new(),
         }
     }
 }
 
+// Formatting a diagnostic must never grow the pre-sized strings.
+struct FixedText<'a>(&'a mut String);
+
+impl std::fmt::Write for FixedText<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.0.capacity() - self.0.len() {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+const PATH_BYTES: usize = 256;
+const MESSAGE_BYTES: usize = 768;
+
 impl Pressure {
+    pub(super) fn prepare_scripts(&mut self, diagnostics: &mut Vec<Diagnostic>) {
+        // A full run of reports plus its disabling notice. A single bounded
+        // world pool also covers scripts repeatedly attached to recycled rows.
+        let count = crate::MAX_CONSECUTIVE_TRAPS as usize + 1;
+        diagnostics.reserve_exact(count + 4);
+        self.script_reports.reserve_exact(count);
+        self.script_reports.resize_with(count, || Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            entity: None,
+            file: String::with_capacity(PATH_BYTES),
+            message: String::with_capacity(MESSAGE_BYTES),
+        });
+    }
+
+    pub(super) fn script_error(
+        &mut self,
+        diagnostics: &mut Vec<Diagnostic>,
+        tick: u64,
+        entity: Option<Uuid>,
+        file: &str,
+        message: std::fmt::Arguments<'_>,
+    ) {
+        if diagnostics.len() < diagnostics.capacity()
+            && let Some(mut row) = self.script_reports.pop()
+        {
+            row.entity = entity;
+            row.file.clear();
+            row.message.clear();
+            if file.len() <= row.file.capacity()
+                && std::fmt::write(&mut FixedText(&mut row.message), message).is_ok()
+            {
+                row.file.push_str(file);
+                diagnostics.push(row);
+                return;
+            }
+            self.script_reports.push(row);
+        }
+        self.record(CapacityFault {
+            tick,
+            reason_id: "script_diagnostic_overflow",
+            pool: None,
+            dropped: 1,
+        });
+    }
+
     pub(super) fn reset(&mut self, diagnostics: &mut Vec<Diagnostic>) {
         self.faults.clear();
         self.missed = 0;
@@ -79,6 +142,12 @@ impl Pressure {
                 && matches!(diagnostic.file.as_str(), "gameplay events" | "user events")
             {
                 self.notices.push(diagnostic);
+            } else if self.script_reports.len() < self.script_reports.capacity()
+                && diagnostic.severity == DiagnosticSeverity::Error
+                && diagnostic.file.capacity() >= PATH_BYTES
+                && diagnostic.message.capacity() >= MESSAGE_BYTES
+            {
+                self.script_reports.push(diagnostic);
             }
         }
     }
@@ -113,6 +182,36 @@ impl Runtime {
         {
             self.diagnostics
                 .push(self.pressure.notices.swap_remove(index));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_reports_bound_text_and_recycle_rows_without_growing() {
+        let mut pressure = Pressure::default();
+        let mut diagnostics = Vec::new();
+        pressure.prepare_scripts(&mut diagnostics);
+        let rows = pressure.script_reports.len();
+        let capacity = diagnostics.capacity();
+        let too_long = "x".repeat(MESSAGE_BYTES + 1);
+        for _ in 0..2 {
+            pressure.script_error(&mut diagnostics, 3, None, "actor", format_args!("{too_long}"));
+            assert!(diagnostics.is_empty());
+            assert_eq!(pressure.faults[0].tick, 3);
+            for i in 0..rows + 33 {
+                pressure.script_error(&mut diagnostics, 4, None, "actor", format_args!("trap {i}"));
+            }
+            assert_eq!(diagnostics.len(), rows);
+            assert_eq!(diagnostics.capacity(), capacity);
+            assert_eq!(diagnostics[0].message, "trap 0");
+            assert_eq!(pressure.missed, 2);
+            pressure.reset(&mut diagnostics);
+            assert_eq!(pressure.script_reports.len(), rows);
+            assert!(diagnostics.is_empty());
         }
     }
 }

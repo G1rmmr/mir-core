@@ -188,7 +188,7 @@ impl Slot {
         Ok(())
     }
 
-    // Scalar progress is a snapshot, not a prefix of the recording. Validate
+    // Progress is a snapshot, not a prefix of the recording. Validate
     // both candidates and keep the first on equal generations, like load().
     fn restore_progress(&mut self, project: &Project, live: &mut Runtime) -> bool {
         let Some(world) = self.replay.as_mut() else { return false };
@@ -209,7 +209,12 @@ impl Slot {
                 damaged = Some(index);
                 continue;
             }
-            let Some(generation) = self.encoder.scalar_generation(project, &self.game) else {
+            let candidate = if project.settings.save.is_some() {
+                self.encoder.schema_generation(project)
+            } else {
+                self.encoder.scalar_generation(project, &self.game)
+            };
+            let Some(generation) = candidate else {
                 if !self.encoder.slot_checksum_mismatch() {
                     // Unknown formats and foreign saves must retain protection.
                     return false;
@@ -229,7 +234,12 @@ impl Slot {
                 return false;
             }
         }
-        if !world.try_scalar_progress(project, &self.game, generation, live, &mut self.encoder) {
+        let restored = if project.settings.save.is_some() {
+            world.try_schema_progress(project, generation, live, &mut self.encoder)
+        } else {
+            world.try_scalar_progress(project, &self.game, generation, live, &mut self.encoder)
+        };
+        if !restored {
             return false;
         }
         if let Some(broken) = damaged {
@@ -601,7 +611,7 @@ mod tests {
         use crate::allocation_audit::{self, Scope, Stage};
         const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
         let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["replay", "progress", "variables"] {
+            for mode in ["replay", "progress", "variables", "schema", "table", "routing", "transition", "routed_progress"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -625,18 +635,53 @@ mod tests {
             return;
         };
         let mut project = Project::new("Round trip".into(), "empty").unwrap();
-        project.settings.save_game_progress = mode != "replay";
+        project.settings.save_game_progress = matches!(mode.as_str(), "progress" | "variables" | "table" | "routed_progress");
         let id = uuid::Uuid::new_v4();
-        if mode == "variables" {
+        if matches!(mode.as_str(), "variables" | "schema") {
             project.settings.game_variables.insert(id, mir_engine::gameplay::Variable {
                 name: "Score".into(), initial: 3.5,
             });
+        }
+        if mode == "schema" {
+            project.settings.save = Some(serde_json::from_value(serde_json::json!({
+                "version": 1, "variables": [id]
+            })).unwrap());
+        }
+        if mode == "table" {
+            use mir_engine::game_state::{Field, Table, Value};
+            project.settings.state_tables.insert(id, Table {
+                name: "Inventory".into(),
+                capacity: 1,
+                fields: vec![Field {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Count".into(),
+                    default: Value::Integer(7),
+                }],
+                initial_rows: std::collections::BTreeSet::from([uuid::Uuid::new_v4()]),
+            });
+        }
+        let transition = matches!(mode.as_str(), "transition" | "routed_progress");
+        if transition || mode == "routing" {
+            let mut other = project.scene.clone();
+            other.id = id;
+            other.name = "Other".into();
+            project.flow.scenes.push(other);
+            project.flow.start = Some(if transition { id } else { project.scene.id });
+            project.flow.start_loading = transition.then_some(project.scene.id);
         }
         let dir = tempfile::tempdir().unwrap();
         let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
         let mut live = Runtime::new(&project).unwrap();
         live.prepare_deployment().unwrap();
         slot.prepare_replay(&project, &live).unwrap();
+        if transition {
+            for _ in 0..35 {
+                let input = mir_engine::runtime::Input::default();
+                assert!(!slot.record(Action::Tick(input.clone())));
+                live.step(1. / 60., input);
+            }
+            assert_eq!(live.active_scene().id, id);
+        }
         slot.save(&live).unwrap();
         slot.record(Action::ToggleDebug);
         live.toggle_debug();
@@ -661,7 +706,10 @@ mod tests {
             assert_eq!(slot.last, Some((1, 2)));
         }
         allocation_audit::finish().unwrap();
-        if mode == "variables" {
+        if transition {
+            assert_eq!(live.active_scene().id, id);
+        }
+        if matches!(mode.as_str(), "variables" | "schema") {
             assert_eq!(live.game_variable(id), Some(3.5));
         }
     }

@@ -635,7 +635,7 @@ impl Tick<'_> {
         entity: Uuid,
         remaining: usize,
         sinks: &mut Sinks,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::script_vm::CallError> {
         let inputs = vm.inputs();
         let v2 = vm.is_v2();
         self.user_mark = self.events.user.mark();
@@ -772,21 +772,29 @@ struct Failure<'a> {
     system: Option<&'a str>,
 }
 
-impl Failure<'_> {
-    fn prefix(&self) -> String {
-        self.system
-            .map_or_else(String::new, |system| format!("System {system}: "))
-    }
+struct Prefix<'a>(Option<&'a str>);
+struct OnEntity<'a>(Option<(&'a str, Uuid)>);
 
-    fn on(&self) -> String {
-        self.entity.map_or_else(String::new, |(name, id)| {
-            format!(" on entity {name} ({id})")
-        })
+impl std::fmt::Display for Prefix<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(name) = self.0 {
+            write!(out, "System {name}: ")?;
+        }
+        Ok(())
     }
 }
 
-/// Most per-call trap diagnostics one script records in a world; the disabling diagnostic is
-/// always recorded.
+impl std::fmt::Display for OnEntity<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((name, id)) = self.0 {
+            write!(out, " on entity {name} ({id})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Most per-call trap diagnostics one script submits in a world. The disabling
+/// diagnostic is submitted separately. World-level saturation is recorded by Pressure.
 const TRAP_REPORTS: u32 = MAX_CONSECUTIVE_TRAPS;
 
 /// Failed calls of a `mir_v2` script. Each callback (the update callback, `on_start`,
@@ -826,6 +834,7 @@ impl Traps {
 /// diagnostic and the script's disabling.
 #[allow(clippy::too_many_arguments)]
 fn record_trap(
+    pressure: &mut pressure::Pressure,
     diagnostics: &mut Vec<Diagnostic>,
     traps: &mut Traps,
     slot: usize,
@@ -833,7 +842,7 @@ fn record_trap(
     enabled: &mut bool,
     limit: u32,
     failure: Failure,
-    error: String,
+    error: crate::script_vm::CallError,
 ) {
     let count = &mut traps.consecutive[slot];
     *count += 1;
@@ -847,33 +856,29 @@ fn record_trap(
         } else {
             ""
         };
-        diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity,
-            file: failure.path.to_owned(),
-            message: format!(
+        pressure.script_error(
+            diagnostics, tick, entity, failure.path,
+            format_args!(
                 "{}{} trapped{} in {}: {error}{} Its commands from this call were discarded ({count} of {limit} consecutive traps).{more}",
-                failure.prefix(),
+                Prefix(failure.system),
                 failure.callback,
-                failure.on(),
+                OnEntity(failure.entity),
                 failure.path,
                 sentence_end(&error),
             ),
-        });
+        );
     }
     if count >= limit {
         *enabled = false;
-        diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity,
-            file: failure.path.to_owned(),
-            message: format!(
+        pressure.script_error(
+            diagnostics, tick, entity, failure.path,
+            format_args!(
                 "{}Script {}{} was disabled after {limit} consecutive traps.",
-                failure.prefix(),
+                Prefix(failure.system),
                 failure.path,
-                failure.on(),
+                OnEntity(failure.entity),
             ),
-        });
+        );
     }
 }
 
@@ -1323,6 +1328,7 @@ impl Runtime {
                 instance.traps.succeeded(invoke.slot(), self.telemetry.tick);
             }
             Err(message) if instance.script.is_v2() => record_trap(
+                &mut self.pressure,
                 &mut self.diagnostics,
                 &mut instance.traps,
                 invoke.slot(),
@@ -1339,12 +1345,10 @@ impl Runtime {
             ),
             Err(message) => {
                 instance.enabled = false;
-                self.diagnostics.push(Diagnostic {
-                    severity: crate::runtime::DiagnosticSeverity::Error,
-                    entity: Some(*id),
-                    file: instance.path.clone(),
-                    message,
-                });
+                self.pressure.script_error(
+                    &mut self.diagnostics, self.telemetry.tick, Some(*id), &instance.path,
+                    format_args!("{message}"),
+                );
             }
         }
     }
@@ -1388,6 +1392,7 @@ impl Runtime {
                 system.traps.succeeded(invoke.slot(), self.telemetry.tick);
             }
             Err(message) => record_trap(
+                &mut self.pressure,
                 &mut self.diagnostics,
                 &mut system.traps,
                 invoke.slot(),
@@ -1491,8 +1496,8 @@ impl Runtime {
                         file: failure.path.to_owned(),
                         message: format!(
                             "{}on_stop trapped{} in {}: {error}{} Its commands were discarded.",
-                            failure.prefix(),
-                            failure.on(),
+                            Prefix(failure.system),
+                            OnEntity(failure.entity),
                             failure.path,
                             sentence_end(&error),
                         ),
@@ -1732,7 +1737,7 @@ impl Runtime {
                 let committed = result.and_then(|()| {
                     if inputs.component_writes {
                         validate_component_values(draft, &self.component_definitions)?;
-                        self.components.replace(handle, draft).map_err(|error| error.to_string())
+                        self.components.replace(handle, draft).map_err(|error| error.to_string().into())
                     } else {
                         Ok(false)
                     }
@@ -1752,6 +1757,7 @@ impl Runtime {
                         tick.reject_user_events();
                         if vm.is_v2() {
                             record_trap(
+                                &mut self.pressure,
                                 &mut self.diagnostics,
                                 &mut system.traps,
                                 Invoke::Update(Callback::System).slot(),
@@ -1772,12 +1778,10 @@ impl Runtime {
                             break;
                         }
                         system.enabled = false;
-                        self.diagnostics.push(Diagnostic {
-                            severity: crate::runtime::DiagnosticSeverity::Error,
-                            entity: Some(id),
-                            file: system.definition.script.clone(),
-                            message: format!("System {}: {message}", system.definition.name),
-                        });
+                        self.pressure.script_error(
+                            &mut self.diagnostics, self.telemetry.tick, Some(id), &system.definition.script,
+                            format_args!("System {}: {message}", system.definition.name),
+                        );
                         break;
                     }
                 }
