@@ -506,8 +506,7 @@ fn despawn_on_stop_applies_commands_and_emits_and_its_spawns_wait_a_tick() {
     assert!(runtime.diagnostics.is_empty(), "{:?}", runtime.diagnostics);
 }
 
-#[test]
-fn on_stop_spawn_does_not_take_a_slot_freed_in_the_same_boundary() {
+fn spawn_on_stop(slots: u16) -> (Project, Uuid) {
     let module = bullet(
         0,
         r#"(import "mir_v2" "spawn" (func $spawn (param i64 i64 f32 f32 f32 f32 f32) (result i32)))"#,
@@ -516,7 +515,36 @@ fn on_stop_spawn_does_not_take_a_slot_freed_in_the_same_boundary() {
                 (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 0)))"#,
     );
     let (mut project, prefab) = scripted_shooter(&module);
-    project.prefabs.get_mut(&prefab).unwrap().max_instances = 3;
+    project.prefabs.get_mut(&prefab).unwrap().max_instances = slots;
+    (project, prefab)
+}
+
+#[test]
+fn one_slot_rejects_on_stop_spawn_until_return_and_replays_identically() {
+    let (project, prefab) = spawn_on_stop(1);
+    let run = || {
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        for cycle in 1..=3 {
+            let live = spawn(&mut runtime, prefab);
+            tick(&mut runtime);
+            assert!(runtime.spawner.as_mut().unwrap().request_despawn(live));
+            tick(&mut runtime);
+            let pool = runtime.prefab_pressure(prefab).unwrap();
+            assert_eq!((pool.active, pool.reserved, pool.returning), (0, 0, 0));
+            assert_eq!(pool.rejections, cycle);
+            assert_eq!(variable(&runtime, STOPS), cycle as f64);
+            assert!(!runtime.spawner.as_mut().unwrap().request_despawn(live));
+        }
+        assert_eq!(variable(&runtime, DIRTY), 0.);
+        checkpoint::state_hash(&runtime).unwrap()
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn on_stop_spawn_does_not_take_a_slot_freed_in_the_same_boundary() {
+    let (project, prefab) = spawn_on_stop(3);
     let mut runtime = Runtime::new(&project).unwrap();
     let live = spawn(&mut runtime, prefab);
     tick(&mut runtime);

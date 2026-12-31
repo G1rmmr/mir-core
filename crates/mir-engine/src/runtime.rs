@@ -710,6 +710,7 @@ impl Runtime {
         if self.session.cached_scenes.is_some() {
             return Ok(());
         }
+        let mut stop_capacity = self.stop_capacity();
         let mut cached = Vec::new();
         if let Some(catalog) = self.session.router.as_deref() {
             if catalog.flow.links.iter().any(|link| link.from == link.to) {
@@ -733,6 +734,7 @@ impl Runtime {
                 }
                 source.select_scene(scene.id)?;
                 let mut world = Self::build_scene_with(&source, &mut loader)?;
+                stop_capacity = stop_capacity.max(world.stop_capacity());
                 if world.reusable {
                     if receives_script_reports(scene.id) {
                         world.pressure.prepare_link_scripts(&mut world.diagnostics);
@@ -743,6 +745,11 @@ impl Runtime {
                     });
                 }
             }
+        }
+        self.session.stop_reports.prepare(stop_capacity);
+        for world in std::iter::once(&mut *self).chain(cached.iter_mut().map(|entry| &mut entry.world)) {
+            let extra = world.diagnostics.capacity() - world.diagnostics.len() + stop_capacity;
+            world.diagnostics.reserve_exact(extra);
         }
         self.session.cached_scenes = Some(cached);
         self.session.carry_scratch = Some(Box::new((self.time.scratch(), Default::default())));
@@ -790,6 +797,7 @@ impl Runtime {
         if let Some(pads) = &mut self.player_pads {
             pads.reset();
         }
+        self.session.stop_reports.reclaim(&mut self.diagnostics, &mut self.tick_diagnostics);
         self.pressure.reset(&mut self.diagnostics);
         self.tick_diagnostics = 0;
         self.scene_refusal_reported = false;
@@ -984,7 +992,7 @@ impl Runtime {
         {
             // The same world starts over in place, as a newly built one would.
             let visit = self.session.enter(index, restart);
-            let stopped = self.run_stop_pass(restart);
+            self.run_stop_pass(restart);
             self.finish_event_budgets();
             let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
@@ -1013,7 +1021,7 @@ impl Runtime {
             self.pressure.replenish_scripts_after_self_link();
             self.diagnostics.append(&mut recorded);
             self.session.link_diagnostics = recorded;
-            self.diagnostics.extend(stopped);
+            self.deliver_stop_reports();
             if let Some(mut kept) = kept {
                 // The first carry already selected the surviving targets, and the rewind
                 // has cleared the spawned rows they will occupy after admission.
@@ -1057,7 +1065,7 @@ impl Runtime {
                 }
             };
             let visit = self.session.enter(index, restart);
-            let stopped = self.run_stop_pass(restart);
+            self.run_stop_pass(restart);
             self.finish_event_budgets();
             let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
@@ -1080,7 +1088,7 @@ impl Runtime {
             std::mem::swap(&mut next.options, &mut self.options);
             std::mem::swap(&mut next.telemetry, &mut self.telemetry);
             self.gameplay.move_progress_to(&mut next.gameplay);
-            next.diagnostics.extend(stopped);
+            next.deliver_stop_reports();
             let old = std::mem::replace(self, next);
             if visit > 0 {
                 self.reseed_scripts(visit);

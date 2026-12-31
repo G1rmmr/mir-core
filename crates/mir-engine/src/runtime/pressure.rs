@@ -116,6 +116,82 @@ fn script_row() -> Diagnostic {
     }
 }
 
+// A stop pass can fail once per callback. Only one world stops at a time,
+// so the session lends these rows to the entered world until its next exit.
+#[derive(Default)]
+pub(super) struct StopReports {
+    rows: Vec<Diagnostic>,
+    used: usize,
+    delivered: std::ops::Range<usize>,
+    dropped: u64,
+}
+
+impl StopReports {
+    pub(super) fn prepare(&mut self, count: usize) {
+        self.rows.resize_with(count.saturating_sub(self.delivered.len()), script_row);
+    }
+
+    pub(super) fn reclaim(&mut self, diagnostics: &mut Vec<Diagnostic>, tick_start: &mut usize) {
+        let range = std::mem::take(&mut self.delivered);
+        if !range.is_empty() && range.end <= diagnostics.len() {
+            // Previous stop reports precede the current tick's link diagnostics.
+            *tick_start -= (*tick_start).min(range.end).saturating_sub(range.start);
+            self.rows.extend(diagnostics.drain(range));
+        }
+    }
+
+    pub(super) fn report(
+        &mut self,
+        entity: Option<Uuid>,
+        file: &str,
+        message: std::fmt::Arguments<'_>,
+    ) {
+        if let Some(row) = self.rows.get_mut(self.used)
+            && fill_script_row(row, entity, file, message)
+        {
+            self.used += 1;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+fn fill_script_row(
+    row: &mut Diagnostic,
+    entity: Option<Uuid>,
+    file: &str,
+    message: std::fmt::Arguments<'_>,
+) -> bool {
+    row.entity = entity;
+    row.file.clear();
+    row.message.clear();
+    if file.len() > row.file.capacity()
+        || std::fmt::write(&mut FixedText(&mut row.message), message).is_err()
+    {
+        return false;
+    }
+    row.file.push_str(file);
+    true
+}
+
+impl Runtime {
+    pub(super) fn deliver_stop_reports(&mut self) {
+        let reports = &mut self.session.stop_reports;
+        let start = self.diagnostics.len();
+        self.diagnostics.extend(reports.rows.drain(..reports.used));
+        reports.delivered = start..self.diagnostics.len();
+        reports.used = 0;
+        if reports.dropped != 0 {
+            self.pressure.record(CapacityFault {
+                tick: self.telemetry.tick,
+                reason_id: "script_diagnostic_overflow",
+                pool: None,
+                dropped: std::mem::take(&mut reports.dropped),
+            });
+        }
+    }
+}
+
 impl Pressure {
     pub(super) fn prepare_scripts(&mut self, diagnostics: &mut Vec<Diagnostic>) {
         // A full run of reports plus its disabling notice. A single bounded
@@ -146,13 +222,7 @@ impl Pressure {
         if diagnostics.len() < diagnostics.capacity()
             && let Some(mut row) = self.script_reports.pop()
         {
-            row.entity = entity;
-            row.file.clear();
-            row.message.clear();
-            if file.len() <= row.file.capacity()
-                && std::fmt::write(&mut FixedText(&mut row.message), message).is_ok()
-            {
-                row.file.push_str(file);
+            if fill_script_row(&mut row, entity, file, message) {
                 diagnostics.push(row);
                 return;
             }
@@ -281,6 +351,28 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_reports_bound_overflow_and_preserve_the_next_tick() {
+        let mut world = Runtime::new(&crate::Project::new("Stop".into(), "empty").unwrap()).unwrap();
+        world.session.stop_reports.prepare(1);
+        let long = "x".repeat(MESSAGE_BYTES + 1);
+        for _ in 0..2 {
+            let reports = &mut world.session.stop_reports;
+            reports.report(None, "a", format_args!("{long}"));
+            reports.report(None, "b", format_args!("first"));
+            reports.report(None, "c", format_args!("second"));
+            world.deliver_stop_reports();
+            assert_eq!(world.diagnostics[0].message, "first");
+            let fault = world.capacity_faults().0.last().unwrap();
+            assert_eq!((fault.reason_id, fault.dropped), ("script_diagnostic_overflow", 2));
+            world.tick_diagnostics = world.diagnostics.len();
+            world.overflow_notice(false, 1);
+            world.session.stop_reports.reclaim(&mut world.diagnostics, &mut world.tick_diagnostics);
+            assert_eq!(world.tick_diagnostics()[0].file, "gameplay events");
+            world.rewind();
+        }
+    }
 
     #[test]
     fn script_reports_bound_text_and_recycle_rows_without_growing() {

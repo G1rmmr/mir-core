@@ -1410,17 +1410,30 @@ impl Runtime {
         }
     }
 
+    pub(super) fn stop_capacity(&self) -> usize {
+        self.systems
+            .iter()
+            .map(|system| &system.script)
+            .chain(self.instances.iter().map(|(_, _, instance)| &instance.script))
+            .filter(|vm| vm.has_lifecycle(Lifecycle::Stop))
+            .take(pressure::SCRIPT_REPORT_SLOTS)
+            .count()
+    }
+
     /// Runs every `mir_stop` export before the world is replaced: systems in declaration
     /// order, then entity scripts in scene order, then live spawned instances in row order.
     /// Persistent entities' scripts are skipped because they move to the next world: all of
     /// them at a replacing change, and at a `restart` those in reserved rows, which entered
     /// from another scene and stay. Only gameplay commands that change state the session keeps are applied;
     /// user events go to the next world; everything else the callbacks queue is dropped.
-    /// Returns the diagnostics of failed calls for the next world.
-    pub(super) fn run_stop_pass(&mut self, restart: bool) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
+    /// Stages the diagnostics of failed calls for the next world.
+    pub(super) fn run_stop_pass(&mut self, restart: bool) {
+        self.session.stop_reports.reclaim(&mut self.diagnostics, &mut self.tick_diagnostics);
         if self.script_scene.is_none() {
-            return diagnostics;
+            return;
+        }
+        if self.session.cached_scenes.is_none() {
+            self.session.stop_reports.prepare(self.stop_capacity());
         }
         let input = InputFrame::default();
         let systems = self.systems.len();
@@ -1490,18 +1503,17 @@ impl Runtime {
                 }),
                 Err(error) => {
                     commands.clear();
-                    diagnostics.push(Diagnostic {
-                        severity: crate::runtime::DiagnosticSeverity::Error,
-                        entity: failure.entity.map(|(_, id)| id),
-                        file: failure.path.to_owned(),
-                        message: format!(
+                    self.session.stop_reports.report(
+                        failure.entity.map(|(_, id)| id),
+                        failure.path,
+                        format_args!(
                             "{}on_stop trapped{} in {}: {error}{} Its commands were discarded.",
                             Prefix(failure.system),
                             OnEntity(failure.entity),
                             failure.path,
                             sentence_end(&error),
                         ),
-                    });
+                    );
                 }
             }
             let mut slot = 0;
@@ -1521,7 +1533,6 @@ impl Runtime {
                 }
             }
         }
-        diagnostics
     }
 
     /// Loads the script of every reserved spawn row that has one, after the authored entity
@@ -2580,8 +2591,9 @@ pub(super) mod tests {
         let mut world = paused_world();
         assert_eq!(logged(&world, log), 1.);
         // A system that never started does not stop.
-        let diagnostics = world.run_stop_pass(false);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        world.run_stop_pass(false);
+        world.deliver_stop_reports();
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(world.game_variable(stopped[0]), Some(1.));
         assert_eq!(world.game_variable(stopped[1]), Some(0.));
         // The other system starts in the first tick after the resume.
@@ -2632,8 +2644,9 @@ pub(super) mod tests {
         project.flow.scenes.push(next);
         let mut world = Runtime::new(&project).unwrap();
         world.step(1. / 60., Input::default());
-        let diagnostics = world.run_stop_pass(false);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        world.run_stop_pass(false);
+        world.deliver_stop_reports();
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(world.game_variable(score), Some(5.));
         assert_eq!(logged(&world, log), 0.);
         assert!(world.gameplay.commands.is_empty());
