@@ -2095,17 +2095,183 @@ mod tests {
     }
 
     #[test]
+    fn package_capacity_checks_world_and_definition_limits() {
+        use crate::{ComponentDefinition, Entity, SystemDefinition};
+
+        let defaults = Project::new("Limits".into(), "empty").unwrap();
+        for mut project in [defaults.clone(), {
+            let mut explicit = defaults;
+            explicit.settings.max_entities = 4;
+            explicit.settings.max_components = 4;
+            explicit.settings.max_systems = 4;
+            explicit
+        }] {
+            let (entities, components, systems) = (
+                project.settings.max_entities,
+                project.settings.max_components,
+                project.settings.max_systems,
+            );
+            let path = "scripts/system.rs";
+            project
+                .scripts
+                .insert(path.into(), "// system script".into());
+            for offset in [-1isize, 0, 1] {
+                let entities = entities.saturating_add_signed(offset);
+                let components = components.saturating_add_signed(offset);
+                let systems = systems.saturating_add_signed(offset);
+                project.scene.entities = (0..entities)
+                    .map(|_| Entity::empty("Slot", [0.; 3]))
+                    .collect();
+                project.components = (0..components)
+                    .map(|i| {
+                        (
+                            format!("Type{i}"),
+                            ComponentDefinition {
+                                fields: Default::default(),
+                            },
+                        )
+                    })
+                    .collect();
+                project.systems = (0..systems)
+                    .map(|i| SystemDefinition {
+                        name: format!("System{i}"),
+                        script: path.into(),
+                        query: vec!["Type0".into()],
+                        enabled: false,
+                        while_paused: false,
+                    })
+                    .collect();
+                if offset <= 0 {
+                    let mut game = GamePackage::new(project.clone());
+                    game.record_pool_plan().unwrap();
+                    let plan = game.pool_plan().unwrap();
+                    assert_eq!(plan.peak_entity_slots, entities);
+                    assert_eq!(plan.component_definitions, components);
+                    assert_eq!(plan.system_definitions, systems);
+                    assert_eq!(plan.system_instances_per_world, 0);
+                    continue;
+                }
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(error.contains("Entity capacity exceeded"), "{error}");
+                project.scene.entities.pop();
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(
+                    error.contains("Custom component/system capacity exceeded"),
+                    "{error}"
+                );
+                project
+                    .components
+                    .remove(&format!("Type{}", components - 1));
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(
+                    error.contains("Custom component/system capacity exceeded"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn package_capacity_checks_independent_prefab_row_and_script_limits() {
+        use crate::prefab::{MAX_PREFAB_INSTANCES, MAX_SPAWN_ROWS, MAX_SPAWN_SCRIPTS};
+
+        for (limit, error_unit, script) in [
+            (MAX_SPAWN_ROWS, "entity rows", None),
+            (
+                MAX_SPAWN_SCRIPTS,
+                "script instances",
+                Some("scripts/idle.rs"),
+            ),
+        ] {
+            let mut project = Project::new("Prefab limits".into(), "empty").unwrap();
+            if let Some(path) = script {
+                project
+                    .scripts
+                    .insert(path.into(), "// entity script".into());
+            }
+            for delta in [-1isize, 0, 1] {
+                let requested = limit.saturating_add_signed(delta);
+                project.prefabs.clear();
+                let max = usize::from(MAX_PREFAB_INSTANCES);
+                for (i, start) in (0..requested).step_by(max).enumerate() {
+                    let id = Uuid::new_v4();
+                    let mut node = crate::Entity::empty("Unit", [0.; 3]);
+                    node.script = script.map(str::to_owned);
+                    project.prefabs.insert(
+                        id,
+                        crate::Prefab {
+                            id,
+                            name: format!("Unit{i}"),
+                            entities: vec![node],
+                            max_instances: (requested - start).min(max) as u16,
+                        },
+                    );
+                }
+                let mut game = GamePackage::new(project.clone());
+                let result = game.record_pool_plan();
+                if delta <= 0 {
+                    result.unwrap();
+                    let pools = &game.pool_plan().unwrap().scenes[&project.scene.id];
+                    assert_eq!(pools.world_rows(), requested);
+                    assert_eq!(
+                        pools.entity_scripts,
+                        if script.is_some() { requested } else { 0 }
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(&format!(
+                            "reserve {requested} {error_unit}; the limit is {limit}"
+                        )),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn template_rejects_a_project_above_its_explicit_build_limits() {
         let mut project = Project::new("Export".into(), "empty").unwrap();
-        project.settings.max_entities = 1025;
-        assert!(
-            check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project)
-                .unwrap_err()
-                .contains("MIR_MAX_ENTITIES=1024")
-        );
-        project.settings.max_entities = 1024;
-        check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project).unwrap();
+        let template = v4(b"native MIR_CAPACITY_V1(4096,64,64)");
+        for (name, limit, field) in [
+            (
+                "MIR_MAX_ENTITIES",
+                4096,
+                (|p: &mut Project| &mut p.settings.max_entities) as fn(&mut Project) -> &mut usize,
+            ),
+            ("MIR_MAX_COMPONENTS", 64, |p: &mut Project| {
+                &mut p.settings.max_components
+            }),
+            ("MIR_MAX_SYSTEMS", 64, |p: &mut Project| {
+                &mut p.settings.max_systems
+            }),
+        ] {
+            project.settings.max_entities = 4096;
+            project.settings.max_components = 64;
+            project.settings.max_systems = 64;
+            for requested in [limit - 1, limit, limit + 1] {
+                *field(&mut project) = requested;
+                let result = check_player_features(&template, &project);
+                if requested <= limit {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(&format!("{name}={limit}, project requests {requested}")),
+                        "{error}"
+                    );
+                }
+            }
+        }
     }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn msdf_exports_reject_stale_player_templates() {
