@@ -113,6 +113,105 @@ fn unpack<'a>(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScalarHeader<'a> {
+    version: u32,
+    generation: u64,
+    game: &'a str,
+    scene: Uuid,
+}
+
+struct Scalars<'a> {
+    project: &'a Project,
+    destination: Option<&'a mut BTreeMap<Uuid, f64>>,
+}
+
+impl<'de> Visitor<'de> for Scalars<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ordered progress variables")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(mut self, mut map: A) -> Result<bool, A::Error> {
+        // The writer emits a BTreeMap. Checking keys in order rejects missing,
+        // duplicated or unexpected entries without allocating a second map.
+        for expected in self.project.settings.game_variables.keys() {
+            let Some((key, value)) = map.next_entry::<&str, f64>()? else { return Ok(false) };
+            if Uuid::try_parse(key).ok().as_ref() != Some(expected) || !crate::gameplay::valid_value(value) {
+                return Ok(false);
+            }
+            if let Some(values) = &mut self.destination {
+                let Some(slot) = values.get_mut(expected) else { return Ok(false) };
+                *slot = value;
+            }
+        }
+        Ok(map.next_key::<&str>()?.is_none())
+    }
+}
+
+impl Encoder {
+    /// Validate a canonical scalar progress slot without building an owned document.
+    /// Other layouts, schemas and variable orders go through the compatibility reader.
+    pub fn scalar_generation(&mut self, project: &Project, game: &str) -> Option<u64> {
+        self.read_scalars(project, game, None)
+    }
+
+    fn read_scalars(
+        &mut self,
+        project: &Project,
+        game: &str,
+        destination: Option<&mut BTreeMap<Uuid, f64>>,
+    ) -> Option<u64> {
+        if !project.settings.save_game_progress || project.settings.save.is_some()
+            || project.flow.has_routing() || !project.settings.state_tables.is_empty()
+            || !verify_envelope(&self.output, &mut self.payload)?
+        {
+            return None;
+        }
+        const VALUES: &str = r#","values":"#;
+        let offset = std::str::from_utf8(&self.payload).ok()?.find(VALUES)?;
+        self.payload[offset] = b'}';
+        let metadata: ScalarHeader = serde_json::from_slice(&self.payload[..=offset]).ok()?;
+        if metadata.version != PROGRESS_VERSION || metadata.game != game
+            || metadata.generation == 0 || metadata.scene != project.scene.id
+        {
+            return None;
+        }
+        let values = self.payload[offset + VALUES.len()..].strip_suffix(b"}")?;
+        let mut decoder = serde_json::Deserializer::from_slice(values);
+        if !decoder.deserialize_map(Scalars { project, destination }).ok()? {
+            return None;
+        }
+        decoder.end().ok()?;
+        Some(metadata.generation)
+    }
+}
+
+impl ReplayWorld {
+    /// Stage values in the idle world and commit only after the entire slot
+    /// matches the selected generation. The live session survives any failure.
+    pub fn try_scalar_progress(
+        &mut self,
+        project: &Project,
+        game: &str,
+        generation: u64,
+        live: &mut Runtime,
+        encoder: &mut Encoder,
+    ) -> bool {
+        if !project.settings.save_game_progress || !self.reset_for(project, live) {
+            return false;
+        }
+        let world = self.0.as_mut();
+        if encoder.read_scalars(project, game, Some(&mut world.gameplay.values)) != Some(generation) {
+            return false;
+        }
+        std::mem::swap(live, world);
+        true
+    }
+}
+
 impl ReplayWorld {
     /// Try a complete replacement read by Encoder::read_slot. The existing
     /// recording and live world are retained until replay and state verification
@@ -126,6 +225,7 @@ impl ReplayWorld {
         trace: &mut Trace,
         encoder: &mut Encoder,
     ) -> Option<(u64, ReplayPoint)> {
+        if project.settings.save_game_progress { return None; }
         let mut scratch = std::mem::take(&mut encoder.payload);
         let result = (|| {
             let record = unpack(&encoder.output, &mut scratch)?;
@@ -184,6 +284,36 @@ impl ReplayWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_progress_is_verified_before_swapping_the_spare_world() {
+        let mut project = Project::new("Scalar".into(), "empty").unwrap();
+        project.settings.save_game_progress = true;
+        let id = Uuid::new_v4();
+        project.settings.game_variables.insert(id, crate::gameplay::Variable {
+            name: "Score".into(), initial: 3.5,
+        });
+        let game = game_id(&project).unwrap();
+        let mut source = Runtime::new(&project).unwrap();
+        *source.gameplay.values.get_mut(&id).unwrap() = -12.25;
+        let mut encoder = Encoder::new(&project);
+        let bytes = encoder.encode(&game, 7, &Trace::default(), &source).unwrap().to_vec();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = ReplayWorld::prepare(&project).unwrap().unwrap();
+        let sample = allocation_counter::measure(|| {
+            encoder.read_slot(&bytes[..]).unwrap();
+            assert_eq!(encoder.scalar_generation(&project, &game), Some(7));
+            assert!(!spare.try_scalar_progress(&project, "wrong", 7, &mut live, &mut encoder));
+            assert!(!spare.try_scalar_progress(&project, &game, 8, &mut live, &mut encoder));
+            assert_eq!(live.game_variable(id), Some(3.5));
+            assert!(spare.try_scalar_progress(&project, &game, 7, &mut live, &mut encoder));
+        });
+        assert_eq!(sample.count_total, 0);
+        assert_eq!(live.game_variable(id), Some(-12.25));
+        let (_, _, ordinary) = restore(&project, &game, &bytes).unwrap();
+        assert_eq!(state_hash(&live).unwrap(), state_hash(&ordinary).unwrap());
+    }
 
     #[test]
     fn external_checkpoint_is_transactional_and_reuses_storage() {

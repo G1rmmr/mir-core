@@ -577,7 +577,9 @@ pub struct UiMsdfStats {
 /// restarting a healthy graphics device or formatting a message every tick.
 #[derive(Debug)]
 pub enum FrameError {
+    /// Tile identifier and static cause of a deferred streaming failure.
     Tile(Uuid, &'static str),
+    /// An error from the rendering backend.
     Renderer(String),
 }
 

@@ -1,7 +1,7 @@
 //! Authored spawn commands and declared reservations. A reservation records what the
 //! engine admits, while demand can only be bounded by accounting for producer lifetimes.
 
-use mir_engine::{
+use crate::{
     Project,
     direction::{Action, Trigger},
     gameplay::{Command, SceneMode},
@@ -11,24 +11,34 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// One authored pool reservation or potential producer of spawn requests.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct SpawnSource {
     /// Identifier based on persistent authoring IDs, independent of document order.
     pub id: String,
     /// Location in the authored document, using IDs for entries in lists.
     pub location: String,
+    /// Kind of reservation, authored command or imported host function.
     pub operation: String,
+    /// Scene containing an authored command, when known.
     pub scene: Option<Uuid>,
+    /// Graph or sequence containing the command, if any.
     pub producer: Option<Uuid>,
+    /// Instances requested per invocation. Defaults to one for individual spawns.
     pub batch_size: u16,
+    /// Whether the runtime reserves the whole batch before deducting its cost.
     pub atomic_charge: bool,
+    /// Whether the enclosing graph or sequence accepts repeated triggers.
     pub repeats: bool,
+    /// Whether control flow can revisit this command in the same graph run.
     pub wait_cycle: bool,
+    /// Target entity, prefab or scene ID when statically known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<Uuid>,
     /// Declared instance slots. A slot can contain a whole subtree.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved_instances: Option<u16>,
+    /// UI button whose press triggers the enclosing graph or sequence, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub button_entity: Option<Uuid>,
     /// Stable reason code interpreted in conjunction with the source ID.
@@ -140,7 +150,7 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
                 } => (
                     "open_additive_scene",
                     target,
-                    mir_engine::scene_graph::additive_scenes(project, scene.id)
+                    crate::scene_graph::additive_scenes(project, scene.id)
                         .contains(&target)
                         .then_some(1),
                     None,
@@ -205,7 +215,7 @@ pub(super) fn collect(project: &Project) -> BTreeSet<SpawnSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mir_engine::{
+    use crate::{
         Entity, Prefab,
         authoring::AdditiveSet,
         direction::{Cue, Sequence},
@@ -229,7 +239,7 @@ mod tests {
         entity.id = prototype_id;
         entity.gameplay.spawn_capacity = 4;
         other.entities.push(entity);
-        let mut button_entity = Entity::ui_control(mir_engine::UiKind::Button, [0.; 3]);
+        let mut button_entity = Entity::ui_control(crate::UiKind::Button, [0.; 3]);
         button_entity.id = button_id;
         other.entities.push(button_entity);
         project.prefabs.insert(
@@ -262,7 +272,7 @@ mod tests {
             trigger: Trigger::ButtonPressed { entity: button_id },
             repeat: true,
             entry: first,
-            locals: [mir_engine::game_state::Value::Number(0.); mir_engine::logic_graph::LOCALS],
+            locals: [crate::game_state::Value::Number(0.); crate::logic_graph::LOCALS],
             nodes: vec![
                 Node {
                     id: first,
@@ -363,7 +373,7 @@ mod tests {
         let prefab = Uuid::new_v4();
         project.settings.game_variables.insert(
             variable,
-            mir_engine::gameplay::Variable {
+            crate::gameplay::Variable {
                 name: "credits".into(),
                 initial: 10.,
             },

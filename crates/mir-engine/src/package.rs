@@ -543,6 +543,7 @@ impl GamePackage {
         Ok(())
     }
 
+    /// Pool reservations recorded by a compatible exporter, absent in legacy and preview packages.
     pub fn pool_plan(&self) -> Option<&crate::scene_graph::PoolPlan> {
         self.pool_plan.as_ref()
     }

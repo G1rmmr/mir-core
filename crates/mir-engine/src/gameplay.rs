@@ -234,16 +234,24 @@ pub enum Command {
     /// Reserve the entire batch at the same location, then deduct the total cost once.
     /// If funds or slots are insufficient, nothing is charged or spawned.
     SpawnPaidBatch {
+        /// Prefab instantiated for every member of the batch.
         prefab: Uuid,
+        /// Number of instances to reserve together.
         count: u16,
+        /// Game variable holding the available balance.
         variable: Uuid,
+        /// Total amount deducted once after all slots are secured.
         cost: f64,
+        /// Optional entity used as the position reference.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<Uuid>,
+        /// Root position relative to the selected reference.
         #[serde(default)]
         offset: [f32; 2],
+        /// Root rotation about Z in radians.
         #[serde(default)]
         rotation: f32,
+        /// Initial velocity of each root body.
         #[serde(default)]
         velocity: [f32; 2],
     },

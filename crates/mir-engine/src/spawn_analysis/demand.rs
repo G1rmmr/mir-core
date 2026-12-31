@@ -1,27 +1,39 @@
 //! Bounds on authored requests before any successful hit or optional despawn.
 //! A finite reservation alone says nothing about the number of future requests.
 use super::SpawnSource;
-use mir_engine::{Project, logic_graph::Graph};
+use crate::{Project, logic_graph::Graph};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// Combined demand from all producers of one pool, or one dynamic script import.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct Demand {
+    /// Stable source IDs contributing to this report.
     pub sources: BTreeSet<String>,
+    /// Reserved instance slots, if the target pool can be identified.
     pub capacity: Option<usize>,
+    /// Total requests from producers that can run only once.
     pub one_shot_requests: usize,
     /// Upper bound per activation of all repeating producers, assuming no returns.
     pub repeated_requests: usize,
+    /// Number of distinct graph and sequence IDs that can request another batch.
     pub repeating_producers: usize,
+    /// Whether a path through a graph can return to one of its spawn nodes.
     pub wait_cycle: bool,
     /// Concurrent requests before any optional visual replacement.
     pub maximum_requests: Option<usize>,
+    /// Fixed sprite lifetime in host ticks, if automatic release is enabled.
     pub lifetime_ticks: Option<u16>,
+    /// Worst-case requests per host tick, including repeated graph visits.
     pub repeated_per_tick: usize,
+    /// Whether the pool may evict the oldest visual effect when full.
     pub replaces_oldest_effect: bool,
+    /// One-based batch at which capacity first falls short assuming no returns.
     pub first_short_batch: Option<usize>,
+    /// Additional slots needed to admit that first short batch.
     pub missing_slots: Option<usize>,
+    /// Stable reason for blocking distribution, or `None` for an accepted pool.
     pub risk_id: Option<&'static str>,
 }
 
@@ -114,7 +126,7 @@ pub(super) fn collect(
             .map(|source| {
                 usize::from(source.batch_size)
                     * if source.wait_cycle {
-                        mir_engine::logic_graph::MAX_NODE_VISITS_PER_TICK
+                        crate::logic_graph::MAX_NODE_VISITS_PER_TICK
                     } else {
                         1
                     }
@@ -198,7 +210,7 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mir_engine::{
+    use crate::{
         Entity,
         direction::Trigger,
         game_state::Value,
@@ -229,7 +241,7 @@ mod tests {
                 otherwise: None,
             })
             .collect();
-        let button = Entity::ui_control(mir_engine::UiKind::Button, [0.; 3]);
+        let button = Entity::ui_control(crate::UiKind::Button, [0.; 3]);
         let trigger = Trigger::ButtonPressed { entity: button.id };
         project.scene.entities.push(button);
         project.scene.logic_graphs.push(Graph {

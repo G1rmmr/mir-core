@@ -33,7 +33,7 @@ pub struct AuthorityTick<E = Vec<Event>> {
 impl AuthorityPackage {
     pub fn from_game(game: GamePackage) -> Result<Self, String> {
         // Validate the complete original package before pruning any source or asset.
-        mir_compiler::analysis::check_repack(&game)?;
+        mir_engine::spawn_analysis::check_repack(&game)?;
         Self::strip_assets(game)
     }
 

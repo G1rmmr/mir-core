@@ -1,16 +1,11 @@
 //! Build-time reference and producer evidence shared by Play and export.
 //! Reservations describe the current world layout, not a proof of bounded demand.
-mod demand;
-mod distribution;
-pub use distribution::check_repack;
 pub mod regions;
-mod spawns;
-pub use demand::Demand;
+pub use mir_engine::spawn_analysis::{Demand, SpawnSource, check_repack};
 
 use super::{Cancellation, Project};
 use mir_engine::{Entity, authoring::Trigger, direction::Action, effects::GraphicsEffect};
 use serde::Serialize;
-pub use spawns::SpawnSource;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -40,6 +35,11 @@ fn effect_id(effect: GraphicsEffect) -> &'static str {
 }
 
 impl ProjectAnalysis {
+    /// Only use directly on the result returned by the current build.
+    pub fn check_distribution(&self) -> Result<(), String> {
+        mir_engine::spawn_analysis::check_distribution(&self.demand)
+    }
+
     fn require(&mut self, feature: &str, location: &str) {
         self.features
             .entry(feature.into())
@@ -125,12 +125,13 @@ pub(super) fn collect(
     input_sha256: String,
     cancellation: &Cancellation,
 ) -> Result<ProjectAnalysis, String> {
+    let (spawn_sources, demand) = mir_engine::spawn_analysis::collect(project, imports);
     let mut result = ProjectAnalysis {
         version: 1,
         input_sha256,
         features: BTreeMap::new(),
-        demand: BTreeMap::new(),
-        spawn_sources: spawns::collect(project),
+        demand,
+        spawn_sources,
         pools: mir_engine::scene_graph::PoolPlan::calculate(project)?,
         scene_rows: BTreeMap::new(),
         dynamic_textures: BTreeSet::new(),
@@ -230,20 +231,8 @@ pub(super) fn collect(
     for (path, names) in imports {
         for operation in names {
             result.require(&format!("host/{operation}"), path);
-            match operation.as_str() {
-                "set_field_texture" => {
-                    if result.dynamic_textures.is_empty() {
-                        result
-                            .dynamic_textures
-                            .extend(project.textures.keys().copied());
-                    }
-                }
-                "game_spawn" | "spawn" => {
-                    result
-                        .spawn_sources
-                        .insert(SpawnSource::script(path, operation));
-                }
-                _ => {}
+            if operation == "set_field_texture" && result.dynamic_textures.is_empty() {
+                result.dynamic_textures.extend(project.textures.keys().copied());
             }
         }
     }
@@ -254,7 +243,6 @@ pub(super) fn collect(
             }
         }
     }
-    result.demand = demand::collect(project, &mut result.spawn_sources);
     result.regions = regions;
     Ok(result)
 }

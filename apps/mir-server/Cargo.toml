@@ -10,7 +10,6 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-mir-compiler = { path = "../../crates/mir-compiler" }
 mir-engine = { path = "../../crates/mir-engine", default-features = false, features = ["zero-alloc"] }
 serde.workspace = true
 serde_json.workspace = true

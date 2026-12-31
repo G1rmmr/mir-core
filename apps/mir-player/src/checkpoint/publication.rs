@@ -55,6 +55,42 @@ impl Publication {
         &self.slots[index].path
     }
 
+    #[cfg(not(windows))]
+    pub fn open_slot(&self, index: usize) -> io::Result<File> {
+        File::open(self.path(index))
+    }
+
+    #[cfg(windows)]
+    pub fn open_slot(&self, index: usize) -> io::Result<File> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, OPEN_EXISTING,
+            },
+        };
+        // Same sharing as File::open. The directory lock remains held by Slot.
+        // The absolute path is already NUL-terminated and ready for Win32.
+        let handle = unsafe {
+            CreateFileW(
+                self.slots[index].wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            // File now owns the only handle returned by CreateFileW.
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    }
+
     pub fn backup(&mut self, indices: &[usize]) -> io::Result<&Path> {
         let directory = self.slots[0].path.parent().expect("absolute slot path");
         let backup = &mut self.backup_directory;

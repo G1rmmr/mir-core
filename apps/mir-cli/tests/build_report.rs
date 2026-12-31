@@ -30,14 +30,22 @@ fn portable_report_matches_published_bytes_and_limits() {
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(
         report["portable_package_bytes"]["used"].as_u64(),
-        Some(fs::metadata(output).unwrap().len())
+        Some(fs::metadata(&output).unwrap().len())
     );
     let document_limit = 8 * 1024 * 1024;
     assert_eq!(report["portable_package_bytes"]["limit"], document_limit);
+    // Even an empty game now carries a deployment plan outside the source document.
+    let bytes = fs::read(&output).unwrap();
+    let game = mir_engine::package::GamePackage::from_json(&bytes).unwrap();
+    assert!(game.pool_plan().is_some());
+    let document = serde_json::to_vec(&game.project).unwrap().len() as u64;
     assert_eq!(
         report["budgets"]["project_document_bytes"],
-        report["portable_package_bytes"]
+        serde_json::json!({
+            "used": document, "limit": document_limit, "remaining": document_limit - document
+        })
     );
+    assert!(document < bytes.len() as u64);
     assert_eq!(
         report["budgets"]["embedded_png_bytes"]["limit"],
         32 * 1024 * 1024

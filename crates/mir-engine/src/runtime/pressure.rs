@@ -3,21 +3,33 @@ use super::{Diagnostic, DiagnosticSeverity, Runtime};
 use serde::Serialize;
 use uuid::Uuid;
 
+/// Snapshot of a prefab pool when a request is refused.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct PoolPressure {
+    /// Prefab whose pool received the request.
     pub prefab: Uuid,
+    /// Number of slots reserved in the pool.
     pub reserved: usize,
+    /// Instances currently in use.
     pub active: usize,
+    /// Instances awaiting release before their slots can be reused.
     pub returning: usize,
+    /// Highest observed occupancy of this pool.
     pub peak: usize,
+    /// Cumulative requests refused by this pool.
     pub rejections: u64,
 }
 
+/// A bounded diagnostic captured without formatting a runtime message.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct CapacityFault {
+    /// Simulation tick that observed the fault.
     pub tick: u64,
+    /// Stable identifier used to look up the diagnostic outside the simulation.
     pub reason_id: &'static str,
+    /// Occupancy data when the fault concerns a prefab pool.
     pub pool: Option<PoolPressure>,
+    /// Number of dropped items associated with this fault.
     pub dropped: u64,
 }
 

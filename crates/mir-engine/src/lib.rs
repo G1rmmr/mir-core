@@ -100,8 +100,11 @@ pub mod game_state;
 pub mod logic_graph;
 pub mod scene;
 pub mod scene_graph;
+/// Compare authored spawn demand with the reservations available for distribution.
+pub mod spawn_analysis;
 pub(crate) mod script_vm;
 #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+/// Instrument native script execution for the player allocation audit.
 pub mod wasm_allocation_audit;
 pub mod storage;
 pub mod texture;

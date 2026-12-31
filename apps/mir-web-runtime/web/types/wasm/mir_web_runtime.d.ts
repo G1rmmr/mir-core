@@ -157,6 +157,11 @@ export function physics_teleport_profile(): string;
 export function planar_shapes_profile(): string;
 
 /**
+ * The browser player can validate a serialized deployment pool plan.
+ */
+export function pool_plan_profile(): string;
+
+/**
  * Capability for layered scene content and cross-scene authored targets.
  */
 export function scene_world_targets_profile(): string;

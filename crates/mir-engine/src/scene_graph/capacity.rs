@@ -6,25 +6,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+/// Reservations needed to keep one scene resident.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenePools {
+    /// Rows occupied by entities declared directly in this scene.
     pub authored_rows: usize,
+    /// Additional rows contributed by additive scenes.
     pub additive_rows: usize,
+    /// Rows held for entities carried across scene boundaries.
     pub persistent_rows: usize,
+    /// Rows per prefab, including child entities for every reserved instance.
     pub prefab_rows: BTreeMap<Uuid, usize>,
+    /// Rows for sprite and group copies, indexed by prototype.
     pub sprite_rows: BTreeMap<Uuid, usize>,
+    /// Number of attached instances per component type.
     pub component_attachments: BTreeMap<String, usize>,
+    /// Number of entity script instances across reserved rows.
     pub entity_scripts: usize,
 }
 
 impl ScenePools {
+    /// World rows before independent sprite and group pools are added.
     pub fn world_rows(&self) -> usize {
         self.authored_rows
             + self.additive_rows
             + self.persistent_rows
             + self.prefab_rows.values().sum::<usize>()
     }
+    /// Total entity slots including all reserved copies.
     pub fn entity_slots(&self) -> usize {
         self.world_rows() + self.sprite_rows.values().sum::<usize>()
     }
@@ -37,6 +47,7 @@ impl ScenePools {
         }
     }
 
+    /// Calculate reservations for one validated scene in its project.
     pub fn calculate(project: &Project, scene: &Scene) -> Result<Self, String> {
         let world = world_capacity(project, scene);
         let mut pools = Self {
@@ -90,16 +101,25 @@ impl ScenePools {
     }
 }
 
+/// Per-scene deployment reservations and maximum counts for one active world.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoolPlan {
+    /// Reservations indexed by scene identifier.
     pub scenes: BTreeMap<Uuid, ScenePools>,
+    /// Largest entity slot count among individual scenes.
     pub peak_entity_slots: usize,
+    /// Distinct component types defined by the project.
     pub component_definitions: usize,
+    /// Largest total attachment count in a single scene.
     pub peak_component_attachments: usize,
+    /// System definitions including disabled systems.
     pub system_definitions: usize,
+    /// Enabled systems instantiated in each world.
     pub system_instances_per_world: usize,
+    /// User event slots reserved per tick when user events are present.
     pub user_events_per_tick: usize,
+    /// Payload byte budget shared by user events during one tick.
     pub user_payload_bytes_per_tick: usize,
 }
 

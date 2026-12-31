@@ -705,14 +705,15 @@ pub fn slot_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// A separate world for a native player's own, unchanged replay checkpoint.
-/// Progress imports, routing and persistent records use the ordinary loader.
+/// A separate world for native replay and single-scene scalar progress checkpoints.
+/// Routing, save schemas and persistent tables use the ordinary loader.
 pub struct ReplayWorld(Box<Runtime>);
 
 impl ReplayWorld {
+    /// Prepare a spare world for replay or scalar progress, returning None for unsupported layouts.
     pub fn prepare(project: &Project) -> Result<Option<Self>, String> {
         if project.flow.has_routing() || project.settings.save.is_some()
-            || project.settings.save_game_progress || !project.settings.state_tables.is_empty()
+            || !project.settings.state_tables.is_empty()
         {
             return Ok(None);
         }
@@ -754,7 +755,9 @@ impl ReplayWorld {
         &mut self, project: &Project, live: &mut Runtime, trace: &mut Trace,
         point: ReplayPoint, encoder: &mut Encoder,
     ) -> bool {
-        if point.runs > trace.runs.len() || point.ticks > trace.ticks || !self.reset_for(project, live) {
+        if project.settings.save_game_progress || point.runs > trace.runs.len()
+            || point.ticks > trace.ticks || !self.reset_for(project, live)
+        {
             return false;
         }
         let world = self.0.as_mut();
@@ -801,7 +804,9 @@ pub fn restore(
 /// A valid envelope may contain a newer or otherwise incompatible game.
 #[derive(Debug)]
 pub enum SlotFailure {
+    /// The saved bytes are incomplete or fail integrity checks.
     Damaged(String),
+    /// The intact slot must be preserved because this build cannot load it.
     Protected(String),
 }
 

@@ -179,7 +179,7 @@ impl Slot {
         self.replay = checkpoint::ReplayWorld::prepare(project)?;
         // Slot::open verified this generation before starting the player. Reuse
         // the validated trace even before the first save of the new session.
-        if self.replay.is_some()
+        if !self.progress_mode && self.replay.is_some()
             && let Some((index, generation)) = self.last
             && self.encoder.encode(&self.game, generation, &self.trace, live).is_ok()
         {
@@ -188,15 +188,72 @@ impl Slot {
         Ok(())
     }
 
+    // Scalar progress is a snapshot, not a prefix of the recording. Validate
+    // both candidates and keep the first on equal generations, like load().
+    fn restore_progress(&mut self, project: &Project, live: &mut Runtime) -> bool {
+        let Some(world) = self.replay.as_mut() else { return false };
+        let mut best = None;
+        let mut fingerprints = [None; 2];
+        let mut damaged = None;
+        let mut buffered = None;
+        for (index, fingerprint) in fingerprints.iter_mut().enumerate() {
+            let file = match self.publication.open_slot(index) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            let Ok(bytes) = self.encoder.read_slot(file) else { return false };
+            buffered = Some(index);
+            *fingerprint = Some(checkpoint::slot_digest(bytes));
+            if incomplete_envelope(bytes) {
+                damaged = Some(index);
+                continue;
+            }
+            let Some(generation) = self.encoder.scalar_generation(project, &self.game) else {
+                if !self.encoder.slot_checksum_mismatch() {
+                    // Unknown formats and foreign saves must retain protection.
+                    return false;
+                }
+                damaged = Some(index);
+                continue;
+            };
+            if best.is_none_or(|(_, old)| generation > old) {
+                best = Some((index, generation));
+            }
+        }
+        let Some((index, generation)) = best else { return false };
+        if buffered != Some(index) {
+            let Ok(file) = self.publication.open_slot(index) else { return false };
+            let Ok(bytes) = self.encoder.read_slot(file) else { return false };
+            if Some(checkpoint::slot_digest(bytes)) != fingerprints[index] {
+                return false;
+            }
+        }
+        if !world.try_scalar_progress(project, &self.game, generation, live, &mut self.encoder) {
+            return false;
+        }
+        if let Some(broken) = damaged {
+            let _ = writeln!(io::stderr().lock(), "Recovered checkpoint generation {generation}. Damaged slot {broken}.");
+        }
+        self.protected = [false; 2];
+        self.fingerprints = fingerprints;
+        self.last = Some((index, generation));
+        self.record_error = None;
+        true
+    }
+
     // Reuse a known prefix or validate one complete replacement in the spare
     // world. Ambiguous changes still need the full two-slot compatibility scan.
     pub fn restore_published(&mut self, project: &Project, live: &mut Runtime) -> bool {
+        if self.progress_mode {
+            return self.restore_progress(project, live);
+        }
         let Some(replay) = self.replay.as_mut() else { return false };
         let mut replacement = None;
         let mut available = self.published;
         let mut damaged = None;
         for (index, expected) in self.fingerprints.iter().enumerate() {
-            let file = match File::open(self.publication.path(index)) {
+            let file = match self.publication.open_slot(index) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     available[index] = None;
@@ -229,7 +286,7 @@ impl Slot {
             };
             // The scan may have reused the encoder buffer for the other slot.
             if index == 0 {
-                let Ok(file) = File::open(self.publication.path(index)) else { return false };
+                let Ok(file) = self.publication.open_slot(index) else { return false };
                 let Ok(bytes) = self.encoder.read_slot(file) else { return false };
                 if checkpoint::slot_digest(bytes) != digest { return false; }
             }
@@ -266,7 +323,7 @@ impl Slot {
                 return false;
             }
             let Some(expected) = self.fingerprints[index] else { return false };
-            let Ok(file) = File::open(self.publication.path(index)) else { return false };
+            let Ok(file) = self.publication.open_slot(index) else { return false };
             let Ok(bytes) = self.encoder.read_slot(file) else { return false };
             if checkpoint::slot_digest(bytes) != expected { return false; }
             let Some((generation, point)) = replay.try_replacement(
@@ -536,6 +593,77 @@ mod tests {
         fs::remove_dir(slot.path(1)).unwrap();
         slot.save(&live).unwrap();
         assert_eq!(slot.last, Some((1, 2)));
+    }
+
+    #[cfg(feature = "allocation-audit")]
+    #[test]
+    fn allocator_controls_checkpoint_round_trip() {
+        use crate::allocation_audit::{self, Scope, Stage};
+        const CHILD: &str = "MIR_PLAYER_CHECKPOINT_ROUND_TRIP";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["replay", "progress", "variables"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env_remove("MIR_ALLOCATION_STACKS")
+                    .env_remove("MIR_UNIX_ALLOCATION_STACKS")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success()
+                        && stdout.lines().any(|l| l == "MIR allocation audit save samples=1 calls=0 bytes=0")
+                        && stdout.lines().any(|l| l == "MIR allocation audit restore samples=2 calls=0 bytes=0"),
+                    "{mode}: {output:?}"
+                );
+            }
+            return;
+        };
+        let mut project = Project::new("Round trip".into(), "empty").unwrap();
+        project.settings.save_game_progress = mode != "replay";
+        let id = uuid::Uuid::new_v4();
+        if mode == "variables" {
+            project.settings.game_variables.insert(id, mir_engine::gameplay::Variable {
+                name: "Score".into(), initial: 3.5,
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, _) = Slot::open(dir.path().into(), &project).unwrap();
+        let mut live = Runtime::new(&project).unwrap();
+        live.prepare_deployment().unwrap();
+        slot.prepare_replay(&project, &live).unwrap();
+        slot.save(&live).unwrap();
+        slot.record(Action::ToggleDebug);
+        live.toggle_debug();
+        slot.save(&live).unwrap();
+        let mut bad = fs::read(slot.path(1)).unwrap();
+        bad[16] = if bad[16] == b'a' { b'b' } else { b'a' };
+        fs::write(slot.path(1), bad).unwrap();
+        allocation_audit::start();
+        {
+            let _scope = Scope::enter(Stage::Restore);
+            assert!(slot.restore_published(&project, &mut live));
+            assert_eq!(slot.last, Some((0, 1)));
+            assert!(!live.options.debug);
+        }
+        {
+            let _scope = Scope::enter(Stage::Save);
+            slot.save(&live).unwrap();
+        }
+        {
+            let _scope = Scope::enter(Stage::Restore);
+            assert!(slot.restore_published(&project, &mut live));
+            assert_eq!(slot.last, Some((1, 2)));
+        }
+        allocation_audit::finish().unwrap();
+        if mode == "variables" {
+            assert_eq!(live.game_variable(id), Some(3.5));
+        }
     }
 
     #[test]

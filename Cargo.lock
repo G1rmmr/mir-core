@@ -2310,7 +2310,6 @@ version = "0.8.8"
 name = "mir-server"
 version = "0.8.8"
 dependencies = [
- "mir-compiler",
  "mir-engine",
  "renet2",
  "renet2_netcode",
