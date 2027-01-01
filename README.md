@@ -307,6 +307,39 @@ Each [release](https://github.com/G1rmmr/mir-core/releases) has the `mir` comman
 templates for Windows x64, Linux x64 and macOS Apple Silicon, with `SHA256SUMS`. To export
 for another platform, pass its `mir-player-*` file as `--template`.
 
+### Try automatic native player selection
+
+Build two players on the target host in a new directory. Both retain native audio
+and preallocated runtime storage. The effects player also has post-processing.
+The trial directory is separate from the published release assets.
+
+```sh
+python3 scripts/player_profiles.py target/trial/player-templates
+mir export my-game --target macos -o dist --template target/trial/player-templates
+```
+
+Use the matching target on Windows or Linux. The CLI also discovers a catalog
+beside the command or in its adjacent `player-templates` directory. It checks the
+target, SDK version, byte count, SHA-256, executable markers and package
+requirements, then chooses the smallest compatible file with profile ID as
+the tie-breaker. A button that can enable Bloom requires the effects player
+even if Bloom starts off. A single file passed to `--template` is checked
+directly. Use only trusted SDKs. File hashes do not authenticate the publisher.
+
+To compare local builds on the same GPU, build the example with
+`mir build examples/pressure-plate-room -o target/trial/room.json` and run
+
+```sh
+python3 scripts/compare_player_profiles.py target/trial/player-templates/player-profiles-macos-arm64.json \
+  target/trial/room.json examples/pressure-plate-room/replay.json --frames 245
+```
+
+This runs both executables and compares fixed-tick traces and the final 640×360
+RGBA frame. Renderer setup includes device creation and texture loading through
+the first GPU wait. Peak resident memory covers the entire process on macOS
+and Linux (requires `/usr/bin/time`) and is unavailable on Windows. Total bytes
+count the player and game data before packaging.
+
 The scripting API is in [docs/scripting/API.md](docs/scripting/API.md) (Korean for now).
 
 ## Crates
