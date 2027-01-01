@@ -23,21 +23,29 @@ impl Grid {
         if width.min(height) < 96 {
             return grid;
         }
-        let count = (width + height - 32) * 32;
+        let count = (width + height - 32 + 4) * 32;
         let mut vertices = Vec::with_capacity(6 * count);
         let mut probes = Vec::with_capacity(count);
         for (axis, (size, cross)) in [(width, height), (height, width)].into_iter().enumerate() {
             let half = size as f32 * 0.5;
-            for i in (axis * 32)..size {
-                // Each rectangle covers one sample iff its trailing edge
+            let regular = ((axis * 32)..size).map(|i| (i, 0.));
+            // A vertical edge at the two central pixel centers misses the
+            // exponent transition at |clip * half| = 0.5. Tilt the edge so
+            // its midpoint still crosses the sample at the desired snap.
+            // Keep these probes outside both ordinary calibration strips.
+            let central = [(size / 2 - 1, -0.125), (size / 2, 0.125)]
+                .into_iter()
+                .filter(|_| size >= 132 && size % 2 == 0);
+            for (i, shift) in regular.chain(central) {
+                // Each probe covers one sample iff its trailing edge
                 // snaps past the sample. Keep the two strips disjoint.
-                let target = i as f64 + 0.5 + 1. / 512.;
+                let target = i as f64 + 0.5 + shift + 1. / 512.;
                 // Center the fine sweep on the first viewport float that
                 // rounds to the transition, including near the screen center.
                 let midpoint = (target + f64::from((target as f32).next_down())) * 0.5;
                 let center = ((midpoint - half as f64) / half as f64) as f32;
                 for j in 0..32 {
-                    let line = j;
+                    let line = if shift == 0. { j } else { j + 32 };
                     // Sweep neighboring clip floats and a wider interval
                     // for values near zero, where a clip ULP is tiny.
                     let clip = if j < 16 {
@@ -49,12 +57,25 @@ impl Grid {
                     let start = (i as f32 - half) / half;
                     let a = 2. * line as f32 / cross as f32 - 1.;
                     let b = 2. * (line + 1) as f32 / cross as f32 - 1.;
+                    let end = if shift == 0. {
+                        clip
+                    } else {
+                        // On a descending bottom edge the top-left fill rule
+                        // includes an exact tie. Move the fixed endpoint back
+                        // one subpixel so the same transition is measured.
+                        let bias = if axis == 1 && shift < 0. {
+                            1. / 256.
+                        } else {
+                            0.
+                        };
+                        (i as f32 + 0.5 - shift as f32 - bias - half) / half
+                    };
                     for [x, y] in [
                         [start, a],
                         [clip, a],
-                        [clip, b],
+                        [end, b],
                         [start, a],
-                        [clip, b],
+                        [end, b],
                         [start, b],
                     ] {
                         vertices.push(if axis == 0 { [x, -y] } else { [y, -x] });
