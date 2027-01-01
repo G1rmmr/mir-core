@@ -6177,10 +6177,18 @@ mod tests {
         gpu.render(&scene, &view, None).unwrap();
         let frame = gpu.pixels().unwrap();
         if windows_inline_controls(gpu.adapter_backend) {
-            let reset = gpu.overlays.as_mut().unwrap().hud_depth_reset.take().unwrap();
-            gpu.render(&scene, &view, None).unwrap();
-            assert_eq!(frame, gpu.pixels().unwrap(), "Inline HUD changed the composited image");
-            gpu.overlays.as_mut().unwrap().hud_depth_reset = Some(reset);
+            // DX12 prepares only the pipelines reachable from a loaded package.
+            // Keep the standalone renderer below free to edit captions on demand.
+            let mut project = Project::new("Packaged controls".into(), "empty").unwrap();
+            project.scene = scene.clone();
+            let mut packaged = pollster::block_on(Renderer::offscreen(192, 108)).unwrap();
+            packaged.load_textures(&crate::package::GamePackage::new(project)).unwrap();
+            packaged.render(&scene, &view, None).unwrap();
+            let inline = packaged.pixels().unwrap();
+            let overlays = packaged.overlays.as_mut().expect("loaded HUD pipelines");
+            assert!(overlays.hud_depth_reset.take().is_some());
+            packaged.render(&scene, &view, None).unwrap();
+            assert_eq!(inline, packaged.pixels().unwrap(), "Inline HUD changed the composited image");
         }
         gpu.create_frame_image();
         gpu.render(&scene, &view, None).unwrap();
