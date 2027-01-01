@@ -297,7 +297,14 @@ impl Plane {
         let translucent = quad.color[3] != 1.;
         let mut solid;
         let quad = if translucent {
-            if quad.color != self.blend.as_ref()?.color {
+            // Near a clip plane the GPU can split a translucent triangle.
+            // Reuse a blend only when the entire outline is in the viewport.
+            if quad.color != self.blend.as_ref()?.color
+                || quad
+                    .corners
+                    .iter()
+                    .any(|&[x, y, _]| (x * m.x_axis.x).abs() >= 1. || (y * m.y_axis.y).abs() >= 1.)
+            {
                 return None;
             }
             solid = *quad;
@@ -352,12 +359,17 @@ fn outside(quad: &Quad, m: Mat4) -> bool {
         if x.abs().max(y.abs()) > 1024. {
             return false;
         }
+        // In an untranslated view there is no cancellation in the shader.
+        // An edge beyond the clip plane cannot cover a pixel center, even
+        // when the object grazes the viewport by less than the old margin.
+        let limit_x = if m.w_axis.x == 0. { 1. } else { 1.001 };
+        let limit_y = if m.w_axis.y == 0. { 1. } else { 1.001 };
         let x = x + m.w_axis.x;
         let y = y + m.w_axis.y;
-        planes &= u8::from(x < -1.001)
-            | (u8::from(x > 1.001) << 1)
-            | (u8::from(y < -1.001) << 2)
-            | (u8::from(y > 1.001) << 3);
+        planes &= u8::from(x < -limit_x)
+            | (u8::from(x > limit_x) << 1)
+            | (u8::from(y < -limit_y) << 2)
+            | (u8::from(y > limit_y) << 3);
         if planes == 0 {
             return false;
         }
