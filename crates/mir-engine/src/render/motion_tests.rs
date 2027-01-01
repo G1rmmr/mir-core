@@ -90,6 +90,100 @@ fn moving_opaque_rectangles_match_metal_pixels_without_gpu_requests() {
     );
 }
 
+#[test]
+#[ignore = "requires a physical Apple Silicon Metal device"]
+fn moving_colored_rectangles_match_metal_depth_and_paint_order() {
+    const SIZE: u32 = 128;
+    let mut project = Project::new("Moving colored rectangles".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.scene.entities.extend([
+        Entity::sprite("Back", [0., 0., 0.15], [5., 5., 1.], [0.25, 0.66, 0.92, 1.]),
+        Entity::sprite(
+            "Middle",
+            [0., 0., 0.2],
+            [4., 4., 1.],
+            [0.82, 0.28, 0.21, 1.],
+        ),
+    ]);
+    let color = [0.27, 0.85, 0.7, 1.];
+    let moving = Entity::sprite("Moving", [-1., 0., 0.3], [3., 3., 1.], color);
+    let moving_id = moving.id;
+    project.scene.entities.push(moving);
+    let game = GamePackage::new(project);
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    runtime.prepare_deployment().unwrap();
+    let view = View {
+        zoom: 8.,
+        // Keep the source draw longer than the calibration pass.
+        grid: true,
+        ..View::default()
+    };
+    let mut scene = runtime.presentation_snapshot_for(&view);
+    let index = scene
+        .entities
+        .iter()
+        .position(|entity| entity.id == moving_id)
+        .unwrap();
+    let create = || {
+        let mut renderer = pollster::block_on(Renderer::offscreen(SIZE, SIZE)).unwrap();
+        assert_eq!(renderer.adapter_backend, wgpu::Backend::Metal);
+        renderer.load_textures(&game).unwrap();
+        renderer
+    };
+    let mut prepared = create();
+    let mut reference = create();
+    prepared.prepare_deployment(&runtime, &view, false).unwrap();
+    let mut compare = |scene: &crate::Scene, case: &str, uses_plane: bool| {
+        reference.render(scene, &view, None).unwrap();
+        let expected = reference.pixels_bgra().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        let moving_frames = prepared.moving_frames;
+        prepared.render(scene, &view, None).unwrap();
+        prepared.wait_for_gpu();
+        assert_eq!(
+            wgpu::hal::resource_audit::snapshot() == before,
+            uses_plane,
+            "GPU request count did not match the expected path for {case}",
+        );
+        assert_eq!(
+            prepared.moving_frames,
+            moving_frames + u64::from(uses_plane),
+            "{case}"
+        );
+        assert_pixels(&prepared.pixels_bgra().unwrap(), &expected, case);
+        expected
+    };
+
+    // Draw the closest rectangle first to exercise depth instead of draw order.
+    scene.entities[index].visual.as_mut().unwrap().sort_order = -1;
+    let near = compare(&scene, "closer rectangle drawn first", true);
+    scene.entities[index].transform.position[0] = 1.;
+    let moved = compare(&scene, "closer rectangle moved", true);
+    assert_ne!(
+        moved, near,
+        "moving the rectangle must reveal different pixels"
+    );
+
+    scene.entities[index].transform.position[2] = 0.2;
+    let first = compare(&scene, "equal depth drawn first", true);
+    scene.entities[index].visual.as_mut().unwrap().sort_order = 1;
+    let last = compare(&scene, "equal depth drawn last", true);
+    let center = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+    let center = center..center + 4;
+    assert_ne!(first[center.clone()], last[center.clone()]);
+    assert_eq!(moved[center.clone()], last[center]);
+
+    scene.entities[index].visual.as_mut().unwrap().color = [0.11, 0.23, 0.37, 1.];
+    compare(&scene, "color absent at preparation", false);
+    scene.entities[index].visual.as_mut().unwrap().color = color;
+    scene.entities[index].transform.rotation =
+        glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4).to_array();
+    scene.entities[index].transform.position[0] = 100.;
+    compare(&scene, "fully offscreen rotated rectangle", true);
+    scene.entities[index].transform.position[0] = 1.;
+    compare(&scene, "visible rotated rectangle", false);
+}
+
 fn assert_pixels(actual: &[u8], expected: &[u8], case: &str) {
     assert_eq!(actual.len(), expected.len());
     if let Some(index) = actual

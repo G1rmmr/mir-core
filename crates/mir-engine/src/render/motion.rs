@@ -4,11 +4,14 @@ use super::{DrawList, DrawStyle, Mat4, Quad, Renderer, Scene, View, solid_frame}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Span {
+    z: f32,
+    order: usize,
     bounds: [usize; 4],
     bgra: [u8; 4],
 }
 
 pub(super) struct Plane {
+    palette: Vec<([f32; 4], [u8; 4])>,
     background: Vec<u8>,
     pixels: Vec<u8>,
     camera: Mat4,
@@ -45,6 +48,7 @@ impl Plane {
         empty.tiles.clear();
         empty.particle_draws.clear();
         renderer.bundle_compilation = super::draw_bundle::Compilation::Resident;
+        let palette = prepare_palette(renderer, &mut empty, width, height)?;
         // Include the plane in the pooled texture trackers before the last
         // preload pass, even if the first live GPU fallback is much later.
         let texture =
@@ -57,6 +61,7 @@ impl Plane {
         let background = renderer.pixels_bgra()?;
         let capacity = renderer.uploaded_quads.capacity().min(4096);
         Ok(Some(Self {
+            palette,
             pixels: background.clone(),
             background,
             camera,
@@ -87,25 +92,35 @@ impl Plane {
             return None;
         }
         self.current.clear();
-        let mut color = None;
-        let mut depth = None;
-        let mut same_color = true;
-        let mut same_depth = true;
         let mut remaining = 2 * self.width * self.height;
+        let mut ordered = true;
         for quad in list.quads.get(start..)? {
-            let Some((span, z)) = self.project(quad)? else {
+            let Some(span) = self.project(quad)? else {
                 continue;
             };
-            // At equal depth LessEqual preserves paint order. At different
-            // depths overlap is immaterial only for one opaque color.
-            same_color &= *color.get_or_insert(span.bgra) == span.bgra;
-            same_depth &= *depth.get_or_insert(z) == z;
-            if !(same_color || same_depth) || self.current.len() == self.current.capacity() {
+            if self.current.len() == self.current.capacity() {
                 return None;
             }
             let [l, t, r, b] = span.bounds;
             remaining = remaining.checked_sub((r - l) * (b - t))?;
+            ordered &= self.current.last().is_none_or(|prev| prev.z <= span.z);
             self.current.push(span);
+        }
+        // LessEqual and a negative projection scale: paint far to near,
+        // preserving draw order on ties without the stable sort's scratch.
+        if !ordered {
+            self.current.sort_unstable_by(|a, b| {
+                a.z.partial_cmp(&b.z).unwrap().then(a.order.cmp(&b.order))
+            });
+            // A tiny z difference can collapse in Depth32Float. Keep the
+            // GPU path if reordering different colors could change a tie.
+            for pair in self.current.windows(2) {
+                let [a, b] = [&pair[0], &pair[1]];
+                if a.z != b.z && (a.z - b.z).abs() * self.camera.z_axis.z.abs() <= 8. * f32::EPSILON
+                {
+                    return None;
+                }
+            }
         }
         let changed = !self.initialized || self.current != self.previous;
         if changed {
@@ -143,9 +158,13 @@ impl Plane {
         Some((self.texture.clone(), changed))
     }
 
-    fn project(&self, quad: &Quad) -> Option<Option<(Span, f32)>> {
-        let ([l, t, r, b], z) = solid_frame::geometry(quad)?;
+    fn project(&self, quad: &Quad) -> Option<Option<Span>> {
         let m = self.camera;
+        let Some(([l, t, r, b], z)) = solid_frame::opaque_geometry(quad) else {
+            // Even a rotated sprite cannot cover a sample when all four
+            // vertices are safely beyond the same orthographic clip plane.
+            return outside(quad, m).then_some(None);
+        };
         let depth = z.mul_add(m.z_axis.z, m.w_axis.z);
         if !(0.01..0.99).contains(&depth) || (self.grid && z < -0.1) {
             return None;
@@ -156,15 +175,115 @@ impl Plane {
         if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return Some(None);
         }
-        let [r, g, b, a] = quad.color.map(|v| (v * 255.) as u8);
-        Some(Some((
-            Span {
-                bounds,
-                bgra: [b, g, r, a],
-            },
+        let bgra = binary_color(quad.color).or_else(|| {
+            self.palette
+                .iter()
+                .find(|(color, _)| *color == quad.color)
+                .map(|entry| entry.1)
+        })?;
+        Some(Some(Span {
+            bounds,
+            bgra,
             z,
-        )))
+            order: self.current.len(),
+        }))
     }
+}
+
+fn outside(quad: &Quad, m: Mat4) -> bool {
+    let mut planes = 15;
+    for [x, y, z] in quad.corners {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return false;
+        }
+        let x = x * m.x_axis.x;
+        let y = y * m.y_axis.y;
+        if x.abs().max(y.abs()) > 1024. {
+            return false;
+        }
+        let x = x + m.w_axis.x;
+        let y = y + m.w_axis.y;
+        planes &= u8::from(x < -1.001)
+            | (u8::from(x > 1.001) << 1)
+            | (u8::from(y < -1.001) << 2)
+            | (u8::from(y > 1.001) << 3);
+        if planes == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn binary_color([r, g, b, a]: [f32; 4]) -> Option<[u8; 4]> {
+    (a == 1. && [r, g, b].iter().all(|&v| v == 0. || v == 1.))
+        .then(|| [b, g, r, a].map(|v| (v * 255.) as u8))
+}
+
+// Ask the active device for its actual sRGB conversion, once at load.
+// Sample opaque swatches through the same shader and target as gameplay.
+fn prepare_palette(
+    renderer: &mut Renderer,
+    empty: &mut Scene,
+    width: usize,
+    height: usize,
+) -> Result<Vec<([f32; 4], [u8; 4])>, String> {
+    let mut colors = Vec::new();
+    let limit = (width / 8).min(64);
+    if limit == 0 || height < 8 {
+        return Ok(colors);
+    }
+    // Uploading may swap the draw scratch into the mirror. Alternating
+    // vertex buffers instead clear that mirror and leave the draw intact.
+    let quads = if renderer.uploaded_quads.is_empty() {
+        &renderer.draw.quads
+    } else {
+        &renderer.uploaded_quads
+    };
+    for quad in quads.iter().take(renderer.frame_stats.quads as usize) {
+        if binary_color(quad.color).is_some()
+            || solid_frame::opaque_geometry(quad).is_none()
+            || colors.iter().any(|&(color, _)| color == quad.color)
+        {
+            continue;
+        }
+        colors.push((quad.color, [0; 4]));
+        if colors.len() == limit {
+            break;
+        }
+    }
+    if colors.is_empty() {
+        return Ok(colors);
+    }
+    let view = View {
+        grid: false,
+        zoom: 8.,
+        ..View::default()
+    };
+    let pixel = 16. / height as f32;
+    for (i, &(color, _)) in colors.iter().enumerate() {
+        let x = (8 * i + 4) as f32 - width as f32 * 0.5;
+        empty.entities.push(crate::Entity::sprite(
+            "Swatch",
+            [x * pixel, 0., 0.],
+            [6. * pixel, 6. * pixel, 1.],
+            color,
+        ));
+    }
+    renderer.offscreen_draw = None;
+    let result = renderer.render(empty, &view, None);
+    empty.entities.clear();
+    result?;
+    if renderer.offscreen_draw.take().is_none()
+        || renderer.frame_stats.quads as usize != colors.len()
+    {
+        return Ok(Vec::new());
+    }
+    let pixels = renderer.pixels_bgra()?;
+    for (i, (_, bgra)) in colors.iter_mut().enumerate() {
+        let offset = 4 * ((height / 2) * width + i * 8 + 4);
+        bgra.copy_from_slice(&pixels[offset..offset + 4]);
+    }
+    Ok(colors)
 }
 
 fn axis_aligned(m: Mat4) -> bool {

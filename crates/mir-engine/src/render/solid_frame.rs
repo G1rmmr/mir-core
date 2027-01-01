@@ -80,6 +80,13 @@ impl SolidFrame {
 }
 
 pub(super) fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
+    if !quad.color.iter().all(|&v| v == 0. || v == 1.) {
+        return None;
+    }
+    opaque_geometry(quad)
+}
+
+pub(super) fn opaque_geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
     // Only the stock solid shader with opaque input has position-independent color.
     if quad.disc != 0.
         || quad.emission_or_relief != 0
@@ -92,7 +99,7 @@ pub(super) fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
         || !quad
             .color
             .iter()
-            .all(|&component| component == 0. || component == 1.)
+            .all(|component| (0.0..=1.0).contains(component))
     {
         return None;
     }
