@@ -219,8 +219,13 @@ fn rotating_sprite_and_hud_match_gpu_and_invalidate_on_overlap() {
     let id = sprite.id;
     // The label partially covers a fixed opaque sprite. Its preblended pixels
     // are reusable until another sprite changes that exact region.
-    let panel = Entity::sprite("Underlay", [0., 2., 0.], [1., 1., 1.], [1.; 4]);
-    project.scene.entities.extend([sprite, label, panel]);
+    let mut panel = Entity::sprite("Underlay", [0., 2., 0.], [1., 1., 1.], [1.; 4]);
+    let parent = Entity::empty("World group", [0.; 3]);
+    panel.parent = Some(parent.id);
+    project
+        .scene
+        .entities
+        .extend([sprite, label, parent, panel]);
     let game = GamePackage::new(project);
     let mut runtime = Runtime::new(&game.project).unwrap();
     runtime.prepare_deployment().unwrap();

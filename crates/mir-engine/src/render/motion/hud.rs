@@ -25,7 +25,13 @@ impl Hud {
     ) -> Result<Option<Self>, String> {
         let mut entities = entities.peekable();
         // Removing a control from the capture must not orphan children.
-        if entities.peek().is_none() || scene.entities.iter().any(|e| e.parent.is_some()) {
+        if entities.peek().is_none() {
+            return Ok(None);
+        }
+        let mut controls = scene.entities.iter().filter(|e| e.ui.is_some());
+        if controls.clone().take(9).count() > 8
+            || controls.any(|control| scene.entities.iter().any(|e| e.parent == Some(control.id)))
+        {
             return Ok(None);
         }
         // Capture both sides of the blend. A translucent glyph must never

@@ -461,8 +461,9 @@ struct OverlayPipelines {
     hud_depth_reset: Option<wgpu::RenderPipeline>,
 }
 
-fn windows_inline_controls(backend: wgpu::Backend) -> bool {
-    cfg!(windows) && matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+fn inline_desktop_controls(backend: wgpu::Backend) -> bool {
+    (cfg!(windows) && backend == wgpu::Backend::Dx12)
+        || (cfg!(any(windows, target_os = "linux")) && backend == wgpu::Backend::Vulkan)
 }
 
 impl OverlayPipelines {
@@ -478,7 +479,7 @@ impl OverlayPipelines {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal
-            || windows_inline_controls(adapter_backend)).then(|| {
+            || inline_desktop_controls(adapter_backend)).then(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Reset depth for game controls"),
                 layout,
@@ -2446,7 +2447,7 @@ impl Renderer {
         self.primitives.prepare_world(
             &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
         );
-        if needs.overlays || (needs.controls && windows_inline_controls(self.adapter_backend)) {
+        if needs.overlays || (needs.controls && inline_desktop_controls(self.adapter_backend)) {
             self.overlays.get_or_insert_with(|| OverlayPipelines::new(
                 &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
             ));
@@ -4640,7 +4641,7 @@ impl Renderer {
                                 // No later pass reads world depth. Keep the Vulkan pass
                                 // key stable when controls appear for the first time.
                                 store: if !reflect_pass && (hud_depth_reset.is_some()
-                                    || windows_inline_controls(self.adapter_backend)) {
+                                    || inline_desktop_controls(self.adapter_backend)) {
                                     wgpu::StoreOp::Discard
                                 } else {
                                     wgpu::StoreOp::Store
@@ -6178,7 +6179,7 @@ mod tests {
         };
         gpu.render(&scene, &view, None).unwrap();
         let frame = gpu.pixels().unwrap();
-        if windows_inline_controls(gpu.adapter_backend) {
+        if inline_desktop_controls(gpu.adapter_backend) {
             // DX12 prepares only the pipelines reachable from a loaded package.
             // Keep the standalone renderer below free to edit captions on demand.
             let mut project = Project::new("Packaged controls".into(), "empty").unwrap();
