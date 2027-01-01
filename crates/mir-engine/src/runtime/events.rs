@@ -1405,10 +1405,13 @@ mod tests {
 
     #[test]
     fn first_overflow_notices_and_full_diagnostic_buffer_do_not_allocate() {
+        use crate::runtime::CapacityFault;
+
         let project = crate::Project::new("Pressure".into(), "empty").unwrap();
         let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
         let allocation = allocation_counter::measure(|| {
-            for _ in 0..100 {
+            for tick in 1..=100 {
+                runtime.telemetry.tick = tick;
                 runtime.events.gameplay_dropped = 3;
                 runtime.events.user.dropped = 7;
                 runtime.finish_event_budgets();
@@ -1418,8 +1421,19 @@ mod tests {
         assert_eq!(allocation.count_total, 0);
         let (records, missed) = runtime.capacity_faults();
         assert_eq!((records.len(), missed), (32, 168));
-        assert_eq!((records[0].reason_id, records[0].dropped), ("gameplay_event_overflow", 3));
-        assert_eq!((records[1].reason_id, records[1].dropped), ("user_event_overflow", 7));
+        for (index, pair) in records.chunks_exact(2).enumerate() {
+            let tick = index as u64 + 1;
+            assert_eq!(
+                pair,
+                [
+                    CapacityFault { tick, reason_id: "gameplay_event_overflow", pool: None, dropped: 3 },
+                    CapacityFault { tick, reason_id: "user_event_overflow", pool: None, dropped: 7 },
+                ]
+            );
+        }
+        for file in ["gameplay events", "user events"] {
+            assert!(runtime.diagnostics.iter().any(|diagnostic| diagnostic.file == file));
+        }
         assert!(runtime.diagnostics.iter().all(|d| !d.is_error()));
     }
 

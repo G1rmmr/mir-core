@@ -1660,15 +1660,33 @@ mod tests {
         assert_eq!(runtime.prefab_pressure(prefab).unwrap().active, 1);
         assert!(runtime.spawner.as_mut().unwrap().request_despawn(first));
         let count = allocation_counter::measure(|| {
-            for _ in 0..1000 {
+            for tick in 1..=1000 {
+                runtime.telemetry.tick = tick;
                 assert!(request(&mut runtime).is_none());
             }
         });
         assert_eq!(count.count_total, 0);
         let (faults, missed) = runtime.capacity_faults();
         assert_eq!((faults.len(), missed), (32, 968));
-        let first_fault = faults[0].pool.unwrap();
-        assert_eq!((first_fault.returning, first_fault.peak, first_fault.rejections), (1, 1, 1));
+        for (index, fault) in faults.iter().enumerate() {
+            let tick = index as u64 + 1;
+            assert_eq!(
+                *fault,
+                CapacityFault {
+                    tick,
+                    reason_id: "prefab_capacity",
+                    pool: Some(PoolPressure {
+                        prefab,
+                        reserved: 0,
+                        active: 0,
+                        returning: 1,
+                        peak: 1,
+                        rejections: tick,
+                    }),
+                    dropped: 1,
+                }
+            );
+        }
         assert_eq!(runtime.prefab_pressure(prefab).unwrap().rejections, 1000);
         runtime.spawn_boundary();
         let next = request(&mut runtime).unwrap();

@@ -399,6 +399,17 @@ mod tests {
         };
         for count in [2, 1] {
             let expected = format!("risks={count} ");
+            // mir dev --web may preview the current source, but its package
+            // must not replace the last distributable build or serve as a patch.
+            let site = web_preview(&project, root, &web_runtime, &root.join(format!("dev-{count}"))).unwrap();
+            let draft = std::fs::read(site.join("game.json")).unwrap();
+            let diagnostic = GamePackage::from_json(&draft).unwrap();
+            assert_eq!(diagnostic.project.scene.sequences, project.scene.sequences);
+            assert!(diagnostic.pool_plan().is_none());
+            std::fs::write(&candidate, &draft).unwrap();
+            let error = patch_game_json(&output, &candidate, &sha(&prior), &sha(&draft), &Cancellation::default()).unwrap_err();
+            assert!(error.contains("Rebuild"), "{error}");
+            assert_eq!(std::fs::read(&output).unwrap(), prior);
             let (mut preview, _) = PackagePlan::new(&project, crate::compiler::Entry::Play).unwrap().build(root).unwrap();
             assert!(mir_compiler::analysis::check_repack(&preview).unwrap_err().contains("Rebuild"));
             preview.record_pool_plan().unwrap();
@@ -419,6 +430,15 @@ mod tests {
             assert_eq!(std::fs::read(&output).unwrap(), prior);
             project.scene.sequences[count - 1].repeat = false;
         }
+        game_json_to(&project, root, &candidate).unwrap();
+        let cleared = std::fs::read(&candidate).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), prior);
+        patch_game_json(&output, &candidate, &sha(&prior), &sha(&cleared), &Cancellation::default()).unwrap();
+        let reopened = std::fs::read(&output).unwrap();
+        assert_eq!(reopened, cleared);
+        let game = GamePackage::from_json(&reopened).unwrap();
+        assert_eq!(game.project.scene.sequences, project.scene.sequences);
+        mir_compiler::analysis::check_repack(&game).unwrap();
         game_json_to(&project, root, &output).unwrap();
         windows(&project, root, Some(&native)).unwrap();
         publish(&project, Platform::Mac).unwrap();
