@@ -1967,6 +1967,13 @@ impl Global {
         // fills the registry with resident resources. Reserve slots only,
         // without creating textures or consuming any IDs.
         self.hub.textures.write().map.reserve(frames);
+        // A drawable can also take a fresh tracker index. Size every idle
+        // scope, including the submission scope used by copy-only frames.
+        let texture_slots = device.tracker_indices.textures.size() + frames;
+        for (_, textures) in device.usage_scopes.lock().iter_mut() {
+            textures.set_size(texture_slots);
+            textures.clear();
+        }
         let native_lists = device.command_allocator.frame_recordings();
         queue.pending_writes.lock().reserve(writes, native_lists)?;
         device

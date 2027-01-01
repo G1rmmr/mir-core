@@ -783,6 +783,40 @@ impl Queue {
 
         let snatch_guard = self.device.snatchable_lock.read();
 
+        #[cfg(all(metal, target_os = "macos", target_arch = "aarch64"))]
+        if dst.label.as_str() == "MIR moving plane"
+            && dst.desc.usage == (wgt::TextureUsages::COPY_DST | wgt::TextureUsages::COPY_SRC | wgt::TextureUsages::RENDER_ATTACHMENT)
+            && dst.desc.format == wgt::TextureFormat::Bgra8UnormSrgb
+            && dst.desc.size == *size
+            && dst.desc.dimension == wgt::TextureDimension::D2
+            && size.depth_or_array_layers == 1
+            && dst.desc.mip_level_count == 1
+            && dst.desc.sample_count == 1
+            && destination.origin == wgt::Origin3d::ZERO
+            && destination.mip_level == 0
+            && data_layout.offset == 0
+            && data_layout.bytes_per_row == Some(size.width * 4)
+            && data.len() as u64 == required_bytes_in_copy
+        {
+            // The fence excludes submissions and lifetime maintenance. The
+            // pending lock rules out an earlier queued upload to this target.
+            let _fence = self.device.fence.write();
+            let pending = self.pending_writes.lock();
+            if self.device.check_is_valid().is_ok()
+                && !pending.storage.textures.contains_key(&dst.tracker_index())
+                && self.lock_life().get_texture_latest_submission_index(&dst).is_none()
+            {
+                if let Some(texture) = dst.try_raw(&snatch_guard)?.as_any().downcast_ref::<hal::metal::Texture>() {
+                    // SAFETY: no queued writes or in-flight submissions use
+                    // this texture, and the locks exclude both until initialized.
+                    if unsafe { texture.write_shared_moving_plane(data) } {
+                        dst.initialization_status.write().mips[0].drain(0..1);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let mut pending_writes = self.pending_writes.lock();
         // A pristine, sample-only shared plane can take one synchronous CPU
         // upload. Subsequent writes and all partial writes retain queue ordering.

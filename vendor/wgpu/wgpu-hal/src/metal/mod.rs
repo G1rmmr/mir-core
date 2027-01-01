@@ -736,8 +736,26 @@ impl Texture {
     /// The caller must own the texture initialization lock and exclude GPU use.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub unsafe fn initialize_shared_plane(&self, bytes: &[u8]) -> bool {
+        self.format == wgt::TextureFormat::Rgba8UnormSrgb
+            // SAFETY: inherited from this function's initialization contract.
+            && unsafe { self.replace_shared_plane(bytes) }
+    }
+
+    /// Replace an idle shared BGRA plane with a tightly packed full image.
+    ///
+    /// # Safety
+    /// The caller must exclude GPU use and queued writes for the entire call.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn write_shared_moving_plane(&self, bytes: &[u8]) -> bool {
+        self.format == wgt::TextureFormat::Bgra8UnormSrgb
+            // SAFETY: inherited from this function's exclusive access contract.
+            && unsafe { self.replace_shared_plane(bytes) }
+    }
+
+    // The two entry points above provide the exclusive access contract.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe fn replace_shared_plane(&self, bytes: &[u8]) -> bool {
         if self.raw.storage_mode() != metal::MTLStorageMode::Shared
-            || self.format != wgt::TextureFormat::Rgba8UnormSrgb
             || self.raw_type != metal::MTLTextureType::D2
             || self.array_layers != 1 || self.mip_levels != 1
         {

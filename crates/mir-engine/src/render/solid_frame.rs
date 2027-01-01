@@ -79,7 +79,7 @@ impl SolidFrame {
     }
 }
 
-fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
+pub(super) fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
     // Only the stock solid shader with opaque input has position-independent color.
     if quad.disc != 0.
         || quad.emission_or_relief != 0
@@ -172,7 +172,7 @@ fn coverage(quad: &Quad, matrix: Mat4, width: u32, height: u32) -> Option<Rect> 
 
 /// Keep a margin both around floating-point projection and between the two
 /// sample positions whose behavior was checked on the active GPU.
-fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i32> {
+pub(super) fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i32> {
     let half = extent as f32 * 0.5;
     // Each projected axis is scale * value + offset. Bound both ways the
     // shader can round it, then allow either order of the viewport transform.

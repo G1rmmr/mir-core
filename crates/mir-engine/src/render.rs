@@ -12,6 +12,10 @@ mod control_texture;
 #[cfg(not(target_arch = "wasm32"))]
 mod caption_hints;
 mod solid_frame;
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+mod motion;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64", feature = "render-allocation-audit"))]
+mod motion_tests;
 #[cfg(feature = "render-allocation-audit")]
 pub mod allocation_probe;
 
@@ -676,6 +680,9 @@ pub struct Renderer {
     // The vertex and uniform bytes are compared against the existing upload
     // mirrors. Keep the remaining draw identity, including the actual UI raster.
     offscreen_draw: Option<OffscreenDraw>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+    motion: Option<motion::Plane>,
+    moving_frames: u64,
     caption_frames: Vec<CaptionFrame>,
     caption_output: Option<wgpu::Texture>,
     metal4_uncertain_coverage_frames: u64,
@@ -1609,6 +1616,9 @@ impl Renderer {
             retained_solid_frames: 0,
             retained_offscreen_frames: 0,
             offscreen_draw: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            motion: None,
+            moving_frames: 0,
             caption_frames: Vec::new(),
             caption_output: None,
             metal4_uncertain_coverage_frames: 0,
@@ -2980,9 +2990,10 @@ impl Renderer {
         {
             self.caption_hints.iter().next().map(|(&id, hints)| (id, hints.iter().take(2).cloned().collect::<Vec<_>>()))
         } else { None };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.motion = None; }
         self.prepare_game_controls(runtime, fallback);
-        if self.surface.is_some()
-            && cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && self.adapter_backend == wgpu::Backend::Metal
             && self.frame_image.is_none()
         {
@@ -3001,6 +3012,8 @@ impl Renderer {
             let output = self.offscreen.replace(target);
             let last_output = self.caption_output.take();
             let mut prepared = Vec::new();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            let mut motion = None;
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
             let profiler = self.profiler.take();
             let result: Result<(), String> = runtime.prepared_worlds().try_for_each(|world| {
@@ -3025,6 +3038,17 @@ impl Renderer {
                     }
                 } else {
                     self.render(&scene, &view, None)?;
+                }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+                if motion.is_none() && variants.is_none() && self.solid_rasterizer_verified
+                    && self.config.width <= 2048 && self.config.height <= 2048
+                    && self.config.width * self.config.height <= 2 * 1024 * 1024
+                    && self.config.format == wgpu::TextureFormat::Bgra8UnormSrgb
+                    && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+                    && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+                    && matches!(self.timing_mode, TimingMode::Disabled)
+                {
+                    motion = motion::Plane::prepare(self, &scene, &view)?;
                 }
                 if let Some((id, hints)) = &variants
                     && prepared.is_empty()
@@ -3059,6 +3083,8 @@ impl Renderer {
             self.wait_for_gpu();
             self.caption_output = last_output;
             self.caption_frames = prepared;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            { self.motion = motion; }
             self.offscreen_view = view;
             self.offscreen = output;
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -3227,6 +3253,9 @@ impl Renderer {
     /// Returns how often a solid composition matched the displayed pixels.
     pub fn retained_solid_frames(&self) -> u64 { self.retained_solid_frames }
 
+    /// Frames updated from opaque sprite coverage on a prepared Metal background.
+    pub fn moving_plane_frames(&self) -> u64 { self.moving_frames }
+
     /// Completed offscreen frames that reused identical pixels without a GPU submission.
     pub fn retained_offscreen_frames(&self) -> u64 { self.retained_offscreen_frames }
 
@@ -3316,6 +3345,7 @@ impl Renderer {
         self.presented_solid_frame = None;
         self.retained_solid_frames = 0;
         self.retained_offscreen_frames = 0;
+        self.moving_frames = 0;
         self.offscreen_draw = None;
         self.metal4_uncertain_coverage_frames = 0;
     }
@@ -3439,6 +3469,8 @@ impl Renderer {
         self.reflection = None;
         self.offscreen_draw = None;
         self.caption_frames.clear();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.motion = None; }
         self.caption_output = None;
         self.camera_targets.resize();
         self.surface_image_valid = false;
@@ -3786,6 +3818,8 @@ impl Renderer {
             self.grid(view);
             self.draw.batch(0, DrawStyle::default());
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        let after_grid = self.draw.quads.len();
         for (layer_index, layer) in scene.layers.iter().enumerate().filter(|(_, l)| {
             l.visible && (view.mode != "2d" || view.framing.shows_layer(Some(l.id)))
         }) {
@@ -4096,6 +4130,45 @@ impl Renderer {
                 self.presented_frames = self.presented_frames.saturating_add(1);
             }
             self.frame_stats = stats;
+            self.presented_solid_frame = None;
+            self.last_camera_effects = view.effects;
+            return Ok(());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        if simple_pass && !has_hud_draws && self.capture_path.is_none() && self.frame_image.is_none()
+            && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
+            && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && self.bundle_compilation == draw_bundle::Compilation::Resident
+            && let Some(plane) = &mut self.motion
+            && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, projection, view.grid, after_grid, || {
+                // The previous drawable copy may still own the shared source.
+                if let Some(pending) = &mut self.game_submissions
+                    && let Some(last) = pending[0].take()
+                {
+                    let _ = self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(last));
+                }
+            })
+        {
+            if let Some(surface) = &self.surface {
+                self.surface_image_valid = false;
+                let Some(frame) = self.acquire(surface)? else { return Ok(()) };
+                let mut encoder = self.frame_encoder("MIR moving sprites");
+                encoder.copy_texture_to_texture(texture.as_image_copy(), frame.texture.as_image_copy(), texture.size());
+                let submission = self.submit_frame(encoder);
+                self.finish_frame(Some(frame), submission)?;
+            } else {
+                if !changed && self.caption_output.as_ref() == Some(&texture) {
+                    self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+                }
+                self.caption_output = Some(texture);
+                self.presented_frames = self.presented_frames.saturating_add(1);
+            }
+            self.moving_frames = self.moving_frames.saturating_add(1);
+            self.frame_stats = FrameStats {
+                world_draws: 1, world_texture_bindings: 1,
+                quads: self.draw.quads.len() as u32, ..Default::default()
+            };
             self.presented_solid_frame = None;
             self.last_camera_effects = view.effects;
             return Ok(());
