@@ -3053,7 +3053,7 @@ impl Renderer {
                     && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
                     && matches!(self.timing_mode, TimingMode::Disabled)
                 {
-                    motion = motion::Plane::prepare(self, &scene, &view)?;
+                    motion = motion::Plane::prepare(self, &scene, &view, world)?;
                 }
                 if let Some((id, hints)) = &variants
                     && prepared.is_empty()
@@ -4140,13 +4140,13 @@ impl Renderer {
             return Ok(());
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-        if simple_pass && !has_hud_draws && self.capture_path.is_none() && self.frame_image.is_none()
+        if simple_pass && self.capture_path.is_none() && self.frame_image.is_none()
             && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
             && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
             && matches!(self.timing_mode, TimingMode::Disabled)
             && self.bundle_compilation == draw_bundle::Compilation::Resident
             && let Some(plane) = &mut self.motion
-            && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, projection, view.grid, after_grid, || {
+            && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, &self.controls, projection, view.grid, after_grid, || {
                 // The previous drawable copy may still own the shared source.
                 if let Some(pending) = &mut self.game_submissions
                     && let Some(last) = pending[0].take()
@@ -4171,7 +4171,9 @@ impl Renderer {
             }
             self.moving_frames = self.moving_frames.saturating_add(1);
             self.frame_stats = FrameStats {
-                world_draws: 1, world_texture_bindings: 1,
+                world_draws: draw_list::world_batches(&self.draw.batches, false, true).count() as u32,
+                hud_draws: draw_list::hud_batches(&self.draw.batches).count() as u32,
+                world_texture_bindings: 1,
                 quads: self.draw.quads.len() as u32, ..Default::default()
             };
             self.presented_solid_frame = None;

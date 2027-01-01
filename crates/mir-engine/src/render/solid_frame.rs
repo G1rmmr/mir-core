@@ -86,23 +86,17 @@ pub(super) fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
     opaque_geometry(quad)
 }
 
+pub(super) fn opaque_color(quad: &Quad) -> bool {
+    quad.disc == 0.
+        && quad.emission_or_relief == 0
+        && quad.surface[0] == 0.
+        && quad.color[3] == 1.
+        && quad.bounce_albedo.iter().all(|v| v.is_finite())
+        && quad.color.iter().all(|v| (0.0..=1.0).contains(v))
+}
+
 pub(super) fn opaque_geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
-    // Only the stock solid shader with opaque input has position-independent color.
-    if quad.disc != 0.
-        || quad.emission_or_relief != 0
-        || quad.surface[0] != 0.
-        || quad.color[3] != 1.
-        || !quad
-            .bounce_albedo
-            .iter()
-            .all(|component| component.is_finite())
-        || !quad
-            .color
-            .iter()
-            .all(|component| (0.0..=1.0).contains(component))
-    {
-        return None;
-    }
+    if !opaque_color(quad) { return None; }
     let [
         [left, bottom, z],
         [right, y1, z1],

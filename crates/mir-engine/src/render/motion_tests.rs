@@ -191,7 +191,7 @@ fn moving_colored_rectangles_match_metal_depth_and_paint_order() {
     scene.entities[floor].transform.position[1] = 0.;
     compare(&scene, "restored floor", true);
     scene.entities[index].transform.position[0] = 1.;
-    compare(&scene, "visible rotated rectangle", false);
+    compare(&scene, "visible rotated rectangle", true);
 }
 
 fn assert_pixels(actual: &[u8], expected: &[u8], case: &str) {
@@ -206,4 +206,74 @@ fn assert_pixels(actual: &[u8], expected: &[u8], case: &str) {
             actual[index], expected[index]
         );
     }
+}
+
+#[test]
+#[ignore = "requires a physical Apple Silicon Metal device"]
+fn rotating_sprite_and_hud_match_gpu_and_invalidate_on_overlap() {
+    let mut project = Project::new("Rotating HUD".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    let sprite = Entity::sprite("Spin", [0., -2., 0.], [2.5, 1., 1.], [0.17, 0.43, 0.75, 1.]);
+    let mut label = Entity::ui_control(crate::UiKind::Label, [0., 2., 0.4]);
+    label.ui.as_mut().unwrap().caption = "Ready".into();
+    let id = sprite.id;
+    // The label partially covers a fixed opaque sprite. Its preblended pixels
+    // are reusable until another sprite changes that exact region.
+    let panel = Entity::sprite("Underlay", [0., 2., 0.], [1., 1., 1.], [1.; 4]);
+    project.scene.entities.extend([sprite, label, panel]);
+    let game = GamePackage::new(project);
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    runtime.prepare_deployment().unwrap();
+    let view = View {
+        zoom: 8.,
+        grid: true,
+        ..View::default()
+    };
+    let mut scene = runtime.presentation_snapshot_for(&view);
+    let index = scene.entities.iter().position(|e| e.id == id).unwrap();
+    let make = || {
+        let mut r = pollster::block_on(Renderer::offscreen(192, 128)).unwrap();
+        r.load_textures(&game).unwrap();
+        r
+    };
+    let mut reference = make();
+    let mut prepared = make();
+    prepared.prepare_deployment(&runtime, &view, false).unwrap();
+    let mut compare = |scene: &crate::Scene| {
+        reference.render(scene, &view, None).unwrap();
+        let expected = reference.pixels_bgra().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        let frames = prepared.moving_frames;
+        prepared.render(scene, &view, None).unwrap();
+        prepared.wait_for_gpu();
+        let reused = prepared.moving_frames > frames;
+        if reused {
+            assert_eq!(before, wgpu::hal::resource_audit::snapshot());
+        }
+        assert_pixels(
+            &prepared.pixels_bgra().unwrap(),
+            &expected,
+            "rotation and HUD",
+        );
+        reused
+    };
+    let mut hits = 0;
+    for step in 0..180 {
+        let transform = &mut scene.entities[index].transform;
+        transform.rotation = glam::Quat::from_rotation_z(step as f32 * 0.035).to_array();
+        transform.position[0] = (step as f32 * 0.12).sin();
+        hits += usize::from(compare(&scene));
+    }
+    assert!(hits > 150, "only {hits} of 180 rotations reused");
+    scene.entities[index].transform.position[1] = 2.;
+    assert!(!compare(&scene));
+    scene.entities[index].transform.position = [0., -2., 0.];
+    scene.entities[index].transform.rotation = glam::Quat::IDENTITY.to_array();
+    let label = scene.entities.iter().position(|e| e.ui.is_some()).unwrap();
+    scene.entities[label].ui.as_mut().unwrap().caption = "Changed".into();
+    assert!(!compare(&scene));
+    scene.entities[label].ui.as_mut().unwrap().caption = "Ready".into();
+    assert!(compare(&scene));
+    scene.entities.remove(label);
+    assert!(compare(&scene));
 }
