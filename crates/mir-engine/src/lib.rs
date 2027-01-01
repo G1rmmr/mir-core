@@ -69,6 +69,9 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod acoustics;
+/// Whether this build uses the preallocated runtime. Used for native SDK capability reporting.
+pub const ZERO_ALLOC_ENABLED: bool = cfg!(feature = "zero-alloc");
+
 pub mod animation;
 pub mod authoring;
 pub mod camera;

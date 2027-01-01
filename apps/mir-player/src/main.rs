@@ -2038,6 +2038,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.capabilities {
         println!("{}", env!("MIR_TEMPLATE_LIMITS"));
+        #[cfg(feature = "audio")]
+        {
+            const _: () = assert!(mir_engine::ZERO_ALLOC_ENABLED);
+            const PROFILE: &str = concat!(
+                "MIR_PLAYER_PROFILE_V1(",
+                env!("CARGO_PKG_VERSION"),
+                ",",
+                env!("MIR_PLAYER_TARGET"),
+                ",audio,zero-alloc,",
+                env!("MIR_PLAYER_VARIANT"),
+                ")",
+            );
+            println!("{PROFILE}");
+        }
         #[cfg(not(feature = "post-fx"))]
         println!("{}", mir_engine::package::PLAYER_WITHOUT_POST_FILTERS);
         #[cfg(not(feature = "audio"))]
