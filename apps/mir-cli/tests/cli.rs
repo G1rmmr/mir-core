@@ -155,6 +155,114 @@ fn new_check_build_and_headless_run_a_fresh_project() {
 }
 
 #[test]
+fn starter_2d_packages_only_effects_and_files_selected_by_the_author() {
+    use mir_editor_core::{Edit, Transaction};
+    use mir_engine::{
+        authoring::Material2D,
+        material::{MaterialProgram, PostEffect},
+        package::GamePackage,
+    };
+    use mir_project::{assets::stage_texture, project::ProjectSession};
+
+    const PNG: &[u8] = include_bytes!("../../../crates/mir-engine/tests/fixtures/sprite.png");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Starter Effects");
+    let output = temp.path().join("game.json");
+    ok(&[
+        os("new"),
+        root.as_os_str(),
+        os("--template"),
+        os("starter-2d"),
+    ]);
+    let build = || {
+        ok(&[os("build"), root.as_os_str(), os("-o"), output.as_os_str()]);
+        let game = GamePackage::from_json(&fs::read(&output).unwrap()).unwrap();
+        game.validate().unwrap();
+        game
+    };
+    let base = build();
+    assert!(base.project.settings.two_dimensional);
+    assert!(base.project.scene.graphics.disabled());
+    assert!(base.project.scene.post_process.is_empty());
+    assert!(base.project.textures.is_empty() && base.textures.is_empty());
+    assert!(!root.join("assets/.mir-textures").exists());
+    assert!(base.project.scene.entities.iter().all(|entity| {
+        entity
+            .visual
+            .as_ref()
+            .is_some_and(|visual| visual.material_program.is_none() && visual.material.is_none())
+    }));
+
+    let save = |mut session: ProjectSession, operations| {
+        let mut editor = session.editor.clone();
+        editor
+            .apply(&Transaction {
+                request_id: uuid::Uuid::new_v4(),
+                project_id: editor.project.id,
+                base_revision: editor.revision,
+                label: "Change starter effects".into(),
+                operations,
+            })
+            .unwrap();
+        session.commit_editor(editor).unwrap();
+        session.save().unwrap();
+    };
+    let session = ProjectSession::open(&root).unwrap();
+    let (id, texture) = stage_texture(&session, "Effect.png", PNG).unwrap();
+    let stored = root.join(texture.path());
+    let scene = session.editor.project.scene.clone();
+    let mut entity = scene.entities[0].clone();
+    let visual = entity.visual.as_mut().unwrap();
+    visual.material = Some(Material2D {
+        extra_texture: Some(id),
+        ..Default::default()
+    });
+    visual.material_program = Some(MaterialProgram::WgslV2 {
+        source: "fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32> { return vec4<f32>(extra.rgb, rgba.a); }".into(),
+    });
+    save(
+        session,
+        vec![
+            Edit::RegisterTexture {
+                id,
+                texture: texture.clone(),
+            },
+            Edit::Update { entity },
+            Edit::SetSceneProduction {
+                scene: scene.id,
+                post_process: vec![PostEffect::Vignette],
+                audio_mix: scene.audio_mix.clone(),
+            },
+        ],
+    );
+    let active = build();
+    assert_eq!(active.project.scene.post_process, [PostEffect::Vignette]);
+    assert_eq!(active.project.textures.len(), 1);
+    assert_eq!(active.texture_bytes(id).unwrap(), PNG);
+
+    save(
+        ProjectSession::open(&root).unwrap(),
+        vec![
+            Edit::Update {
+                entity: scene.entities[0].clone(),
+            },
+            Edit::SetSceneProduction {
+                scene: scene.id,
+                post_process: vec![],
+                audio_mix: scene.audio_mix,
+            },
+        ],
+    );
+    let reopened = ProjectSession::open(&root).unwrap();
+    assert_eq!(reopened.editor.project.textures[&id], texture);
+    assert_eq!(fs::read(&stored).unwrap(), PNG);
+    drop(reopened);
+    let pruned = build();
+    assert_eq!(pruned.project, base.project);
+    assert!(pruned.textures.is_empty() && pruned.texture_bytes(id).is_err());
+}
+
+#[test]
 fn all_new_authoring_templates_default_to_physics_v2_and_round_trip() {
     use mir_engine::{package::GamePackage, runtime::checkpoint::game_id, PhysicsVersion};
     use mir_project::project::ProjectSession;
