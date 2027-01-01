@@ -2422,10 +2422,7 @@ impl Renderer {
         let camera_count = game.project.scenes().map(|scene| {
             scene.entities.iter().filter(|entity| entity.camera.is_some()).count()
         }).sum::<usize>();
-        let uses_captures = game.project.scenes().any(|scene| {
-            scene.entities.iter().any(|entity| entity.visual.as_ref()
-                .is_some_and(|visual| visual.viewport_texture.is_some()))
-        });
+        let uses_captures = crate::package::any_visual(&game.project, |visual| visual.viewport_texture.is_some());
         let uses_overlays = camera_count > 1 && game.project.scenes().any(|scene| {
             scene.entities.iter().any(|entity| entity.camera
                 .is_some_and(|camera| camera.framing.viewport.is_some()))
@@ -2455,6 +2452,9 @@ impl Renderer {
             self.blend_modes |= blend_bit(visual.blend);
             false
         });
+        if game.project.settings.two_dimensional && self.material_programs_enabled {
+            self.prepare_prefab_materials(&game.project)?;
+        }
         let needs = PipelineNeeds::package(&game.project);
         self.primitives.prepare_world(
             &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
@@ -3697,35 +3697,52 @@ impl Renderer {
             .iter()
             .filter_map(|entity| entity.visual.as_ref()?.material_program.as_ref())
         {
-            match self
-                .material_pipelines
-                .binary_search_by(|slot| slot.program.cmp(program))
-            {
-                Ok(index) => self.material_pipelines[index].used = true,
-                Err(index) if self.material_programs_enabled && view.mode == "2d" => {
-                    let pipeline = self.compile_material(program);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Err(error) = &pipeline {
-                        eprintln!(
-                            "MIR material on {:?}: using the built-in material ({error})",
-                            self.adapter_backend
-                        );
-                    }
-                    self.material_pipelines.insert(
-                        index,
-                        MaterialSlot {
-                            program: program.clone(),
-                            pipeline,
-                            used: true,
-                            resident: false,
-                        },
-                    );
-                }
-                Err(_) => {}
-            }
+            self.prepare_material_program(program, self.material_programs_enabled && view.mode == "2d", false);
         }
         self.material_pipelines
             .retain(|slot| slot.used || slot.resident);
+    }
+
+    fn prepare_prefab_materials(&mut self, project: &crate::Project) -> Result<(), String> {
+        // Resolve the same precedence as scene material baking. An unreferenced
+        // catalog entry must not compile a pipeline during deployment.
+        for visual in project.prefabs.values().filter(|prefab| prefab.spawnable())
+            .flat_map(|prefab| &prefab.entities).filter_map(|entity| entity.visual.as_ref())
+        {
+            if let Some(program) = &visual.material_program {
+                self.prepare_material_program(program, true, true);
+            } else if let Some(id) = visual.material_asset {
+                let asset = project.settings.materials.get(&id).ok_or_else(|| format!("Missing material {id}"))?;
+                if let Some(program) = asset.program()? {
+                    self.prepare_material_program(&program, true, true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_material_program(&mut self, program: &crate::material::MaterialProgram, compile: bool, resident: bool) {
+        match self.material_pipelines.binary_search_by(|slot| slot.program.cmp(program)) {
+            Ok(index) => {
+                let slot = &mut self.material_pipelines[index];
+                slot.used |= !resident;
+                slot.resident |= resident;
+            }
+            Err(index) if compile => {
+                let pipeline = self.compile_material(program);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Err(error) = &pipeline {
+                    eprintln!("MIR material on {:?}: using the built-in material ({error})", self.adapter_backend);
+                }
+                self.material_pipelines.insert(index, MaterialSlot {
+                    program: program.clone(),
+                    pipeline,
+                    used: !resident,
+                    resident,
+                });
+            }
+            Err(_) => {}
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
