@@ -334,6 +334,9 @@ pub(super) fn sample_grid(
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            // An unlabeled pass drops the pooled label storage. Keep enough
+            // space for the next world pass, even after many CPU-only frames.
+            label: Some("MIR viewport coverage calibration"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
