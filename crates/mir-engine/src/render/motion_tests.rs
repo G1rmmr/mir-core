@@ -97,6 +97,7 @@ fn moving_colored_rectangles_match_metal_depth_and_paint_order() {
     let mut project = Project::new("Moving colored rectangles".into(), "empty").unwrap();
     project.settings.two_dimensional = true;
     project.scene.entities.extend([
+        Entity::sprite("Floor", [0., 0., -0.2], [8., 4., 1.], [0.1, 0.15, 0.19, 1.]),
         Entity::sprite("Back", [0., 0., 0.15], [5., 5., 1.], [0.25, 0.66, 0.92, 1.]),
         Entity::sprite(
             "Middle",
@@ -180,6 +181,15 @@ fn moving_colored_rectangles_match_metal_depth_and_paint_order() {
         glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4).to_array();
     scene.entities[index].transform.position[0] = 100.;
     compare(&scene, "fully offscreen rotated rectangle", true);
+    let floor = scene
+        .entities
+        .iter()
+        .position(|e| e.name == "Floor")
+        .unwrap();
+    scene.entities[floor].transform.position[1] = 1.;
+    compare(&scene, "floor moved behind grid", false);
+    scene.entities[floor].transform.position[1] = 0.;
+    compare(&scene, "restored floor", true);
     scene.entities[index].transform.position[0] = 1.;
     compare(&scene, "visible rotated rectangle", false);
 }

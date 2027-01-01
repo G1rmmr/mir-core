@@ -12,6 +12,7 @@ struct Span {
 
 pub(super) struct Plane {
     palette: Vec<([f32; 4], [u8; 4])>,
+    behind_grid: Vec<Quad>,
     background: Vec<u8>,
     pixels: Vec<u8>,
     camera: Mat4,
@@ -49,6 +50,29 @@ impl Plane {
         empty.particle_draws.clear();
         renderer.bundle_compilation = super::draw_bundle::Compilation::Resident;
         let palette = prepare_palette(renderer, &mut empty, width, height)?;
+        // Behind-grid solids share the fixed background. Their complete
+        // ordered geometry is checked again before every reuse.
+        let mut grid_len = 0;
+        if view.grid {
+            empty.entities.extend(
+                scene
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.parent.is_none()
+                            && e.visual.is_some()
+                            && e.ui.is_none()
+                            && e.transform.position[2] <= -0.11
+                    })
+                    .take(64)
+                    .cloned(),
+            );
+            if !empty.entities.is_empty() {
+                renderer.draw.clear();
+                renderer.grid(view);
+                grid_len = renderer.draw.quads.len();
+            }
+        }
         // Include the plane in the pooled texture trackers before the last
         // preload pass, even if the first live GPU fallback is much later.
         let texture =
@@ -58,10 +82,33 @@ impl Plane {
         if renderer.offscreen_draw.take().is_none() {
             return Ok(None);
         }
+        let mut behind_grid = Vec::new();
+        if grid_len != 0 {
+            let Some(back) = renderer
+                .uploaded_quads
+                .get(grid_len..renderer.frame_stats.quads as usize)
+            else {
+                return Ok(None);
+            };
+            if back.len() > 64
+                || renderer
+                    .draw
+                    .batches
+                    .iter()
+                    .any(|(_, style)| *style != DrawStyle::default())
+                || back
+                    .iter()
+                    .any(|q| !matches!(solid_frame::opaque_geometry(q), Some((_, z)) if z <= -0.11))
+            {
+                return Ok(None);
+            }
+            behind_grid.extend_from_slice(back);
+        }
         let background = renderer.pixels_bgra()?;
         let capacity = renderer.uploaded_quads.capacity().min(4096);
         Ok(Some(Self {
             palette,
+            behind_grid,
             pixels: background.clone(),
             background,
             camera,
@@ -94,7 +141,18 @@ impl Plane {
         self.current.clear();
         let mut remaining = 2 * self.width * self.height;
         let mut ordered = true;
+        let mut backdrop = self.behind_grid.iter();
         for quad in list.quads.get(start..)? {
+            if grid && quad.corners[0][2] <= -0.11 {
+                let original = backdrop.next()?;
+                if quad.corners != original.corners
+                    || quad.color != original.color
+                    || solid_frame::opaque_geometry(quad).is_none()
+                {
+                    return None;
+                }
+                continue;
+            }
             let Some(span) = self.project(quad)? else {
                 continue;
             };
@@ -105,6 +163,9 @@ impl Plane {
             remaining = remaining.checked_sub((r - l) * (b - t))?;
             ordered &= self.current.last().is_none_or(|prev| prev.z <= span.z);
             self.current.push(span);
+        }
+        if backdrop.next().is_some() {
+            return None;
         }
         // LessEqual and a negative projection scale: paint far to near,
         // preserving draw order on ties without the stable sort's scratch.
