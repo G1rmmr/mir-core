@@ -2409,10 +2409,13 @@ impl Renderer {
         self.set_ui_fonts(game.ui_font_bytes()?)?;
         self.set_ui_msdf(&game.ui_msdf)?;
         self.preload_paths(&game.project)?;
-        #[cfg(feature = "post-fx")]
-        if crate::package::uses_camera_effects(&game.project) {
-            self.prepare_camera_effects();
+        if game.project.settings.two_dimensional && [
+            crate::effects::GraphicsEffect::Gi, crate::effects::GraphicsEffect::Ao,
+        ].into_iter().any(|effect| crate::package::any_toggleable_graphics_effect(&game.project, effect)) {
+            self.prepare_transport();
         }
+        #[cfg(feature = "post-fx")]
+        self.prepare_post_filters(&game.project)?;
         self.camera_targets.clear();
         // Explicit secondary views may become active through additive scenes. Reserve
         // the bounded composition targets before deployment instead of growing on a tick.
@@ -2435,7 +2438,6 @@ impl Renderer {
         let mut draws = 0;
         let mut max_entities = 0;
         let mut particle_slots = 0;
-        let mut reflections = false;
         let max_body_shape_pieces = game.project.scenes().flat_map(|scene| &scene.entities)
             .chain(game.project.prefabs.values().filter(|p| p.spawnable()).flat_map(|p| &p.entities))
             .filter(|entity| entity.body.is_some())
@@ -2457,6 +2459,9 @@ impl Renderer {
         self.primitives.prepare_world(
             &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
         );
+        if needs.water && self.reflection.is_none() {
+            self.reflection = Some(self.create_reflection());
+        }
         if needs.overlays || (needs.controls && inline_desktop_controls(self.adapter_backend)) {
             self.overlays.get_or_insert_with(|| OverlayPipelines::new(
                 &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
@@ -2501,11 +2506,6 @@ impl Renderer {
                     slot.resident |= slot.used;
                 }
             }
-            #[cfg(feature = "post-fx")]
-            if !scene.post_process.is_empty() || scene.entities.iter().any(|e| e.camera.is_some_and(|c| !c.effects.is_neutral())) {
-                self.prepare_camera_effects();
-                self.filters.as_mut().unwrap().prepare_authored(&self.device, &scene.post_process);
-            }
             let pooled_entities =
                 crate::gameplay::validate_scene(scene, game.project.settings.max_entities)?;
             // Every world reserves rows for spawnable prefab instances, the scenes it may
@@ -2528,7 +2528,6 @@ impl Renderer {
                 .filter_map(|entity| entity.emitter.as_ref()?.system.as_ref())
                 .map(|system| usize::from(system.capacity))
                 .sum::<usize>());
-            reflections |= scene.entities.iter().any(|entity| entity.water.is_some());
             let tiles = if all_tiles { scene.tiles.len() } else { 0 };
             let authored_shape_extra = scene.entities.iter().filter_map(|e| e.visual.as_ref())
                 .map(|v| v.shape.planar_quad_count().saturating_sub(per_entity))
@@ -2557,7 +2556,7 @@ impl Renderer {
         }
         self.transforms.reserve_entities(max_entities + extras);
         self.world_draws[0].prepare_package(draw_capacity);
-        self.world_draws[1].prepare_package(if reflections { draw_capacity } else { 0 });
+        self.world_draws[1].prepare_package(if needs.water { draw_capacity } else { 0 });
         self.hud_draws.prepare_package(max_entities + extras);
         self.controls.clear();
         // Packaged native zero-allocation games can change draw ranges long
@@ -3169,7 +3168,7 @@ impl Renderer {
             let rows = self.transport_rows;
             #[cfg(not(test))]
             let rows = transport::AUTHORED_ROWS;
-            transport::upload_capacity_bytes(self.config.width as f32 / self.config.height as f32, rows)
+            transport::max_upload_capacity_bytes(rows)
         } else {
             0
         };
@@ -3525,16 +3524,21 @@ impl Renderer {
         if self.config.width == w && self.config.height == h {
             return;
         }
-        self.reflection = None;
         self.offscreen_draw = None;
         self.caption_frames.clear();
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
         { self.motion = None; self.camera_targets.overlay = None; }
         self.caption_output = None;
-        self.camera_targets.resize();
         self.surface_image_valid = false;
         self.config.width = w;
         self.config.height = h;
+        self.resize_camera_targets();
+        if let Some(reflection) = &mut self.reflection {
+            reflection.resize(&self.device, &self.config, &self.texture_layout);
+        }
+        if self.transport.is_some() {
+            self.prepare_transport();
+        }
         if self.distance_field.is_some() { self.rebuild_distance_field(); }
         if let Some(canvas) = &mut self.canvas_config {
             canvas.width = w;
@@ -3548,12 +3552,42 @@ impl Renderer {
             self.offscreen = Some(texture);
         }
         #[cfg(feature = "post-fx")]
-        {
-            self.filters = None;
+        if let Some(filters) = &mut self.filters {
+            filters.resize(&self.device, w, h);
         }
         self.depth = Self::make_depth(&self.device, &self.config);
         if self.frame_image.is_some() { self.create_frame_image(); }
     }
+
+    #[cfg(feature = "post-fx")]
+    fn prepare_post_filters(&mut self, project: &crate::Project) -> Result<(), String> {
+        use crate::{effects::GraphicsEffect, package};
+
+        let bloom = package::any_toggleable_graphics_effect(project, GraphicsEffect::Bloom);
+        let fxaa = package::any_toggleable_graphics_effect(project, GraphicsEffect::Aa);
+        // Native scripts may move from neutral grading to the two-pass blur.
+        let camera = if package::uses_camera_effects(project) {
+            graph::CameraFilter::Blur
+        } else {
+            graph::CameraFilter::Neutral
+        };
+        let authored = project.scenes().map(|scene| scene.post_process.len()).max().unwrap_or(0);
+        if authored > crate::material::MAX_POST_EFFECTS {
+            return Err("A scene can run at most eight authored post-processing passes".into());
+        }
+        let (full, quarter) = graph::post_filter_slots(bloom, fxaa, camera, authored as u8)?;
+        if full == 0 && quarter == 0 {
+            return Ok(());
+        }
+        self.ensure_filters();
+        let filters = self.filters.as_mut().unwrap();
+        filters.prepare_targets(&self.device, full, quarter);
+        for scene in project.scenes() {
+            filters.prepare_authored(&self.device, &scene.post_process);
+        }
+        Ok(())
+    }
+
     /// Prepare bounded camera effects before changing a view's effects during play.
     /// No effect resources are needed for a game that never activates camera processing.
     #[cfg(feature = "post-fx")]
@@ -3572,6 +3606,43 @@ impl Renderer {
             }
             self.filters = Some(filters::Filters::new(&self.device, &self.config, &self.texture_layout));
         }
+    }
+
+    fn create_reflection(&self) -> reflection::Reflection {
+        let reflection = reflection::Reflection::new(&self.device, &self.config, &self.texture_layout);
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        let reflection = {
+            let mut reflection = reflection;
+            if let Some(pipeline) = self.shader_overrides.as_ref().and_then(|sources| sources.reflection.clone()) {
+                reflection.replace_downsample(pipeline);
+            }
+            reflection
+        };
+        reflection
+    }
+
+    fn prepare_transport(&mut self) {
+        #[cfg(test)]
+        let rows = self.transport_rows;
+        #[cfg(not(test))]
+        let rows = transport::AUTHORED_ROWS;
+        let (width, height) = transport::dimensions(self.config.width as f32 / self.config.height as f32, rows);
+        self.transport_scratch.reserve(width, height);
+        self.last_transport.reserve_exact((width * height * 4).saturating_sub(self.last_transport.len()));
+        let size = (width as u32, height as u32);
+        if self.transport.as_ref().is_none_or(|target| target.dimensions() != size) {
+            self.last_transport.clear();
+            self.transport = Some(Self::transport_target(&self.device, &self.texture_layout, &self.transport_sampler, size));
+        }
+    }
+
+    fn transport_target(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        (width, height): (u32, u32),
+    ) -> filters::Target {
+        filters::Target::new(device, "MIR indirect light transport", layout, sampler, width, height, wgpu::TextureFormat::Rgba8Unorm)
     }
 
     /// Renders a game frame of `scene`; `selected` is an optional entity UUID string, and one that does not parse selects nothing.
@@ -4074,14 +4145,8 @@ impl Renderer {
                 .is_none_or(|t| t.dimensions() != (w, h))
             {
                 self.last_transport.clear();
-                self.transport = Some(filters::Target::new(
-                    &self.device,
-                    "MIR indirect light transport",
-                    &self.texture_layout,
-                    &self.transport_sampler,
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba8Unorm,
+                self.transport = Some(Self::transport_target(
+                    &self.device, &self.texture_layout, &self.transport_sampler, (w, h),
                 ));
             }
             if self.last_transport != map {
@@ -4460,6 +4525,9 @@ impl Renderer {
         };
         // A frame the surface could not provide records nothing, so it keeps the previous counts.
         self.frame_stats = stats;
+        if reflect && self.reflection.is_none() {
+            self.reflection = Some(self.create_reflection());
+        }
         let output = camera_output.map(|(texture, _)| texture).or(frame.as_ref().map(|f| &f.texture))
             .or(self.offscreen.as_ref())
             .unwrap();
@@ -4468,18 +4536,6 @@ impl Renderer {
         }
         if !hud || !has_hud_draws {
             self.hud_draws.clear();
-        }
-        if reflect && self.reflection.is_none() {
-            let reflection = reflection::Reflection::new(&self.device, &self.config, &self.texture_layout);
-            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
-            let reflection = {
-                let mut reflection = reflection;
-                if let Some(pipeline) = self.shader_overrides.as_ref().and_then(|sources| sources.reflection.clone()) {
-                    reflection.replace_downsample(pipeline);
-                }
-                reflection
-            };
-            self.reflection = Some(reflection);
         }
         let surface_view = frame.as_ref().filter(|_| self.frame_image.is_none())
             .map(|frame| {
@@ -5189,6 +5245,9 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
         histogram.iter().rposition(|count| *count > 0).unwrap(),
     )
 }
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "post-fx", feature = "render-allocation-audit"))]
+mod deployment_tests;
 
 #[cfg(test)]
 mod tests {

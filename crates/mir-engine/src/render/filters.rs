@@ -241,6 +241,16 @@ impl Filters {
         }
     }
 
+    /// Rebuild only dimension-dependent attachments. Pipelines, bind group
+    /// layouts and uniforms remain valid for the unchanged framebuffer format.
+    pub(super) fn resize(&mut self, device: &Device, width: u32, height: u32) {
+        let (full, quarter) = (self.full.len(), self.quarter.len());
+        self.full.clear();
+        self.quarter.clear();
+        self.size = [width, height];
+        self.prepare_targets(device, full, quarter);
+    }
+
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(super) fn reuse_targets(&mut self, previous: &mut Self) {
         if self.size == previous.size && self.format == previous.format {

@@ -80,11 +80,6 @@ impl CameraTargets {
         }
     }
 
-    pub(super) fn resize(&mut self) {
-        self.clear();
-        self.slots.clear();
-    }
-
     pub(super) fn active(&self) -> bool {
         self.active != 0
     }
@@ -102,6 +97,15 @@ impl CameraTargets {
 }
 
 impl Renderer {
+    /// A resize invalidates the previous frame's images, but the next draw
+    /// still has the same bounded number of viewport slots.
+    pub(super) fn resize_camera_targets(&mut self) {
+        self.camera_targets.clear();
+        for index in 0..self.camera_targets.slots.len() {
+            self.camera_targets.slots[index].images = [Image::new(self), Image::new(self)];
+        }
+    }
+
     /// Allocated backing pixels of the bounded double-buffered camera outputs.
     /// Zero when no camera output resources have been prepared.
     pub fn camera_output_pixels(&self) -> u64 {

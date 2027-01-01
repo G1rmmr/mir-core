@@ -9,18 +9,23 @@ const NO_SURFACE: u8 = STEPS as u8 + 1;
 const BOUNCE_REACH: f32 = 3.25;
 const AUTHORED_RAYS: usize = 16;
 pub(super) const AUTHORED_ROWS: usize = 88;
+const MAX_COLUMNS: usize = 256;
 
-fn dimensions(aspect: f32, rows: usize) -> (usize, usize) {
-    (((rows as f32 * aspect).round() as usize).clamp(1, 256), rows)
+pub(super) fn dimensions(aspect: f32, rows: usize) -> (usize, usize) {
+    (((rows as f32 * aspect).round() as usize).clamp(1, MAX_COLUMNS), rows)
 }
 
-/// Match the transport target's actual dimensions, including staging-row alignment,
-/// before the first lit frame has lazily created that target.
+/// Match the transport target's dimensions, including staging-row alignment.
 #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
 pub(super) fn upload_capacity_bytes(aspect: f32, rows: usize) -> u64 {
     let (w, h) = dimensions(aspect, rows);
     let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     ((w * 4).div_ceil(alignment) * alignment * h) as u64
+}
+
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+pub(super) fn max_upload_capacity_bytes(rows: usize) -> u64 {
+    upload_capacity_bytes(MAX_COLUMNS as f32 / rows as f32, rows)
 }
 #[cfg(test)]
 pub(super) const CANDIDATE_ROWS: usize = 24;
@@ -225,6 +230,13 @@ fn surface_distances(cells: &[Cell], stride: usize, distance: &mut Vec<u8>) {
 }
 
 impl TransportScratch {
+    pub(super) fn reserve(&mut self, width: usize, height: usize) {
+        let cells = (width + 2 * STEPS + 2) * (height + 2 * STEPS + 2);
+        self.cells.reserve_exact(cells.saturating_sub(self.cells.len()));
+        self.surface_distance.reserve_exact(cells.saturating_sub(self.surface_distance.len()));
+        self.pixels.reserve_exact((width * height * 4).saturating_sub(self.pixels.len()));
+    }
+
     #[cfg(test)]
     pub(super) fn allocated_bytes(&self) -> usize {
         self.cells.capacity() * std::mem::size_of::<Cell>()

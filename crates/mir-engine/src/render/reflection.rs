@@ -13,9 +13,36 @@ pub(super) struct Reflection {
     pub levels: Vec<(TextureView, BindGroup)>,
     pub sampled: BindGroup,
     downsample: RenderPipeline,
+    sampler: Sampler,
 }
 impl Reflection {
     pub fn new(device: &Device, config: &SurfaceConfiguration, layout: &BindGroupLayout) -> Self {
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let (levels, sampled) = Self::targets(device, config, layout, &sampler);
+        let downsample = Self::compile_downsample(device, layout, config.format, super::FULLSCREEN_SHADER);
+        Self {
+            levels,
+            sampled,
+            downsample,
+            sampler,
+        }
+    }
+
+    pub(super) fn resize(&mut self, device: &Device, config: &SurfaceConfiguration, layout: &BindGroupLayout) {
+        (self.levels, self.sampled) = Self::targets(device, config, layout, &self.sampler);
+    }
+
+    fn targets(
+        device: &Device,
+        config: &SurfaceConfiguration,
+        layout: &BindGroupLayout,
+        sampler: &Sampler,
+    ) -> (Vec<(TextureView, BindGroup)>, BindGroup) {
         let count = (config.width.max(config.height).ilog2() + 1).min(7);
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("Water scene radiance"),
@@ -31,12 +58,6 @@ impl Reflection {
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
         let bind = |view: &TextureView| {
             device.create_bind_group(&BindGroupDescriptor {
                 label: Some("Water radiance input"),
@@ -48,7 +69,7 @@ impl Reflection {
                     },
                     BindGroupEntry {
                         binding: 1,
-                        resource: BindingResource::Sampler(&sampler),
+                        resource: BindingResource::Sampler(sampler),
                     },
                     BindGroupEntry {
                         binding: 2,
@@ -81,12 +102,7 @@ impl Reflection {
                 (view, group)
             })
             .collect();
-        let downsample = Self::compile_downsample(device, layout, config.format, super::FULLSCREEN_SHADER);
-        Self {
-            levels,
-            sampled,
-            downsample,
-        }
+        (levels, sampled)
     }
     pub(super) fn compile_downsample(device: &Device, layout: &BindGroupLayout, format: TextureFormat, fullscreen: &str) -> RenderPipeline {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
