@@ -23,12 +23,12 @@ impl Grid {
         if width.min(height) < 96 {
             return grid;
         }
-        let count = (width + height - 32 + 4) * 32;
+        let count = (width + height + 4) * 32;
         let mut vertices = Vec::with_capacity(6 * count);
         let mut probes = Vec::with_capacity(count);
         for (axis, (size, cross)) in [(width, height), (height, width)].into_iter().enumerate() {
             let half = size as f32 * 0.5;
-            let regular = ((axis * 32)..size).map(|i| (i, 0.));
+            let regular = (0..size).map(|i| (i, 0.));
             // A vertical edge at the two central pixel centers misses the
             // exponent transition at |clip * half| = 0.5. Tilt the edge so
             // its midpoint still crosses the sample at the desired snap.
@@ -45,7 +45,15 @@ impl Grid {
                 let midpoint = (target + f64::from((target as f32).next_down())) * 0.5;
                 let center = ((midpoint - half as f64) / half as f64) as f32;
                 for j in 0..32 {
-                    let line = if shift == 0. { j } else { j + 32 };
+                    let line = if shift != 0. {
+                        j + 32
+                    } else if (axis == 0 && (64..96).contains(&i)) || (axis == 1 && i < 32) {
+                        // Move a block of horizontal probes down 64 rows so
+                        // vertical probes can measure the top of the viewport.
+                        j + 64
+                    } else {
+                        j
+                    };
                     // Sweep neighboring clip floats and a wider interval
                     // for values near zero, where a clip ULP is tiny.
                     let clip = if j < 16 {
@@ -107,6 +115,10 @@ impl Grid {
             },
         );
         grid
+    }
+
+    pub(super) fn measured(&self, axis: usize) -> bool {
+        !self.axes[axis].is_empty()
     }
 
     pub(super) fn resolve(&self, axis: usize, clip: f32, half: f32, low: i32) -> Option<i32> {

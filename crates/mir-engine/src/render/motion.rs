@@ -3,6 +3,7 @@
 mod blend;
 mod grid;
 mod hud;
+pub(super) mod overlay;
 mod rotation;
 use super::{DrawList, DrawStyle, Mat4, Quad, Renderer, Scene, View, solid_frame};
 
@@ -22,6 +23,7 @@ struct Span {
 }
 
 pub(super) struct Plane {
+    lamp: Option<[[f32; 4]; 3]>,
     samples: grid::Grid,
     blend: Option<blend::Blend>,
     palette: Vec<([f32; 4], [u8; 4])>,
@@ -41,6 +43,49 @@ pub(super) struct Plane {
 }
 
 impl Plane {
+    pub fn matches_lamp(&self, count: usize, params: &[[f32; 4]]) -> bool {
+        match self.lamp {
+            Some(light) => count == 1 && params.starts_with(&light),
+            None => count == 0,
+        }
+    }
+
+    // Sample a bounded number of authored light states. Actual live values
+    // must match the entire light uniform, including position and shadow path.
+    pub fn light_states(scene: &Scene) -> Vec<(usize, f32)> {
+        let mut states = Vec::new();
+        let mut lamps = scene
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.light.is_some());
+        let Some((index, lamp)) = lamps.next() else {
+            return states;
+        };
+        if lamps.next().is_some() || lamp.parent.is_some() {
+            return states;
+        }
+        let initial = lamp.light.as_ref().unwrap().color[3];
+        for cue in scene.sequences.iter().flat_map(|s| &s.cues) {
+            if let crate::direction::Action::Tween { tween } = &cue.action
+                && matches!(tween.target, crate::time::TweenTarget::LightOpacity {entity} if entity == lamp.id)
+            {
+                let from = tween.from.map_or(initial, |v| v[0]);
+                for t in [1., 0.5] {
+                    let amount = tween.easing.apply(t) as f32;
+                    let alpha = from + (tween.to[0] - from) * amount;
+                    if alpha != initial && !states.contains(&(index, alpha)) {
+                        states.push((index, alpha));
+                        if states.len() == 2 {
+                            return states;
+                        }
+                    }
+                }
+            }
+        }
+        states
+    }
+
     pub fn accepts(&self, camera: Mat4, grid: bool) -> bool {
         self.camera == camera && self.grid == grid
     }
@@ -59,7 +104,10 @@ impl Plane {
             || !axis_aligned(camera)
             || !renderer.draw.batches.iter().all(|(_, style)| {
                 *style == DrawStyle::default()
-                    || matches!(style.texture, Some(super::TextureSource::Control(_)))
+                    || matches!(
+                        style.texture,
+                        Some(super::TextureSource::Control(_) | super::TextureSource::LightDepth)
+                    )
             })
         {
             return Ok(None);
@@ -98,13 +146,36 @@ impl Plane {
                 grid_len = renderer.draw.quads.len();
             }
         }
+        let mut lights = scene.entities.iter().filter(|e| e.light.is_some());
+        let lit = if let Some(entity) = lights.next() {
+            if lights.next().is_some()
+                || grid_len != 0
+                || entity.parent.is_some()
+                || view.has_overlays()
+                || entity.light.as_ref().unwrap().beam_angle != 0.
+                || entity.light.as_ref().unwrap().parallel_width.is_some()
+                || !scene.post_process.is_empty()
+                || !view.effects.is_neutral()
+            {
+                return Ok(None);
+            }
+            let mut source = entity.clone();
+            source.visual = None;
+            source.ui = None;
+            source.body = None;
+            source.collider = None;
+            empty.entities.push(source);
+            true
+        } else {
+            false
+        };
         // Include the plane in the pooled texture trackers before the last
         // preload pass, even if the first live GPU fallback is much later.
         let texture =
             Renderer::named_target(&renderer.device, &renderer.config, "MIR moving plane");
         renderer.offscreen_draw = None;
         renderer.render(&empty, view, None)?;
-        if renderer.offscreen_draw.take().is_none() {
+        if renderer.offscreen_draw.take().is_none() && !lit {
             return Ok(None);
         }
         let mut behind_grid = Vec::new();
@@ -129,6 +200,17 @@ impl Plane {
             }
             behind_grid.extend_from_slice(back);
         }
+        let lamp = if lit {
+            let Some(params) = renderer.last_lamps else {
+                return Ok(None);
+            };
+            if params[0][3] != -1. || params[super::MAX_LIGHT_LIMIT * 3 + 1][0] != 1. {
+                return Ok(None);
+            }
+            Some([params[0], params[1], params[2]])
+        } else {
+            None
+        };
         let background = renderer.pixels_bgra()?;
         let blend =
             blend::Blend::prepare(renderer, scene, camera, world.reserved_render_entities());
@@ -172,6 +254,7 @@ impl Plane {
         }
         let capacity = renderer.uploaded_quads.capacity().min(4096);
         Ok(Some(Self {
+            lamp,
             samples: grid::Grid::measure(renderer, width, height),
             blend,
             palette,
@@ -204,10 +287,10 @@ impl Plane {
         if !self.accepts(camera, grid) {
             return None;
         }
-        let has_hud = list
-            .batches
-            .iter()
-            .any(|(_, style)| *style != DrawStyle::default());
+        let has_hud = list.batches.iter().any(|(_, style)| {
+            *style != DrawStyle::default()
+                && style.texture != Some(super::TextureSource::LightDepth)
+        });
         let active_hud = if has_hud {
             Some(
                 self.hud
@@ -221,7 +304,15 @@ impl Plane {
         let mut remaining = 2 * self.width * self.height;
         let mut ordered = true;
         let mut backdrop = self.behind_grid.iter();
+        let mut light_seen = false;
         for (range, style) in &list.batches {
+            if style.texture == Some(super::TextureSource::LightDepth) {
+                if self.lamp.is_none() || light_seen || range.len() != 1 {
+                    return None;
+                }
+                light_seen = true;
+                continue;
+            }
             if *style != DrawStyle::default() {
                 continue;
             }
@@ -229,6 +320,11 @@ impl Plane {
                 .quads
                 .get((range.start as usize).max(start)..range.end as usize)?
             {
+                if self.lamp.is_some()
+                    && (!light_seen || quad.corners[0][2] <= crate::effects::LIGHT_PLANE)
+                {
+                    return None;
+                }
                 if grid && quad.corners[0][2] <= -0.11 {
                     let original = backdrop.next()?;
                     if quad.corners != original.corners
@@ -256,7 +352,7 @@ impl Plane {
                 self.current.push(span);
             }
         }
-        if backdrop.next().is_some() {
+        if backdrop.next().is_some() || light_seen != self.lamp.is_some() {
             return None;
         }
         // LessEqual and a negative projection scale: paint far to near,
@@ -357,8 +453,14 @@ impl Plane {
         let source = quad.color;
         let translucent = source[3] != 1.;
         let mut solid;
-        let quad = if translucent {
+        // The unlit fragment branch returns the sprite color before reading
+        // material parameters. Lamp intensity only affects the captured halo.
+        let emitter = self.lamp.is_some() && quad.receives_light == 0. && quad.surface[0] == 0.;
+        let quad = if translucent || emitter {
             solid = *quad;
+            if emitter {
+                solid.emission_or_relief = 0;
+            }
             solid.color[3] = 1.;
             &solid
         } else {
@@ -373,16 +475,11 @@ impl Plane {
             if !solid_frame::opaque_color(quad) {
                 return None;
             }
-            let shape = rotation::project(&self.samples, quad, m, self.width, self.height)?;
-            if translucent
-                && quad.corners.iter().any(|&[x, y, _]| {
-                    (x * m.x_axis.x + m.w_axis.x).abs() >= 1.
-                        || (y * m.y_axis.y + m.w_axis.y).abs() >= 1.
-                })
-                && !shape.stable_at_clip(self.width, self.height)
-            {
-                return None;
-            }
+            let shape = if translucent {
+                rotation::project_translucent(&self.samples, quad, m, self.width, self.height)?
+            } else {
+                rotation::project(&self.samples, quad, m, self.width, self.height)?
+            };
             (shape.bounds(), Some(shape))
         };
         if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
@@ -490,7 +587,22 @@ fn prepare_palette(
                 && visual.color.iter().all(|v| (0.0..=1.0).contains(v)))
             .then_some(visual.color)
         });
-    for color in visible.chain(reserved) {
+    let interpolated = world
+        .active_scene()
+        .sequences
+        .iter()
+        .flat_map(|s| &s.cues)
+        .filter_map(|cue| {
+            if let crate::direction::Action::Tween { tween } = &cue.action
+                && matches!(tween.target, crate::time::TweenTarget::Color { .. })
+                && let Some(from) = tween.from
+            {
+                let color = std::array::from_fn(|i| (from[i] + tween.to[i]) * 0.5);
+                return (color[3] == 1.).then_some(color);
+            }
+            None
+        });
+    for color in visible.chain(reserved).chain(interpolated) {
         if binary_color(color).is_some() || colors.iter().any(|&(sample, _)| sample == color) {
             continue;
         }

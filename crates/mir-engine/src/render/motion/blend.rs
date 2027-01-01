@@ -16,7 +16,7 @@ pub(super) struct Blend(Vec<Swatch>);
 
 impl Blend {
     pub fn prepare(
-        renderer: &mut Renderer,
+        renderer: &Renderer,
         scene: &Scene,
         camera: Mat4,
         reserved: &[crate::Entity],
@@ -39,7 +39,9 @@ impl Blend {
             {
                 continue;
             }
-            remember(&mut colors, visual.color);
+            if visual.color[3] < 1. {
+                remember(&mut colors, visual.color);
+            }
             if colors.len() == MAX_COLORS {
                 break;
             }
@@ -288,7 +290,7 @@ impl Blend {
 fn remember(colors: &mut Vec<[f32; 4]>, color: [f32; 4]) {
     if colors.len() < MAX_COLORS
         && color[3] > 0.001
-        && color[3] < 1.
+        && color[3] <= 1.
         && color.iter().all(|value| (0. ..=1.).contains(value))
         && !colors.contains(&color)
     {

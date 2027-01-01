@@ -19,30 +19,6 @@ impl Coverage {
         self.bounds
     }
 
-    // A clipped triangle can gain a new, separately rounded endpoint.
-    // Only reuse a translucent outline when a subpixel of uncertainty on
-    // either axis cannot move any row boundary across a sample center.
-    pub(super) fn stable_at_clip(&self, width: usize, height: usize) -> bool {
-        let [_, top, _, bottom] = self.bounds;
-        if bottom.saturating_sub(top) > 128 {
-            return false;
-        }
-        for dx in [-1, 1] {
-            for dy in [-1, 1] {
-                let shifted = self.vertices.map(|[x, y]| [x + dx, y + dy]);
-                let Some(other) = coverage(shifted, false, width, height) else {
-                    return false;
-                };
-                if (top.min(other.bounds[1])..bottom.max(other.bounds[3]))
-                    .any(|y| self.row(y) != other.row(y))
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     pub(super) fn row(&self, y: usize) -> Range<usize> {
         let [left, top, right, bottom] = self.bounds;
         if !(top..bottom).contains(&y) {
@@ -83,6 +59,27 @@ pub(super) fn project(
     width: usize,
     height: usize,
 ) -> Option<Coverage> {
+    project_impl(samples, quad, m, width, height, false)
+}
+
+pub(super) fn project_translucent(
+    samples: &Grid,
+    quad: &Quad,
+    m: Mat4,
+    width: usize,
+    height: usize,
+) -> Option<Coverage> {
+    project_impl(samples, quad, m, width, height, true)
+}
+
+fn project_impl(
+    samples: &Grid,
+    quad: &Quad,
+    m: Mat4,
+    width: usize,
+    height: usize,
+    translucent: bool,
+) -> Option<Coverage> {
     // Limit this path to a single plane in a bounded target. Within the
     // guard band, keep the original edges and clip only the sample bounds.
     if !m.is_finite()
@@ -108,8 +105,8 @@ pub(super) fn project(
             return None;
         }
         for (axis, [lower, upper]) in [
-            snap(samples, 0, x, m.x_axis.x, m.w_axis.x, width)?,
-            snap(samples, 1, y, -m.y_axis.y, -m.w_axis.y, height)?,
+            snap(samples, 0, x, m.x_axis.x, m.w_axis.x, width, translucent)?,
+            snap(samples, 1, y, -m.y_axis.y, -m.w_axis.y, height, translucent)?,
         ]
         .into_iter()
         .enumerate()
@@ -204,7 +201,7 @@ pub(super) fn edge(
     offset: f32,
     extent: usize,
 ) -> Option<usize> {
-    let [lo, hi] = snap(samples, axis, value, scale, offset, extent)?;
+    let [lo, hi] = snap(samples, axis, value, scale, offset, extent, false)?;
     let first =
         |v: i32| (-(CENTER - i64::from(v)).div_euclid(SUBPIXELS)).clamp(0, extent as i64) as usize;
     (first(lo) == first(hi)).then(|| first(lo))
@@ -217,6 +214,7 @@ fn snap(
     scale: f32,
     offset: f32,
     extent: usize,
+    translucent: bool,
 ) -> Option<[i32; 2]> {
     let half = extent as f32 * 0.5;
     let exact_clip = f64::from(value) * f64::from(scale) + f64::from(offset);
@@ -227,6 +225,16 @@ fn snap(
     let mut lower = pixel as f32;
     let mut upper = lower;
     for clip in [value.mul_add(scale, offset), value * scale + offset] {
+        if translucent && axis == 1 {
+            // The Metal viewport can round its positive-Y intermediate
+            // before reflecting it into framebuffer coordinates. Keep both
+            // outcomes until the device's measured threshold resolves them.
+            for positive in [(-clip).mul_add(half, half), (-clip) * half + half] {
+                let sample = extent as f32 - positive;
+                lower = lower.min(sample);
+                upper = upper.max(sample);
+            }
+        }
         for sample in [
             (clip + 1.) * half,
             clip * half + half,
@@ -241,8 +249,23 @@ fn snap(
     let lower = (f64::from(lower.next_down()) * SUBPIXELS as f64).round();
     let upper = (f64::from(upper.next_up()) * SUBPIXELS as f64).round();
     if upper - lower == 1. && offset == 0. {
-        if let Some(v) = samples.resolve(axis, value * scale, half, lower as i32) {
+        let clip = value * scale;
+        if let Some(v) = samples.resolve(axis, clip, half, lower as i32) {
             return Some([v; 2]);
+        }
+        // Residual ties on a calibrated, centered Metal viewport. In its
+        // upper half, round the positive-Y viewport value before reflection.
+        // Guard-band endpoints stay signed, without clamping to the screen.
+        if translucent && samples.measured(axis) {
+            let screen = if axis == 1 && clip > -1. && clip < 0. {
+                extent as f32 - (-clip).mul_add(half, half)
+            } else {
+                clip.mul_add(half, half)
+            };
+            let snapped = (f64::from(screen) * SUBPIXELS as f64 + 0.5).floor();
+            if snapped == lower || snapped == upper {
+                return Some([snapped as i32; 2]);
+            }
         }
     }
     (upper - lower <= 1.).then_some([lower as i32, upper as i32])
@@ -282,5 +305,15 @@ mod tests {
         for x in [-300., 300., f32::INFINITY, f32::NAN] {
             assert!(project(&Grid::default(), &diamond(x), Mat4::IDENTITY, 16, 16).is_none());
         }
+    }
+
+    #[test]
+    fn viewport_reflection_keeps_ambiguous_subpixel_positions() {
+        let grid = Grid::default();
+        // Near the top, subtracting the rounded bottom-up coordinate
+        // from the height can reach a tie that the top-down sum misses.
+        let clip = -0.9800402;
+        assert_eq!(snap(&grid, 1, clip, 1., 0., 720, false), Some([1839; 2]));
+        assert_eq!(snap(&grid, 1, clip, 1., 0., 720, true), Some([1839, 1840]));
     }
 }

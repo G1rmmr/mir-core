@@ -99,7 +99,7 @@ impl Hud {
         let mut controls = Vec::new();
         let mut remaining = width * height / 2;
         for (range, style) in &renderer.draw.batches {
-            if *style == DrawStyle::default() {
+            if *style == DrawStyle::default() || style.texture == Some(TextureSource::LightDepth) {
                 continue;
             }
             let Some(TextureSource::Control(id)) = style.texture else {
@@ -167,7 +167,7 @@ impl Hud {
     ) -> bool {
         let mut expected = self.0.iter();
         for (range, style) in &list.batches {
-            if *style == DrawStyle::default() {
+            if *style == DrawStyle::default() || style.texture == Some(TextureSource::LightDepth) {
                 continue;
             }
             let Some(TextureSource::Control(id)) = style.texture else {

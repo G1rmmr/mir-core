@@ -346,3 +346,98 @@ fn overlapping_translucent_colors_match_metal_and_reject_unknown_alpha() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a physical Apple Silicon Metal device"]
+fn overlay_particles_preserve_camera_history_on_miss() {
+    let game = GamePackage::from_json(include_bytes!(
+        "../../examples/runtime_allocations/render_growth.json"
+    ))
+    .unwrap();
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    runtime.prepare_deployment().unwrap();
+    let view = runtime.play_camera().unwrap();
+    let mut scene = runtime.presentation_snapshot_for(&view);
+    let owner = scene
+        .entities
+        .iter()
+        .find(|e| e.emitter.is_some())
+        .unwrap()
+        .id;
+    let create = || {
+        let mut r = pollster::block_on(Renderer::offscreen(640, 360)).unwrap();
+        r.load_textures(&game).unwrap();
+        r.prepare_deployment(&runtime, &view, false).unwrap();
+        r
+    };
+    let mut prepared = create();
+    let mut reference = create();
+    reference.camera_targets.overlay = None;
+    scene.particle_draws.push(crate::scene::ParticleDraw {
+        owner,
+        offset: [1., 0.],
+        size: 1.,
+        color: [1.; 4],
+    });
+    for (offset, hit) in [(1., true), (2., true), (22.5, false), (1., false)] {
+        scene.particle_draws[0].offset[0] = offset;
+        reference.render(&scene, &view, None).unwrap();
+        let expected = reference.pixels().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        let frames = prepared.moving_frames;
+        prepared.render(&scene, &view, None).unwrap();
+        prepared.wait_for_gpu();
+        assert_eq!(prepared.moving_frames > frames, hit);
+        if hit {
+            assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
+        }
+        assert_pixels(
+            &prepared.pixels().unwrap(),
+            &expected,
+            "particle camera transition",
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Apple Silicon Metal device"]
+fn prepared_light_rejects_moved_source() {
+    let mut project = Project::new("Light plane".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    let mut lamp = Entity::sprite("Lamp", [0., 0., 0.5], [1.; 3], [1.; 4]);
+    lamp.light = Some(Default::default());
+    lamp.visual.as_mut().unwrap().unlit = true;
+    let id = lamp.id;
+    project.scene.entities.push(lamp);
+    let game = GamePackage::new(project);
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    runtime.prepare_deployment().unwrap();
+    let view = View {
+        grid: false,
+        ..View::default()
+    };
+    let mut scene = runtime.presentation_snapshot_for(&view);
+    let mut prepared = pollster::block_on(Renderer::offscreen(256, 144)).unwrap();
+    let mut reference = pollster::block_on(Renderer::offscreen(256, 144)).unwrap();
+    prepared.load_textures(&game).unwrap();
+    reference.load_textures(&game).unwrap();
+    prepared.prepare_deployment(&runtime, &view, false).unwrap();
+    for x in [0., 2., 0.] {
+        scene
+            .entities
+            .iter_mut()
+            .find(|e| e.id == id)
+            .unwrap()
+            .transform
+            .position[0] = x;
+        reference.render(&scene, &view, None).unwrap();
+        let frames = prepared.moving_frames;
+        prepared.render(&scene, &view, None).unwrap();
+        assert_eq!(prepared.moving_frames > frames, x == 0.);
+        assert_pixels(
+            &prepared.pixels().unwrap(),
+            &reference.pixels().unwrap(),
+            "moving light",
+        );
+    }
+}

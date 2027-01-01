@@ -3029,7 +3029,7 @@ impl Renderer {
             self.caption_hints.iter().next().map(|(&id, hints)| (id, hints.iter().take(2).cloned().collect::<Vec<_>>()))
         } else { None };
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-        { self.motion = None; }
+        { self.motion = None; self.camera_targets.overlay = None; }
         self.prepare_game_controls(runtime, fallback);
         if cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && self.adapter_backend == wgpu::Backend::Metal
@@ -3089,6 +3089,10 @@ impl Renderer {
                     && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
                     && matches!(self.timing_mode, TimingMode::Disabled)
                 {
+                    if view.has_overlays() && surface.is_none() && self.frame_image.is_none()
+                        && self.offscreen.as_ref().is_some_and(|t| t.usage().contains(wgpu::TextureUsages::COPY_DST)) {
+                        self.prepare_overlay(&scene, &view)?;
+                    }
                     let mut prepare = |renderer: &mut Self, scene: &Scene, view: &View| -> Result<(), String> {
                         if let Some(plane) = motion::Plane::prepare(renderer, scene, view, world, variants.as_ref())? {
                             motion.push((scene.id, plane));
@@ -3106,6 +3110,15 @@ impl Renderer {
                         prepare(self, &room, &play)?;
                     } else {
                         prepare(self, &scene, &view)?;
+                        for (index, alpha) in motion::Plane::light_states(&scene) {
+                            if motion.len() >= 4 || self.config.width * self.config.height * (motion.len() as u32 + 1) > 4 * 1024 * 1024 { break; }
+                            let mut variant = scene.clone();
+                            variant.entities[index].light.as_mut().unwrap().color[3] = alpha;
+                            self.render(&variant, &view, None)?;
+                            if let Some(plane) = motion::Plane::prepare(self, &variant, &view, world, variants.as_ref())? {
+                                motion.push((scene.id, plane));
+                            }
+                        }
                     }
                 }
                 if let Some((id, hints)) = &variants
@@ -3516,7 +3529,7 @@ impl Renderer {
         self.offscreen_draw = None;
         self.caption_frames.clear();
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-        { self.motion = None; }
+        { self.motion = None; self.camera_targets.overlay = None; }
         self.caption_output = None;
         self.camera_targets.resize();
         self.surface_image_valid = false;
@@ -4139,11 +4152,10 @@ impl Renderer {
         finish_region!(self, entity_geometry, geometry);
         let scan = game && scene.entities.iter().any(|entity| entity.scanlines);
         let grain = game && scene.entities.iter().any(|entity| entity.film_grain);
-        let simple_pass = camera_output.is_none()
+        let flat_pass = camera_output.is_none()
             && game
             && view.mode == "2d"
             && !clipped
-            && light_count == 0
             && !distance_active
             && flags.disabled()
             && scene.post_process.is_empty()
@@ -4151,6 +4163,7 @@ impl Renderer {
             && !scene.monochrome_materials
             && !scan
             && !grain;
+        let simple_pass = flat_pass && light_count == 0;
         #[cfg(not(target_arch = "wasm32"))]
         if simple_pass && !self.caption_frames.is_empty() && self.capture_path.is_none()
             && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
@@ -4181,12 +4194,12 @@ impl Renderer {
             return Ok(());
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-        if simple_pass && self.capture_path.is_none() && self.frame_image.is_none()
+        if flat_pass && (light_count == 0 || (wall_count == 0 && params[mode][1] == 0.)) && self.capture_path.is_none() && self.frame_image.is_none()
             && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
             && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
             && matches!(self.timing_mode, TimingMode::Disabled)
             && self.bundle_compilation == draw_bundle::Compilation::Resident
-            && let Some((_, plane)) = self.motion.as_mut().and_then(|planes| planes.iter_mut().find(|(id, _)| *id == scene.id))
+            && let Some((_, plane)) = self.motion.as_mut().and_then(|planes| planes.iter_mut().find(|(id, plane)| *id == scene.id && plane.matches_lamp(light_count, &params)))
             && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, &self.controls, projection, view.grid, after_grid, || {
                 // The previous drawable copy may still own the shared source.
                 if let Some(pending) = &mut self.game_submissions
