@@ -192,6 +192,12 @@ fn moving_colored_rectangles_match_metal_depth_and_paint_order() {
     compare(&scene, "restored floor", true);
     scene.entities[index].transform.position[0] = 1.;
     compare(&scene, "visible rotated rectangle", true);
+    for (x, y) in [(8., 0.), (-8., 0.), (0., 8.), (0., -8.), (7.5, -7.5)] {
+        scene.entities[index].transform.position = [x, y, 0.3];
+        compare(&scene, "partially clipped rotated rectangle", true);
+    }
+    scene.entities[index].transform.position = [0., 0., 0.3];
+    compare(&scene, "restored after clipping", true);
 }
 
 fn assert_pixels(actual: &[u8], expected: &[u8], case: &str) {

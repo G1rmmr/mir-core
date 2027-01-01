@@ -1,5 +1,7 @@
-//! Opaque sprites over a fixed, GPU-rendered background.
+//! Solid sprites over a fixed, GPU-rendered background.
 //! Anything whose pixel coverage or paint order is uncertain stays on the GPU.
+mod blend;
+mod grid;
 mod hud;
 mod rotation;
 use super::{DrawList, DrawStyle, Mat4, Quad, Renderer, Scene, View, solid_frame};
@@ -10,10 +12,12 @@ struct Span {
     z: f32,
     order: usize,
     bounds: [usize; 4],
-    bgra: [u8; 4],
+    bgra: Option<[u8; 4]>,
 }
 
 pub(super) struct Plane {
+    samples: grid::Grid,
+    blend: Option<blend::Blend>,
     palette: Vec<([f32; 4], [u8; 4])>,
     behind_grid: Vec<Quad>,
     background: Vec<u8>,
@@ -54,7 +58,7 @@ impl Plane {
         empty.tiles.clear();
         empty.particle_draws.clear();
         renderer.bundle_compilation = super::draw_bundle::Compilation::Resident;
-        let palette = prepare_palette(renderer, &mut empty, width, height)?;
+        let palette = prepare_palette(renderer, &mut empty, width, height, world)?;
         // Behind-grid solids share the fixed background. Their complete
         // ordered geometry is checked again before every reuse.
         let mut grid_len = 0;
@@ -110,6 +114,7 @@ impl Plane {
             behind_grid.extend_from_slice(back);
         }
         let background = renderer.pixels_bgra()?;
+        let blend = blend::Blend::prepare(renderer, scene, &mut empty, view, camera, &background)?;
         let controls = world
             .active_scene()
             .entities
@@ -121,6 +126,8 @@ impl Plane {
         let hud = hud::Hud::prepare(renderer, scene, view, camera, controls)?;
         let capacity = renderer.uploaded_quads.capacity().min(4096);
         Ok(Some(Self {
+            samples: grid::Grid::measure(renderer, width, height),
+            blend,
             palette,
             behind_grid,
             pixels: background.clone(),
@@ -203,6 +210,9 @@ impl Plane {
         // LessEqual and a negative projection scale: paint far to near,
         // preserving draw order on ties without the stable sort's scratch.
         if !ordered {
+            if self.current.iter().any(|span| span.bgra.is_none()) {
+                return None;
+            }
             self.current.sort_unstable_by(|a, b| {
                 a.z.partial_cmp(&b.z).unwrap().then(a.order.cmp(&b.order))
             });
@@ -230,7 +240,8 @@ impl Plane {
                     self.pixels[row.clone()].copy_from_slice(&self.background[row]);
                 }
             }
-            for span in &self.current {
+            let mut valid = true;
+            'paint: for span in &self.current {
                 let [l, t, r, b] = span.bounds;
                 for y in t..b {
                     let (l, r) = if let Some(shape) = span.rotated {
@@ -240,12 +251,17 @@ impl Plane {
                         (l, r)
                     };
                     let row = &mut self.pixels[y * pitch + l * 4..y * pitch + r * 4];
-                    for pixel in row.chunks_exact_mut(4) {
-                        pixel.copy_from_slice(&span.bgra);
+                    if let Some(bgra) = span.bgra {
+                        for pixel in row.chunks_exact_mut(4) {
+                            pixel.copy_from_slice(&bgra);
+                        }
+                    } else if !self.blend.as_ref().is_some_and(|blend| blend.paint(row)) {
+                        valid = false;
+                        break 'paint;
                     }
                 }
             }
-            if has_hud && !self.hud.as_ref()?.paint(&mut self.pixels, self.width) {
+            if !valid || has_hud && !self.hud.as_ref()?.paint(&mut self.pixels, self.width) {
                 // Nothing was uploaded. Invalidate the scratch image so a
                 // later return to the same geometry cannot retain stale ink.
                 self.pixels.copy_from_slice(&self.background);
@@ -278,27 +294,43 @@ impl Plane {
         if !(0.01..0.99).contains(&depth) || (self.grid && z < -0.1) {
             return None;
         }
+        let translucent = quad.color[3] != 1.;
+        let mut solid;
+        let quad = if translucent {
+            if quad.color != self.blend.as_ref()?.color {
+                return None;
+            }
+            solid = *quad;
+            solid.color[3] = 1.;
+            &solid
+        } else {
+            quad
+        };
         let (bounds, rotated) = if let Some(([l, t, r, b], _)) = solid_frame::opaque_geometry(quad)
         {
-            let x = |v| clipped_edge(v, m.x_axis.x, m.w_axis.x, self.width);
-            let y = |v| clipped_edge(v, -m.y_axis.y, -m.w_axis.y, self.height);
+            let x = |v| clipped_edge(&self.samples, 0, v, m.x_axis.x, m.w_axis.x, self.width);
+            let y = |v| clipped_edge(&self.samples, 1, v, -m.y_axis.y, -m.w_axis.y, self.height);
             ([x(l)?, y(t)?, x(r)?, y(b)?], None)
         } else {
             if !solid_frame::opaque_color(quad) {
                 return None;
             }
-            let shape = rotation::project(quad, m, self.width, self.height)?;
+            let shape = rotation::project(&self.samples, quad, m, self.width, self.height)?;
             (shape.bounds(), Some(shape))
         };
         if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return Some(None);
         }
-        let bgra = binary_color(quad.color).or_else(|| {
-            self.palette
-                .iter()
-                .find(|(color, _)| *color == quad.color)
-                .map(|entry| entry.1)
-        })?;
+        let bgra = if translucent {
+            None
+        } else {
+            Some(binary_color(quad.color).or_else(|| {
+                self.palette
+                    .iter()
+                    .find(|(color, _)| *color == quad.color)
+                    .map(|entry| entry.1)
+            })?)
+        };
         Some(Some(Span {
             bounds,
             rotated,
@@ -345,6 +377,7 @@ fn prepare_palette(
     empty: &mut Scene,
     width: usize,
     height: usize,
+    world: &crate::runtime::Runtime,
 ) -> Result<Vec<([f32; 4], [u8; 4])>, String> {
     let mut colors = Vec::new();
     let limit = (width / 8).min(64);
@@ -358,14 +391,38 @@ fn prepare_palette(
     } else {
         &renderer.uploaded_quads
     };
-    for quad in quads.iter().take(renderer.frame_stats.quads as usize) {
-        if binary_color(quad.color).is_some()
-            || !solid_frame::opaque_color(quad)
-            || colors.iter().any(|&(color, _)| color == quad.color)
-        {
+    let visible = quads
+        .iter()
+        .take(renderer.frame_stats.quads as usize)
+        .filter(|quad| solid_frame::opaque_color(quad))
+        .map(|quad| quad.color);
+    // A reserved sprite can first appear after deployment. Sample its color
+    // now, after the visible colors have had priority in the bounded palette.
+    let reserved = world
+        .reserved_render_entities()
+        .iter()
+        .filter_map(|entity| {
+            let visual = entity.visual.as_ref()?;
+            (visual.shape == crate::Shape::Sprite
+                && visual.blend == crate::BlendMode::Alpha
+                && visual.texture.is_none()
+                && visual.viewport_texture.is_none()
+                && visual.material.is_none()
+                && visual.material_program.is_none()
+                && entity.ui.is_none()
+                && entity.light.is_none()
+                && !entity.glow
+                && !entity.disc_material
+                && entity.water.is_none()
+                && visual.color[3] == 1.
+                && visual.color.iter().all(|v| (0.0..=1.0).contains(v)))
+            .then_some(visual.color)
+        });
+    for color in visible.chain(reserved) {
+        if binary_color(color).is_some() || colors.iter().any(|&(sample, _)| sample == color) {
             continue;
         }
-        colors.push((quad.color, [0; 4]));
+        colors.push((color, [0; 4]));
         if colors.len() == limit {
             break;
         }
@@ -416,7 +473,14 @@ fn axis_aligned(m: Mat4) -> bool {
         && m.z_axis == glam::Vec4::Z * m.z_axis.z
 }
 
-fn clipped_edge(value: f32, scale: f32, offset: f32, extent: usize) -> Option<usize> {
+fn clipped_edge(
+    samples: &grid::Grid,
+    axis: usize,
+    value: f32,
+    scale: f32,
+    offset: f32,
+    extent: usize,
+) -> Option<usize> {
     let pixel = (value.mul_add(scale, offset) + 1.) * (extent as f32 * 0.5);
     let separate = (value * scale + offset + 1.) * (extent as f32 * 0.5);
     if !pixel.is_finite() || !separate.is_finite() {
@@ -428,5 +492,7 @@ fn clipped_edge(value: f32, scale: f32, offset: f32, extent: usize) -> Option<us
     if pixel.min(separate) > extent as f32 - 0.25 {
         return Some(extent);
     }
-    solid_frame::edge(value, scale, offset, extent as u32).map(|v| v as usize)
+    solid_frame::edge(value, scale, offset, extent as u32)
+        .map(|v| v as usize)
+        .or_else(|| rotation::edge(samples, axis, value, scale, offset, extent))
 }

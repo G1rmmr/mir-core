@@ -96,7 +96,9 @@ pub(super) fn opaque_color(quad: &Quad) -> bool {
 }
 
 pub(super) fn opaque_geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
-    if !opaque_color(quad) { return None; }
+    if !opaque_color(quad) {
+        return None;
+    }
     let [
         [left, bottom, z],
         [right, y1, z1],
@@ -219,10 +221,6 @@ pub(super) fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i
 /// device's rasterizer before comparing any window frames. Any other behavior
 /// leaves regular rendering active.
 pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-    use wgpu::util::DeviceExt as _;
-
-    const EXTENT: u32 = 32;
-    const STRIDE: u32 = 256;
     let mut vertices = Vec::<[f32; 2]>::with_capacity(96);
     let mut samples = Vec::with_capacity(16);
     for side in 0..4 {
@@ -256,10 +254,27 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
             samples.push((x, y, covered));
         }
     }
+    sample_grid(device, queue, 32, 32, &vertices, |data, stride| {
+        samples.into_iter().all(|(x, y, covered)| {
+            data[y as usize * stride + x as usize * 4] == if covered { 255 } else { 0 }
+        })
+    })
+}
+
+pub(super) fn sample_grid(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    vertices: &[[f32; 2]],
+    inspect: impl FnOnce(&[u8], usize) -> bool,
+) -> bool {
+    use wgpu::util::DeviceExt as _;
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let extent = wgpu::Extent3d {
-        width: EXTENT,
-        height: EXTENT,
+        width,
+        height,
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -307,12 +322,12 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
     });
     let geometry = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: bytemuck::cast_slice(&vertices),
+        contents: bytemuck::cast_slice(vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: u64::from(STRIDE * EXTENT),
+        size: u64::from(stride * height),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -339,7 +354,7 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
             buffer: &readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(STRIDE),
+                bytes_per_row: Some(stride),
                 rows_per_image: None,
             },
         },
@@ -356,9 +371,7 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
         return false;
     }
     let data = slice.get_mapped_range();
-    samples
-        .into_iter()
-        .all(|(x, y, covered)| data[(y * STRIDE + x * 4) as usize] == if covered { 255 } else { 0 })
+    inspect(&data, stride as usize)
 }
 
 #[cfg(test)]

@@ -2109,6 +2109,16 @@ impl Runtime {
         })
     }
 
+    #[cfg(all(
+        feature = "render",
+        feature = "zero-alloc",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn reserved_render_entities(&self) -> &[Entity] {
+        &self.authored.entities[self.authored_count..]
+    }
+
     fn place_restart_control(&self, button: &mut Entity, screen: &crate::hud::Screen<'_>) {
         let caption = &mut button.ui.as_mut().unwrap().caption;
         caption.clear();

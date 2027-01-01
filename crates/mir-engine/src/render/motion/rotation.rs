@@ -1,9 +1,10 @@
 //! Rasterize the interior of a convex quad on Metal's sample grid.
-use super::{Mat4, Quad};
+use super::{Mat4, Quad, grid::Grid};
 use std::ops::Range;
 
 const SUBPIXELS: i64 = 256;
 const CENTER: i64 = SUBPIXELS / 2;
+const GUARD_PIXELS: f64 = 256.;
 
 type Point = [i32; 2];
 
@@ -51,9 +52,15 @@ impl Coverage {
     }
 }
 
-pub(super) fn project(quad: &Quad, m: Mat4, width: usize, height: usize) -> Option<Coverage> {
-    // A clipped primitive can gain vertices before rasterization. Leave
-    // that case to Metal, and accept only a single plane in a bounded target.
+pub(super) fn project(
+    samples: &Grid,
+    quad: &Quad,
+    m: Mat4,
+    width: usize,
+    height: usize,
+) -> Option<Coverage> {
+    // Limit this path to a single plane in a bounded target. Within the
+    // guard band, keep the original edges and clip only the sample bounds.
     if !m.is_finite()
         || !(2..=2048).contains(&width)
         || !(2..=2048).contains(&height)
@@ -77,8 +84,8 @@ pub(super) fn project(quad: &Quad, m: Mat4, width: usize, height: usize) -> Opti
             return None;
         }
         for (axis, [lower, upper]) in [
-            snap(x, m.x_axis.x, m.w_axis.x, width)?,
-            snap(y, -m.y_axis.y, -m.w_axis.y, height)?,
+            snap(samples, 0, x, m.x_axis.x, m.w_axis.x, width)?,
+            snap(samples, 1, y, -m.y_axis.y, -m.w_axis.y, height)?,
         ]
         .into_iter()
         .enumerate()
@@ -107,7 +114,7 @@ pub(super) fn project(quad: &Quad, m: Mat4, width: usize, height: usize) -> Opti
     }) {
         return None;
     }
-    let baseline = coverage(vertices, flipped)?;
+    let baseline = coverage(vertices, flipped, width, height)?;
     for mask in 1..(1 << count) {
         let mut alternate = vertices;
         for (bit, &(index, axis, upper)) in uncertain[..count].iter().enumerate() {
@@ -115,7 +122,7 @@ pub(super) fn project(quad: &Quad, m: Mat4, width: usize, height: usize) -> Opti
                 alternate[index][axis] = upper;
             }
         }
-        let other = coverage(alternate, flipped)?;
+        let other = coverage(alternate, flipped, width, height)?;
         let top = baseline.bounds[1].min(other.bounds[1]);
         let bottom = baseline.bounds[3].max(other.bounds[3]);
         if bottom - top > 128 || (top..bottom).any(|y| baseline.row(y) != other.row(y)) {
@@ -125,14 +132,19 @@ pub(super) fn project(quad: &Quad, m: Mat4, width: usize, height: usize) -> Opti
     Some(baseline)
 }
 
-fn coverage(mut vertices: [Point; 4], flipped: bool) -> Option<Coverage> {
+fn coverage(
+    mut vertices: [Point; 4],
+    flipped: bool,
+    width: usize,
+    height: usize,
+) -> Option<Coverage> {
     if flipped {
         vertices.swap(1, 3);
     }
     if (0..4).any(|i| turn(vertices[i], vertices[(i + 1) % 4], vertices[(i + 2) % 4]) <= 0) {
         return None;
     }
-    let bounds = |axis: usize| {
+    let bounds = |axis: usize, extent: usize| {
         let coordinates = vertices.map(|vertex| i64::from(vertex[axis]));
         let mut first = coordinates[0];
         let mut last = first;
@@ -142,10 +154,11 @@ fn coverage(mut vertices: [Point; 4], flipped: bool) -> Option<Coverage> {
         }
         let first = -((CENTER - first).div_euclid(SUBPIXELS));
         let end = (last - CENTER).div_euclid(SUBPIXELS) + 1;
-        (first as usize, end as usize)
+        let clamp = |edge: i64| edge.clamp(0, extent as i64) as usize;
+        (clamp(first), clamp(end))
     };
-    let (left, right) = bounds(0);
-    let (top, bottom) = bounds(1);
+    let (left, right) = bounds(0, width);
+    let (top, bottom) = bounds(1, height);
     Some(Coverage {
         vertices,
         bounds: [left, top, right, bottom],
@@ -159,11 +172,32 @@ fn turn(a: Point, b: Point, c: Point) -> i64 {
     (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 }
 
-fn snap(value: f32, scale: f32, offset: f32, extent: usize) -> Option<[i32; 2]> {
+pub(super) fn edge(
+    samples: &Grid,
+    axis: usize,
+    value: f32,
+    scale: f32,
+    offset: f32,
+    extent: usize,
+) -> Option<usize> {
+    let [lo, hi] = snap(samples, axis, value, scale, offset, extent)?;
+    let first =
+        |v: i32| (-(CENTER - i64::from(v)).div_euclid(SUBPIXELS)).clamp(0, extent as i64) as usize;
+    (first(lo) == first(hi)).then(|| first(lo))
+}
+
+fn snap(
+    samples: &Grid,
+    axis: usize,
+    value: f32,
+    scale: f32,
+    offset: f32,
+    extent: usize,
+) -> Option<[i32; 2]> {
     let half = extent as f32 * 0.5;
     let exact_clip = f64::from(value) * f64::from(scale) + f64::from(offset);
     let pixel = (exact_clip + 1.) * f64::from(half);
-    if !pixel.is_finite() || !(1.0..extent as f64 - 1.).contains(&pixel) {
+    if !(-GUARD_PIXELS..=extent as f64 + GUARD_PIXELS).contains(&pixel) {
         return None;
     }
     let mut lower = pixel as f32;
@@ -182,5 +216,47 @@ fn snap(value: f32, scale: f32, offset: f32, extent: usize) -> Option<[i32; 2]> 
     // include either direction. Narrow intervals need at most two positions.
     let lower = (f64::from(lower.next_down()) * SUBPIXELS as f64).round();
     let upper = (f64::from(upper.next_up()) * SUBPIXELS as f64).round();
+    if upper - lower == 1. && offset == 0. {
+        if let Some(v) = samples.resolve(axis, value * scale, half, lower as i32) {
+            return Some([v; 2]);
+        }
+    }
     (upper - lower <= 1.).then_some([lower as i32, upper as i32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    fn diamond(x: f32) -> Quad {
+        Quad {
+            corners: [[-4., 8.], [8., -4.], [20., 8.], [8., 20.]]
+                .map(|[px, py]| [(px + x) / 8. - 1., 1. - py / 8., 0.5]),
+            ..Quad::zeroed()
+        }
+    }
+
+    #[test]
+    fn clipped_diamond_keeps_original_edges_on_all_sides() {
+        let shape = project(&Grid::default(), &diamond(0.), Mat4::IDENTITY, 16, 16).unwrap();
+        assert_eq!(shape.bounds(), [0, 0, 16, 16]);
+        assert_eq!(shape.row(0), 3..12);
+        assert_eq!(shape.row(8), 0..16);
+        assert_eq!(shape.row(15), 3..12);
+        assert_eq!(shape.row(16), 0..0);
+    }
+
+    #[test]
+    fn guard_band_keeps_offscreen_bounds_empty_and_rejects_far_geometry() {
+        let left = project(&Grid::default(), &diamond(-24.), Mat4::IDENTITY, 16, 16).unwrap();
+        assert_eq!(left.bounds(), [0, 0, 0, 16]);
+        assert_eq!(left.row(8), 0..0);
+        let right = project(&Grid::default(), &diamond(24.), Mat4::IDENTITY, 16, 16).unwrap();
+        assert_eq!(right.bounds(), [16, 0, 16, 16]);
+        assert_eq!(right.row(8), 0..0);
+        for x in [-300., 300., f32::INFINITY, f32::NAN] {
+            assert!(project(&Grid::default(), &diamond(x), Mat4::IDENTITY, 16, 16).is_none());
+        }
+    }
 }
