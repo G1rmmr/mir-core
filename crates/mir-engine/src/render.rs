@@ -617,7 +617,7 @@ impl FrameError {
 struct OffscreenDraw {
     quads: u32,
     world_end: u32,
-    control: Option<(DrawStyle, wgpu::BindGroup)>,
+    binding: Option<(DrawStyle, wgpu::BindGroup)>,
 }
 
 // A caption can change pixels even when every vertex is identical.
@@ -636,24 +636,34 @@ impl OffscreenDraw {
     fn from_batches(
         batches: &[(std::ops::Range<u32>, DrawStyle)],
         controls: &BTreeMap<Uuid, control_texture::ControlTextures>,
+        textures: &BTreeMap<Uuid, GpuTexture>,
+        smooth: bool,
         quads: u32,
     ) -> Option<Self> {
-        // Restrict reuse to plain geometry and at most one immutable control
+        // Restrict reuse to plain geometry and at most one immutable sprite or control
         // texture. A different caption can have identical vertices and UUID.
         let (world_end, rest) = match batches {
             [(range, style), rest @ ..] if *style == DrawStyle::default() => (range.end, rest),
             _ => (0, batches),
         };
-        let control = match rest {
+        let binding = match rest {
             [] if world_end == quads => None,
             [(range, style)] if range.start == world_end && range.end == quads
                 && style.material.is_none() => {
-                let Some(TextureSource::Control(id)) = style.texture else { return None };
-                Some((*style, controls.get(&id)?.active().bind_group.clone()))
+                let group = match style.texture? {
+                    TextureSource::Control(id) => &controls.get(&id)?.active().bind_group,
+                    TextureSource::Asset(id) => {
+                        let texture = textures.get(&id)?;
+                        if smooth { texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group) }
+                        else { &texture.bind_group }
+                    }
+                    _ => return None,
+                };
+                Some((*style, group.clone()))
             }
             _ => return None,
         };
-        Some(Self { quads, world_end, control })
+        Some(Self { quads, world_end, binding })
     }
 }
 
@@ -687,7 +697,7 @@ pub struct Renderer {
     // mirrors. Keep the remaining draw identity, including the actual UI raster.
     offscreen_draw: Option<OffscreenDraw>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-    motion: Option<motion::Plane>,
+    motion: Option<Vec<(Uuid, motion::Plane)>>,
     moving_frames: u64,
     caption_frames: Vec<CaptionFrame>,
     caption_output: Option<wgpu::Texture>,
@@ -2953,6 +2963,29 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_image(&mut self, scene: &Scene, view: &View, prepared: &mut Vec<CaptionFrame>) -> Result<(), String> {
+        let texture = Self::named_target(&self.device, &self.config, "MIR prepared image");
+        let image = FrameImage { view: texture.create_view(&Default::default()), texture };
+        let scratch = self.offscreen.replace(image.texture.clone());
+        let scratch_view = self.offscreen_view.replace(image.view.clone());
+        self.offscreen_draw = None;
+        let rendered = self.render(scene, view, None);
+        self.offscreen = scratch;
+        self.offscreen_view = scratch_view;
+        rendered?;
+        if let Some(draw) = self.offscreen_draw.take()
+            && draw.binding.is_some()
+            && let Some(geometry) = self.uploaded_quads.get(..draw.quads as usize)
+            && let (Some(camera), Some(lamps)) = (self.last_camera, self.last_lamps)
+        {
+            prepared.push(CaptionFrame {
+                image, draw, geometry: geometry.to_vec(), camera, lamps, stats: self.frame_stats,
+            });
+        }
+        Ok(())
+    }
+
     /// Compile resident draws from the package before entering the game loop.
     /// No game tick or surface presentation takes place during this pass.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2984,16 +3017,15 @@ impl Renderer {
         self.caption_frames.clear();
         // Up to 24 MiB for the initial image and two hints. Other captions, sizes
         // and complex scenes continue through the regular renderer.
-        let variants = if self.adapter_backend == wgpu::Backend::Metal
+        let cache_images = self.adapter_backend == wgpu::Backend::Metal
             && self.config.width <= 2048 && self.config.height <= 2048
             && self.config.width * self.config.height <= 2 * 1024 * 1024
             && matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
                 | wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb)
             && (self.surface.is_none() || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
             && self.frame_image.is_none() && self.visibility.is_none() && self.bindless.is_none()
-            && matches!(self.timing_mode, TimingMode::Disabled)
-            && self.caption_hints.len() == 1
-        {
+            && matches!(self.timing_mode, TimingMode::Disabled);
+        let variants = if cache_images && self.caption_hints.len() == 1 {
             self.caption_hints.iter().next().map(|(&id, hints)| (id, hints.iter().take(2).cloned().collect::<Vec<_>>()))
         } else { None };
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
@@ -3019,7 +3051,7 @@ impl Renderer {
             let last_output = self.caption_output.take();
             let mut prepared = Vec::new();
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-            let mut motion = None;
+            let mut motion = Vec::new();
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
             let profiler = self.profiler.take();
             let result: Result<(), String> = runtime.prepared_worlds().try_for_each(|world| {
@@ -3046,15 +3078,35 @@ impl Renderer {
                     self.render(&scene, &view, None)?;
                 }
                 #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-                if motion.is_none() && variants.is_none() && self.solid_rasterizer_verified
+                // Each world owns its immutable backdrop, HUD selections and scratch.
+                // Bound the combined pixel budget for cached scene transitions.
+                if motion.len() < 4 && self.solid_rasterizer_verified
                     && self.config.width <= 2048 && self.config.height <= 2048
                     && self.config.width * self.config.height <= 2 * 1024 * 1024
+                    && self.config.width * self.config.height * (motion.len() as u32 + 1) <= 4 * 1024 * 1024
                     && self.config.format == wgpu::TextureFormat::Bgra8UnormSrgb
                     && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
                     && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
                     && matches!(self.timing_mode, TimingMode::Disabled)
                 {
-                    motion = motion::Plane::prepare(self, &scene, &view, world)?;
+                    let mut prepare = |renderer: &mut Self, scene: &Scene, view: &View| -> Result<(), String> {
+                        if let Some(plane) = motion::Plane::prepare(renderer, scene, view, world, variants.as_ref())? {
+                            motion.push((scene.id, plane));
+                        }
+                        Ok(())
+                    };
+                    // A cached room may inherit the previous play camera on entry.
+                    // Sample that grid-free view, within the same memory budget.
+                    if view.grid && !std::ptr::eq(runtime, world) {
+                        let mut play = view.clone();
+                        play.grid = false;
+                        let mut room = world.presentation_snapshot_for(&play);
+                        if baseline { room.graphics = Default::default(); }
+                        self.render(&room, &play, None)?;
+                        prepare(self, &room, &play)?;
+                    } else {
+                        prepare(self, &scene, &view)?;
+                    }
                 }
                 if let Some((id, hints)) = &variants
                     && prepared.is_empty()
@@ -3064,25 +3116,13 @@ impl Renderer {
                     let authored = scene.entities[index].ui.as_ref().unwrap().caption.clone();
                     for caption in std::iter::once(&authored).chain(hints.iter().filter(|s| **s != authored)) {
                         scene.entities[index].ui.as_mut().unwrap().caption.clone_from(caption);
-                        let texture = Self::named_target(&self.device, &self.config, "MIR prepared caption");
-                        let image = FrameImage { view: texture.create_view(&Default::default()), texture };
-                        let scratch = self.offscreen.replace(image.texture.clone());
-                        let scratch_view = self.offscreen_view.replace(image.view.clone());
-                        self.offscreen_draw = None;
-                        let rendered = self.render(&scene, &view, None);
-                        self.offscreen = scratch;
-                        self.offscreen_view = scratch_view;
-                        rendered?;
-                        if let Some(draw) = self.offscreen_draw.take()
-                            && draw.control.is_some()
-                            && let Some(geometry) = self.uploaded_quads.get(..draw.quads as usize)
-                            && let (Some(camera), Some(lamps)) = (self.last_camera, self.last_lamps)
-                        {
-                            prepared.push(CaptionFrame {
-                                image, draw, geometry: geometry.to_vec(), camera, lamps, stats: self.frame_stats,
-                            });
-                        }
+                        self.prepare_image(&scene, &view, &mut prepared)?;
                     }
+                } else if cache_images && variants.is_none() && prepared.is_empty()
+                    && self.draw.batches.last().is_some_and(|(_, style)| matches!(style.texture, Some(TextureSource::Asset(_))))
+                {
+                    self.bundle_compilation = draw_bundle::Compilation::Resident;
+                    self.prepare_image(&scene, &view, &mut prepared)?;
                 }
                 Ok(())
             });
@@ -3090,7 +3130,7 @@ impl Renderer {
             self.caption_output = last_output;
             self.caption_frames = prepared;
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
-            { self.motion = motion; }
+            { self.motion = (!motion.is_empty()).then_some(motion); }
             self.offscreen_view = view;
             self.offscreen = output;
             #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -4116,7 +4156,7 @@ impl Renderer {
             && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
             && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
             && matches!(self.timing_mode, TimingMode::Disabled)
-            && let Some(draw) = OffscreenDraw::from_batches(&self.draw.batches, &self.controls, self.draw.quads.len() as u32)
+            && let Some(draw) = OffscreenDraw::from_batches(&self.draw.batches, &self.controls, &self.textures, scene.smooth_sprites, self.draw.quads.len() as u32)
             && let Some(cached) = self.caption_frames.iter().find(|item| {
                 item.draw == draw && item.camera == projection.to_cols_array() && item.lamps == params
                     && bytemuck::cast_slice::<_, u8>(&item.geometry) == bytemuck::cast_slice::<_, u8>(&self.draw.quads)
@@ -4146,7 +4186,7 @@ impl Renderer {
             && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
             && matches!(self.timing_mode, TimingMode::Disabled)
             && self.bundle_compilation == draw_bundle::Compilation::Resident
-            && let Some(plane) = &mut self.motion
+            && let Some((_, plane)) = self.motion.as_mut().and_then(|planes| planes.iter_mut().find(|(id, _)| *id == scene.id))
             && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, &self.controls, projection, view.grid, after_grid, || {
                 // The previous drawable copy may still own the shared source.
                 if let Some(pending) = &mut self.game_submissions
@@ -4384,7 +4424,7 @@ impl Renderer {
             && !view.has_overlays() && !self.camera_targets.active()
             && !self.is_device_lost()
         {
-            OffscreenDraw::from_batches(batches, &self.controls, quads)
+            OffscreenDraw::from_batches(batches, &self.controls, &self.textures, scene.smooth_sprites, quads)
         } else {
             None
         };

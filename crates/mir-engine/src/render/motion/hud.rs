@@ -11,12 +11,64 @@ struct Control {
     bounds: [usize; 4],
     pixels: Vec<u8>,
     underlay: Vec<u8>,
+    over_white: Vec<u8>,
 }
 
 pub(super) struct Hud(Vec<Control>);
 
 impl Hud {
     pub(super) fn prepare(
+        renderer: &mut Renderer,
+        scene: &Scene,
+        view: &View,
+        camera: Mat4,
+        entities: &[crate::Entity],
+        dynamic: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some(mut hud) = Self::capture(renderer, scene, view, camera, entities.iter().cloned())?
+        else {
+            return Ok(None);
+        };
+        // A moving white sprite can pass under a scripted caption. Sample
+        // that blend on the device too, keeping the exact binding and quad.
+        if dynamic
+            && entities.len() == 1
+            && hud.0.len() == 1
+            && scene
+                .entities
+                .iter()
+                .any(|e| e.visual.as_ref().is_some_and(|v| v.color == [1.; 4]) && e.ui.is_none())
+        {
+            let mut solid = scene.clone();
+            solid.entities.clear();
+            solid.tiles.clear();
+            solid.particle_draws.clear();
+            solid.entities.push(crate::Entity::sprite(
+                "HUD underlay",
+                [
+                    -camera.w_axis.x / camera.x_axis.x,
+                    -camera.w_axis.y / camera.y_axis.y,
+                    0.,
+                ],
+                [2.1 / camera.x_axis.x, 2.1 / camera.y_axis.y, 1.],
+                [1.; 4],
+            ));
+            if let Some(mut probe) =
+                Self::capture(renderer, &solid, view, camera, entities.iter().cloned())?
+                && probe.0.len() == 1
+                && let Some(white) = probe.0.pop()
+                && white.binding == hud.0[0].binding
+                && white.style == hud.0[0].style
+                && bytemuck::bytes_of(&white.quad) == bytemuck::bytes_of(&hud.0[0].quad)
+                && white.underlay.iter().all(|v| *v == 255)
+            {
+                hud.0[0].over_white = white.pixels;
+            }
+        }
+        Ok(Some(hud))
+    }
+
+    fn capture(
         renderer: &mut Renderer,
         scene: &Scene,
         view: &View,
@@ -85,6 +137,7 @@ impl Hud {
                 binding: texture.active().bind_group.clone(),
                 quad,
                 bounds,
+                over_white: Vec::new(),
                 underlay: Vec::with_capacity(4 * (r - l) * (b - t)),
                 pixels: Vec::with_capacity(4 * (r - l) * (b - t)),
             });
@@ -142,6 +195,27 @@ impl Hud {
     }
 
     pub(super) fn paint(&self, dst: &mut [u8], width: usize) -> bool {
+        if let [control] = self.0.as_slice()
+            && !control.over_white.is_empty()
+        {
+            // The caller discards all scratch pixels if any sample misses.
+            let [l, t, r, b] = control.bounds;
+            for y in t..b {
+                let row = &mut dst[4 * (y * width + l)..4 * (y * width + r)];
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let i = 4 * ((y - t) * (r - l) + x);
+                    let source = if *pixel == control.underlay[i..i + 4] {
+                        &control.pixels
+                    } else if pixel == [255; 4] {
+                        &control.over_white
+                    } else {
+                        return false;
+                    };
+                    pixel.copy_from_slice(&source[i..i + 4]);
+                }
+            }
+            return true;
+        }
         // Compare all regions before writing any, since controls may overlap.
         for control in &self.0 {
             let [l, t, r, b] = control.bounds;

@@ -7,12 +7,18 @@ mod rotation;
 use super::{DrawList, DrawStyle, Mat4, Quad, Renderer, Scene, View, solid_frame};
 
 #[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Solid([u8; 4]),
+    Blend(usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Span {
     rotated: Option<rotation::Coverage>,
     z: f32,
     order: usize,
     bounds: [usize; 4],
-    bgra: Option<[u8; 4]>,
+    paint: Paint,
 }
 
 pub(super) struct Plane {
@@ -30,16 +36,21 @@ pub(super) struct Plane {
     current: Vec<Span>,
     texture: wgpu::Texture,
     initialized: bool,
-    hud: Option<hud::Hud>,
-    painted_hud: bool,
+    hud: Vec<hud::Hud>,
+    painted_hud: Option<usize>,
 }
 
 impl Plane {
+    pub fn accepts(&self, camera: Mat4, grid: bool) -> bool {
+        self.camera == camera && self.grid == grid
+    }
+
     pub fn prepare(
         renderer: &mut Renderer,
         scene: &Scene,
         view: &View,
         world: &crate::runtime::Runtime,
+        variants: Option<&(uuid::Uuid, Vec<String>)>,
     ) -> Result<Option<Self>, String> {
         let width = renderer.config.width as usize;
         let height = renderer.config.height as usize;
@@ -76,7 +87,12 @@ impl Plane {
                     .take(64)
                     .cloned(),
             );
-            if !empty.entities.is_empty() {
+            // Keep small static tile runs in the capture. The ordered
+            // geometry and colors are checked again on every reuse.
+            if scene.tiles.len() <= 64 && scene.tiles.iter().all(|tile| tile.texture.is_none()) {
+                empty.tiles.clone_from(&scene.tiles);
+            }
+            if !empty.entities.is_empty() || !empty.tiles.is_empty() {
                 renderer.draw.clear();
                 renderer.grid(view);
                 grid_len = renderer.draw.quads.len();
@@ -114,16 +130,46 @@ impl Plane {
             behind_grid.extend_from_slice(back);
         }
         let background = renderer.pixels_bgra()?;
-        let blend = blend::Blend::prepare(renderer, scene, &mut empty, view, camera, &background)?;
-        let controls = world
+        let blend =
+            blend::Blend::prepare(renderer, scene, camera, world.reserved_render_entities());
+        let mut controls: Vec<_> = world
             .active_scene()
             .entities
             .iter()
             .filter(|e| e.parent.is_none() && e.ui.is_some())
             .take(8)
             .cloned()
-            .chain(world.prepared_restart_control(view, width as f32 / height as f32));
-        let hud = hud::Hud::prepare(renderer, scene, view, camera, controls)?;
+            .chain(world.prepared_restart_control(view, width as f32 / height as f32))
+            .collect();
+        let mut hud = Vec::new();
+        if let Some(initial) =
+            hud::Hud::prepare(renderer, scene, view, camera, &controls, variants.is_some())?
+        {
+            hud.push(initial);
+            if let Some((id, hints)) = variants
+                && let Some(index) = controls.iter().position(|e| e.id == *id && e.ui.is_some())
+            {
+                let authored = controls[index].ui.as_ref().unwrap().caption.clone();
+                for hint in hints.iter().filter(|hint| **hint != authored).take(2) {
+                    controls[index]
+                        .ui
+                        .as_mut()
+                        .unwrap()
+                        .caption
+                        .clone_from(hint);
+                    if let Some(next) = hud::Hud::prepare(
+                        renderer,
+                        scene,
+                        view,
+                        camera,
+                        &controls,
+                        variants.is_some(),
+                    )? {
+                        hud.push(next);
+                    }
+                }
+            }
+        }
         let capacity = renderer.uploaded_quads.capacity().min(4096);
         Ok(Some(Self {
             samples: grid::Grid::measure(renderer, width, height),
@@ -141,7 +187,7 @@ impl Plane {
             texture,
             initialized: false,
             hud,
-            painted_hud: false,
+            painted_hud: None,
         }))
     }
 
@@ -155,16 +201,22 @@ impl Plane {
         start: usize,
         retire_copy: impl FnOnce(),
     ) -> Option<(wgpu::Texture, bool)> {
-        if self.camera != camera || grid != self.grid {
+        if !self.accepts(camera, grid) {
             return None;
         }
         let has_hud = list
             .batches
             .iter()
             .any(|(_, style)| *style != DrawStyle::default());
-        if has_hud && !self.hud.as_ref()?.matches(list, controls) {
-            return None;
-        }
+        let active_hud = if has_hud {
+            Some(
+                self.hud
+                    .iter()
+                    .position(|hud| hud.matches(list, controls))?,
+            )
+        } else {
+            None
+        };
         self.current.clear();
         let mut remaining = 2 * self.width * self.height;
         let mut ordered = true;
@@ -210,7 +262,11 @@ impl Plane {
         // LessEqual and a negative projection scale: paint far to near,
         // preserving draw order on ties without the stable sort's scratch.
         if !ordered {
-            if self.current.iter().any(|span| span.bgra.is_none()) {
+            if self
+                .current
+                .iter()
+                .any(|span| matches!(span.paint, Paint::Blend(_)))
+            {
                 return None;
             }
             self.current.sort_unstable_by(|a, b| {
@@ -227,11 +283,11 @@ impl Plane {
             }
         }
         let changed =
-            !self.initialized || self.painted_hud != has_hud || self.current != self.previous;
+            !self.initialized || self.painted_hud != active_hud || self.current != self.previous;
         if changed {
             let pitch = self.width * 4;
-            if self.painted_hud {
-                self.hud.as_ref()?.restore(&mut self.pixels, self.width);
+            if let Some(previous) = self.painted_hud {
+                self.hud[previous].restore(&mut self.pixels, self.width);
             }
             for span in &self.previous {
                 let [l, t, r, b] = span.bounds;
@@ -251,25 +307,29 @@ impl Plane {
                         (l, r)
                     };
                     let row = &mut self.pixels[y * pitch + l * 4..y * pitch + r * 4];
-                    if let Some(bgra) = span.bgra {
+                    if let Paint::Solid(bgra) = span.paint {
                         for pixel in row.chunks_exact_mut(4) {
                             pixel.copy_from_slice(&bgra);
                         }
-                    } else if !self.blend.as_ref().is_some_and(|blend| blend.paint(row)) {
+                    } else if !matches!(span.paint, Paint::Blend(i) if self.blend.as_ref().is_some_and(|blend| blend.paint(i, row)))
+                    {
                         valid = false;
                         break 'paint;
                     }
                 }
             }
-            if !valid || has_hud && !self.hud.as_ref()?.paint(&mut self.pixels, self.width) {
+            if !valid
+                || active_hud
+                    .is_some_and(|index| !self.hud[index].paint(&mut self.pixels, self.width))
+            {
                 // Nothing was uploaded. Invalidate the scratch image so a
                 // later return to the same geometry cannot retain stale ink.
                 self.pixels.copy_from_slice(&self.background);
-                self.painted_hud = false;
+                self.painted_hud = None;
                 self.initialized = false;
                 return None;
             }
-            self.painted_hud = has_hud;
+            self.painted_hud = active_hud;
             retire_copy();
             queue.write_texture(
                 self.texture.as_image_copy(),
@@ -294,19 +354,10 @@ impl Plane {
         if !(0.01..0.99).contains(&depth) || (self.grid && z < -0.1) {
             return None;
         }
-        let translucent = quad.color[3] != 1.;
+        let source = quad.color;
+        let translucent = source[3] != 1.;
         let mut solid;
         let quad = if translucent {
-            // Near a clip plane the GPU can split a translucent triangle.
-            // Reuse a blend only when the entire outline is in the viewport.
-            if quad.color != self.blend.as_ref()?.color
-                || quad
-                    .corners
-                    .iter()
-                    .any(|&[x, y, _]| (x * m.x_axis.x).abs() >= 1. || (y * m.y_axis.y).abs() >= 1.)
-            {
-                return None;
-            }
             solid = *quad;
             solid.color[3] = 1.;
             &solid
@@ -323,15 +374,24 @@ impl Plane {
                 return None;
             }
             let shape = rotation::project(&self.samples, quad, m, self.width, self.height)?;
+            if translucent
+                && quad.corners.iter().any(|&[x, y, _]| {
+                    (x * m.x_axis.x + m.w_axis.x).abs() >= 1.
+                        || (y * m.y_axis.y + m.w_axis.y).abs() >= 1.
+                })
+                && !shape.stable_at_clip(self.width, self.height)
+            {
+                return None;
+            }
             (shape.bounds(), Some(shape))
         };
         if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
             return Some(None);
         }
-        let bgra = if translucent {
-            None
+        let paint = if translucent {
+            Paint::Blend(self.blend.as_ref()?.index(source)?)
         } else {
-            Some(binary_color(quad.color).or_else(|| {
+            Paint::Solid(binary_color(quad.color).or_else(|| {
                 self.palette
                     .iter()
                     .find(|(color, _)| *color == quad.color)
@@ -341,7 +401,7 @@ impl Plane {
         Some(Some(Span {
             bounds,
             rotated,
-            bgra,
+            paint,
             z,
             order: self.current.len(),
         }))

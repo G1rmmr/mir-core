@@ -19,6 +19,30 @@ impl Coverage {
         self.bounds
     }
 
+    // A clipped triangle can gain a new, separately rounded endpoint.
+    // Only reuse a translucent outline when a subpixel of uncertainty on
+    // either axis cannot move any row boundary across a sample center.
+    pub(super) fn stable_at_clip(&self, width: usize, height: usize) -> bool {
+        let [_, top, _, bottom] = self.bounds;
+        if bottom.saturating_sub(top) > 128 {
+            return false;
+        }
+        for dx in [-1, 1] {
+            for dy in [-1, 1] {
+                let shifted = self.vertices.map(|[x, y]| [x + dx, y + dy]);
+                let Some(other) = coverage(shifted, false, width, height) else {
+                    return false;
+                };
+                if (top.min(other.bounds[1])..bottom.max(other.bounds[3]))
+                    .any(|y| self.row(y) != other.row(y))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn row(&self, y: usize) -> Range<usize> {
         let [left, top, right, bottom] = self.bounds;
         if !(top..bottom).contains(&y) {

@@ -288,3 +288,61 @@ fn rotating_sprite_and_hud_match_gpu_and_invalidate_on_overlap() {
     scene.entities.remove(label);
     assert!(compare(&scene));
 }
+
+#[test]
+#[ignore = "requires a physical Apple Silicon Metal device"]
+fn overlapping_translucent_colors_match_metal_and_reject_unknown_alpha() {
+    let mut project = Project::new("Alpha overlap".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.scene.entities.extend([
+        Entity::sprite("Water", [0., 0., 0.], [20., 3., 1.], [0.2, 0.4, 0.9, 0.4]),
+        Entity::sprite("Foam", [0., 0., 0.], [2., 2., 1.], [0.6; 4]),
+    ]);
+    let game = GamePackage::new(project);
+    let mut runtime = Runtime::new(&game.project).unwrap();
+    runtime.prepare_deployment().unwrap();
+    let view = View {
+        zoom: 8.,
+        grid: true,
+        ..View::default()
+    };
+    let mut scene = runtime.presentation_snapshot_for(&view);
+    let index = scene
+        .entities
+        .iter()
+        .position(|e| e.name == "Foam")
+        .unwrap();
+    let create = || {
+        let mut renderer = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        assert_eq!(renderer.adapter_backend, wgpu::Backend::Metal);
+        renderer.load_textures(&game).unwrap();
+        renderer
+    };
+    let mut prepared = create();
+    let mut reference = create();
+    prepared.prepare_deployment(&runtime, &view, false).unwrap();
+    for (x, alpha, reuse) in [
+        (0., 0.6, true),
+        (1., 0.6, true),
+        (2., 0.35, false),
+        (0., 0.6, true),
+    ] {
+        scene.entities[index].transform.position[0] = x;
+        scene.entities[index].visual.as_mut().unwrap().color[3] = alpha;
+        reference.render(&scene, &view, None).unwrap();
+        let expected = reference.pixels_bgra().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        let frames = prepared.moving_frames;
+        prepared.render(&scene, &view, None).unwrap();
+        prepared.wait_for_gpu();
+        assert_eq!(prepared.moving_frames > frames, reuse);
+        if reuse {
+            assert_eq!(before, wgpu::hal::resource_audit::snapshot());
+        }
+        assert_pixels(
+            &prepared.pixels_bgra().unwrap(),
+            &expected,
+            "overlapping alpha",
+        );
+    }
+}
