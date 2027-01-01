@@ -37,7 +37,17 @@ impl Platform {
             Self::Mac => "mir-player-macos-arm64",
         }
     }
-    fn bundled_path(self) -> Option<PathBuf> {
+    pub fn target_id(self) -> &'static str {
+        match self {
+            Self::Windows => "windows-x64",
+            Self::Linux => "linux-x64",
+            Self::Mac => "macos-arm64",
+        }
+    }
+    pub fn profile_manifest_name(self) -> String {
+        format!("player-profiles-{}.json", self.target_id())
+    }
+    fn bundled_templates() -> Option<PathBuf> {
         let bin = std::env::current_exe().ok()?;
         let dir = bin.parent()?;
         let resources = if cfg!(target_os = "macos") && dir.ends_with("Contents/MacOS") {
@@ -45,11 +55,19 @@ impl Platform {
         } else {
             dir.to_owned()
         };
-        Some(
-            resources
-                .join("player-templates")
-                .join(self.template_name()),
-        )
+        Some(resources.join("player-templates"))
+    }
+    fn bundled_path(self) -> Option<PathBuf> {
+        Some(Self::bundled_templates()?.join(self.template_name()))
+    }
+    /// The installed SDK profile catalog, preferring the executable's resources.
+    pub fn profile_manifest_path(self, user_data: &Path) -> Option<PathBuf> {
+        let name = self.profile_manifest_name();
+        Self::bundled_templates()
+            .into_iter()
+            .chain(std::iter::once(user_data.join("player-templates")))
+            .map(|dir| dir.join(&name))
+            .find(|path| fs::symlink_metadata(path).is_ok())
     }
     pub fn template_path(self, user_data: &Path) -> PathBuf {
         self.bundled_path()
@@ -61,13 +79,14 @@ impl Platform {
             })
     }
     pub fn available(self, user_data: &Path, embedded_windows: bool) -> bool {
-        (self == Self::Windows
+        self.profile_manifest_path(user_data).is_some()
+            || (self == Self::Windows
             && (embedded_windows || super::export::template_path().is_ok_and(|p| p.is_file())))
             || self.template_path(user_data).is_file()
     }
 }
 
-fn verify(platform: Platform, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn verify(platform: Platform, bytes: &[u8]) -> Result<(), String> {
     let matches = match platform {
         Platform::Linux => {
             bytes.get(..6) == Some(b"\x7fELF\x02\x01")

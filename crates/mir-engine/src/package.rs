@@ -1,7 +1,7 @@
 //! Portable Windows game packages: a native player followed by a bounded project payload.
 //!
 //! The footer checksum detects damaged copies; it is not a signature or trust boundary.
-use crate::Project;
+use crate::{Project, effects::GraphicsEffect};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,20 +99,108 @@ pub fn visit_scene_sound_paths<'a>(project: &Project, scene: &'a crate::Scene, m
     });
 }
 
-/// Name the first authored scene, prefab or compiled script requiring camera effects.
-fn camera_effects_source(project: &Project) -> Option<(&'static str, &str)> {
+enum EffectOwner<'a> {
+    Scene(&'a crate::Scene),
+    Prefab(&'a crate::Prefab),
+    Script(&'a str),
+}
+
+impl std::fmt::Display for EffectOwner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scene(scene) => write!(f, "Scene '{}'", scene.name),
+            Self::Prefab(prefab) => write!(f, "Prefab '{}'", prefab.name),
+            Self::Script(path) => write!(f, "Script '{path}'"),
+        }
+    }
+}
+
+/// Where the first requirement for a post-processing player comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostFxSource {
+    Scene { id: Uuid, name: String },
+    Prefab { id: Uuid, name: String },
+    Script { path: String },
+}
+
+impl PostFxSource {
+    /// Includes effects that start disabled but can be enabled by a cue or button.
+    /// For script imports, use the compiled project.
+    pub fn first(project: &Project) -> Option<Self> {
+        post_fx_requirement(project).map(|(source, _)| match source {
+            EffectOwner::Scene(scene) => Self::Scene { id: scene.id, name: scene.name.clone() },
+            EffectOwner::Prefab(prefab) => Self::Prefab { id: prefab.id, name: prefab.name.clone() },
+            EffectOwner::Script(path) => Self::Script { path: path.to_owned() },
+        })
+    }
+}
+
+/// Find the first authored scene, spawnable prefab or compiled script requiring camera effects.
+fn camera_effects_source(project: &Project) -> Option<EffectOwner<'_>> {
     let active = |entities: &[crate::Entity]| entities.iter().any(|entity| {
         entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
     });
     if let Some(scene) = project.scenes().find(|scene| active(&scene.entities)) {
-        return Some(("Scene", &scene.name));
+        return Some(EffectOwner::Scene(scene));
     }
-    if let Some(prefab) = project.prefabs.values().find(|prefab| active(&prefab.entities)) {
-        return Some(("Prefab", &prefab.name));
+    if let Some(prefab) = project.prefabs.values().find(|prefab| prefab.spawnable() && active(&prefab.entities)) {
+        return Some(EffectOwner::Prefab(prefab));
     }
-    project.rust_modules.iter().find(|(_, encoded)| {
-        STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
-    }).map(|(path, _)| ("Script", path.as_str()))
+    for (path, encoded) in &project.rust_modules {
+        if !STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes)) {
+            continue;
+        }
+        let attached = |entity: &crate::Entity| entity.script.as_ref() == Some(path);
+        if let Some(prefab) = project.prefabs.values().find(|prefab| {
+            prefab.spawnable() && prefab.entities.iter().any(attached)
+        }) {
+            return Some(EffectOwner::Prefab(prefab));
+        }
+        if project.scenes().flat_map(|scene| &scene.entities).any(attached)
+            || project.systems.iter().any(|system| system.enabled && &system.script == path)
+        {
+            return Some(EffectOwner::Script(path));
+        }
+    }
+    None
+}
+
+fn entities_toggle_effect(entities: &[crate::Entity], effect: GraphicsEffect) -> bool {
+    entities.iter().any(|entity| entity.ui.as_ref().is_some_and(|ui| ui.toggle_effect == Some(effect)))
+}
+
+fn scene_enables_effect(scene: &crate::Scene, effect: GraphicsEffect) -> bool {
+    let mut graphics = scene.graphics;
+    *effect.switch(&mut graphics)
+        || scene.sequences.iter().flat_map(|sequence| &sequence.cues).any(|cue| {
+            matches!(cue.action, crate::direction::Action::Effect { effect: action, enabled: true } if action == effect)
+        })
+        || entities_toggle_effect(&scene.entities, effect)
+}
+
+fn toggleable_effect_source(project: &Project, effect: GraphicsEffect) -> Option<EffectOwner<'_>> {
+    project.scenes().find(|scene| scene_enables_effect(scene, effect)).map(EffectOwner::Scene)
+        .or_else(|| project.prefabs.values()
+            .find(|prefab| prefab.spawnable() && entities_toggle_effect(&prefab.entities, effect))
+            .map(EffectOwner::Prefab))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn any_toggleable_graphics_effect(project: &Project, effect: GraphicsEffect) -> bool {
+    toggleable_effect_source(project, effect).is_some()
+}
+
+fn post_fx_requirement(project: &Project) -> Option<(EffectOwner<'_>, &'static str)> {
+    if let Some(source) = camera_effects_source(project) {
+        return Some((source, "camera effects"));
+    }
+    if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
+        return Some((EffectOwner::Scene(scene), "authored post-processing"));
+    }
+    [GraphicsEffect::Bloom, GraphicsEffect::Aa]
+        .into_iter()
+        .find_map(|effect| toggleable_effect_source(project, effect))
+        .map(|source| (source, "Bloom or FXAA"))
 }
 
 /// Whether the project needs camera effect pipelines before its first frame.
@@ -133,35 +221,8 @@ pub struct PlayerProfile {
 impl PlayerProfile {
     /// Checks that every scene of `project` uses only features this player supports, naming the first offending scene in the error.
     pub fn check(self, project: &Project) -> Result<(), String> {
-        if !self.post_filters {
-            use crate::effects::GraphicsEffect::{Aa, Bloom};
-            if let Some((kind, name)) = camera_effects_source(project) {
-                return Err(format!("{kind} '{name}' requires camera effects. Use a player with post-fx enabled."));
-            }
-            if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
-                return Err(format!(
-                    "Scene '{}' requires authored post-processing. Use a player with post-fx enabled.",
-                    scene.name
-                ));
-            }
-            if let Some(scene) = project.scenes().find(|scene| {
-                scene.graphics.bloom
-                    || scene.graphics.aa
-                    || scene.sequences.iter().flat_map(|sequence| &sequence.cues).any(|cue| {
-                        matches!(cue.action, crate::direction::Action::Effect { effect: Bloom | Aa, enabled: true })
-                    })
-                    || scene.entities.iter().any(|entity| {
-                        entity
-                            .ui
-                            .as_ref()
-                            .is_some_and(|ui| matches!(ui.toggle_effect, Some(Bloom | Aa)))
-                    })
-            }) {
-                return Err(format!(
-                    "Scene '{}' requires Bloom or FXAA. Use a player with post-fx enabled.",
-                    scene.name
-                ));
-            }
+        if !self.post_filters && let Some((source, requirement)) = post_fx_requirement(project) {
+            return Err(format!("{source} requires {requirement}. Use a player with post-fx enabled."));
         }
         if !self.native_audio {
             let plays_sound = |entities: &[crate::Entity]| {
@@ -1056,7 +1117,7 @@ pub fn check_web_player_features(
     {
         return Err(format!("Camera framing requires {PLAYER_CAMERA_FRAMING}. Rebuild the browser player with matching JavaScript and Wasm files."));
     }
-    if let Some((kind, name)) = camera_effects_source(project)
+    if let Some(source) = camera_effects_source(project)
         && !web_profile(
             wasm,
             javascript,
@@ -1065,7 +1126,7 @@ pub fn check_web_player_features(
         )
     {
         return Err(format!(
-            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."
+            "{source} requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."
         ));
     }
     if any_visual(project, |visual| matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. })))
@@ -1309,11 +1370,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "Rebuild the player template to read package version {PACKAGE_VERSION}"
         ));
     }
-    if let Some((kind, name)) = camera_effects_source(project)
+    if let Some(source) = camera_effects_source(project)
         && !includes(PLAYER_CAMERA_EFFECTS)
     {
         return Err(format!(
-            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."
+            "{source} requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."
         ));
     }
     if any_visual(project, |visual| visual.viewport_texture.is_some()) && !includes(PLAYER_VIEWPORT_TEXTURE) {
@@ -1909,6 +1970,33 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     Ok(())
 }
 
+/// Validate the Windows template before writing or replacing a game.
+/// New SDK profiles require the x86-64 PE32+ executable header.
+pub fn check_windows_player_template(template: &[u8], require_x64: bool) -> Result<(), String> {
+    if template.len() < 64 || &template[..2] != b"MZ" {
+        return Err("Player template is not a Windows executable".into());
+    }
+    let pe_offset = u32::from_le_bytes(template[60..64].try_into().unwrap()) as usize;
+    if template.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
+        return Err("Player template has no valid PE header".into());
+    }
+    if require_x64
+        && (template.get(pe_offset + 4..pe_offset + 6) != Some(&[0x64, 0x86])
+            || template.get(pe_offset + 24..pe_offset + 26) != Some(&[0x0b, 0x02])
+            || template.get(pe_offset + 22).is_none_or(|flags| flags & 0x02 == 0)
+            || template.get(pe_offset + 23).is_none_or(|flags| flags & 0x20 != 0))
+    {
+        return Err("The SDK requires a Windows x64 executable player".into());
+    }
+    if pe_certificate::certificate_start(&mut std::io::Cursor::new(template), template.len() as u64)?.is_some() {
+        return Err("Use an unsigned player template and sign the finished game executable".into());
+    }
+    if read_embedded(&mut std::io::Cursor::new(template))?.is_some() {
+        return Err("Player template already contains a game".into());
+    }
+    Ok(())
+}
+
 /// Appends a validated game to an unsigned Windows PE player template, as a tile archive when the player supports it, otherwise as JSON with a checksummed footer.
 pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, String> {
     game.validate()?;
@@ -1921,20 +2009,8 @@ pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, Stri
             "Player template does not support PNG assets. Rebuild the player template.".into(),
         );
     }
-    if template.len() < 64 || &template[..2] != b"MZ" {
-        return Err("Player template is not a Windows executable".into());
-    }
-    let pe_offset = u32::from_le_bytes(template[60..64].try_into().unwrap()) as usize;
-    if template.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
-        return Err("Player template has no valid PE header".into());
-    }
-    if pe_certificate::certificate_start(&mut std::io::Cursor::new(template), template.len() as u64)?.is_some() {
-        return Err("Use an unsigned player template and sign the finished game executable".into());
-    }
+    check_windows_player_template(template, false)?;
     check_player_features(template, &game.project)?;
-    if read_embedded(&mut std::io::Cursor::new(template))?.is_some() {
-        return Err("Player template already contains a game".into());
-    }
     if let Some(archive) = native_tile_data(template, game)? {
         let mut result = Vec::with_capacity(template.len() + archive.len());
         result.extend_from_slice(template);
@@ -2919,6 +2995,9 @@ mod tests {
         let module = wat::parse_str(r#"(module
             (import "mir_v2" "camera_set_effects" (func (param i64 i64 f32 f32 f32 f32 i32))))"#).unwrap();
         project.rust_modules.insert("scripts/camera.rs".into(), STANDARD.encode(module));
+        let mut scripted = crate::Entity::empty("Effect script", [0.; 3]);
+        scripted.script = Some("scripts/camera.rs".into());
+        project.scene.entities.push(scripted);
         assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_CAMERA_EFFECTS));
         check_player_features(&current, &project).unwrap();
         assert!(PlayerProfile { post_filters: false, native_audio: false }.check(&project)
@@ -2928,6 +3007,8 @@ mod tests {
             b"export function camera_effects_profile(){}",
             b"",
         );
+        project.scene.entities.clear();
+        check_player_features(&legacy, &project).unwrap();
         project.rust_modules.clear();
         let mut camera = crate::Entity::empty("Camera", [0.; 3]);
         camera.camera = Some(crate::camera::Camera2D { effects: crate::camera::CameraEffects {

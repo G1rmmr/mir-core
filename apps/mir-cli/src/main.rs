@@ -34,7 +34,7 @@ Usage:
   mir dev <project> [--trace <new-file.json>] [--inspect [--control] [--save-project]] [--player <mir-player>] [--mcp [--allow <permissions>]]
   mir run <project|game.json> [--inputs <replay.json>] [--frames <n>] [--player <mir-player>]
   mir run <project|game.json> --headless [--ticks <n>] [--inputs <replay.json>] [--input-end <stop|neutral|loop>]
-  mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player>]
+  mir export <project> --target <web|windows|linux|macos> -o <path> [--runtime <dir>] [--template <player|sdk-dir>]
   mir replay <project|game.json> <replay.json> [--ticks <n>] [--expect <state-hash>] [--input-end <stop|neutral|loop>]
   mir replay diff <before> <after> <replay.json> [--ticks <n>] [--input-end <stop|neutral|loop>] [--entity <name|uuid>] [--variable <name|uuid>] [--json]
   mir migrate-checkpoint <legacy-game.json> <canonical-game.json> <checkpoint-copy> -o <new-copy>
@@ -711,27 +711,37 @@ fn export(args: Args) -> Result<()> {
         .ok_or("export needs -o <path>")?;
     let session = open(&root)?;
     let project = &session.editor.project;
-    let template = |platform: Platform| -> Result<Vec<u8>> {
+    let template = |platform: Platform| -> Result<mir_project::player_profiles::Selection> {
         let path = args
             .value("--template")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("MIR_PLAYER_TEMPLATE").map(PathBuf::from))
             .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let bin = exe.parent()?;
+                let manifest = platform.profile_manifest_name();
+                let sdk = [bin.to_owned(), bin.join("player-templates")]
+                    .into_iter()
+                    .chain(bin.parent().map(|parent| parent.join("player-templates")))
+                    .find(|dir| std::fs::symlink_metadata(dir.join(&manifest)).is_ok());
+                if sdk.is_some() {
+                    return sdk;
+                }
                 if Some(platform) != Platform::host() {
                     return None;
                 }
-                let path = std::env::current_exe().ok()?.parent()?.join(format!(
+                let path = bin.join(format!(
                     "mir-player{}", std::env::consts::EXE_SUFFIX
                 ));
                 path.is_file().then_some(path)
             })
             .ok_or_else(|| {
                 format!(
-                    "{platform} export needs --template <{}> (a mir-player built for that platform)",
+                    "{platform} export needs --template <sdk-dir|{}>",
                     platform.template_name()
                 )
             })?;
-        mir_project::read_limited(&path, 256 * 1024 * 1024)
+        mir_project::player_profiles::select(project, &session.root, platform, &path)
     };
     match target.as_str() {
         "web" => {
@@ -740,14 +750,15 @@ fn export(args: Args) -> Result<()> {
             println!("Exported web game to {}", path.display());
         }
         "windows" => {
-            let bytes = template(Platform::Windows)?;
+            let selected = template(Platform::Windows)?;
             let result = in_folder(&output, |output| {
-                mir_project::export::windows_to(project, &session.root, Some(&bytes), Some(output))
+                mir_project::export::windows_to(project, &session.root, Some(&selected.bytes), Some(output))
             })?;
             println!(
                 "Exported {}",
                 result["executable"].as_str().unwrap_or_default()
             );
+            print_player_selection(&selected);
         }
         "linux" | "macos" => {
             let platform = if target == "linux" {
@@ -755,7 +766,7 @@ fn export(args: Args) -> Result<()> {
             } else {
                 Platform::Mac
             };
-            let bytes = template(platform)?;
+            let selected = template(platform)?;
             let path = in_folder(&output, |output| {
                 let output = output.canonicalize().map_err(|e| e.to_string())?;
                 mir_project::platform::publish(
@@ -763,15 +774,28 @@ fn export(args: Args) -> Result<()> {
                     &session.root,
                     platform,
                     &output,
-                    &bytes,
+                    &selected.bytes,
                     false,
                 )
             })?;
             println!("Exported {}", path.display());
+            print_player_selection(&selected);
         }
         other => return Err(format!("Unknown export target {other}")),
     }
     Ok(())
+}
+
+fn print_player_selection(player: &mir_project::player_profiles::Selection) {
+    if player.id != "manual" {
+        println!(
+            "Player {} ({} bytes): {}",
+            player.id, player.bytes.len(), player.path.display()
+        );
+    }
+    for rejected in &player.rejected {
+        println!("Skipped player {}: {}", rejected.id, rejected.reason);
+    }
 }
 
 /// Run `write` with `folder` in place, creating it and any missing parent folders. If
