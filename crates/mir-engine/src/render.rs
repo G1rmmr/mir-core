@@ -2909,6 +2909,30 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pin_game_control(
+        &mut self,
+        id: Uuid,
+        ui: &crate::UiControl,
+        color: [f32; 4],
+        size: [u32; 2],
+        remaining: &mut usize,
+    ) {
+        if ui.toggle_effect.is_some() {
+            // Runtime presentation adds the state to the caption. The authored
+            // caption by itself is never drawn for a deployed effects button.
+            let mut variant = ui.clone();
+            let base_len = variant.caption.len();
+            for suffix in [" OFF", " ON"] {
+                variant.caption.truncate(base_len);
+                variant.caption.push_str(suffix);
+                self.pin_control(id, &variant, color, size, remaining);
+            }
+        } else {
+            self.pin_control(id, ui, color, size, remaining);
+        }
+    }
+
     /// Prepare the package's authored controls and the runtime's restart button
     /// while the player is loading. Keep generated, changing HUD text replaceable.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2934,9 +2958,9 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                self.pin_control(entity.id, ui, visual.color, size, &mut remaining);
+                self.pin_game_control(entity.id, ui, visual.color, size, &mut remaining);
                 if ui.kind != crate::UiKind::Panel
-                    && let Some(captions) = self.caption_hints.remove(&entity.id)
+                    && let Some(captions) = self.caption_hints.get(&entity.id).cloned()
                 {
                     pending.push((entity.id, ui.clone(), visual.color, size, captions));
                 }
@@ -2957,7 +2981,7 @@ impl Renderer {
         for (id, mut ui, color, size, captions) in pending {
             for caption in captions {
                 ui.caption = caption;
-                self.pin_control(id, &ui, color, size, &mut remaining);
+                self.pin_game_control(id, &ui, color, size, &mut remaining);
             }
         }
     }
@@ -3557,6 +3581,24 @@ impl Renderer {
         }
         self.depth = Self::make_depth(&self.device, &self.config);
         if self.frame_image.is_some() { self.create_frame_image(); }
+    }
+
+    /// Resize a deployed game, including authored control rasters for the new viewport.
+    /// Rebuild rasters at the resize boundary and keep the same bounded cache budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resize_deployment(
+        &mut self,
+        width: u32,
+        height: u32,
+        runtime: &crate::runtime::Runtime,
+        view: &View,
+    ) {
+        let old_size = [self.config.width, self.config.height];
+        self.resize(width, height);
+        if old_size != [self.config.width, self.config.height] {
+            self.controls.clear();
+            self.prepare_game_controls(runtime, view);
+        }
     }
 
     #[cfg(feature = "post-fx")]

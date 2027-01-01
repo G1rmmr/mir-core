@@ -1,8 +1,11 @@
 use super::Renderer;
 use crate::{
-    Entity, Project, UiKind,
+    Entity, Prefab, Project, UiKind,
     camera::View,
+    direction::{Action, Cue, Sequence, Trigger},
     effects::{GraphicsEffect, Light2D},
+    gameplay::Command,
+    material::MaterialProgram,
     package::{GamePackage, PLAYER_TILE_PLANES, native_tile_data, read_native_game},
     runtime::{Input, Runtime},
     texture::TextureAsset,
@@ -72,6 +75,48 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
         ..Default::default()
     });
     project.scene.entities.extend([button, indirect, emitter]);
+    let prefab = Uuid::from_u128(43);
+    let program = MaterialProgram::V1 {
+        source: "out g r b".into(),
+    };
+    let mut sprite = Entity::sprite(
+        "Spawned sprite",
+        [0.; 3],
+        [0.5, 0.5, 1.],
+        [0.2, 0.1, 0.8, 1.],
+    );
+    sprite.visual.as_mut().unwrap().material_program = Some(program.clone());
+    project.prefabs.insert(
+        prefab,
+        Prefab {
+            id: prefab,
+            name: "Shaded spawn".into(),
+            max_instances: 1,
+            entities: vec![sprite],
+        },
+    );
+    project.scene.sequences.push(Sequence {
+        id: Uuid::new_v4(),
+        name: "Spawn on Bloom".into(),
+        trigger: Trigger::ButtonPressed { entity: button_id },
+        repeat: false,
+        condition: None,
+        cues: vec![Cue {
+            id: Uuid::new_v4(),
+            tick: 0,
+            action: Action::Gameplay {
+                command: Command::SpawnPrefab {
+                    prefab,
+                    anchor: None,
+                    offset: [65.5, 0.5],
+                    rotation: 0.,
+                    velocity: [0.; 2],
+                },
+            },
+        }],
+        timing_constraints: Vec::new(),
+        clock: Default::default(),
+    });
 
     let tile_id = Uuid::from_u128(42);
     let png = include_bytes!("../../tests/fixtures/architecture-baseline/a.png");
@@ -116,6 +161,18 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
     let scene = runtime.presentation_snapshot_for(&view);
     assert!(!scene.graphics.bloom);
     assert!(!scene.graphics.gi);
+    assert!(
+        !scene
+            .entities
+            .iter()
+            .any(|entity| entity.name == "Spawned sprite")
+    );
+    let prepared = gpu
+        .material_pipelines
+        .iter()
+        .find(|slot| slot.program == program)
+        .unwrap();
+    assert!(prepared.resident && prepared.pipeline.is_ok());
     gpu.render(&scene, &view, None).unwrap();
     let tile_slot = gpu.textures[&tile_id].storage.clone();
     let far = View {
@@ -129,8 +186,17 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
             ..Default::default()
         },
     );
+    // The spawn cue requests its row on the input tick and activates it at
+    // the next spawn boundary. Neither tick has drawn the effect yet.
+    runtime.step(1. / 60., Input::default());
     let after_toggle = runtime.presentation_snapshot_for(&far);
     assert!(after_toggle.graphics.bloom);
+    assert!(
+        after_toggle
+            .entities
+            .iter()
+            .any(|entity| entity.name == "Spawned sprite")
+    );
     let start = Instant::now();
     let before = snapshot();
     gpu.render(&after_toggle, &far, None).unwrap();
@@ -158,7 +224,9 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
 
     let start = Instant::now();
     let before = snapshot();
-    gpu.resize(155, 101);
+    // A height change crosses the button's glyph-raster size tier as well
+    // as changing the render-target dimensions and light-transport ratio.
+    gpu.resize_deployment(210, 173, &runtime, &far);
     report("resize", start, before);
     runtime.step(
         1. / 60.,
@@ -175,7 +243,7 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
     gpu.wait_for_gpu();
     let resized = report("first-resized-draw-and-indirect-light", start, before);
     assert_eq!(gpu.textures[&tile_id].storage, tile_slot);
-    reference.resize(155, 101);
+    reference.resize(210, 173);
     reference.filters = None;
     reference.render(&after_resize, &far, None).unwrap();
     assert_eq!(gpu.pixels().unwrap(), reference.pixels().unwrap());

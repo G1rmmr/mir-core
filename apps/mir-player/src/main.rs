@@ -1007,7 +1007,7 @@ impl ApplicationHandler for Player {
                     let size = self.window_size;
                     if size.width > 0 && size.height > 0 {
                         self.runtime.record_presentation(0., 0, size.width as f32 / size.height as f32);
-                        renderer.resize(size.width, size.height);
+                        renderer.resize_deployment(size.width, size.height, &self.runtime, &self.view);
                     }
                 }
                 let now = Instant::now();
