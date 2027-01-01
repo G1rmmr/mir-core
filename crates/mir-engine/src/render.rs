@@ -461,6 +461,10 @@ struct OverlayPipelines {
     hud_depth_reset: Option<wgpu::RenderPipeline>,
 }
 
+fn windows_inline_controls(backend: wgpu::Backend) -> bool {
+    cfg!(windows) && matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+}
+
 impl OverlayPipelines {
     fn new(
         device: &wgpu::Device,
@@ -473,7 +477,8 @@ impl OverlayPipelines {
             label: Some("Scanlines"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal).then(|| {
+        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal
+            || windows_inline_controls(adapter_backend)).then(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Reset depth for game controls"),
                 layout,
@@ -2441,7 +2446,7 @@ impl Renderer {
         self.primitives.prepare_world(
             &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
         );
-        if needs.overlays {
+        if needs.overlays || (needs.controls && windows_inline_controls(self.adapter_backend)) {
             self.overlays.get_or_insert_with(|| OverlayPipelines::new(
                 &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
             ));
@@ -4630,7 +4635,10 @@ impl Renderer {
                             view: &self.depth,
                             depth_ops: Some(wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(1.),
-                                store: if !reflect_pass && hud_depth_reset.is_some() {
+                                // No later pass reads world depth. Keep the Vulkan pass
+                                // key stable when controls appear for the first time.
+                                store: if !reflect_pass && (hud_depth_reset.is_some()
+                                    || windows_inline_controls(self.adapter_backend)) {
                                     wgpu::StoreOp::Discard
                                 } else {
                                     wgpu::StoreOp::Store
@@ -4738,7 +4746,7 @@ impl Renderer {
                     self.frame_stats.world_texture_bindings += draws.texture_changes();
                     draws.draw(&mut pass);
                     if !reflect_pass && let Some(reset) = hud_depth_reset {
-                        // Preserve the independent HUD depth test without another Metal pass.
+                        // Preserve the independent HUD depth test without another render pass.
                         pass.set_pipeline(reset);
                         pass.draw(0..3, 0..1);
                         self.hud_draws.draw(&mut pass);
@@ -6168,6 +6176,12 @@ mod tests {
         };
         gpu.render(&scene, &view, None).unwrap();
         let frame = gpu.pixels().unwrap();
+        if windows_inline_controls(gpu.adapter_backend) {
+            let reset = gpu.overlays.as_mut().unwrap().hud_depth_reset.take().unwrap();
+            gpu.render(&scene, &view, None).unwrap();
+            assert_eq!(frame, gpu.pixels().unwrap(), "Inline HUD changed the composited image");
+            gpu.overlays.as_mut().unwrap().hud_depth_reset = Some(reset);
+        }
         gpu.create_frame_image();
         gpu.render(&scene, &view, None).unwrap();
         assert_eq!(frame, gpu.pixels().unwrap(), "The presentation copy changed the composited image");
