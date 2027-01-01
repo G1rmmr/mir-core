@@ -222,6 +222,22 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
         "Bloom changed no output pixels"
     );
 
+    let button_texture = gpu.controls[&button_id].active().storage.clone();
+    let button_group = gpu.controls[&button_id].active().bind_group.clone();
+    gpu.resize_deployment(129, 97, &runtime, &far);
+    assert_eq!(gpu.controls[&button_id].active().bind_group, button_group);
+    gpu.render(&after_toggle, &far, None).unwrap();
+    gpu.wait_for_gpu();
+    assert_eq!(gpu.controls[&button_id].active().storage, button_texture);
+    let before = snapshot();
+    gpu.resize_deployment(129, 97, &runtime, &far);
+    assert_eq!(
+        snapshot(),
+        before,
+        "an unchanged size should request no GPU resources"
+    );
+    assert_eq!(gpu.controls[&button_id].active().bind_group, button_group);
+
     let start = Instant::now();
     let before = snapshot();
     // A height change crosses the button's glyph-raster size tier as well

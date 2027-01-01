@@ -2894,19 +2894,27 @@ impl Renderer {
         tint: [f32; 4],
         size: [u32; 2],
         remaining: &mut usize,
-    ) {
+    ) -> bool {
         let bytes = self.control_texture_budget(ui, size);
         let focused = ui.kind.focusable().then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
+        let mut uploaded = false;
         for color in std::iter::once(tint).chain(focused) {
             if bytes > *remaining {
-                return;
+                break;
             }
-            if self.controls.get_mut(&id).is_some_and(|e| e.select(ui, color, size, true)) {
+            if let Some(already_budgeted) =
+                self.controls.get_mut(&id).and_then(|e| e.select_for_preparation(ui, color, size))
+            {
+                if !already_budgeted {
+                    *remaining -= bytes;
+                }
                 continue;
             }
             self.cache_control_texture(id, ui, color, size, true);
             *remaining -= bytes;
+            uploaded = true;
         }
+        uploaded
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2917,29 +2925,32 @@ impl Renderer {
         color: [f32; 4],
         size: [u32; 2],
         remaining: &mut usize,
-    ) {
+    ) -> bool {
         if ui.toggle_effect.is_some() {
             // Runtime presentation adds the state to the caption. The authored
             // caption by itself is never drawn for a deployed effects button.
             let mut variant = ui.clone();
             let base_len = variant.caption.len();
+            let mut uploaded = false;
             for suffix in [" OFF", " ON"] {
                 variant.caption.truncate(base_len);
                 variant.caption.push_str(suffix);
-                self.pin_control(id, &variant, color, size, remaining);
+                uploaded |= self.pin_control(id, &variant, color, size, remaining);
             }
+            uploaded
         } else {
-            self.pin_control(id, ui, color, size, remaining);
+            self.pin_control(id, ui, color, size, remaining)
         }
     }
 
     /// Prepare the package's authored controls and the runtime's restart button
     /// while the player is loading. Keep generated, changing HUD text replaceable.
     #[cfg(not(target_arch = "wasm32"))]
-    fn prepare_game_controls(&mut self, runtime: &crate::runtime::Runtime, fallback: &View) {
+    fn prepare_game_controls(&mut self, runtime: &crate::runtime::Runtime, fallback: &View) -> bool {
         let aspect = self.config.width as f32 / self.config.height as f32;
         let mut remaining = 16 * 1024 * 1024usize;
         let mut pending = Vec::new();
+        let mut uploaded = false;
         for world in runtime.prepared_worlds() {
             let view = if fallback.mode == "2d" {
                 world.play_camera().unwrap_or_else(|| fallback.clone())
@@ -2958,7 +2969,7 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                self.pin_game_control(entity.id, ui, visual.color, size, &mut remaining);
+                uploaded |= self.pin_game_control(entity.id, ui, visual.color, size, &mut remaining);
                 if ui.kind != crate::UiKind::Panel
                     && let Some(captions) = self.caption_hints.get(&entity.id).cloned()
                 {
@@ -2981,9 +2992,10 @@ impl Renderer {
         for (id, mut ui, color, size, captions) in pending {
             for caption in captions {
                 ui.caption = caption;
-                self.pin_game_control(id, &ui, color, size, &mut remaining);
+                uploaded |= self.pin_game_control(id, &ui, color, size, &mut remaining);
             }
         }
+        uploaded
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3596,8 +3608,17 @@ impl Renderer {
         let old_size = [self.config.width, self.config.height];
         self.resize(width, height);
         if old_size != [self.config.width, self.config.height] {
-            self.controls.clear();
-            self.prepare_game_controls(runtime, view);
+            for textures in self.controls.values_mut() {
+                textures.start_preparation();
+            }
+            let uploaded = self.prepare_game_controls(runtime, view);
+            self.controls.retain(|_, textures| textures.finish_preparation());
+            if uploaded {
+                // Return the staging slots used by new control rasters to the
+                // bounded upload pool before the first draw at this size.
+                self.queue.submit([]);
+                self.wait_for_gpu();
+            }
         }
     }
 
@@ -3888,7 +3909,9 @@ impl Renderer {
             &pixels.rgba,
             msdf,
         );
-        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size, msdf, minimum_height }, pin);
+        self.controls.entry(id).or_default().insert(control_texture::Raster {
+            ui: ui.clone(), color, texture, size, msdf, minimum_height, keep: pin,
+        }, pin);
     }
 
     fn render_scene(

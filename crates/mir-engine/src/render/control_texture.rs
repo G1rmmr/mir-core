@@ -8,6 +8,7 @@ pub(super) struct Raster {
     pub size: [u32; 2],
     pub msdf: bool,
     pub minimum_height: u32,
+    pub keep: bool,
 }
 
 impl Raster {
@@ -35,6 +36,7 @@ impl ControlTextures {
             .position(|r| r.matches(ui, color, size))
         {
             self.selected = Some(index);
+            self.resident[index].keep |= pin;
             return true;
         }
         if self
@@ -52,14 +54,59 @@ impl ControlTextures {
         false
     }
 
-    pub fn insert(&mut self, raster: Raster, pin: bool) {
+    pub fn insert(&mut self, mut raster: Raster, pin: bool) {
         if pin {
             self.selected = Some(self.resident.len());
+            raster.keep = true;
             self.resident.push(raster);
         } else {
             self.selected = None;
             self.transient = Some(raster);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Return whether a reused raster already counted toward this preparation's budget.
+    pub(super) fn select_for_preparation(
+        &mut self,
+        ui: &UiControl,
+        color: [f32; 4],
+        size: [u32; 2],
+    ) -> Option<bool> {
+        let already_budgeted = self.resident.iter().any(|raster| {
+            raster.keep && raster.matches(ui, color, size)
+        });
+        let selected = self.selected;
+        let reused = self.select(ui, color, size, true);
+        self.selected = selected.or(self.selected);
+        reused.then_some(already_budgeted)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn start_preparation(&mut self) {
+        for raster in &mut self.resident {
+            raster.keep = false;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn finish_preparation(&mut self) -> bool {
+        let previous_selection = self.selected;
+        let mut selection = None;
+        let (mut original, mut retained) = (0, 0);
+        self.resident.retain(|raster| {
+            if raster.keep {
+                if previous_selection == Some(original) {
+                    selection = Some(retained);
+                }
+                retained += 1;
+            }
+            original += 1;
+            raster.keep
+        });
+        self.transient = None;
+        self.selected = selection.or_else(|| (retained > 0).then_some(0));
+        retained > 0
     }
 
     fn active_raster(&self) -> &Raster {
