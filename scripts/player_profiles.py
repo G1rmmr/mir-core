@@ -1,4 +1,8 @@
-"""Build a trial native MIR SDK for this host. Does not publish release assets."""
+"""Build a trial native MIR SDK for this host (Linux requires binutils strip).
+
+Only the packaged copies are stripped. Cargo's original binaries retain their
+symbols for profiling and diagnostics. Does not publish release assets.
+"""
 
 import argparse
 import hashlib
@@ -46,6 +50,14 @@ def retained_sources(path):
     return result
 
 
+def package_binary(binary, path, target):
+    shutil.copy2(binary, path)
+    if target == "linux-x64":
+        # ThinLTO can emit more local symbols for the smaller profile. Compare
+        # the actual ELF payloads with the same packaging policy for both.
+        subprocess.run(["strip", "--strip-unneeded", path], check=True, timeout=60)
+
+
 def build(output, offline=False):
     if output.exists():
         raise FileExistsError(f"Use a new SDK directory: {output}")
@@ -73,7 +85,7 @@ def build(output, offline=False):
                        if m.get("executable") and m["target"]["name"] == "mir-player"]
             prefix = "mir-player-base" if identity == "base" else "mir-player"
             path = folder / f"{prefix}-{target}{suffix}"
-            shutil.copy2(binary, path)
+            package_binary(binary, path, target)
             capabilities = subprocess.check_output([path, "--capabilities"], text=True, timeout=30)
             players.append(descriptor(path, target, version, identity, capabilities))
             shaders[identity] = retained_sources(path)

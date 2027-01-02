@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import compare_player_profiles as profiles
+import player_profiles
 
 
 FRAMES = 31
@@ -22,6 +23,30 @@ def report(backend="Metal", ticks=FRAMES, adaptive_samples=1):
         "fixed: 1 samples, p50/p95/p99/p99.9 in ms\r\n"
         f"adaptive: {adaptive_samples} samples, p50/p95/p99/p99.9 in ms\r\n"
     ).encode("utf-8")
+
+
+class PackagingTest(unittest.TestCase):
+    def test_strip_both_linux_copies_only_and_keep_the_cargo_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cargo = root / "cargo-player"
+            cargo.write_bytes(b"symbols")
+
+            def strip(args, **options):
+                self.assertEqual(args[:2], ["strip", "--strip-unneeded"])
+                self.assertTrue(options["check"])
+                self.assertNotEqual(args[-1], cargo)
+                args[-1].write_bytes(b"payload")
+
+            with patch("player_profiles.subprocess.run", side_effect=strip) as run:
+                for identity, _ in player_profiles.PROFILES:
+                    for target in set(player_profiles.TARGETS.values()):
+                        output = root / f"{target}-{identity}"
+                        player_profiles.package_binary(cargo, output, target)
+                        expected = b"payload" if target == "linux-x64" else b"symbols"
+                        self.assertEqual(output.read_bytes(), expected)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(cargo.read_bytes(), b"symbols")
 
 
 class MeasurementTest(unittest.TestCase):
