@@ -19,7 +19,9 @@ pub const MAX_TILE_FRAME_TICKS: u16 = 3_600;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileAppearance {
+    /// ID of the texture that contains the tile.
     pub texture: Uuid,
+    /// Source rectangle in pixels, or the whole texture when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<TextureRegion>,
 }
@@ -48,7 +50,9 @@ impl TileAppearance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileDefinition {
+    /// Static appearance that identifies painted tiles using this definition.
     pub appearance: TileAppearance,
+    /// ID in [`TileAnimations::clips`], or `None` for a static tile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<Uuid>,
 }
@@ -57,7 +61,9 @@ pub struct TileDefinition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileClipFrame {
+    /// Texture and optional source rectangle displayed for this frame.
     pub appearance: TileAppearance,
+    /// Duration in 60 Hz ticks, from 1 through [`MAX_TILE_FRAME_TICKS`].
     pub ticks: u16,
 }
 
@@ -66,10 +72,15 @@ pub struct TileClipFrame {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TileClipFrames {
+    /// Frames with individually authored durations and source rectangles.
     Timed(Vec<TileClipFrame>),
+    /// A texture-keyed clip converted from a legacy scene.
     Legacy {
+        /// Original texture key, retained for round trips.
         texture: Uuid,
+        /// Texture IDs in playback order, sampled with the base tile's rectangle.
         frames: Vec<Uuid>,
+        /// Uniform playback rate in frames per second.
         fps: f32,
     },
 }
@@ -78,7 +89,9 @@ pub enum TileClipFrames {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileClip {
+    /// Ordered frames and their timing rules.
     pub frames: TileClipFrames,
+    /// Repeat after the last frame. When false, hold the last frame.
     pub looping: bool,
 }
 
@@ -125,13 +138,16 @@ impl TileClip {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileAnimations {
+    /// Tile definitions indexed by their stable IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub definitions: BTreeMap<Uuid, TileDefinition>,
+    /// Animation clips indexed by IDs independent of the texture IDs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clips: BTreeMap<Uuid, TileClip>,
 }
 
 impl TileAnimations {
+    /// Returns true when there are neither definitions nor clips to save.
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty() && self.clips.is_empty()
     }
