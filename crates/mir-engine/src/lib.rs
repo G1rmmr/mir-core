@@ -111,6 +111,7 @@ pub(crate) mod script_vm;
 pub mod wasm_allocation_audit;
 pub mod storage;
 pub mod texture;
+pub mod tile_animation;
 pub mod tilemap;
 pub mod time;
 

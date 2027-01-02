@@ -571,6 +571,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn vector_body_requires_an_explicit_v2_collider_and_respects_shape_limits() {
+        let mut project = artwork();
+        project.settings.physics.version = crate::PhysicsVersion::V2;
+        project.scene.entities[0].body = Some(crate::Body {
+            kind: crate::BodyKind::Static,
+            ..Default::default()
+        });
+        assert!(project.validate().unwrap_err().contains("explicit physics v2 collider"));
+        project.scene.entities[0].collider = Some(crate::Collider2D {
+            shapes: vec![crate::ColliderShape::Polyline {
+                points: vec![[-1., 0.], [0., 1.], [1., 0.]],
+                closed: false,
+            }],
+            ..Default::default()
+        });
+        project.validate().unwrap();
+        let encoded = serde_json::to_vec(&project).unwrap();
+        let decoded: crate::Project = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.scene.entities[0].collider, project.scene.entities[0].collider);
+        decoded.validate().unwrap();
+
+        project.scene.entities[0].body.as_mut().unwrap().kind = crate::BodyKind::Dynamic;
+        assert!(project.validate().unwrap_err().contains("olyline"));
+        project.scene.entities[0].body.as_mut().unwrap().kind = crate::BodyKind::Static;
+        project.settings.physics.version = crate::PhysicsVersion::V1;
+        assert!(project.validate().unwrap_err().contains("explicit physics v2 collider"));
+    }
+
+    #[test]
     fn stroke_caps_joins_and_limit() {
         let make = |cap, join, end| {
             VectorPath::new(

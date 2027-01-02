@@ -346,12 +346,12 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
 }
 // The last existence check alone cannot prevent an external application winning a race.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 #[cfg(windows)]
-fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &Path| {
         p.as_os_str()
@@ -377,7 +377,7 @@ fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     target_os = "android",
     windows
 )))]
-fn move_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+pub(crate) fn move_exclusive(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "This platform does not support exclusive asset moves",

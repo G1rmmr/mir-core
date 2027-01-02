@@ -55,6 +55,12 @@ pub fn camera_framing_profile() -> String {
     mir_engine::package::PLAYER_CAMERA_FRAMING.into()
 }
 
+/// Capability for tile definitions and independent per-frame clips.
+#[wasm_bindgen]
+pub fn independent_tile_clips_profile() -> String {
+    mir_engine::package::PLAYER_INDEPENDENT_TILE_CLIPS.into()
+}
+
 /// Capability advertised to the exporter for live camera viewport textures.
 #[wasm_bindgen]
 pub fn viewport_texture_profile() -> String {

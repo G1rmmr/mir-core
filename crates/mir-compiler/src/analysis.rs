@@ -181,6 +181,12 @@ pub(super) fn collect(
                 result.require(&format!("texture/{id}"), &at);
             }
         }
+        if !scene.tile_animations.is_empty() {
+            let at = format!("{scope}/tile_animations");
+            for id in scene.tile_animations.textures() {
+                result.require(&format!("texture/{id}"), &at);
+            }
+        }
         for tile in &scene.tiles {
             if let Some(id) = tile.texture {
                 result.require(

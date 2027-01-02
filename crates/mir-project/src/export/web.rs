@@ -93,7 +93,12 @@ fn write_site(document: &Project, root: &Path, runtime: &Path, output: &Path, di
         .map_err(|error| error.to_string())?;
     fs::write(stage.join("wasm/mir_web_runtime_bg.wasm"), wasm)
         .map_err(|error| error.to_string())?;
-    fs::write(stage.join("game.json"), game.to_json()?).map_err(|error| error.to_string())?;
+    let bytes = game.to_json()?;
+    let output_game = stage.join("game.json");
+    if distribution {
+        super::regions::publish(document, root, &bytes, &output_game)?;
+    }
+    fs::write(output_game, bytes).map_err(|error| error.to_string())?;
     fs::write(
         stage.join(super::THIRD_PARTY_NOTICES_NAME),
         super::THIRD_PARTY_NOTICES,

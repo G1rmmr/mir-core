@@ -83,6 +83,7 @@ impl crate::Scene {
 
     fn collect_tile_textures(&self, used: &mut BTreeSet<Uuid>) {
         used.extend(self.tiles.iter().filter_map(|tile| tile.texture));
+        used.extend(self.tile_animations.textures());
         for (&base, clip) in &self.tile_clips {
             used.insert(base);
             used.extend(clip.textures());

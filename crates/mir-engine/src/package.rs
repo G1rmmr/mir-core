@@ -266,6 +266,8 @@ pub const PLAYER_SETTINGS_PANEL: &str = "MIR_LIVE_SETTINGS_PANEL_3";
 pub const PLAYER_ANIMATION_VOLUMES: &str = "MIR_ANIMATION_SETS_AUDIO_VOLUMES_1";
 /// Player marker for scene flow graphs and authored 2D components such as tile clips, animated or material visuals, and positional sound.
 pub const PLAYER_AUTHORING: &str = "MIR_SCENE_AUTHORING_1";
+/// Player marker for tile definitions and independent per-frame clips.
+pub const PLAYER_INDEPENDENT_TILE_CLIPS: &str = "MIR_PLAYER_INDEPENDENT_TILE_CLIPS_1";
 /// Player marker for fixed-tick, dedicated two-dimensional particle pools.
 pub const PLAYER_PARTICLE_POOLS: &str = "MIR_PLAYER_PARTICLE_POOLS_1";
 /// Player marker for platformer motion clips, dash effects and horizontally mirrored sprites.
@@ -1121,6 +1123,11 @@ pub fn check_web_player_features(
     {
         return Err(format!("Exposure events require {PLAYER_EXPOSURE_EVENTS}. Rebuild the browser player."));
     }
+    if project.scenes().any(|scene| !scene.tile_animations.is_empty())
+        && !web_profile(wasm, javascript, PLAYER_INDEPENDENT_TILE_CLIPS, "independent_tile_clips_profile")
+    {
+        return Err(format!("Independent tile clips require {PLAYER_INDEPENDENT_TILE_CLIPS}. Rebuild the browser player with matching JavaScript and Wasm files."));
+    }
     if uses_particle_pools(project)
         && (!web_profile(wasm, javascript, PLAYER_PARTICLE_POOLS, "particle_pools_profile")
             || !javascript.windows(b"particle_draws_json(".len()).any(|s| s == b"particle_draws_json(")
@@ -1385,6 +1392,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
         return Err(format!(
             "Rebuild the player template to read package version {PACKAGE_VERSION}"
         ));
+    }
+    if project.scenes().any(|scene| !scene.tile_animations.is_empty())
+        && !includes(PLAYER_INDEPENDENT_TILE_CLIPS)
+    {
+        return Err(format!("Rebuild the player template for independent tile clips ({PLAYER_INDEPENDENT_TILE_CLIPS})"));
     }
     if let Some(source) = camera_effects_source(project)
         && !includes(PLAYER_CAMERA_EFFECTS)

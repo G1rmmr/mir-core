@@ -122,6 +122,11 @@ export function exposure_events_profile(): string;
 export function extended_materials_profile(): string;
 
 /**
+ * Capability for tile definitions and independent per-frame clips.
+ */
+export function independent_tile_clips_profile(): string;
+
+/**
  * Capability for extended key bindings and additional input sources.
  */
 export function input_sources_profile(): string;

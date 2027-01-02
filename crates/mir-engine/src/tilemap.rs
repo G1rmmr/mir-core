@@ -179,7 +179,8 @@ pub(crate) fn default_layers(layers: &[LayerInfo]) -> bool {
                     && !layer.y_sort
             })
 }
-pub(crate) fn validate_layers(layers: &[LayerInfo]) -> Result<(), String> {
+/// Check the layer IDs, names and drawing grids used by a tile map.
+pub fn validate_layers(layers: &[LayerInfo]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     if layers.is_empty()
         || layers.len() > 32

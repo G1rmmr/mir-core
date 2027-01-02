@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod exposure;
+mod map_edit;
 pub mod merge;
 mod script_names;
 pub mod tile_patch;
@@ -56,6 +57,11 @@ pub enum Edit {
         tile: Uuid,
         clip: Option<mir_engine::authoring::FrameClip>,
     },
+    /// Replace a scene's tile definitions and clips in one undoable edit.
+    SetTileAnimations {
+        scene: Uuid,
+        animations: mir_engine::tile_animation::TileAnimations,
+    },
     Monochrome {
         enabled: bool,
     },
@@ -69,6 +75,15 @@ pub enum Edit {
         members: BTreeSet<Uuid>,
         layer: mir_engine::tilemap::Layer,
         name: String,
+    },
+    TileSelection {
+        layer: mir_engine::tilemap::Layer,
+        remove: BTreeSet<mir_engine::tilemap::Cell>,
+        tiles: Vec<mir_engine::tilemap::Tile>,
+    },
+    RemoveMapLayer {
+        layer: mir_engine::tilemap::Layer,
+        replacement: Option<mir_engine::tilemap::Layer>,
     },
     PaintTiles {
         layer: mir_engine::tilemap::Layer,
@@ -888,6 +903,13 @@ impl Editor {
                         draft.scene.tile_clips.remove(tile);
                     }
                 }
+                Edit::SetTileAnimations { scene, animations } => {
+                    let target = std::iter::once(&mut draft.scene)
+                        .chain(&mut draft.flow.scenes)
+                        .find(|candidate| candidate.id == *scene)
+                        .ok_or("Tile animation scene no longer exists")?;
+                    target.tile_animations.clone_from(animations);
+                }
                 Edit::Monochrome { enabled } => draft.scene.monochrome_materials = *enabled,
                 Edit::Graphics { settings } => draft.scene.graphics = *settings,
                 Edit::MapLayers { layers } => {
@@ -928,6 +950,14 @@ impl Editor {
                     *layer,
                     name,
                 )?,
+                Edit::TileSelection {
+                    layer,
+                    remove,
+                    tiles,
+                } => map_edit::selection(&mut draft, *layer, remove, tiles)?,
+                Edit::RemoveMapLayer { layer, replacement } => {
+                    map_edit::remove_layer(&mut draft, *layer, *replacement)?
+                }
                 Edit::PaintTiles {
                     layer,
                     cells,

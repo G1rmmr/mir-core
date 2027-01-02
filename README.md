@@ -259,6 +259,23 @@ separate budgets. A plain project JSON output uses the document's 8 MiB limit,
 while an asset package has a 64 MiB output limit. The report also shows the
 selected project entity capacity and this engine build's ceiling.
 
+### Verify regional exports
+
+For scenes saved with `ProjectSession::save_with_regions`, `mir build` and
+`mir export` also publish `regions/<SHA-256 of the game file>/`. Ship that
+directory beside the matching game data or Windows executable when distributing
+the regional data. For Linux and macOS it is already inside the TAR. After
+unpacking, run `mir verify-regions path/to/game.json` (or supply the actual
+`game.mir` or EXE). This checks the release index, each scene manifest and
+every referenced block. A missing or damaged file fails verification.
+
+Existing players still load the original package with the same size limits.
+The companion contains authored geometry and references for regional tools.
+It does not enable runtime world streaming. Only the current generation's
+blocks are copied from the project's incremental build cache. Earlier output
+generations remain available for rollback. Keep the matching companion with
+a regional patch and use a fresh output directory for a clean distribution.
+
 In `mir dev`, same-size standalone PNGs and replacement font bytes can
 refresh render resources without replacing the running world. For editing an
 imported texture directly, place its editable PNG at
