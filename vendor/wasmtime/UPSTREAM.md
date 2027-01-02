@@ -17,6 +17,11 @@ path. Ordinary calls retain the upstream result type.
   `src/runtime/trap.rs` pass the trap through the activation's unwind slot
   without a separate heap box.
 
+The saved activation context in `traphandlers.rs` carries the non-null
+invariant of the caller's mutable reference. In
+`src/runtime/vm/stack_switching/stack/unix.rs`, zero-capacity GC payloads
+are represented by `None` without constructing a nullable write target.
+
 The local manifest omits the upstream integration tests and development
 dependencies. MIR keeps the published library, build script, README,
 original manifest, upstream revision record and license. The crate's own

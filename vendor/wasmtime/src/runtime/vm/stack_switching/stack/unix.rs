@@ -420,15 +420,13 @@ impl VMContinuationStack {
             args_ref.capacity = layout.args_capacity;
             args_ref.data = NonNull::new(args_data_ptr).map(VmPtr::from);
             if cfg!(feature = "gc") && gc_refs {
-                let data = if layout.args_capacity == 0 {
-                    ptr::null_mut()
+                payloads.gc_ref_data = if layout.args_capacity == 0 {
+                    None
                 } else {
-                    tos.sub(0x20 + layout.dynamic_data_size)
-                };
-                if layout.args_capacity > 0 {
+                    let data = tos.sub(0x20 + layout.dynamic_data_size);
                     data.write_bytes(0, usize::try_from(layout.args_capacity)?);
-                }
-                payloads.gc_ref_data = NonNull::new(data).map(VmPtr::from);
+                    NonNull::new(data).map(VmPtr::from)
+                };
             }
 
             let to_store = [

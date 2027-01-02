@@ -679,7 +679,7 @@ mod call_thread_state {
         // same store and `self.vm_store_context == self.prev.vm_store_context`) and we must to
         // maintain the list of contiguous-Wasm-frames stack regions for
         // backtracing purposes.
-        old_state: *mut EntryStoreContext,
+        old_state: NonNull<EntryStoreContext>,
     }
 
     impl Drop for CallThreadState {
@@ -694,7 +694,7 @@ mod call_thread_state {
         #[inline]
         pub(super) fn new(
             store: &mut StoreOpaque,
-            old_state: *mut EntryStoreContext,
+            old_state: &mut EntryStoreContext,
             uncaught_exception: UncaughtException,
         ) -> CallThreadState {
             CallThreadState {
@@ -708,7 +708,7 @@ mod call_thread_state {
                 capture_coredump: store.engine().config().coredump_on_trap,
                 vm_store_context: Cell::new(store.vm_store_context_ptr()),
                 prev: Cell::new(ptr::null()),
-                old_state,
+                old_state: NonNull::from(old_state),
             }
         }
 
@@ -719,7 +719,7 @@ mod call_thread_state {
         /// Requires that the saved last Wasm trampoline FP points to
         /// a valid trampoline frame, or is null.
         pub unsafe fn old_last_wasm_exit_fp(&self) -> usize {
-            let trampoline_fp = unsafe { (&*self.old_state).last_wasm_exit_trampoline_fp };
+            let trampoline_fp = unsafe { self.old_state.as_ref().last_wasm_exit_trampoline_fp };
             // SAFETY: `trampoline_fp` is either a valid FP from an
             // active trampoline frame or is null.
             unsafe { VMStoreContext::wasm_exit_fp_from_trampoline_fp(trampoline_fp) }
@@ -727,17 +727,17 @@ mod call_thread_state {
 
         /// Get the saved PC upon exit from Wasm for the previous `CallThreadState`.
         pub unsafe fn old_last_wasm_exit_pc(&self) -> usize {
-            unsafe { (&*self.old_state).last_wasm_exit_pc }
+            unsafe { self.old_state.as_ref().last_wasm_exit_pc }
         }
 
         /// Get the saved FP upon entry into Wasm for the previous `CallThreadState`.
         pub unsafe fn old_last_wasm_entry_fp(&self) -> usize {
-            unsafe { (&*self.old_state).last_wasm_entry_fp }
+            unsafe { self.old_state.as_ref().last_wasm_entry_fp }
         }
 
         /// Get the saved `VMStackChain` for the previous `CallThreadState`.
         pub unsafe fn old_stack_chain(&self) -> VMStackChain {
-            unsafe { (&*self.old_state).stack_chain.clone() }
+            unsafe { self.old_state.as_ref().stack_chain.clone() }
         }
 
         /// Get the previous `CallThreadState`.
@@ -795,27 +795,20 @@ mod call_thread_state {
 
             unsafe {
                 let cx = self.vm_store_context.get().as_ref();
+                // The suspended activation exclusively owns its saved context.
+                let old = &mut *self.old_state.as_ptr();
                 swap(
                     &cx.last_wasm_exit_trampoline_fp,
-                    &mut (*self.old_state).last_wasm_exit_trampoline_fp,
+                    &mut old.last_wasm_exit_trampoline_fp,
                 );
-                swap(
-                    &cx.last_wasm_exit_pc,
-                    &mut (*self.old_state).last_wasm_exit_pc,
-                );
-                swap(
-                    &cx.last_wasm_entry_fp,
-                    &mut (*self.old_state).last_wasm_entry_fp,
-                );
-                swap(
-                    &cx.last_wasm_entry_sp,
-                    &mut (*self.old_state).last_wasm_entry_sp,
-                );
+                swap(&cx.last_wasm_exit_pc, &mut old.last_wasm_exit_pc);
+                swap(&cx.last_wasm_entry_fp, &mut old.last_wasm_entry_fp);
+                swap(&cx.last_wasm_entry_sp, &mut old.last_wasm_entry_sp);
                 swap(
                     &cx.last_wasm_entry_trap_handler,
-                    &mut (*self.old_state).last_wasm_entry_trap_handler,
+                    &mut old.last_wasm_entry_trap_handler,
                 );
-                swap(&cx.stack_chain, &mut (*self.old_state).stack_chain);
+                swap(&cx.stack_chain, &mut old.stack_chain);
             }
         }
     }
