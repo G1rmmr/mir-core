@@ -260,3 +260,29 @@ fn world_index_does_not_follow_region_links() {
     let reopened = WorldIndex::open(&destination).unwrap();
     assert!(reopened.read_region(region.coord).is_err());
 }
+
+#[test]
+fn damaged_reference_versions_and_ownership_are_not_inferred() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("crossing");
+    let mut scene = Project::new("Dock".into(), "empty").unwrap().scene;
+    scene.entities = vec![Entity::sprite("Edge", [64., 5., 0.], [2., 1., 1.], [1.; 4])];
+    WorldIndex::from_scene(&root, &scene).unwrap();
+    let index = root.join(INDEX_NAME);
+    let original = fs::read(&index).unwrap();
+    change_json(&index, |doc| doc["references"]["version"] = json!(999));
+    assert!(WorldIndex::open(&root).is_err());
+    fs::write(&index, &original).unwrap();
+    change_json(&index, |doc| {
+        doc["references"]["objects"][0]["owner"] = json!([0, 0])
+    });
+    assert!(WorldIndex::open(&root).unwrap().restore_scene().is_err());
+    fs::write(&index, &original).unwrap();
+    let path = root.join(RegionCoord([0, 0]).path());
+    change_json(&path, |doc| doc["references"] = json!([]));
+    // A correct file checksum cannot substitute for a valid boundary link.
+    change_json(&index, |doc| {
+        doc["regions"][0]["digest"] = json!(digest(&fs::read(&path).unwrap()))
+    });
+    assert!(WorldIndex::open(&root).unwrap().restore_scene().is_err());
+}

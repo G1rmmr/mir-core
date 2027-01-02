@@ -29,7 +29,7 @@ pub(super) fn split(
     let objects = scene_coverage(scene)?;
     let mut files = BTreeMap::new();
     let empty = |coord| RegionFile {
-        version: VERSION,
+        version: REGION_VERSION,
         world: scene.id,
         coord,
         tiles: vec![],
@@ -78,7 +78,7 @@ pub(super) fn split(
         tile_clips: std::mem::take(&mut header.tile_clips),
         regions: vec![],
         references: Some(SceneReferences {
-            version: 1,
+            version: REFERENCE_VERSION,
             header,
             order,
             objects,
@@ -90,7 +90,7 @@ pub(super) fn split(
 
 impl SceneReferences {
     pub(super) fn validate(&self, index: &IndexFile) -> Result<(), String> {
-        if self.version != 1
+        if self.version != REFERENCE_VERSION
             || self.header.id != index.world
             || !self.header.entities.is_empty()
             || !self.header.tiles.is_empty()
@@ -170,7 +170,7 @@ impl RegionFile {
         layers: &BTreeSet<Layer>,
     ) -> Result<(), String> {
         self.coord.cell([0, 0])?;
-        if self.version != VERSION || self.world != index.world {
+        if self.version != REGION_VERSION || self.world != index.world {
             return Err("Unexpected region version or world ID".into());
         }
         if let Some(refs) = &index.references {

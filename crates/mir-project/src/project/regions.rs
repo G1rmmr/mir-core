@@ -19,6 +19,14 @@ pub(super) fn load(
     pending: bool,
 ) -> Result<BTreeMap<Uuid, WorldIndex>, String> {
     let mut worlds = BTreeMap::new();
+    // Do not reserve the name "worlds" in projects without a regional copy.
+    if !root
+        .join("worlds")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Ok(worlds);
+    }
     for scene in std::iter::once(&project.scene).chain(&project.flow.scenes) {
         let path = folder(root, scene.id, false)?;
         if !path

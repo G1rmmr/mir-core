@@ -55,7 +55,7 @@ impl WorldIndex {
         self.publish(
             self.index.clone(),
             edits.into_iter().map(|r| RegionFile {
-                version: VERSION,
+                version: REGION_VERSION,
                 world,
                 coord: r.coord,
                 tiles: r.tiles,

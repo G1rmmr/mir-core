@@ -22,6 +22,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod bundle;
+pub use bundle::RegionBuild;
 mod generations;
 mod objects;
 
@@ -30,7 +32,9 @@ pub use objects::{MAX_OBJECT_REGION_REFS, ObjectCoverage, scene_coverage};
 use scene::SceneReferences;
 const SCENE_INDEX_VERSION: u32 = 2;
 
-const VERSION: u32 = 1;
+const TILE_INDEX_VERSION: u32 = 1;
+const REGION_VERSION: u32 = 1;
+const REFERENCE_VERSION: u32 = 1;
 const INDEX_NAME: &str = "world.mirworld";
 const INDEX_LIMIT: u64 = 4 * 1024 * 1024;
 const REGION_LIMIT: u64 = 32 * 1024 * 1024;
@@ -168,7 +172,7 @@ impl WorldIndex {
         regions: impl IntoIterator<Item = Region>,
     ) -> Result<Self, String> {
         let index = IndexFile {
-            version: VERSION,
+            version: TILE_INDEX_VERSION,
             world: id,
             layers,
             tile_clips,
@@ -179,7 +183,7 @@ impl WorldIndex {
             destination,
             index,
             regions.into_iter().map(|region| RegionFile {
-                version: VERSION,
+                version: REGION_VERSION,
                 world: id,
                 coord: region.coord,
                 tiles: region.tiles,
@@ -230,6 +234,9 @@ impl WorldIndex {
             &staging.path().join(INDEX_NAME),
             &encode(&index, INDEX_LIMIT)?,
         )?;
+        if index.references.is_some() {
+            Self::open(staging.path())?.restore_scene()?;
+        }
         crate::asset_files::move_exclusive(staging.path(), &root).map_err(|e| e.to_string())?;
         let _ = staging.keep();
         Ok(Self {
@@ -392,7 +399,7 @@ impl IndexFile {
             != (if self.references.is_some() {
                 SCENE_INDEX_VERSION
             } else {
-                VERSION
+                TILE_INDEX_VERSION
             })
             || self.world.is_nil()
         {

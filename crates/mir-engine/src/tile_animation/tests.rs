@@ -132,6 +132,28 @@ fn independent_clips_share_a_sheet_through_serialization_playback_and_deletion()
         }
         regions
     };
+    let measure = |source: &Project| {
+        let mut runtime = Runtime::new(source).unwrap();
+        let view = crate::camera::View::default();
+        let mut frame = crate::runtime::PresentationFrame::default();
+        frame.update(&runtime, &view);
+        let mut calls = 0;
+        let mut bytes = 0;
+        for _ in 0..120 {
+            runtime.step(1. / 60., Input::default());
+            let measured = allocation_counter::measure(|| {
+                std::hint::black_box(frame.update(&runtime, &view));
+            });
+            calls += measured.count_total;
+            bytes += measured.bytes_total;
+        }
+        (calls, bytes)
+    };
+    let mut static_sheet = project.clone();
+    static_sheet.scene.tile_animations = TileAnimations::default();
+    assert_eq!(measure(&static_sheet), (0, 0));
+    assert_eq!(measure(&project), (0, 0));
+
     let frames = replay(&project);
     assert!(frames.contains(&vec![1, 2]));
     assert!(frames.contains(&vec![1, 3]));
