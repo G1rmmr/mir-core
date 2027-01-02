@@ -127,6 +127,14 @@ impl super::CommandEncoder {
     }
 
     fn enter_blit(&mut self) -> &metal::BlitCommandEncoderRef {
+        if self.state.blit.is_none() && self.raw_cmd_buf.is_none()
+            && self.solid.is_none() && self.state.pending_timer_queries.is_empty()
+        {
+            if let Some((raw, blit)) = self.first_draws.upload() {
+                self.raw_cmd_buf = Some(raw);
+                self.state.blit = Some(blit);
+            }
+        }
         if self.state.blit.is_none() {
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
             self.ensure_native_commands();
@@ -663,8 +671,25 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) {
+        let prepared = if self.raw_cmd_buf.is_none() && self.terminal_copy.is_none()
+            && self.solid.is_none() && self.state.pending_timer_queries.is_empty()
+        {
+            self.first_draws.render(&self.raw_queue, desc, None).map(|(raw, pass)| {
+                self.raw_cmd_buf = Some(raw);
+                pass
+            })
+        } else {
+            None
+        };
         self.begin_pass();
         self.state.index = None;
+        if let Some(encoder) = prepared {
+            if let Some(label) = desc.label {
+                set_metal_label!(self.shared, &*encoder, label);
+            }
+            self.state.render = Some(encoder);
+            return;
+        }
 
         assert!(self.state.blit.is_none());
         assert!(self.state.compute.is_none());
@@ -802,6 +827,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .set_visibility_result_buffer(Some(occlusion_query_set.raw_buffer.as_ref()))
             }
 
+            if reusable {
+                self.first_draws.render(&self.raw_queue, desc, Some(descriptor));
+            }
             let raw = self.raw_cmd_buf.as_ref().unwrap();
             #[cfg(feature = "resource-audit")]
             crate::resource_audit::record(crate::resource_audit::Request::MetalRender);

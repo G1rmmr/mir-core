@@ -2,7 +2,7 @@ use crate::{
     Scene,
     camera::View,
     package::{GamePackage, TileArchive},
-    texture::{DecodedTexture, TextureAsset},
+    texture::{DecodedTexture, MAX_TEXTURE_PIXELS, MAX_TEXTURES, TextureAsset},
     tilemap::{
         Cell, Layer, LayerInfo,
         chunks::{ChunkId, SIDE},
@@ -162,6 +162,39 @@ impl TileStream {
             };
             (id, [source.asset.width, source.asset.height], outline)
         }))
+    }
+
+    pub(super) fn validate_plane_budget(
+        &self,
+        resident_count: usize,
+        resident_pixels: u64,
+        max_dimension: u32,
+        resident: impl Fn(Uuid) -> bool,
+    ) -> Result<(), String> {
+        let mut count = resident_count;
+        let mut pixels = resident_pixels;
+        for (id, [width, height], _) in self.plane_slots() {
+            if width == 0 || height == 0 || width.max(height) > max_dimension {
+                return Err(format!(
+                    "Tile slot {id} dimensions {width}x{height} are outside the GPU limit 1..={max_dimension}"
+                ));
+            }
+            if !resident(id) {
+                count = count.saturating_add(1);
+                pixels = pixels.saturating_add(u64::from(width) * u64::from(height));
+            }
+        }
+        if count > MAX_TEXTURES || pixels > MAX_TEXTURE_PIXELS {
+            return Err("GPU texture budget exceeded while reserving tile slots".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+    pub(super) fn has_unloaded_plane(&self, required: &[Uuid]) -> bool {
+        self.planes
+            .as_ref()
+            .is_some_and(|slots| required.iter().any(|id| slots.loaded.get(id) == Some(&false)))
     }
 
     pub(super) fn zero_plane(&self, len: usize) -> &[u8] {
@@ -604,6 +637,44 @@ impl Drop for Prefetch {
 mod tests {
     use super::*;
     use crate::{Project, tilemap::Tile};
+
+    #[test]
+    fn plane_budget_enforces_device_dimensions_and_resident_totals() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let mut game = GamePackage::new(Project::new("Tiles".into(), "empty").unwrap());
+        let png = crate::texture::test_png();
+        let id = Uuid::new_v4();
+        let asset = TextureAsset::from_png("tile.png".into(), &png).unwrap();
+        game.project.textures.insert(id, asset);
+        game.textures.insert(id, STANDARD.encode(png));
+        let stream = TileStream::new(&game, BTreeSet::from([id])).unwrap();
+        assert_eq!(stream.plane_slots().count(), 1);
+
+        let full_pixels = MAX_TEXTURE_PIXELS;
+        let full_count = MAX_TEXTURES;
+        let absent = |_| false;
+        assert_eq!(
+            stream.validate_plane_budget(full_count - 1, full_pixels - 2, 2, absent),
+            Ok(())
+        );
+        assert_eq!(
+            stream.validate_plane_budget(full_count, full_pixels, 2, |slot| slot == id),
+            Ok(())
+        );
+        assert!(
+            stream
+                .validate_plane_budget(full_count - 1, full_pixels - 2, 1, absent)
+                .unwrap_err()
+                .contains("dimensions 2x1")
+        );
+        for (count, pixels) in [(full_count, full_pixels - 2), (full_count - 1, full_pixels - 1)] {
+            assert_eq!(
+                stream.validate_plane_budget(count, pixels, 2, absent),
+                Err("GPU texture budget exceeded while reserving tile slots".into())
+            );
+        }
+    }
 
     #[cfg(feature = "render-allocation-audit")]
     #[test]

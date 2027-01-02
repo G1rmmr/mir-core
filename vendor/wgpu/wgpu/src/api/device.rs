@@ -411,6 +411,14 @@ impl Device {
         }
     }
 
+    /// Access the device's bounded queue of single-use Metal passes.
+    #[cfg(metal)]
+    #[doc(hidden)]
+    pub fn metal_first_draw_pool(&self) -> Option<Arc<crate::hal::metal::FirstDrawPool>> {
+        // SAFETY: no native device handle escapes or is destroyed by this callback.
+        unsafe { self.as_hal::<wgc::api::Metal, _, _>(|d| d.map(|d| d.first_draw_pool())) }
+    }
+
     /// Whether the active backend is DX12 and its shader compiler is FXC.
     #[cfg(dx12)]
     pub fn dx12_uses_fxc(&self) -> bool {

@@ -319,6 +319,7 @@ impl super::Device {
 
     pub unsafe fn device_from_raw(raw: metal::Device, features: wgt::Features) -> super::Device {
         super::Device {
+            first_draws: Arc::default(),
             shared: Arc::new(super::AdapterShared::new(raw)),
             features,
             counters: Default::default(),
@@ -623,6 +624,7 @@ impl crate::Device for super::Device {
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
         self.counters.command_encoders.add(1);
         Ok(super::CommandEncoder {
+            first_draws: self.first_draws.clone(),
             shared: Arc::clone(&self.shared),
             raw_queue: Arc::clone(&desc.queue.raw),
             raw_cmd_buf: None,

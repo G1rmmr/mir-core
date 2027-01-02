@@ -11,6 +11,8 @@ mod bindless;
 mod control_texture;
 #[cfg(not(target_arch = "wasm32"))]
 mod caption_hints;
+#[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+mod first_draw;
 mod solid_frame;
 #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
 mod motion;
@@ -698,6 +700,8 @@ pub struct Renderer {
     offscreen_draw: Option<OffscreenDraw>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
     motion: Option<Vec<(Uuid, motion::Plane)>>,
+    #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+    first_draws: first_draw::Deployment,
     moving_frames: u64,
     caption_frames: Vec<CaptionFrame>,
     caption_output: Option<wgpu::Texture>,
@@ -951,6 +955,15 @@ fn render_surface_configuration(
 }
 
 impl Renderer {
+    fn world_clear(monochrome: bool) -> wgpu::Color {
+        wgpu::Color {
+            r: if monochrome { 0.032 } else { 0.026 },
+            g: 0.032,
+            b: if monochrome { 0.032 } else { 0.045 },
+            a: 1.,
+        }
+    }
+
     /// True when the surface can replace queued frames without pacing the producer.
     pub fn uses_mailbox(&self) -> bool {
         self.surface.is_some() && self.config.present_mode == wgpu::PresentMode::Mailbox
@@ -1634,6 +1647,8 @@ impl Renderer {
             offscreen_draw: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
             motion: None,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            first_draws: first_draw::Deployment::default(),
             moving_frames: 0,
             caption_frames: Vec::new(),
             caption_output: None,
@@ -2294,17 +2309,10 @@ impl Renderer {
             }
             self.set_texture(id, &game.texture_bytes(id)?)?;
         }
-        let mut pixels = self.gpu_pixels();
-        let mut count = self.gpu_textures();
-        for (id, [width, height], _) in stream.plane_slots() {
-            if !self.textures.contains_key(&id) {
-                count += 1;
-                pixels += u64::from(width) * u64::from(height);
-            }
-        }
-        if count > crate::texture::MAX_TEXTURES || pixels > crate::texture::MAX_TEXTURE_PIXELS {
-            return Err("GPU texture budget exceeded while reserving tile slots".into());
-        }
+        stream.validate_plane_budget(
+            self.gpu_textures(), self.gpu_pixels(), self.device.limits().max_texture_dimension_2d,
+            |id| self.textures.contains_key(&id),
+        )?;
         for (id, dimensions, outline) in stream.plane_slots() {
             // Wgpu clears partially written textures on demand. Initialize
             // split-copy destinations now using the still-empty CPU scratch.
@@ -2405,6 +2413,8 @@ impl Renderer {
         {
             self.caption_hints = caption_hints::collect(&game.project);
         }
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        { self.first_draws = first_draw::Deployment::new(&game.project); }
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
         self.set_ui_msdf(&game.ui_msdf)?;
@@ -2645,11 +2655,21 @@ impl Renderer {
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn prepare_streamed_tiles(&mut self, scene: &Scene, view: &View) -> Result<Option<Vec<bool>>, FrameError> {
+        self.stage_visible_tiles(scene, view,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            None,
+        )
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn prepare_streamed_tiles(
+    fn stage_visible_tiles(
         &mut self,
         scene: &Scene,
         view: &View,
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        first_draw: Option<&mut Option<wgpu::hal::metal::DrawScope>>,
     ) -> Result<Option<Vec<bool>>, FrameError> {
         let resident_pixels = self.gpu_pixels();
         let resident_textures = self.gpu_textures();
@@ -2658,6 +2678,10 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height as f32;
         let plan = stream.plan(scene, view, aspect);
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        if let Some(scope) = first_draw && scope.is_none() && stream.has_unloaded_plane(&plan.required) {
+            *scope = self.first_draws.activate(scene, view, true);
+        }
         if stream.resident_pngs() {
             if let Some(&id) = plan.required.iter().find(|id| !self.textures.contains_key(*id)) {
                 stream.cancel_plan(plan);
@@ -3188,6 +3212,8 @@ impl Renderer {
             result?;
         }
         self.bundle_compilation = draw_bundle::Compilation::Resident;
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        self.prepare_first_draws();
         self.occluders.reserve_animated_outlines(&self.silhouettes);
         #[cfg(feature = "zero-alloc")]
         self.reserve_render_resources(runtime.prepared_worlds().any(|world| {
@@ -3560,6 +3586,8 @@ impl Renderer {
         if self.config.width == w && self.config.height == h {
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        self.first_draws.clear();
         self.offscreen_draw = None;
         self.caption_frames.clear();
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
@@ -3611,6 +3639,8 @@ impl Renderer {
             for textures in self.controls.values_mut() {
                 textures.start_preparation();
             }
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            self.prepare_first_draws();
             let uploaded = self.prepare_game_controls(runtime, view);
             self.controls.retain(|_, textures| textures.finish_preparation());
             if uploaded {
@@ -4018,8 +4048,15 @@ impl Renderer {
             RenderMode::Game { quad_slot, retain_matching_pixels } => (true, quad_slot, retain_matching_pixels),
             RenderMode::Editor { .. } => (false, None, false),
         };
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        let mut first_draw = if game && camera_output.is_none() {
+            self.first_draws.activate(scene, view, false)
+        } else { None };
         #[cfg(not(target_arch = "wasm32"))]
-        let visible_tiles = self.prepare_streamed_tiles(scene, view)?;
+        let visible_tiles = self.stage_visible_tiles(scene, view,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            (game && camera_output.is_none()).then_some(&mut first_draw),
+        )?;
         #[cfg(target_arch = "wasm32")]
         let visible_tiles: Option<Vec<bool>> = None;
         self.prepare_materials(scene, view);
@@ -4636,12 +4673,7 @@ impl Renderer {
         let encode = profile_region!(self, "MIR encode render passes");
         let mut encoder = self.frame_encoder("MIR frame");
         if let Some(paths) = &self.vector_cache { paths.encode(&mut encoder); }
-        let clear = wgpu::Color {
-            r: if scene.monochrome_materials { 0.032 } else { 0.026 },
-            g: 0.032,
-            b: if scene.monochrome_materials { 0.032 } else { 0.045 },
-            a: 1.,
-        };
+        let clear = Self::world_clear(scene.monochrome_materials);
         #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
         if self.frame_image.is_none() && let Some(acquired) = frame.as_ref() {
             let recorded = if let Some(solid) = solid_frame.as_ref() {

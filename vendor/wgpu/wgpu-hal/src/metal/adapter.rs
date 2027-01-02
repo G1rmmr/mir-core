@@ -62,6 +62,7 @@ impl crate::Adapter for super::Adapter {
         let metal4 = Arc::default();
         Ok(crate::OpenDevice {
             device: super::Device {
+                first_draws: Arc::default(),
                 shared: Arc::clone(&self.shared),
                 features,
                 counters: Default::default(),

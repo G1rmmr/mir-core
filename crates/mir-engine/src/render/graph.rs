@@ -306,7 +306,7 @@ pub(super) struct ViewKey {
 }
 
 impl ViewKey {
-    fn compile(self) -> Result<Plan, String> {
+    pub(super) fn compile(self) -> Result<Plan, String> {
         use PassKind::*;
         let full = Storage::Transient(Scale::Full);
         let quarter = Storage::Transient(Scale::Quarter);

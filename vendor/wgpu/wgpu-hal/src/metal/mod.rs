@@ -22,6 +22,8 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+mod first_draw;
+pub use first_draw::{DrawScope, FirstDraw, FirstDrawPool};
 mod layer_observer;
 mod metal4;
 pub use metal4::SolidRect;
@@ -391,6 +393,7 @@ impl Queue {
 }
 
 pub struct Device {
+    first_draws: Arc<FirstDrawPool>,
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
@@ -1239,6 +1242,7 @@ struct CommandState {
 }
 
 pub struct CommandEncoder {
+    first_draws: Arc<FirstDrawPool>,
     shared: Arc<AdapterShared>,
     raw_queue: Arc<Mutex<metal::CommandQueue>>,
     modern_queue: Arc<std::sync::OnceLock<Option<Mutex<metal4::Queue>>>>,

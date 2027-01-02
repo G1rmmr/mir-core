@@ -35,25 +35,11 @@ fn report(stage: &str, start: Instant, before: [usize; NAMES.len()]) -> [usize; 
     delta
 }
 
-// The HAL also tracks command buffers and encoders, so record all of them.
-// A fresh post-processed image may submit normal rendering work, but must
-// reuse the prepared device objects and memory rather than growing the pool.
-fn assert_device_storage_reused(stage: &str, delta: [usize; NAMES.len()]) {
+// This includes single-use commands and encoders as well as device storage.
+// GPU readback and the explicit resize are measured separately from each draw.
+fn assert_first_use(stage: &str, delta: [usize; NAMES.len()]) {
     for (name, count) in NAMES.into_iter().zip(delta) {
-        if matches!(
-            name,
-            "buffers"
-                | "textures"
-                | "texture_views"
-                | "swapchains"
-                | "vk_allocate_memory"
-                | "dx12_resource_memory"
-                | "metal_new_buffer"
-                | "metal_new_texture"
-                | "metal_new_texture_view"
-        ) {
-            assert_eq!(count, 0, "{stage} requested {name}");
-        }
+        assert_eq!(count, 0, "{stage} requested {name}");
     }
 }
 
@@ -263,6 +249,20 @@ fn deployment_prepares_first_effect_and_streamed_tile_before_resize_draw() {
     reference.filters = None;
     reference.render(&after_resize, &far, None).unwrap();
     assert_eq!(gpu.pixels().unwrap(), reference.pixels().unwrap());
-    assert_device_storage_reused("first bloom and tile miss", first);
-    assert_device_storage_reused("first resized draw", resized);
+    assert_first_use("first bloom and tile miss", first);
+    assert_first_use("first resized draw", resized);
+
+    // A consumed pass is never reused. The next live frame still observes a
+    // changed camera and must agree with the independent renderer.
+    let moved = View {
+        center: [65.5, 0.5, 0.],
+        ..far
+    };
+    let moved_scene = runtime.presentation_snapshot_for(&moved);
+    let prior = gpu.pixels().unwrap();
+    gpu.render(&moved_scene, &moved, None).unwrap();
+    reference.render(&moved_scene, &moved, None).unwrap();
+    let pixels = gpu.pixels().unwrap();
+    assert_ne!(pixels, prior);
+    assert_eq!(pixels, reference.pixels().unwrap());
 }
