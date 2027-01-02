@@ -13,7 +13,7 @@ fn folder(root: &Path, id: Uuid, create: bool) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(super) fn load(
+pub(crate) fn load(
     root: &Path,
     project: &Project,
     pending: bool,

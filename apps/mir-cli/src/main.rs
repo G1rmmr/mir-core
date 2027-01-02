@@ -28,6 +28,7 @@ Usage:
   mir check <project> [--json]
   mir ide <project>
   mir build <project> [-o <game.json>] [--canonical-layout] [--report [--json]]
+  mir verify-regions <game.json|game.mir|game.exe>
   mir test <project|game.json> <scenario.json> [--player <mir-player>] [--output <dir>]
   mir inspect <session-dir> [--entity <uuid>] [--watch] [--revision <generation>] [--action pause|step|resume|break --event <name>]
   mir dev <project> --web [--runtime <dir>] [--mcp [--allow <permissions>]]
@@ -170,6 +171,15 @@ fn run(raw: Vec<OsString>) -> Result<()> {
             &["--web", "--mcp", "--inspect", "--control", "--save-project"],
         )?),
         dev::SESSION_FOLDER_COMMAND if rest.is_empty() => dev::maintain_session_folder(),
+        "verify-regions" => {
+            let args = Args::parse(rest, &[], &[])?;
+            args.exact(1)?;
+            let file = args.path(0, "deployed game")?.canonicalize().map_err(|e| e.to_string())?;
+            let bytes = mir_project::read_limited(&file, 321 * 1024 * 1024)?;
+            mir_project::export::verify_regions(file.parent().ok_or("Missing game directory")?, &bytes)?;
+            println!("Verified regional deployment for {}", file.display());
+            Ok(())
+        }
         "build" => build(Args::parse(rest, &["-o", "--output"], &["--canonical-layout", "--report", "--json"])?),
         "run" => play(Args::parse(
             rest,

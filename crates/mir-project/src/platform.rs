@@ -214,6 +214,7 @@ pub fn publish(
         Some(bytes) => (bytes, "game.mir"),
         None => (game.to_json()?, "game.json"),
     };
+    let regions = crate::export::regions::prepare(project, root, &game)?;
     let base = super::export::game_filename(project.game_title());
     let base = base.trim_end_matches(".exe");
     let (exe, resources) = if platform == Platform::Mac {
@@ -227,23 +228,31 @@ pub fn publish(
     let data = format!("{resources}/{data_name}");
     let notices = format!("{resources}/{}", super::export::THIRD_PARTY_NOTICES_NAME);
     // Export and launch consume the very same relative paths, file modes and bytes.
-    let files = || {
-        [
-            (exe, 0o755, template),
-            (data.as_str(), 0o644, game.as_slice()),
-            (
-                notices.as_str(),
-                0o644,
-                super::export::THIRD_PARTY_NOTICES.as_bytes(),
-            ),
-        ]
-        .into_iter()
-        .chain(
-            metadata
-                .iter()
-                .map(|(name, mode, bytes)| (name.as_str(), *mode, bytes.as_slice())),
-        )
-    };
+    let visit_files =
+        |write: &mut dyn FnMut(&str, u32, &[u8]) -> Result<(), String>| -> Result<(), String> {
+            let files = [
+                (exe, 0o755, template),
+                (data.as_str(), 0o644, game.as_slice()),
+                (
+                    notices.as_str(),
+                    0o644,
+                    super::export::THIRD_PARTY_NOTICES.as_bytes(),
+                ),
+            ]
+            .into_iter()
+            .chain(
+                metadata
+                    .iter()
+                    .map(|(name, mode, bytes)| (name.as_str(), *mode, bytes.as_slice())),
+            );
+            for (name, mode, bytes) in files {
+                write(name, mode, bytes)?;
+            }
+            if let Some(regions) = &regions {
+                regions.visit(|name, bytes| write(&format!("{resources}/{name}"), 0o644, bytes))?;
+            }
+            Ok(())
+        };
     let tag = if platform == Platform::Mac {
         "macos-arm64"
     } else {
@@ -251,14 +260,13 @@ pub fn publish(
     };
     let path = destination.join(format!("{base}-{tag}.tar"));
     let mut archive = project::new_temp_file_for(&path).map_err(|e| e.to_string())?;
-    let write_archive = |archive: &mut tempfile::NamedTempFile| -> io::Result<()> {
+    {
         let mut writer = tar::Builder::new(archive.as_file_mut());
-        for (name, mode, bytes) in files() {
-            entry(&mut writer, name, mode, bytes)?;
-        }
-        writer.finish()
-    };
-    write_archive(&mut archive).map_err(|e| e.to_string())?;
+        visit_files(&mut |name, mode, bytes| {
+            entry(&mut writer, name, mode, bytes).map_err(|e| e.to_string())
+        })?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
     archive.persist_noclobber(&path).map_err(|e| {
         format!(
             "Cannot write {}: {}. If a file with this name exists, choose another folder",
@@ -268,7 +276,7 @@ pub fn publish(
     })?;
     if launch {
         let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
-        for (name, mode, bytes) in files() {
+        visit_files(&mut |name, mode, bytes| {
             let path = stage.path().join(name);
             fs::create_dir_all(path.parent().expect("fixed bundle entry has parent"))
                 .map_err(|e| e.to_string())?;
@@ -281,7 +289,8 @@ pub fn publish(
             }
             #[cfg(not(unix))]
             let _ = mode;
-        }
+            Ok(())
+        })?;
         let mut command = if platform == Platform::Mac {
             let mut command = std::process::Command::new("/usr/bin/open");
             command
@@ -499,6 +508,69 @@ pub(crate) mod tests {
             let game = read_native_game(&mut file).unwrap().unwrap();
             assert_eq!(game.archived_texture_reads(), Some((0, 0)));
             assert_eq!(game.texture_bytes(id).unwrap(), png);
+        }
+    }
+
+    #[test]
+    fn unix_archives_bundle_regions_beside_both_game_data_formats() {
+        use mir_engine::{
+            package::{PLAYER_MAP_FX_CAPABILITY, PLAYER_TILE_PLANES},
+            texture::TextureAsset,
+            tilemap::{Layer, Tile},
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        let mut project = Project::new("Regional map".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let png =
+            include_bytes!("../../../crates/mir-engine/tests/fixtures/architecture-baseline/a.png");
+        let texture = TextureAsset::from_png("Tile.png".into(), png).unwrap();
+        let texture_path = texture.path();
+        let texture_id = uuid::Uuid::new_v4();
+        project.textures.insert(texture_id, texture);
+        for x in [-1, 64] {
+            project.scene.tiles.push(Tile {
+                cell: [x, 0],
+                layer: Layer::Ground,
+                texture: Some(texture_id),
+                region: None,
+            });
+        }
+        let mut session =
+            project::ProjectSession::create(&source.path().join("project"), project).unwrap();
+        let texture_path = session.root.join(texture_path);
+        fs::create_dir_all(texture_path.parent().unwrap()).unwrap();
+        fs::write(texture_path, png).unwrap();
+        session.save_with_regions().unwrap();
+
+        for (platform, resources) in [
+            (Platform::Linux, "Game"),
+            (Platform::Mac, "Game.app/Contents/Resources"),
+        ] {
+            for (game_name, tile_capability) in
+                [("game.json", ""), ("game.mir", PLAYER_TILE_PLANES)]
+            {
+                let mut player = header(platform);
+                player.extend_from_slice(PLAYER_MAP_FX_CAPABILITY.as_bytes());
+                player.extend_from_slice(tile_capability.as_bytes());
+                let destination = tempfile::tempdir().unwrap();
+                let output = publish(
+                    &session.editor.project,
+                    &session.root,
+                    platform,
+                    destination.path(),
+                    &player,
+                    false,
+                )
+                .unwrap();
+                tar::Archive::new(fs::File::open(output).unwrap())
+                    .unpack(destination.path())
+                    .unwrap();
+                let resources = destination.path().join(resources);
+                let game = fs::read(resources.join(game_name)).unwrap();
+                assert!(resources.join("regions").is_dir());
+                crate::export::verify_regions(&resources, &game).unwrap();
+            }
         }
     }
 

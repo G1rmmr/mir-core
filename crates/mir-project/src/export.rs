@@ -1,4 +1,6 @@
 mod publication;
+pub(crate) mod regions;
+pub use regions::verify_regions;
 mod web;
 pub use web::{web, web_preview};
 
@@ -171,6 +173,8 @@ pub(crate) fn game_json_with_runtime_layout(
     prepare_distribution(&mut game, &report, true)?;
     let bytes = game.to_json()?;
     report.record_portable_size(bytes.len());
+    cancellation.checkpoint()?;
+    regions::publish(project, root, &bytes, output)?;
     publication.publish(&bytes, cancellation)?;
     Ok(report)
 }
@@ -215,8 +219,10 @@ pub fn patch_game_json(
     }
     let game = GamePackage::from_json(&bytes)?;
     mir_compiler::analysis::check_repack(&game)?;
-    publication::Publication::begin_from(output, game.project.id, Some(base))?
-        .publish(&bytes, cancellation)
+    let publication = publication::Publication::begin_from(output, game.project.id, Some(base))?;
+    cancellation.checkpoint()?;
+    regions::patch(output, candidate, &base_sha256.to_ascii_lowercase(), &bytes, game.project.id)?;
+    publication.publish(&bytes, cancellation)
 }
 
 pub fn windows_to(
@@ -276,6 +282,7 @@ pub fn windows_to(
             return Err("Cannot overwrite the running application".into());
         }
     }
+    regions::publish(project, root, &package, &output)?;
     project::atomic_write(&output, &package)?;
     project::atomic_write(&notices, THIRD_PARTY_NOTICES.as_bytes())?;
     Ok(json!({
@@ -526,7 +533,7 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), updated);
     }
 
-    fn template() -> Vec<u8> {
+    pub(super) fn template() -> Vec<u8> {
         let mut bytes = vec![0; 256];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[60..64].copy_from_slice(&128u32.to_le_bytes());

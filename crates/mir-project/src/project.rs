@@ -1,5 +1,5 @@
 pub mod diagnostics;
-mod regions;
+pub(crate) mod regions;
 use mir_editor_core::Editor;
 use mir_engine::{ComponentDefinition, Project, ProjectSettings, SystemDefinition};
 use serde::{Deserialize, Serialize};

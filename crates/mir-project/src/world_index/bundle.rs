@@ -206,6 +206,14 @@ fn path_for(hash: &str) -> Result<String, String> {
     Ok(format!("{hash}.mirblock"))
 }
 fn verify(root: &Path, manifest: &Manifest) -> Result<(), String> {
+    visit_blocks(root, manifest, |_, _| Ok(()))
+}
+
+fn visit_blocks(
+    root: &Path,
+    manifest: &Manifest,
+    mut visit: impl FnMut(&str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     if manifest.version != 1
         || manifest.world.is_nil()
         || manifest.project.is_nil()
@@ -218,7 +226,8 @@ fn verify(root: &Path, manifest: &Manifest) -> Result<(), String> {
         return Err("Invalid region bundle identity, version or order".into());
     }
     for entry in &manifest.entries {
-        let bytes = read_bytes(root, &path_for(&entry.block)?, BLOCK_LIMIT)?;
+        let name = path_for(&entry.block)?;
+        let bytes = read_bytes(root, &name, BLOCK_LIMIT)?;
         if bytes.len() != entry.bytes || digest(&bytes) != entry.block {
             return Err("Corrupt regional block".into());
         }
@@ -240,11 +249,33 @@ fn verify(root: &Path, manifest: &Manifest) -> Result<(), String> {
         {
             return Err("Regional block does not match its manifest".into());
         }
+        visit(&name, &bytes)?;
     }
     Ok(())
 }
 
 impl WorldIndex {
+    /// Export only the blocks referenced by this exact build, never cached
+    /// generations, writer locks, or other files in the source directory.
+    pub(crate) fn visit_bundle(
+        root: &Path,
+        project: Uuid,
+        world: Uuid,
+        expected: &str,
+        mut visit: impl FnMut(&str, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let bytes = read_bytes(root, MANIFEST, MANIFEST_LIMIT)?;
+        if digest(&bytes) != expected {
+            return Err("Region manifest changed".into());
+        }
+        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if manifest.world != world || manifest.project != project {
+            return Err("Region manifest belongs to another scene or project".into());
+        }
+        visit_blocks(root, &manifest, &mut visit)?;
+        visit(MANIFEST, &bytes)
+    }
+
     /// Build into a dedicated folder. A corrupt existing build or missing
     /// source aborts publication. The manifest is the only mutable build file.
     pub fn build_regions(&self, project: &Project, output: &Path) -> Result<RegionBuild, String> {
