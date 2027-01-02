@@ -91,6 +91,16 @@ impl CommandAllocator {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn expect_dx12_passes(&self, passes: usize) {
+        // Each render pass may need a transition list and a draw list. The
+        // allocator adds its normal submission tail and clamps the final total.
+        self.largest_recording.fetch_max(
+            passes.min(64) * 2,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     pub(crate) fn frame_recordings(&self) -> usize {
         // Include the final surface transition and copy in addition to the loaded passes.
         (self

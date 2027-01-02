@@ -402,7 +402,7 @@ pub(super) fn post_filter_slots(
     fxaa: bool,
     camera: CameraFilter,
     authored: u8,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, usize), String> {
     let plan = ViewKey {
         visibility: Visibility::Direct,
         distance_field: false,
@@ -419,7 +419,7 @@ pub(super) fn post_filter_slots(
         hud: false,
         copy_to_output: false,
     }.compile()?;
-    Ok((plan.full_slots, plan.quarter_slots))
+    Ok((plan.full_slots, plan.quarter_slots, plan.steps.len()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -521,11 +521,11 @@ mod tests {
     #[test]
     fn deployment_filter_slots_cover_toggles_and_combinations() {
         use CameraFilter::{Blur, Color, Neutral};
-        assert_eq!(post_filter_slots(false, false, Neutral, 0).unwrap(), (0, 0));
-        assert_eq!(post_filter_slots(false, true, Neutral, 0).unwrap(), (1, 0));
-        assert_eq!(post_filter_slots(true, false, Neutral, 0).unwrap(), (2, 2));
+        assert_eq!(post_filter_slots(false, false, Neutral, 0).unwrap(), (0, 0, 1));
+        assert_eq!(post_filter_slots(false, true, Neutral, 0).unwrap(), (1, 0, 2));
+        assert_eq!(post_filter_slots(true, false, Neutral, 0).unwrap(), (2, 2, 5));
         let authored_limit = crate::material::MAX_POST_EFFECTS as u8;
-        let (full, quarter) = post_filter_slots(true, true, Blur, authored_limit).unwrap();
+        let (full, quarter, steps) = post_filter_slots(true, true, Blur, authored_limit).unwrap();
         for bloom in [false, true] {
             for fxaa in [false, true] {
                 for camera in [Neutral, Color, Blur] {
@@ -544,6 +544,9 @@ mod tests {
                             copy_to_output: true,
                             ..view_key()
                         }.compile().unwrap();
+                        let filters = plan.steps.iter()
+                            .filter(|step| matches!(step.kind, PassKind::Filter(_))).count();
+                        assert!(filters < steps); // Includes the world pass.
                         assert!(plan.full_slots <= full);
                         assert!(plan.quarter_slots <= quarter);
                     }

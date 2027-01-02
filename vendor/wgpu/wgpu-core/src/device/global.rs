@@ -1949,6 +1949,15 @@ impl Global {
         Some(error)
     }
 
+    /// Include reachable passes even when deployment cannot draw a streamed scene.
+    #[cfg(windows)]
+    pub fn device_expect_frame_passes(&self, device_id: DeviceId, passes: usize) {
+        let device = self.hub.devices.get(device_id);
+        if device.backend() == wgt::Backend::Dx12 {
+            device.command_allocator.expect_dx12_passes(passes);
+        }
+    }
+
     /// Size reusable host and upload storage while a windowed application loads.
     pub fn device_reserve_frame_resources(
         &self,

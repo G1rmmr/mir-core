@@ -3668,7 +3668,12 @@ impl Renderer {
         if authored > crate::material::MAX_POST_EFFECTS {
             return Err("A scene can run at most eight authored post-processing passes".into());
         }
-        let (full, quarter) = graph::post_filter_slots(bloom, fxaa, camera, authored as u8)?;
+        let (full, quarter, _steps) = graph::post_filter_slots(bloom, fxaa, camera, authored as u8)?;
+        // Streaming deliberately skips priming by drawing the scene. Budget
+        // world and filters plus the optional HUD and overlay before the
+        // allocator sizes every in-flight encoder, including pending writes.
+        #[cfg(all(windows, feature = "zero-alloc"))]
+        self.device.expect_frame_passes(_steps + 2);
         if full == 0 && quarter == 0 {
             return Ok(());
         }
