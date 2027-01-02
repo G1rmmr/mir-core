@@ -15,6 +15,7 @@ pub mod player_profiles;
 pub mod project;
 pub mod rust_scripts;
 pub mod script_templates;
+pub mod world_index;
 
 pub use assets::{game_package, texture_bytes};
 pub use project::{atomic_write, confined, read_limited};
