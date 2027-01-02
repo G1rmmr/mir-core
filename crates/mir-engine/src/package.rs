@@ -118,9 +118,25 @@ impl std::fmt::Display for EffectOwner<'_> {
 /// Where the first requirement for a post-processing player comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PostFxSource {
-    Scene { id: Uuid, name: String },
-    Prefab { id: Uuid, name: String },
-    Script { path: String },
+    /// A scene that uses an effect or can enable it during play.
+    Scene {
+        /// Stable identifier of the scene.
+        id: Uuid,
+        /// Scene name at the time the requirement was detected.
+        name: String,
+    },
+    /// A spawnable prefab whose entities can activate an effect.
+    Prefab {
+        /// Stable identifier of the prefab.
+        id: Uuid,
+        /// Prefab name at the time the requirement was detected.
+        name: String,
+    },
+    /// A compiled script that imports a camera effect function.
+    Script {
+        /// Project script path associated with the import.
+        path: String,
+    },
 }
 
 impl PostFxSource {
