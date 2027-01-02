@@ -2075,6 +2075,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_GAME_ICON_SLOTS,
                 mir_engine::package::PLAYER_ANIMATION_VOLUMES,
                 mir_engine::package::PLAYER_AUTHORING,
+                mir_engine::package::PLAYER_INDEPENDENT_TILE_CLIPS,
                 mir_engine::package::PLAYER_BOUNCE_MATERIAL,
                 mir_engine::package::PLAYER_FOLLOW_CAMERA,
                 mir_engine::package::PLAYER_ENTITY_CAMERA,

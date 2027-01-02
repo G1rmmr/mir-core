@@ -1,4 +1,5 @@
 pub mod diagnostics;
+mod regions;
 use mir_editor_core::Editor;
 use mir_engine::{ComponentDefinition, Project, ProjectSettings, SystemDefinition};
 use serde::{Deserialize, Serialize};
@@ -152,6 +153,7 @@ pub struct ProjectSession {
     /// draft conflicts with the files: the session holds the files on disk and refuses to
     /// commit or save, which would replace the draft.
     recovery_conflict: bool,
+    worlds: BTreeMap<Uuid, crate::world_index::WorldIndex>,
     _lock: fs::File,
 }
 
@@ -1077,6 +1079,7 @@ impl ProjectSession {
             recovered: false,
             migrated_from: None,
             recovery_conflict: false,
+            worlds: BTreeMap::new(),
             _lock: lock,
             asset_history: BTreeMap::new(),
         };
@@ -1132,6 +1135,7 @@ impl ProjectSession {
                 (project, 0, baseline)
             }
         };
+        let worlds = regions::load(&root, &project, has_pending)?;
         let mut editor = Editor::new(project)?;
         editor.revision = revision;
         let recovery = confined(&root, ".mir/recovery/session.json", false)?;
@@ -1155,6 +1159,7 @@ impl ProjectSession {
                     recovered: false,
                     migrated_from: disk_version.filter(|&v| v < mir_engine::SCHEMA_VERSION),
                     recovery_conflict: true,
+                    worlds,
                     _lock: lock,
                     asset_history: BTreeMap::new(),
                 });
@@ -1175,6 +1180,7 @@ impl ProjectSession {
             editor,
             baseline,
             recovered,
+            worlds,
             migrated_from: disk_version.filter(|&v| v < mir_engine::SCHEMA_VERSION),
             recovery_conflict: false,
             _lock: lock,
@@ -1319,6 +1325,11 @@ impl ProjectSession {
                     return Err(format!("External file changed during save: {relative}"));
                 }
                 atomic_write(&path, bytes)?;
+            }
+        }
+        for scene in std::iter::once(&project.scene).chain(&project.flow.scenes) {
+            if let Some(world) = self.worlds.get_mut(&scene.id) {
+                world.save_scene(scene)?;
             }
         }
         update_dropped_files(&self.root, &dropped, &journal)?;

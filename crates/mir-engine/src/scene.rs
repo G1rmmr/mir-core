@@ -1275,6 +1275,9 @@ pub struct Scene {
     /// Frame clips that animate tiles, keyed by tile texture ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tile_clips: BTreeMap<Uuid, crate::authoring::FrameClip>,
+    /// Independent frame clips linked to definitions by stable ID.
+    #[serde(default, skip_serializing_if = "crate::tile_animation::TileAnimations::is_empty")]
+    pub tile_animations: crate::tile_animation::TileAnimations,
     /// Camera that follows the player; zoom 0.2 to 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_camera: Option<crate::camera::PlayerCamera2D>,
@@ -2728,6 +2731,7 @@ impl Project {
                 smooth_sprites: false,
                 folders: Default::default(),
                 tile_clips: Default::default(),
+                tile_animations: Default::default(),
                 player_camera: None,
                 monochrome_materials: false,
                 graphics: Default::default(),
@@ -3007,6 +3011,7 @@ impl Project {
                 return Err(format!("{} / {}: viewport texture needs a world sprite or HUD panel without a PNG, material, animation, slicing, repeat, emitter, special shading or persistence", self.scene.name, entity.name));
             }
         }
+        self.scene.tile_animations.validate_catalog(self)?;
         self.validate_texture_regions(catalog)?;
         for (id, clip) in &self.scene.tile_clips {
             if !self.textures.contains_key(id) {
@@ -3422,13 +3427,15 @@ impl Project {
             {
                 return Err("Invalid visual size or color".into());
             }
+            let v2 = self.settings.physics.version == PhysicsVersion::V2;
             if let Some(v) = &e.visual {
                 if matches!(v.shape, Shape::VectorPath { .. })
-                    && (e.body.is_some() || e.emitter.is_some() || v.material.is_some()
+                    && ((e.body.is_some() && !(v2 && e.collider.is_some()))
+                        || e.emitter.is_some() || v.material.is_some()
                         || v.texture.is_some() || v.viewport_texture.is_some() || e.ui.is_some()
                         || e.water.is_some() || e.disc_material)
                 {
-                    return Err(format!("{}: vector paths require a plain world visual without a body, emitter or sprite material", e.name));
+                    return Err(format!("{}: vector paths require a plain world visual, and bodies need an explicit physics v2 collider", e.name));
                 }
                 v.shape.validate_geometry().map_err(|error| format!("{}: {error}", e.name))?;
                 if v.shape.is_planar_primitive() && (v.animation.is_some() || v.region.is_some()
@@ -3491,7 +3498,6 @@ impl Project {
                     return Err("Goal rules need a visual actor, another visible target and an optional UI label".into());
                 }
             }
-            let v2 = self.settings.physics.version == PhysicsVersion::V2;
             if let Some(controller) = &e.player_controller {
                 if controller.pad_slot.is_some_and(|slot| usize::from(slot) >= crate::input::PAD_SLOTS) {
                     return Err(format!(

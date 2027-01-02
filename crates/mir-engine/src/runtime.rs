@@ -491,6 +491,7 @@ pub struct Runtime {
     platformers: SparseSet<PlatformState>,
     goals: SparseSet<GoalState>,
     authored: Scene,
+    tile_bindings: Vec<Option<crate::tile_animation::TileDefinition>>,
     particle_ids: Vec<Uuid>,
     particle_pools: Vec<(usize, particle_pool::ParticlePool)>,
     switches: BTreeMap<Uuid, crate::effects::GraphicsEffect>,
@@ -1217,6 +1218,7 @@ impl Runtime {
                     .filter(|e| e.goal_rule().is_some())
                     .count(),
             ),
+            tile_bindings: project.scene.tile_animations.bindings(&project.scene.tiles),
             authored: {
                 let mut scene = project.scene.clone();
                 scene.entities.extend(spawn_rows.iter().cloned());
@@ -2183,10 +2185,18 @@ impl Runtime {
         } else {
             0.
         };
-        for (tile, original) in scene.tiles.iter_mut().zip(&self.authored.tiles) {
+        for (index, (tile, original)) in scene.tiles.iter_mut().zip(&self.authored.tiles).enumerate() {
             tile.texture = original.texture;
             tile.region = original.region;
-            if let Some(clip) = tile.texture.and_then(|id| scene.tile_clips.get(&id)) {
+            if let Some(Some(definition)) = self.tile_bindings.get(index) {
+                if let Some(frame) = definition.clip
+                    .and_then(|clip| self.authored.tile_animations.clips.get(&clip))
+                    .and_then(|clip| clip.frame(self.elapsed, definition.appearance))
+                {
+                    tile.texture = Some(frame.texture);
+                    tile.region = frame.region;
+                }
+            } else if let Some(clip) = tile.texture.and_then(|id| scene.tile_clips.get(&id)) {
                 tile.texture = clip.frame(self.elapsed);
                 if tile.texture.is_none() {
                     tile.region = None;

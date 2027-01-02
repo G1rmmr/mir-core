@@ -178,7 +178,13 @@ impl Project {
         };
         if let Some(region) = tile.region {
             self.validate_region(region, id)?;
-            if let Some(clip) = self.scene.tile_clips.get(&id) {
+            let appearance = crate::tile_animation::TileAppearance {
+                texture: id,
+                region: Some(region),
+            };
+            if let Some(clip) = self.scene.tile_clips.get(&id)
+                && self.scene.tile_animations.definition(appearance).is_none()
+            {
                 for frame in clip.textures() {
                     self.validate_region(region, frame)?;
                 }
