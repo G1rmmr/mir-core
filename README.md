@@ -336,9 +336,9 @@ python3 scripts/compare_player_profiles.py target/trial/player-templates/player-
 
 This runs both executables and compares fixed-tick traces and the final 640×360
 RGBA frame. Renderer setup includes device creation and texture loading through
-the first GPU wait. Peak resident memory covers the entire process on macOS
-and Linux (requires `/usr/bin/time`) and is unavailable on Windows. Total bytes
-count the player and game data before packaging.
+the first GPU wait. The comparison records each player's peak resident memory
+with macOS time, GNU time on Linux, or the Windows process peak working set.
+Total bytes count the player and game data before packaging.
 
 The scripting API is in [docs/scripting/API.md](docs/scripting/API.md) (Korean for now).
 
