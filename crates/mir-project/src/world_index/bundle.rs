@@ -272,18 +272,7 @@ impl WorldIndex {
         if root == self.root {
             return Err("Use a separate build directory".into());
         }
-        let lock_path = confined(&root, "bundle.lock", false)?;
-        if lock_path != root.join("bundle.lock") {
-            return Err("Invalid build lock".into());
-        }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| e.to_string())?;
+        let _lock = generations::WriterLock::acquire(&root, "bundle.lock")?;
         let mut manifest = Manifest {
             version: 1,
             world: self.world_id(),

@@ -10,6 +10,32 @@ fn local_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+// Lock a stable file because the index inode is replaced on commit. A
+// concurrently spawned process can briefly inherit the descriptor. Release
+// the lock explicitly on every return, even while a duplicate is open.
+pub(super) struct WriterLock(fs::File);
+
+impl WriterLock {
+    pub(super) fn acquire(root: &Path, name: &str) -> Result<Self, String> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(local_path(root, name)?)
+            .map_err(|e| e.to_string())?;
+        file.try_lock()
+            .map_err(|e| format!("Cannot lock {name}: {e}"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl WorldIndex {
     /// Read the index which was current immediately before the last save.
     /// A previous snapshot is readable but cannot overwrite a newer revision.
@@ -74,16 +100,7 @@ impl WorldIndex {
         scene: Option<&Scene>,
         mut after_write: impl FnMut(usize),
     ) -> Result<usize, String> {
-        // Lock a stable file: the index inode itself is replaced on commit.
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(local_path(&self.root, "world.lock")?)
-            .map_err(|e| e.to_string())?;
-        lock.try_lock()
-            .map_err(|e| format!("World is being saved: {e}"))?;
+        let _lock = WriterLock::acquire(&self.root, "world.lock")?;
         let baseline = encode(&self.index, INDEX_LIMIT)?;
         let check_current = || -> Result<(), String> {
             let disk: IndexFile = read_json(&self.root, INDEX_NAME, INDEX_LIMIT)?;
@@ -184,6 +201,18 @@ mod tests {
     use super::*;
     use mir_editor_core::{Edit, Editor, Transaction};
     use mir_engine::{Project, tilemap};
+
+    #[test]
+    fn writer_excludes_competitors_but_releases_with_a_descriptor_still_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lock = WriterLock::acquire(&root, "world.lock").unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(WriterLock::acquire(&root, "world.lock").is_err());
+        drop(lock);
+        let _next = WriterLock::acquire(&root, "world.lock").unwrap();
+        drop(inherited);
+    }
 
     fn tile(x: i16) -> Tile {
         Tile {
