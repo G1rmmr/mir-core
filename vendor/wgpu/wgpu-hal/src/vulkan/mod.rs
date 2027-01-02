@@ -896,7 +896,8 @@ impl crate::DynBindGroup for BindGroup {}
 /// Miscellaneous allocation recycling pool for `CommandAllocator`.
 #[derive(Default)]
 struct Temp {
-    marker: Vec<u8>,
+    // Keep short pass labels and their trailing NUL inline, including on first use.
+    marker: smallvec::SmallVec<[u8; 64]>,
     buffer_barriers: smallvec::SmallVec<[vk::BufferMemoryBarrier<'static>; 32]>,
     image_barriers: smallvec::SmallVec<[vk::ImageMemoryBarrier<'static>; 32]>,
 }
@@ -914,6 +915,19 @@ impl Temp {
         self.marker.push(0);
         unsafe { CStr::from_bytes_with_nul_unchecked(&self.marker) }
     }
+}
+
+#[test]
+fn debug_marker_storage_preserves_labels_across_the_inline_boundary() {
+    let mut temp = Temp::default();
+    for name in ["", "점수 42", &"a".repeat(63)] {
+        assert_eq!(temp.make_c_str(name).to_bytes(), name.as_bytes());
+        assert!(!temp.marker.spilled());
+    }
+    let long = "b".repeat(64);
+    assert_eq!(temp.make_c_str(&long).to_bytes(), long.as_bytes());
+    assert!(temp.marker.spilled());
+    assert_eq!(temp.make_c_str("next").to_bytes(), b"next");
 }
 
 pub struct CommandEncoder {

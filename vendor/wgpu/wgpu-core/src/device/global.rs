@@ -1949,6 +1949,15 @@ impl Global {
         Some(error)
     }
 
+    /// Include reachable passes even when deployment cannot draw a streamed scene.
+    #[cfg(windows)]
+    pub fn device_expect_frame_passes(&self, device_id: DeviceId, passes: usize) {
+        let device = self.hub.devices.get(device_id);
+        if device.backend() == wgt::Backend::Dx12 {
+            device.command_allocator.expect_dx12_passes(passes);
+        }
+    }
+
     /// Size reusable host and upload storage while a windowed application loads.
     pub fn device_reserve_frame_resources(
         &self,
@@ -1963,6 +1972,17 @@ impl Global {
         let draws = draws.min(16_384);
         let writes = uploads.len().min(super::MAX_FRAME_UPLOADS);
         let queue = device.get_queue().ok_or(DeviceError::Lost)?;
+        // The first drawable can need a fresh texture ID after deployment
+        // fills the registry with resident resources. Reserve slots only,
+        // without creating textures or consuming any IDs.
+        self.hub.textures.write().map.reserve(frames);
+        // A drawable can also take a fresh tracker index. Size every idle
+        // scope, including the submission scope used by copy-only frames.
+        let texture_slots = device.tracker_indices.textures.size() + frames;
+        for (_, textures) in device.usage_scopes.lock().iter_mut() {
+            textures.set_size(texture_slots);
+            textures.clear();
+        }
         let native_lists = device.command_allocator.frame_recordings();
         queue.pending_writes.lock().reserve(writes, native_lists)?;
         device

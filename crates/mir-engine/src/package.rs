@@ -1,7 +1,7 @@
 //! Portable Windows game packages: a native player followed by a bounded project payload.
 //!
 //! The footer checksum detects damaged copies; it is not a signature or trust boundary.
-use crate::Project;
+use crate::{Project, effects::GraphicsEffect};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,20 +99,124 @@ pub fn visit_scene_sound_paths<'a>(project: &Project, scene: &'a crate::Scene, m
     });
 }
 
-/// Name the first authored scene, prefab or compiled script requiring camera effects.
-fn camera_effects_source(project: &Project) -> Option<(&'static str, &str)> {
+enum EffectOwner<'a> {
+    Scene(&'a crate::Scene),
+    Prefab(&'a crate::Prefab),
+    Script(&'a str),
+}
+
+impl std::fmt::Display for EffectOwner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scene(scene) => write!(f, "Scene '{}'", scene.name),
+            Self::Prefab(prefab) => write!(f, "Prefab '{}'", prefab.name),
+            Self::Script(path) => write!(f, "Script '{path}'"),
+        }
+    }
+}
+
+/// Where the first requirement for a post-processing player comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostFxSource {
+    /// A scene that uses an effect or can enable it during play.
+    Scene {
+        /// Stable identifier of the scene.
+        id: Uuid,
+        /// Scene name at the time the requirement was detected.
+        name: String,
+    },
+    /// A spawnable prefab whose entities can activate an effect.
+    Prefab {
+        /// Stable identifier of the prefab.
+        id: Uuid,
+        /// Prefab name at the time the requirement was detected.
+        name: String,
+    },
+    /// A compiled script that imports a camera effect function.
+    Script {
+        /// Project script path associated with the import.
+        path: String,
+    },
+}
+
+impl PostFxSource {
+    /// Includes effects that start disabled but can be enabled by a cue or button.
+    /// For script imports, use the compiled project.
+    pub fn first(project: &Project) -> Option<Self> {
+        post_fx_requirement(project).map(|(source, _)| match source {
+            EffectOwner::Scene(scene) => Self::Scene { id: scene.id, name: scene.name.clone() },
+            EffectOwner::Prefab(prefab) => Self::Prefab { id: prefab.id, name: prefab.name.clone() },
+            EffectOwner::Script(path) => Self::Script { path: path.to_owned() },
+        })
+    }
+}
+
+/// Find the first authored scene, spawnable prefab or compiled script requiring camera effects.
+fn camera_effects_source(project: &Project) -> Option<EffectOwner<'_>> {
     let active = |entities: &[crate::Entity]| entities.iter().any(|entity| {
         entity.camera.is_some_and(|camera| !camera.effects.is_neutral())
     });
     if let Some(scene) = project.scenes().find(|scene| active(&scene.entities)) {
-        return Some(("Scene", &scene.name));
+        return Some(EffectOwner::Scene(scene));
     }
-    if let Some(prefab) = project.prefabs.values().find(|prefab| active(&prefab.entities)) {
-        return Some(("Prefab", &prefab.name));
+    if let Some(prefab) = project.prefabs.values().find(|prefab| prefab.spawnable() && active(&prefab.entities)) {
+        return Some(EffectOwner::Prefab(prefab));
     }
-    project.rust_modules.iter().find(|(_, encoded)| {
-        STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes))
-    }).map(|(path, _)| ("Script", path.as_str()))
+    for (path, encoded) in &project.rust_modules {
+        if !STANDARD.decode(encoded).is_ok_and(|bytes| crate::script_vm::requires_camera_effects_host(&bytes)) {
+            continue;
+        }
+        let attached = |entity: &crate::Entity| entity.script.as_ref() == Some(path);
+        if let Some(prefab) = project.prefabs.values().find(|prefab| {
+            prefab.spawnable() && prefab.entities.iter().any(attached)
+        }) {
+            return Some(EffectOwner::Prefab(prefab));
+        }
+        if project.scenes().flat_map(|scene| &scene.entities).any(attached)
+            || project.systems.iter().any(|system| system.enabled && &system.script == path)
+        {
+            return Some(EffectOwner::Script(path));
+        }
+    }
+    None
+}
+
+fn entities_toggle_effect(entities: &[crate::Entity], effect: GraphicsEffect) -> bool {
+    entities.iter().any(|entity| entity.ui.as_ref().is_some_and(|ui| ui.toggle_effect == Some(effect)))
+}
+
+fn scene_enables_effect(scene: &crate::Scene, effect: GraphicsEffect) -> bool {
+    let mut graphics = scene.graphics;
+    *effect.switch(&mut graphics)
+        || scene.sequences.iter().flat_map(|sequence| &sequence.cues).any(|cue| {
+            matches!(cue.action, crate::direction::Action::Effect { effect: action, enabled: true } if action == effect)
+        })
+        || entities_toggle_effect(&scene.entities, effect)
+}
+
+fn toggleable_effect_source(project: &Project, effect: GraphicsEffect) -> Option<EffectOwner<'_>> {
+    project.scenes().find(|scene| scene_enables_effect(scene, effect)).map(EffectOwner::Scene)
+        .or_else(|| project.prefabs.values()
+            .find(|prefab| prefab.spawnable() && entities_toggle_effect(&prefab.entities, effect))
+            .map(EffectOwner::Prefab))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn any_toggleable_graphics_effect(project: &Project, effect: GraphicsEffect) -> bool {
+    toggleable_effect_source(project, effect).is_some()
+}
+
+fn post_fx_requirement(project: &Project) -> Option<(EffectOwner<'_>, &'static str)> {
+    if let Some(source) = camera_effects_source(project) {
+        return Some((source, "camera effects"));
+    }
+    if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
+        return Some((EffectOwner::Scene(scene), "authored post-processing"));
+    }
+    [GraphicsEffect::Bloom, GraphicsEffect::Aa]
+        .into_iter()
+        .find_map(|effect| toggleable_effect_source(project, effect))
+        .map(|source| (source, "Bloom or FXAA"))
 }
 
 /// Whether the project needs camera effect pipelines before its first frame.
@@ -133,35 +237,8 @@ pub struct PlayerProfile {
 impl PlayerProfile {
     /// Checks that every scene of `project` uses only features this player supports, naming the first offending scene in the error.
     pub fn check(self, project: &Project) -> Result<(), String> {
-        if !self.post_filters {
-            use crate::effects::GraphicsEffect::{Aa, Bloom};
-            if let Some((kind, name)) = camera_effects_source(project) {
-                return Err(format!("{kind} '{name}' requires camera effects. Use a player with post-fx enabled."));
-            }
-            if let Some(scene) = project.scenes().find(|scene| !scene.post_process.is_empty()) {
-                return Err(format!(
-                    "Scene '{}' requires authored post-processing. Use a player with post-fx enabled.",
-                    scene.name
-                ));
-            }
-            if let Some(scene) = project.scenes().find(|scene| {
-                scene.graphics.bloom
-                    || scene.graphics.aa
-                    || scene.sequences.iter().flat_map(|sequence| &sequence.cues).any(|cue| {
-                        matches!(cue.action, crate::direction::Action::Effect { effect: Bloom | Aa, enabled: true })
-                    })
-                    || scene.entities.iter().any(|entity| {
-                        entity
-                            .ui
-                            .as_ref()
-                            .is_some_and(|ui| matches!(ui.toggle_effect, Some(Bloom | Aa)))
-                    })
-            }) {
-                return Err(format!(
-                    "Scene '{}' requires Bloom or FXAA. Use a player with post-fx enabled.",
-                    scene.name
-                ));
-            }
+        if !self.post_filters && let Some((source, requirement)) = post_fx_requirement(project) {
+            return Err(format!("{source} requires {requirement}. Use a player with post-fx enabled."));
         }
         if !self.native_audio {
             let plays_sound = |entities: &[crate::Entity]| {
@@ -235,6 +312,15 @@ pub const PLAYER_TOUCH_INPUT: &str = "MIR_PLAYER_INPUT_SOURCES_3";
 pub const PLAYER_LOCAL_PAD_SLOTS: &str = "MIR_PLAYER_LOCAL_PAD_SLOTS_1";
 /// Player marker for project capacities above 4096 entities, 64 components or 64 systems.
 pub const PLAYER_SIZED_CAPACITY: &str = "MIR_PLAYER_SIZED_CAPACITY_1";
+/// The player understands the optional deployment pool plan.
+pub const PLAYER_POOL_PLAN: &str = "MIR_PLAYER_POOL_PLAN_1";
+
+/// Both halves of the web runtime must advertise the new package field.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn web_player_reads_pool_plan(wasm: &[u8], javascript: &[u8]) -> bool {
+    web_profile(wasm, javascript, PLAYER_POOL_PLAN, "pool_plan_profile")
+}
+
 /// Player marker for PNG game icons.
 pub const PLAYER_GAME_ICON_SLOTS: &str = "MIR_PLAYER_GAME_ICON_SLOTS_1";
 /// Player marker for sprite-derived tile grids on layers.
@@ -337,6 +423,8 @@ fn uses_vector_paths(project: &Project) -> bool {
 pub const PLAYER_TEXTURE_ATLAS: &str = "MIR_TEXTURE_ATLAS_1";
 /// Player marker for disk-backed tile archives that load PNGs on demand.
 pub const PLAYER_TILE_ARCHIVE: &str = "MIR_PLAYER_TILE_ARCHIVE_1";
+/// Native players that reserve GPU slots and stream verified RGBA planes.
+pub const PLAYER_TILE_PLANES: &str = "MIR_PLAYER_TILE_PLANES_2";
 /// Player marker for extended rigidbody properties and player controllers.
 pub const PLAYER_RIGIDBODY_CAPABILITY: &str = "MIR_PLAYER_RIGIDBODY2D_1";
 /// Game package format version this build writes. Older versions are upgraded when read
@@ -354,6 +442,9 @@ const FOOTER_BYTES: u64 = 32;
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct GamePackage {
     package_version: u32,
+    /// Older packages derive the same sizes from their project at load time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_plan: Option<crate::scene_graph::PoolPlan>,
     /// Project with animation assets baked into its scenes.
     pub project: Project,
     /// Base64 encoded PNGs, only in distribution packages, never editor history.
@@ -450,6 +541,7 @@ impl GamePackage {
     fn with_baked_project(project: Project) -> Self {
         Self {
             package_version: PACKAGE_VERSION,
+            pool_plan: None,
             project,
             textures: BTreeMap::new(),
             sounds: BTreeMap::new(),
@@ -521,7 +613,20 @@ impl GamePackage {
         decode_ui_fonts(&self.project.settings.ui_fonts, &self.ui_fonts)
     }
 
+    /// Include a checked layout for players that support pool metadata.
+    pub fn record_pool_plan(&mut self) -> Result<(), String> {
+        self.project.validate()?;
+        self.pool_plan = Some(crate::scene_graph::PoolPlan::for_deployment(&self.project)?);
+        Ok(())
+    }
+
+    /// Pool reservations recorded by a compatible exporter, absent in legacy and preview packages.
+    pub fn pool_plan(&self) -> Option<&crate::scene_graph::PoolPlan> {
+        self.pool_plan.as_ref()
+    }
+
     fn has_assets(&self) -> bool {
+        self.pool_plan.is_some() ||
         !self.textures.is_empty() || !self.sounds.is_empty() || !self.ui_fonts.is_empty() || !self.atlas.is_empty()
     }
     /// Maximum size of the JSON written by [Self::to_json] for this package.
@@ -546,6 +651,11 @@ impl GamePackage {
             return Err("Unsupported game package version".into());
         }
         self.project.validate()?;
+        if let Some(plan) = &self.pool_plan
+            && *plan != crate::scene_graph::PoolPlan::for_deployment(&self.project)?
+        {
+            return Err("Package pool plan does not match project. Rebuild from source.".into());
+        }
         self.ui_font_bytes()?;
         crate::ui_msdf::validate_pages(&self.ui_msdf, self.project.settings.ui_fonts.len())?;
         for path in self.project.scripts.keys().filter(|p| p.ends_with(".rs")) {
@@ -756,13 +866,14 @@ pub fn decode_ui_fonts(paths: &[String], assets: &BTreeMap<String, String>) -> R
 
 /// Build native bundle data when the player understands disk-backed tile resources.
 pub fn native_tile_data(template: &[u8], game: &GamePackage) -> Result<Option<Vec<u8>>, String> {
-    if !template
+    let planes = template.windows(PLAYER_TILE_PLANES.len()).any(|part| part == PLAYER_TILE_PLANES.as_bytes());
+    if !planes && !template
         .windows(PLAYER_TILE_ARCHIVE.len())
         .any(|part| part == PLAYER_TILE_ARCHIVE.as_bytes())
     {
         return Ok(None);
     }
-    tile_archive::encode(game)
+    tile_archive::encode(game, planes)
 }
 
 /// Open an embedded game while keeping its archived tile PNGs on disk until requested.
@@ -855,6 +966,8 @@ fn script_with_imports(project: &Project, matches: impl Fn(&[u8]) -> bool) -> Op
             .then_some(path.as_str())
     })
 }
+
+pub use crate::script_vm::script_host_imports;
 
 /// Whether a compiled script may assign any project texture to another entity's field.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1020,7 +1133,7 @@ pub fn check_web_player_features(
     {
         return Err(format!("Camera framing requires {PLAYER_CAMERA_FRAMING}. Rebuild the browser player with matching JavaScript and Wasm files."));
     }
-    if let Some((kind, name)) = camera_effects_source(project)
+    if let Some(source) = camera_effects_source(project)
         && !web_profile(
             wasm,
             javascript,
@@ -1029,7 +1142,7 @@ pub fn check_web_player_features(
         )
     {
         return Err(format!(
-            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."
+            "{source} requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the browser player with matching JavaScript and Wasm files."
         ));
     }
     if any_visual(project, |visual| matches!(visual.material_program, Some(crate::material::MaterialProgram::WgslV2 { .. })))
@@ -1182,7 +1295,7 @@ fn uses_scene_world_targets(project: &Project) -> bool {
         };
         let command_target = |command| match command {
             Command::ApplyForce { entity, .. } | Command::ApplyImpulse { entity, .. } => Some(entity),
-            Command::SpawnPrefab { anchor, .. } => anchor,
+            Command::SpawnPrefab { anchor, .. } | Command::SpawnPaidBatch { anchor, .. } => anchor,
             Command::StartTimer { target, .. } | Command::CancelTimer { target, .. } => target,
             _ => None,
         };
@@ -1273,11 +1386,11 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
             "Rebuild the player template to read package version {PACKAGE_VERSION}"
         ));
     }
-    if let Some((kind, name)) = camera_effects_source(project)
+    if let Some(source) = camera_effects_source(project)
         && !includes(PLAYER_CAMERA_EFFECTS)
     {
         return Err(format!(
-            "{kind} '{name}' requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."
+            "{source} requires camera effects ({PLAYER_CAMERA_EFFECTS}). Rebuild the player template."
         ));
     }
     if any_visual(project, |visual| visual.viewport_texture.is_some()) && !includes(PLAYER_VIEWPORT_TEXTURE) {
@@ -1873,6 +1986,33 @@ pub fn check_player_features(template: &[u8], project: &Project) -> Result<(), S
     Ok(())
 }
 
+/// Validate the Windows template before writing or replacing a game.
+/// New SDK profiles require the x86-64 PE32+ executable header.
+pub fn check_windows_player_template(template: &[u8], require_x64: bool) -> Result<(), String> {
+    if template.len() < 64 || &template[..2] != b"MZ" {
+        return Err("Player template is not a Windows executable".into());
+    }
+    let pe_offset = u32::from_le_bytes(template[60..64].try_into().unwrap()) as usize;
+    if template.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
+        return Err("Player template has no valid PE header".into());
+    }
+    if require_x64
+        && (template.get(pe_offset + 4..pe_offset + 6) != Some(&[0x64, 0x86])
+            || template.get(pe_offset + 24..pe_offset + 26) != Some(&[0x0b, 0x02])
+            || template.get(pe_offset + 22).is_none_or(|flags| flags & 0x02 == 0)
+            || template.get(pe_offset + 23).is_none_or(|flags| flags & 0x20 != 0))
+    {
+        return Err("The SDK requires a Windows x64 executable player".into());
+    }
+    if pe_certificate::certificate_start(&mut std::io::Cursor::new(template), template.len() as u64)?.is_some() {
+        return Err("Use an unsigned player template and sign the finished game executable".into());
+    }
+    if read_embedded(&mut std::io::Cursor::new(template))?.is_some() {
+        return Err("Player template already contains a game".into());
+    }
+    Ok(())
+}
+
 /// Appends a validated game to an unsigned Windows PE player template, as a tile archive when the player supports it, otherwise as JSON with a checksummed footer.
 pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, String> {
     game.validate()?;
@@ -1885,20 +2025,8 @@ pub fn windows_game(template: &[u8], game: &GamePackage) -> Result<Vec<u8>, Stri
             "Player template does not support PNG assets. Rebuild the player template.".into(),
         );
     }
-    if template.len() < 64 || &template[..2] != b"MZ" {
-        return Err("Player template is not a Windows executable".into());
-    }
-    let pe_offset = u32::from_le_bytes(template[60..64].try_into().unwrap()) as usize;
-    if template.get(pe_offset..pe_offset.saturating_add(4)) != Some(b"PE\0\0") {
-        return Err("Player template has no valid PE header".into());
-    }
-    if pe_certificate::certificate_start(&mut std::io::Cursor::new(template), template.len() as u64)?.is_some() {
-        return Err("Use an unsigned player template and sign the finished game executable".into());
-    }
+    check_windows_player_template(template, false)?;
     check_player_features(template, &game.project)?;
-    if read_embedded(&mut std::io::Cursor::new(template))?.is_some() {
-        return Err("Player template already contains a game".into());
-    }
     if let Some(archive) = native_tile_data(template, game)? {
         let mut result = Vec::with_capacity(template.len() + archive.len());
         result.extend_from_slice(template);
@@ -1953,7 +2081,7 @@ fn payload_end(reader: &mut (impl Read + Seek)) -> Result<u64, String> {
             break;
         }
         let magic = &tail[split - 16..split];
-        if [MAGIC, MAGIC_V2, tile_archive::MAGIC].iter().any(|expected| magic == *expected) {
+        if [MAGIC, MAGIC_V2, tile_archive::MAGIC, tile_archive::PLANES].iter().any(|expected| magic == *expected) {
             return Ok(certificate - padding as u64);
         }
     }
@@ -1999,6 +2127,41 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn component_pool_checks_reserved_prefab_instances_without_changing_source_limits() {
+        let mut project = Project::new("Pool".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.components.insert("Health".into(), crate::ComponentDefinition {
+            fields: Default::default(),
+        });
+        let mut entity = crate::Entity::sprite("Unit", [0.; 3], [1.; 3], [1.; 4]);
+        entity.components.insert("Health".into(), Default::default());
+        let id = uuid::Uuid::from_u128(42);
+        project.prefabs.insert(id, crate::Prefab {
+            id, name: "Unit".into(), max_instances: 3, entities: vec![entity],
+        });
+        for limit in [None, Some(4), Some(3), Some(2)] {
+            project.settings.max_component_instances = limit.into_iter()
+                .map(|limit| ("Health".to_owned(), limit)).collect();
+            project.validate().unwrap();
+            let mut game = GamePackage::new(project.clone());
+            let result = game.record_pool_plan();
+            assert_eq!(game.project.settings.max_component_instances, project.settings.max_component_instances);
+            if limit == Some(2) {
+                assert!(result.unwrap_err().contains("Health needs 3 reserved instances"));
+                assert!(game.pool_plan().is_none());
+                // Even a matching serialized plan cannot bypass the limit.
+                game.pool_plan = Some(crate::scene_graph::PoolPlan::calculate(&game.project).unwrap());
+                assert!(game.validate_playback().unwrap_err().contains("configured 2"));
+            } else {
+                result.unwrap();
+                let reopened = GamePackage::from_json(&game.to_json().unwrap()).unwrap();
+                assert_eq!(reopened.pool_plan(), game.pool_plan());
+                assert_eq!(reopened.project.settings.max_component_instances, project.settings.max_component_instances);
+            }
+        }
+    }
+
+    #[test]
     fn released_game_formats_remain_readable() {
         let v1 = include_bytes!("../tests/fixtures/architecture-baseline/game-v1.footer");
         let game = read_game(&mut Cursor::new(v1)).unwrap().unwrap();
@@ -2024,17 +2187,183 @@ mod tests {
     }
 
     #[test]
+    fn package_capacity_checks_world_and_definition_limits() {
+        use crate::{ComponentDefinition, Entity, SystemDefinition};
+
+        let defaults = Project::new("Limits".into(), "empty").unwrap();
+        for mut project in [defaults.clone(), {
+            let mut explicit = defaults;
+            explicit.settings.max_entities = 4;
+            explicit.settings.max_components = 4;
+            explicit.settings.max_systems = 4;
+            explicit
+        }] {
+            let (entities, components, systems) = (
+                project.settings.max_entities,
+                project.settings.max_components,
+                project.settings.max_systems,
+            );
+            let path = "scripts/system.rs";
+            project
+                .scripts
+                .insert(path.into(), "// system script".into());
+            for offset in [-1isize, 0, 1] {
+                let entities = entities.saturating_add_signed(offset);
+                let components = components.saturating_add_signed(offset);
+                let systems = systems.saturating_add_signed(offset);
+                project.scene.entities = (0..entities)
+                    .map(|_| Entity::empty("Slot", [0.; 3]))
+                    .collect();
+                project.components = (0..components)
+                    .map(|i| {
+                        (
+                            format!("Type{i}"),
+                            ComponentDefinition {
+                                fields: Default::default(),
+                            },
+                        )
+                    })
+                    .collect();
+                project.systems = (0..systems)
+                    .map(|i| SystemDefinition {
+                        name: format!("System{i}"),
+                        script: path.into(),
+                        query: vec!["Type0".into()],
+                        enabled: false,
+                        while_paused: false,
+                    })
+                    .collect();
+                if offset <= 0 {
+                    let mut game = GamePackage::new(project.clone());
+                    game.record_pool_plan().unwrap();
+                    let plan = game.pool_plan().unwrap();
+                    assert_eq!(plan.peak_entity_slots, entities);
+                    assert_eq!(plan.component_definitions, components);
+                    assert_eq!(plan.system_definitions, systems);
+                    assert_eq!(plan.system_instances_per_world, 0);
+                    continue;
+                }
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(error.contains("Entity capacity exceeded"), "{error}");
+                project.scene.entities.pop();
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(
+                    error.contains("Custom component/system capacity exceeded"),
+                    "{error}"
+                );
+                project
+                    .components
+                    .remove(&format!("Type{}", components - 1));
+                let error = GamePackage::new(project.clone())
+                    .record_pool_plan()
+                    .unwrap_err();
+                assert!(
+                    error.contains("Custom component/system capacity exceeded"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn package_capacity_checks_independent_prefab_row_and_script_limits() {
+        use crate::prefab::{MAX_PREFAB_INSTANCES, MAX_SPAWN_ROWS, MAX_SPAWN_SCRIPTS};
+
+        for (limit, error_unit, script) in [
+            (MAX_SPAWN_ROWS, "entity rows", None),
+            (
+                MAX_SPAWN_SCRIPTS,
+                "script instances",
+                Some("scripts/idle.rs"),
+            ),
+        ] {
+            let mut project = Project::new("Prefab limits".into(), "empty").unwrap();
+            if let Some(path) = script {
+                project
+                    .scripts
+                    .insert(path.into(), "// entity script".into());
+            }
+            for delta in [-1isize, 0, 1] {
+                let requested = limit.saturating_add_signed(delta);
+                project.prefabs.clear();
+                let max = usize::from(MAX_PREFAB_INSTANCES);
+                for (i, start) in (0..requested).step_by(max).enumerate() {
+                    let id = Uuid::new_v4();
+                    let mut node = crate::Entity::empty("Unit", [0.; 3]);
+                    node.script = script.map(str::to_owned);
+                    project.prefabs.insert(
+                        id,
+                        crate::Prefab {
+                            id,
+                            name: format!("Unit{i}"),
+                            entities: vec![node],
+                            max_instances: (requested - start).min(max) as u16,
+                        },
+                    );
+                }
+                let mut game = GamePackage::new(project.clone());
+                let result = game.record_pool_plan();
+                if delta <= 0 {
+                    result.unwrap();
+                    let pools = &game.pool_plan().unwrap().scenes[&project.scene.id];
+                    assert_eq!(pools.world_rows(), requested);
+                    assert_eq!(
+                        pools.entity_scripts,
+                        if script.is_some() { requested } else { 0 }
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(&format!(
+                            "reserve {requested} {error_unit}; the limit is {limit}"
+                        )),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn template_rejects_a_project_above_its_explicit_build_limits() {
         let mut project = Project::new("Export".into(), "empty").unwrap();
-        project.settings.max_entities = 1025;
-        assert!(
-            check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project)
-                .unwrap_err()
-                .contains("MIR_MAX_ENTITIES=1024")
-        );
-        project.settings.max_entities = 1024;
-        check_player_features(&v4(b"native MIR_CAPACITY_V1(1024,0,0)"), &project).unwrap();
+        let template = v4(b"native MIR_CAPACITY_V1(4096,64,64)");
+        for (name, limit, field) in [
+            (
+                "MIR_MAX_ENTITIES",
+                4096,
+                (|p: &mut Project| &mut p.settings.max_entities) as fn(&mut Project) -> &mut usize,
+            ),
+            ("MIR_MAX_COMPONENTS", 64, |p: &mut Project| {
+                &mut p.settings.max_components
+            }),
+            ("MIR_MAX_SYSTEMS", 64, |p: &mut Project| {
+                &mut p.settings.max_systems
+            }),
+        ] {
+            project.settings.max_entities = 4096;
+            project.settings.max_components = 64;
+            project.settings.max_systems = 64;
+            for requested in [limit - 1, limit, limit + 1] {
+                *field(&mut project) = requested;
+                let result = check_player_features(&template, &project);
+                if requested <= limit {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(&format!("{name}={limit}, project requests {requested}")),
+                        "{error}"
+                    );
+                }
+            }
+        }
     }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn msdf_exports_reject_stale_player_templates() {
@@ -2682,6 +3011,9 @@ mod tests {
         let module = wat::parse_str(r#"(module
             (import "mir_v2" "camera_set_effects" (func (param i64 i64 f32 f32 f32 f32 i32))))"#).unwrap();
         project.rust_modules.insert("scripts/camera.rs".into(), STANDARD.encode(module));
+        let mut scripted = crate::Entity::empty("Effect script", [0.; 3]);
+        scripted.script = Some("scripts/camera.rs".into());
+        project.scene.entities.push(scripted);
         assert!(check_player_features(&legacy, &project).unwrap_err().contains(PLAYER_CAMERA_EFFECTS));
         check_player_features(&current, &project).unwrap();
         assert!(PlayerProfile { post_filters: false, native_audio: false }.check(&project)
@@ -2691,6 +3023,8 @@ mod tests {
             b"export function camera_effects_profile(){}",
             b"",
         );
+        project.scene.entities.clear();
+        check_player_features(&legacy, &project).unwrap();
         project.rust_modules.clear();
         let mut camera = crate::Entity::empty("Camera", [0.; 3]);
         camera.camera = Some(crate::camera::Camera2D { effects: crate::camera::CameraEffects {

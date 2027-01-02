@@ -9,7 +9,15 @@ mod visibility;
 mod vector;
 mod bindless;
 mod control_texture;
+#[cfg(not(target_arch = "wasm32"))]
+mod caption_hints;
+#[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+mod first_draw;
 mod solid_frame;
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+mod motion;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64", feature = "render-allocation-audit"))]
+mod motion_tests;
 #[cfg(feature = "render-allocation-audit")]
 pub mod allocation_probe;
 
@@ -145,6 +153,7 @@ struct RenderSurface {
 }
 
 struct DeviceRenderOptions {
+    windowed: bool,
     timing: TimingMode,
     enable_visibility: bool,
     distance_field_supported: bool,
@@ -156,6 +165,12 @@ struct DeviceRenderOptions {
 /// Largest single write of quads, the size the vendored wgpu still serves from its
 /// reserved upload pool.
 const UPLOAD_CHUNK: usize = 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn direct_tile_upload(backend: wgpu::Backend) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && backend == wgpu::Backend::Metal
+}
+
 /// Quad chunks [`Renderer::prepare_deployment`] reserves; see there.
 #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
 const MAX_QUAD_CHUNKS: usize = 4;
@@ -245,6 +260,8 @@ struct TextureBinding<'a> {
 
 #[derive(Clone)]
 struct GpuTexture {
+    #[cfg(not(target_arch = "wasm32"))]
+    storage: wgpu::Texture,
     quality: Option<Box<sprite_quality::Filtered>>,
     view: wgpu::TextureView,
     parameter_view: wgpu::TextureView,
@@ -446,6 +463,11 @@ struct OverlayPipelines {
     hud_depth_reset: Option<wgpu::RenderPipeline>,
 }
 
+fn inline_desktop_controls(backend: wgpu::Backend) -> bool {
+    (cfg!(windows) && backend == wgpu::Backend::Dx12)
+        || (cfg!(any(windows, target_os = "linux")) && backend == wgpu::Backend::Vulkan)
+}
+
 impl OverlayPipelines {
     fn new(
         device: &wgpu::Device,
@@ -458,7 +480,8 @@ impl OverlayPipelines {
             label: Some("Scanlines"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal).then(|| {
+        let hud_depth_reset = (adapter_backend == wgpu::Backend::Metal
+            || inline_desktop_controls(adapter_backend)).then(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Reset depth for game controls"),
                 layout,
@@ -565,6 +588,87 @@ pub struct UiMsdfStats {
     pub caption_uploads: u64,
 }
 
+/// Native players may retain the last frame on a failed tile read without
+/// restarting a healthy graphics device or formatting a message every tick.
+#[derive(Debug)]
+pub enum FrameError {
+    /// Tile identifier and static cause of a deferred streaming failure.
+    Tile(Uuid, &'static str),
+    /// An error from the rendering backend.
+    Renderer(String),
+}
+
+impl From<String> for FrameError {
+    fn from(error: String) -> Self { Self::Renderer(error) }
+}
+
+impl From<&'static str> for FrameError {
+    fn from(error: &'static str) -> Self { Self::Renderer(error.to_owned()) }
+}
+
+impl FrameError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Tile(id, message) => format!("{message}: {id}"),
+            Self::Renderer(error) => error,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct OffscreenDraw {
+    quads: u32,
+    world_end: u32,
+    binding: Option<(DrawStyle, wgpu::BindGroup)>,
+}
+
+// A caption can change pixels even when every vertex is identical.
+// Keep the actual bind group and the exact inputs used for the prepared pass.
+struct CaptionFrame {
+    image: FrameImage,
+    draw: OffscreenDraw,
+    geometry: Vec<Quad>,
+    camera: [f32; 16],
+    lamps: [[f32; 4]; MAX_LIGHT_LIMIT * 3 + 2],
+    stats: FrameStats,
+}
+
+impl OffscreenDraw {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_batches(
+        batches: &[(std::ops::Range<u32>, DrawStyle)],
+        controls: &BTreeMap<Uuid, control_texture::ControlTextures>,
+        textures: &BTreeMap<Uuid, GpuTexture>,
+        smooth: bool,
+        quads: u32,
+    ) -> Option<Self> {
+        // Restrict reuse to plain geometry and at most one immutable sprite or control
+        // texture. A different caption can have identical vertices and UUID.
+        let (world_end, rest) = match batches {
+            [(range, style), rest @ ..] if *style == DrawStyle::default() => (range.end, rest),
+            _ => (0, batches),
+        };
+        let binding = match rest {
+            [] if world_end == quads => None,
+            [(range, style)] if range.start == world_end && range.end == quads
+                && style.material.is_none() => {
+                let group = match style.texture? {
+                    TextureSource::Control(id) => &controls.get(&id)?.active().bind_group,
+                    TextureSource::Asset(id) => {
+                        let texture = textures.get(&id)?;
+                        if smooth { texture.smooth_bind_group.as_ref().unwrap_or(&texture.bind_group) }
+                        else { &texture.bind_group }
+                    }
+                    _ => return None,
+                };
+                Some((*style, group.clone()))
+            }
+            _ => return None,
+        };
+        Some(Self { quads, world_end, binding })
+    }
+}
+
 /// wgpu renderer that draws scenes to a window surface or an offscreen texture.
 pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
@@ -590,6 +694,17 @@ pub struct Renderer {
     solid_rasterizer_verified: bool,
     presented_solid_frame: Option<solid_frame::SolidFrame>,
     retained_solid_frames: u64,
+    retained_offscreen_frames: u64,
+    // The vertex and uniform bytes are compared against the existing upload
+    // mirrors. Keep the remaining draw identity, including the actual UI raster.
+    offscreen_draw: Option<OffscreenDraw>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+    motion: Option<Vec<(Uuid, motion::Plane)>>,
+    #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+    first_draws: first_draw::Deployment,
+    moving_frames: u64,
+    caption_frames: Vec<CaptionFrame>,
+    caption_output: Option<wgpu::Texture>,
     metal4_uncertain_coverage_frames: u64,
     repeated_frames: u64,
     game_submissions: Option<[Option<wgpu::SubmissionIndex>; 2]>,
@@ -658,6 +773,8 @@ pub struct Renderer {
     tile_stream: Option<tile_stream::TileStream>,
     silhouettes: crate::effects::Silhouettes,
     controls: BTreeMap<Uuid, control_texture::ControlTextures>,
+    #[cfg(not(target_arch = "wasm32"))]
+    caption_hints: BTreeMap<Uuid, Vec<String>>,
     msdf_uploads: u64,
     ui_fonts: Option<crate::ui_raster::GameFonts>,
     draw: DrawList,
@@ -838,6 +955,15 @@ fn render_surface_configuration(
 }
 
 impl Renderer {
+    fn world_clear(monochrome: bool) -> wgpu::Color {
+        wgpu::Color {
+            r: if monochrome { 0.032 } else { 0.026 },
+            g: 0.032,
+            b: if monochrome { 0.032 } else { 0.045 },
+            a: 1.,
+        }
+    }
+
     /// True when the surface can replace queued frames without pacing the producer.
     pub fn uses_mailbox(&self) -> bool {
         self.surface.is_some() && self.config.present_mode == wgpu::PresentMode::Mailbox
@@ -1082,7 +1208,9 @@ impl Renderer {
         };
         if cfg!(all(feature = "zero-alloc", target_os = "macos", target_arch = "aarch64"))
             && adapter_backend == wgpu::Backend::Metal
-            && surface.is_some()
+            // Preserve the optional GPU visibility path for offscreen renders.
+            && (surface.is_some()
+                || !std::env::var_os("MIR_GPU_VISIBILITY").is_some_and(|value| value == "1"))
         {
             required_features |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }
@@ -1165,6 +1293,7 @@ impl Renderer {
                 return Err(format!("Cannot configure the rendering surface: {error}"));
             }
         }
+        let windowed = surface.is_some();
         Self::from_device(
             RenderSurface {
                 surface,
@@ -1175,7 +1304,7 @@ impl Renderer {
             queue,
             device_lost,
             (adapter_name, adapter_backend, sprite_views),
-            DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
+            DeviceRenderOptions { windowed, timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots },
             None,
         ).await
     }
@@ -1193,7 +1322,7 @@ impl Renderer {
         options: DeviceRenderOptions,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
-        let DeviceRenderOptions { timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
+        let DeviceRenderOptions { windowed, timing, enable_visibility, distance_field_supported, radiance_supported, bindless_requested, bindless_slots } = options;
         let _ = (timing, bindless_requested);
         #[cfg(all(windows, feature = "zero-alloc"))]
         if adapter_backend == wgpu::Backend::Dx12 {
@@ -1205,10 +1334,15 @@ impl Renderer {
         // state, but not a second set of compiled pipelines or a throwaway target.
         let offscreen = (surface.is_none() && previous.is_none())
             .then(|| Self::color_target(&device, &config));
+        let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let mut uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        if shared_quads {
+            uniform_usage |= wgpu::BufferUsages::MAP_WRITE;
+        }
         let camera = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera"),
             contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: uniform_usage,
         });
         let create_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Camera layout"),
@@ -1337,7 +1471,7 @@ impl Renderer {
         let lamp_data = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("2D lamp data"),
             contents: bytemuck::cast_slice(&[[0f32; 4]; MAX_LIGHT_LIMIT * 3 + 2]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: uniform_usage,
         });
         let create_lamp_layout = || device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Surface illumination"),
@@ -1434,7 +1568,6 @@ impl Renderer {
             (primitives, overlays)
         };
         let capacity = 1;
-        let shared_quads = required_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let visibility = if let Some(old) = previous {
             old.visibility.as_ref().map(visibility::Visibility::without_buffers)
         } else if enable_visibility {
@@ -1451,7 +1584,7 @@ impl Renderer {
         };
         let quad_bytes = (capacity * std::mem::size_of::<Quad>()) as u64;
         let quads = Self::create_quad_buffer(&device, quad_bytes, shared_quads, visibility.is_some());
-        let alternate_quads = shared_quads.then(|| Self::create_quad_buffer(&device, quad_bytes, true, false));
+        let alternate_quads = (shared_quads && windowed).then(|| Self::create_quad_buffer(&device, quad_bytes, true, false));
         let depth = Self::make_depth(&device, &config);
         #[cfg(not(target_arch = "wasm32"))]
         let viewport_timer = (matches!(timing, TimingMode::Viewport)
@@ -1510,6 +1643,15 @@ impl Renderer {
             solid_rasterizer_verified: false,
             presented_solid_frame: None,
             retained_solid_frames: 0,
+            retained_offscreen_frames: 0,
+            offscreen_draw: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            motion: None,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            first_draws: first_draw::Deployment::default(),
+            moving_frames: 0,
+            caption_frames: Vec::new(),
+            caption_output: None,
             metal4_uncertain_coverage_frames: 0,
             repeated_frames: 0,
             game_submissions: None,
@@ -1549,6 +1691,8 @@ impl Renderer {
             tile_stream: None,
             silhouettes: Default::default(),
             controls: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            caption_hints: BTreeMap::new(),
             msdf_uploads: 0,
             ui_fonts: None,
             draw: DrawList {
@@ -1642,7 +1786,7 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MIR Sprite texture"),
+            label: Some(if rgba.is_empty() { "MIR tile plane" } else { "MIR Sprite texture" }),
             size,
             mip_level_count: 1 + u32::from(half.is_some()),
             sample_count: 1,
@@ -1651,21 +1795,24 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: views.formats(),
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        // A reserved streamed slot receives pixels only on first visibility.
+        if !rgba.is_empty() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                size,
+            );
+        }
         if let Some(bytes) = half {
             let width = (width / 2).max(1);
             queue.write_texture(
@@ -1716,6 +1863,8 @@ impl Renderer {
             })
         };
         GpuTexture {
+            #[cfg(not(target_arch = "wasm32"))]
+            storage: texture,
             quality: None,
             bind_group: bind(sampler),
             smooth_bind_group: smooth_sampler.map(bind),
@@ -1929,6 +2078,17 @@ impl Renderer {
             })
         });
     }
+    // Metal shared buffers can accept a direct CPU copy only when the queue has
+    // no pending writes or submissions using them. Never wait for a busy buffer.
+    fn try_shared_upload(&self, buffer: &wgpu::Buffer, bytes: &[u8]) -> bool {
+        #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
+        if buffer.usage().contains(wgpu::BufferUsages::MAP_WRITE) {
+            return self.queue.try_write_idle_buffer(buffer, bytes);
+        }
+        let _ = (buffer, bytes);
+        false
+    }
+
     fn create_quad_buffer(device: &wgpu::Device, size: u64, shared: bool, storage: bool) -> wgpu::Buffer {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("MIR scene quads"),
@@ -1975,9 +2135,9 @@ impl Renderer {
             self.uploaded_quads
                 .try_reserve_exact(count)
                 .map_err(|e| e.to_string())?;
-            let shared = self.alternate_quads.is_some();
+            let shared = self.quads.usage().contains(wgpu::BufferUsages::MAP_WRITE);
             self.quads = Self::create_quad_buffer(&self.device, bytes, shared, self.visibility.is_some());
-            self.alternate_quads = shared.then(|| Self::create_quad_buffer(&self.device, bytes, true, false));
+            self.alternate_quads = self.alternate_quads.is_some().then(|| Self::create_quad_buffer(&self.device, bytes, true, false));
         }
         Ok(())
     }
@@ -2114,6 +2274,7 @@ impl Renderer {
             self.device.clone(), self.queue.clone(), self.device_lost.clone(),
             (self.adapter_name.clone(), self.adapter_backend, self.sprite_views),
             DeviceRenderOptions {
+                windowed: self.surface.is_some(),
                 timing: self.timing_mode,
                 enable_visibility: self.visibility.is_some(),
                 distance_field_supported: self.distance_field_supported,
@@ -2148,9 +2309,40 @@ impl Renderer {
             }
             self.set_texture(id, &game.texture_bytes(id)?)?;
         }
+        stream.validate_plane_budget(
+            self.gpu_textures(), self.gpu_pixels(), self.device.limits().max_texture_dimension_2d,
+            |id| self.textures.contains_key(&id),
+        )?;
+        for (id, dimensions, outline) in stream.plane_slots() {
+            // Wgpu clears partially written textures on demand. Initialize
+            // split-copy destinations now using the still-empty CPU scratch.
+            let [width, height] = dimensions;
+            let padded = (width * 4).next_multiple_of(256) as usize * height as usize;
+            let blank = if padded > UPLOAD_CHUNK && !direct_tile_upload(self.adapter_backend) {
+                stream.zero_plane(width as usize * height as usize * 4)
+            } else {
+                &[]
+            };
+            let texture = Self::upload_texture(
+                &self.device, &self.queue,
+                TextureBinding {
+                    layout: &self.texture_layout, views: self.sprite_views,
+                    sampler: &self.sampler, smooth_sampler: Some(&self.transport_sampler),
+                },
+                dimensions, blank, false,
+            );
+            self.textures.insert(id, texture);
+            self.silhouettes.insert(id, outline.iter().copied().map(glam::Vec2::from_array).collect());
+        }
         self.occluders.regions.prepare(&game.project);
         self.preload_material_maps(&game.project);
         self.tile_stream = Some(stream);
+        #[cfg(feature = "zero-alloc")]
+        if self.surface.is_none() && self.tile_stream.as_ref().is_some_and(|s| s.uses_planes()) {
+            self.queue.submit([]);
+            self.wait_for_gpu();
+            self.reserve_render_resources(game.project.scenes().any(|s| s.graphics.gi || s.graphics.ao))?;
+        }
         Ok(())
     }
 
@@ -2217,24 +2409,30 @@ impl Renderer {
         game: &crate::package::GamePackage,
         all_tiles: bool,
     ) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.caption_hints = caption_hints::collect(&game.project);
+        }
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        { self.first_draws = first_draw::Deployment::new(&game.project); }
         self.set_light_limit(game.project.settings.light_limit)?;
         self.set_ui_fonts(game.ui_font_bytes()?)?;
         self.set_ui_msdf(&game.ui_msdf)?;
         self.preload_paths(&game.project)?;
-        #[cfg(feature = "post-fx")]
-        if crate::package::uses_camera_effects(&game.project) {
-            self.prepare_camera_effects();
+        if game.project.settings.two_dimensional && [
+            crate::effects::GraphicsEffect::Gi, crate::effects::GraphicsEffect::Ao,
+        ].into_iter().any(|effect| crate::package::any_toggleable_graphics_effect(&game.project, effect)) {
+            self.prepare_transport();
         }
+        #[cfg(feature = "post-fx")]
+        self.prepare_post_filters(&game.project)?;
         self.camera_targets.clear();
         // Explicit secondary views may become active through additive scenes. Reserve
         // the bounded composition targets before deployment instead of growing on a tick.
         let camera_count = game.project.scenes().map(|scene| {
             scene.entities.iter().filter(|entity| entity.camera.is_some()).count()
         }).sum::<usize>();
-        let uses_captures = game.project.scenes().any(|scene| {
-            scene.entities.iter().any(|entity| entity.visual.as_ref()
-                .is_some_and(|visual| visual.viewport_texture.is_some()))
-        });
+        let uses_captures = crate::package::any_visual(&game.project, |visual| visual.viewport_texture.is_some());
         let uses_overlays = camera_count > 1 && game.project.scenes().any(|scene| {
             scene.entities.iter().any(|entity| entity.camera
                 .is_some_and(|camera| camera.framing.viewport.is_some()))
@@ -2247,7 +2445,6 @@ impl Renderer {
         let mut draws = 0;
         let mut max_entities = 0;
         let mut particle_slots = 0;
-        let mut reflections = false;
         let max_body_shape_pieces = game.project.scenes().flat_map(|scene| &scene.entities)
             .chain(game.project.prefabs.values().filter(|p| p.spawnable()).flat_map(|p| &p.entities))
             .filter(|entity| entity.body.is_some())
@@ -2265,11 +2462,17 @@ impl Renderer {
             self.blend_modes |= blend_bit(visual.blend);
             false
         });
+        if game.project.settings.two_dimensional && self.material_programs_enabled {
+            self.prepare_prefab_materials(&game.project)?;
+        }
         let needs = PipelineNeeds::package(&game.project);
         self.primitives.prepare_world(
             &self.device, &self.primitive_layout, self.config.format, needs, self.parallel_pipelines,
         );
-        if needs.overlays {
+        if needs.water && self.reflection.is_none() {
+            self.reflection = Some(self.create_reflection());
+        }
+        if needs.overlays || (needs.controls && inline_desktop_controls(self.adapter_backend)) {
             self.overlays.get_or_insert_with(|| OverlayPipelines::new(
                 &self.device, self.config.format, self.adapter_backend, SCANLINES_SHADER, None,
             ));
@@ -2313,11 +2516,6 @@ impl Renderer {
                     slot.resident |= slot.used;
                 }
             }
-            #[cfg(feature = "post-fx")]
-            if !scene.post_process.is_empty() || scene.entities.iter().any(|e| e.camera.is_some_and(|c| !c.effects.is_neutral())) {
-                self.prepare_camera_effects();
-                self.filters.as_mut().unwrap().prepare_authored(&self.device, &scene.post_process);
-            }
             let pooled_entities =
                 crate::gameplay::validate_scene(scene, game.project.settings.max_entities)?;
             // Every world reserves rows for spawnable prefab instances, the scenes it may
@@ -2340,7 +2538,6 @@ impl Renderer {
                 .filter_map(|entity| entity.emitter.as_ref()?.system.as_ref())
                 .map(|system| usize::from(system.capacity))
                 .sum::<usize>());
-            reflections |= scene.entities.iter().any(|entity| entity.water.is_some());
             let tiles = if all_tiles { scene.tiles.len() } else { 0 };
             let authored_shape_extra = scene.entities.iter().filter_map(|e| e.visual.as_ref())
                 .map(|v| v.shape.planar_quad_count().saturating_sub(per_entity))
@@ -2369,7 +2566,7 @@ impl Renderer {
         }
         self.transforms.reserve_entities(max_entities + extras);
         self.world_draws[0].prepare_package(draw_capacity);
-        self.world_draws[1].prepare_package(if reflections { draw_capacity } else { 0 });
+        self.world_draws[1].prepare_package(if needs.water { draw_capacity } else { 0 });
         self.hud_draws.prepare_package(max_entities + extras);
         self.controls.clear();
         // Packaged native zero-allocation games can change draw ranges long
@@ -2458,12 +2655,22 @@ impl Renderer {
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn prepare_streamed_tiles(&mut self, scene: &Scene, view: &View) -> Result<Option<Vec<bool>>, FrameError> {
+        self.stage_visible_tiles(scene, view,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            None,
+        )
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn prepare_streamed_tiles(
+    fn stage_visible_tiles(
         &mut self,
         scene: &Scene,
         view: &View,
-    ) -> Result<Option<Vec<bool>>, String> {
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        first_draw: Option<&mut Option<wgpu::hal::metal::DrawScope>>,
+    ) -> Result<Option<Vec<bool>>, FrameError> {
         let resident_pixels = self.gpu_pixels();
         let resident_textures = self.gpu_textures();
         let Some(stream) = self.tile_stream.as_mut() else {
@@ -2471,6 +2678,60 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height as f32;
         let plan = stream.plan(scene, view, aspect);
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        if let Some(scope) = first_draw && scope.is_none() && stream.has_unloaded_plane(&plan.required) {
+            *scope = self.first_draws.activate(scene, view, true);
+        }
+        if stream.resident_pngs() {
+            if let Some(&id) = plan.required.iter().find(|id| !self.textures.contains_key(*id)) {
+                stream.cancel_plan(plan);
+                return Err(FrameError::Tile(id, "Cannot load tile PNG"));
+            }
+        } else if stream.uses_planes() {
+            let batch = stream.upload_batch;
+            let mut writes = 0;
+            let result = stream.fill_planes(&plan.required, |id, rgba| {
+                let slot = self.textures.get(&id).ok_or("Missing reserved tile texture")?;
+                let [width, height] = slot.dimensions;
+                // Bound each padded copy by the vendored upload pool's 1 MiB limit.
+                let row = width * 4;
+                let rows = if direct_tile_upload(self.adapter_backend) {
+                    height
+                } else {
+                    UPLOAD_CHUNK as u32 / row.next_multiple_of(256)
+                };
+                for (i, chunk) in rgba.chunks((rows * row) as usize).enumerate() {
+                    if writes == batch {
+                        self.queue.submit([]);
+                        let _ = self.device.poll(wgpu::Maintain::Wait);
+                        writes = 0;
+                    }
+                    let y = i as u32 * rows;
+                    let mut copy = slot.storage.as_image_copy();
+                    copy.origin.y = y;
+                    self.queue.write_texture(
+                        copy, chunk,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0, bytes_per_row: Some(row), rows_per_image: None,
+                        },
+                        wgpu::Extent3d { width, height: rows.min(height - y), depth_or_array_layers: 1 },
+                    );
+                    writes += 1;
+                }
+                Ok(())
+            });
+            if let Err((id, message)) = result {
+                stream.cancel_plan(plan);
+                return Err(FrameError::Tile(id, message));
+            }
+        }
+        if stream.uses_planes() || stream.resident_pngs() {
+            let active = plan.required.iter().map(|id| self.textures[id].pixels).sum();
+            let reserved = self.textures.iter().filter(|(id, _)| stream.manages(**id))
+                .map(|(_, texture)| texture.pixels).sum();
+            stream.publish(&plan, active, reserved);
+            return Ok(Some(stream.recycle_plan(plan)));
+        }
         let mut staged = Vec::new();
         let mut staging_pixels = resident_pixels;
         let mut peak_managed = self
@@ -2617,8 +2878,11 @@ impl Renderer {
             .create_view(&Default::default())
     }
     fn color_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
+        Self::named_target(device, config, "Offscreen game view")
+    }
+    fn named_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, label: &str) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Offscreen game view"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: config.width,
                 height: config.height,
@@ -2646,12 +2910,71 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pin_control(
+        &mut self,
+        id: Uuid,
+        ui: &crate::UiControl,
+        tint: [f32; 4],
+        size: [u32; 2],
+        remaining: &mut usize,
+    ) -> bool {
+        let bytes = self.control_texture_budget(ui, size);
+        let focused = ui.kind.focusable().then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
+        let mut uploaded = false;
+        for color in std::iter::once(tint).chain(focused) {
+            if bytes > *remaining {
+                break;
+            }
+            if let Some(already_budgeted) =
+                self.controls.get_mut(&id).and_then(|e| e.select_for_preparation(ui, color, size))
+            {
+                if !already_budgeted {
+                    *remaining -= bytes;
+                }
+                continue;
+            }
+            self.cache_control_texture(id, ui, color, size, true);
+            *remaining -= bytes;
+            uploaded = true;
+        }
+        uploaded
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pin_game_control(
+        &mut self,
+        id: Uuid,
+        ui: &crate::UiControl,
+        color: [f32; 4],
+        size: [u32; 2],
+        remaining: &mut usize,
+    ) -> bool {
+        if ui.toggle_effect.is_some() {
+            // Runtime presentation adds the state to the caption. The authored
+            // caption by itself is never drawn for a deployed effects button.
+            let mut variant = ui.clone();
+            let base_len = variant.caption.len();
+            let mut uploaded = false;
+            for suffix in [" OFF", " ON"] {
+                variant.caption.truncate(base_len);
+                variant.caption.push_str(suffix);
+                uploaded |= self.pin_control(id, &variant, color, size, remaining);
+            }
+            uploaded
+        } else {
+            self.pin_control(id, ui, color, size, remaining)
+        }
+    }
+
     /// Prepare the package's authored controls and the runtime's restart button
     /// while the player is loading. Keep generated, changing HUD text replaceable.
     #[cfg(not(target_arch = "wasm32"))]
-    fn prepare_game_controls(&mut self, runtime: &crate::runtime::Runtime, fallback: &View) {
+    fn prepare_game_controls(&mut self, runtime: &crate::runtime::Runtime, fallback: &View) -> bool {
         let aspect = self.config.width as f32 / self.config.height as f32;
         let mut remaining = 16 * 1024 * 1024usize;
+        let mut pending = Vec::new();
+        let mut uploaded = false;
         for world in runtime.prepared_worlds() {
             let view = if fallback.mode == "2d" {
                 world.play_camera().unwrap_or_else(|| fallback.clone())
@@ -2670,22 +2993,11 @@ impl Renderer {
                         * Mat4::from_translation(visual.pivot_offset())
                         * Mat4::from_scale(Vec3::from(visual.size)),
                 );
-                let bytes = self.control_texture_budget(ui, size);
-                let focused = ui.kind.focusable()
-                    .then_some(crate::runtime::FOCUSED_BUTTON_COLOR);
-                for color in std::iter::once(visual.color).chain(focused) {
-                    if bytes > remaining {
-                        return;
-                    }
-                    if self
-                        .controls
-                        .get_mut(&entity.id)
-                        .is_some_and(|e| e.select(ui, color, size, true))
-                    {
-                        continue;
-                    }
-                    self.cache_control_texture(entity.id, ui, color, size, true);
-                    remaining -= bytes;
+                uploaded |= self.pin_game_control(entity.id, ui, visual.color, size, &mut remaining);
+                if ui.kind != crate::UiKind::Panel
+                    && let Some(captions) = self.caption_hints.get(&entity.id).cloned()
+                {
+                    pending.push((entity.id, ui.clone(), visual.color, size, captions));
                 }
             };
             let scene = world.active_scene();
@@ -2699,6 +3011,38 @@ impl Renderer {
                 preload(&button, button.transform.matrix());
             }
         }
+        // Authored controls in every world take priority over optional script
+        // variants. Dynamic values still go through the normal exact raster match.
+        for (id, mut ui, color, size, captions) in pending {
+            for caption in captions {
+                ui.caption = caption;
+                uploaded |= self.pin_game_control(id, &ui, color, size, &mut remaining);
+            }
+        }
+        uploaded
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_image(&mut self, scene: &Scene, view: &View, prepared: &mut Vec<CaptionFrame>) -> Result<(), String> {
+        let texture = Self::named_target(&self.device, &self.config, "MIR prepared image");
+        let image = FrameImage { view: texture.create_view(&Default::default()), texture };
+        let scratch = self.offscreen.replace(image.texture.clone());
+        let scratch_view = self.offscreen_view.replace(image.view.clone());
+        self.offscreen_draw = None;
+        let rendered = self.render(scene, view, None);
+        self.offscreen = scratch;
+        self.offscreen_view = scratch_view;
+        rendered?;
+        if let Some(draw) = self.offscreen_draw.take()
+            && draw.binding.is_some()
+            && let Some(geometry) = self.uploaded_quads.get(..draw.quads as usize)
+            && let (Some(camera), Some(lamps)) = (self.last_camera, self.last_lamps)
+        {
+            prepared.push(CaptionFrame {
+                image, draw, geometry: geometry.to_vec(), camera, lamps, stats: self.frame_stats,
+            });
+        }
+        Ok(())
     }
 
     /// Compile resident draws from the package before entering the game loop.
@@ -2710,10 +3054,42 @@ impl Renderer {
         fallback: &View,
         baseline: bool,
     ) -> Result<(), String> {
-        self.prepare_game_controls(runtime, fallback);
-        if self.surface.is_none() {
-            return Ok(());
+        if let Some(mut stream) = self.tile_stream.take() {
+            let result = stream.prepare_pngs(|id, image| {
+                if self.textures.contains_key(&id) {
+                    return Ok(());
+                }
+                let pixels = u64::from(image.width) * u64::from(image.height);
+                if self.gpu_textures() >= crate::texture::MAX_TEXTURES
+                    || self.gpu_pixels() + pixels > crate::texture::MAX_TEXTURE_PIXELS
+                {
+                    return Err("GPU texture budget exceeded while preparing PNG tiles".into());
+                }
+                let outline = crate::effects::alpha_outline(image.width, image.height, &image.rgba);
+                self.silhouettes.insert(id, outline);
+                self.textures.insert(id, self.upload_sprite(image));
+                Ok(())
+            });
+            self.tile_stream = Some(stream);
+            result?;
         }
+        self.caption_frames.clear();
+        // Up to 24 MiB for the initial image and two hints. Other captions, sizes
+        // and complex scenes continue through the regular renderer.
+        let cache_images = self.adapter_backend == wgpu::Backend::Metal
+            && self.config.width <= 2048 && self.config.height <= 2048
+            && self.config.width * self.config.height <= 2 * 1024 * 1024
+            && matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                | wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb)
+            && (self.surface.is_none() || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
+            && self.frame_image.is_none() && self.visibility.is_none() && self.bindless.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled);
+        let variants = if cache_images && self.caption_hints.len() == 1 {
+            self.caption_hints.iter().next().map(|(&id, hints)| (id, hints.iter().take(2).cloned().collect::<Vec<_>>()))
+        } else { None };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.motion = None; self.camera_targets.overlay = None; }
+        self.prepare_game_controls(runtime, fallback);
         if cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && self.adapter_backend == wgpu::Backend::Metal
             && self.frame_image.is_none()
@@ -2727,9 +3103,17 @@ impl Renderer {
         {
             let target = Self::color_target(&self.device, &self.config);
             let surface = self.surface.take();
-            self.offscreen_view = Some(target.create_view(&Default::default()));
-            self.offscreen = Some(target);
-            let result = runtime.prepared_worlds().try_for_each(|world| {
+            // Prime the same command pools for headless deployments. Preserve
+            // the caller's output and keep preparation out of frame profiles.
+            let view = self.offscreen_view.replace(target.create_view(&Default::default()));
+            let output = self.offscreen.replace(target);
+            let last_output = self.caption_output.take();
+            let mut prepared = Vec::new();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            let mut motion = Vec::new();
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            let profiler = self.profiler.take();
+            let result: Result<(), String> = runtime.prepared_worlds().try_for_each(|world| {
                 let view = if fallback.mode == "2d" {
                     world.play_camera().unwrap_or_else(|| fallback.clone())
                 } else {
@@ -2747,21 +3131,89 @@ impl Renderer {
                         self.render_scene(&scene, &view, None, RenderMode::Game {
                             quad_slot: Some(slot),
                             retain_matching_pixels: false,
-                        })?;
+                        }).map_err(FrameError::into_message)?;
                     }
-                    Ok(())
                 } else {
-                    self.render(&scene, &view, None)
+                    self.render(&scene, &view, None)?;
                 }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+                // Each world owns its immutable backdrop, HUD selections and scratch.
+                // Bound the combined pixel budget for cached scene transitions.
+                if motion.len() < 4 && self.solid_rasterizer_verified
+                    && self.config.width <= 2048 && self.config.height <= 2048
+                    && self.config.width * self.config.height <= 2 * 1024 * 1024
+                    && self.config.width * self.config.height * (motion.len() as u32 + 1) <= 4 * 1024 * 1024
+                    && self.config.format == wgpu::TextureFormat::Bgra8UnormSrgb
+                    && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+                    && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+                    && matches!(self.timing_mode, TimingMode::Disabled)
+                {
+                    if view.has_overlays() && surface.is_none() && self.frame_image.is_none()
+                        && self.offscreen.as_ref().is_some_and(|t| t.usage().contains(wgpu::TextureUsages::COPY_DST)) {
+                        self.prepare_overlay(&scene, &view)?;
+                    }
+                    let mut prepare = |renderer: &mut Self, scene: &Scene, view: &View| -> Result<(), String> {
+                        if let Some(plane) = motion::Plane::prepare(renderer, scene, view, world, variants.as_ref())? {
+                            motion.push((scene.id, plane));
+                        }
+                        Ok(())
+                    };
+                    // A cached room may inherit the previous play camera on entry.
+                    // Sample that grid-free view, within the same memory budget.
+                    if view.grid && !std::ptr::eq(runtime, world) {
+                        let mut play = view.clone();
+                        play.grid = false;
+                        let mut room = world.presentation_snapshot_for(&play);
+                        if baseline { room.graphics = Default::default(); }
+                        self.render(&room, &play, None)?;
+                        prepare(self, &room, &play)?;
+                    } else {
+                        prepare(self, &scene, &view)?;
+                        for (index, alpha) in motion::Plane::light_states(&scene) {
+                            if motion.len() >= 4 || self.config.width * self.config.height * (motion.len() as u32 + 1) > 4 * 1024 * 1024 { break; }
+                            let mut variant = scene.clone();
+                            variant.entities[index].light.as_mut().unwrap().color[3] = alpha;
+                            self.render(&variant, &view, None)?;
+                            if let Some(plane) = motion::Plane::prepare(self, &variant, &view, world, variants.as_ref())? {
+                                motion.push((scene.id, plane));
+                            }
+                        }
+                    }
+                }
+                if let Some((id, hints)) = &variants
+                    && prepared.is_empty()
+                    && let Some(index) = scene.entities.iter().position(|e| e.id == *id && e.ui.is_some())
+                {
+                    self.bundle_compilation = draw_bundle::Compilation::Resident;
+                    let authored = scene.entities[index].ui.as_ref().unwrap().caption.clone();
+                    for caption in std::iter::once(&authored).chain(hints.iter().filter(|s| **s != authored)) {
+                        scene.entities[index].ui.as_mut().unwrap().caption.clone_from(caption);
+                        self.prepare_image(&scene, &view, &mut prepared)?;
+                    }
+                } else if cache_images && variants.is_none() && prepared.is_empty()
+                    && self.draw.batches.last().is_some_and(|(_, style)| matches!(style.texture, Some(TextureSource::Asset(_))))
+                {
+                    self.bundle_compilation = draw_bundle::Compilation::Resident;
+                    self.prepare_image(&scene, &view, &mut prepared)?;
+                }
+                Ok(())
             });
             self.wait_for_gpu();
-            self.offscreen_view = None;
-            self.offscreen = None;
+            self.caption_output = last_output;
+            self.caption_frames = prepared;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+            { self.motion = (!motion.is_empty()).then_some(motion); }
+            self.offscreen_view = view;
+            self.offscreen = output;
+            #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
+            { self.profiler = profiler; }
             self.surface = surface;
             self.reset_frame_sequence();
             result?;
         }
         self.bundle_compilation = draw_bundle::Compilation::Resident;
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        self.prepare_first_draws();
         self.occluders.reserve_animated_outlines(&self.silhouettes);
         #[cfg(feature = "zero-alloc")]
         self.reserve_render_resources(runtime.prepared_worlds().any(|world| {
@@ -2772,13 +3224,13 @@ impl Renderer {
     }
 
     #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
-    fn reserve_render_resources(&self, transport_expected: bool) -> Result<(), String> {
+    fn reserve_render_resources(&mut self, transport_expected: bool) -> Result<(), String> {
         let transport_upload = if transport_expected || self.transport.is_some() {
             #[cfg(test)]
             let rows = self.transport_rows;
             #[cfg(not(test))]
             let rows = transport::AUTHORED_ROWS;
-            transport::upload_capacity_bytes(self.config.width as f32 / self.config.height as f32, rows)
+            transport::max_upload_capacity_bytes(rows)
         } else {
             0
         };
@@ -2804,6 +3256,24 @@ impl Renderer {
         if let Some(field) = &self.radiance_cascades {
             slots.push(field.upload_capacity_bytes());
             slots.extend([64; 4]); // each cascade and resolve parameter uniform
+        }
+        if let Some(stream) = &mut self.tile_stream
+            && stream.plane_slots().next().is_some()
+        {
+            slots.retain(|size| *size != 0);
+            let mut largest = 0;
+            let mut writes = 0;
+            for (_, [width, height], _) in stream.plane_slots() {
+                let pitch = (width * 4).next_multiple_of(256) as usize;
+                largest = largest.max((pitch * height as usize).min(UPLOAD_CHUNK));
+                writes += (height as usize).div_ceil(UPLOAD_CHUNK / pitch);
+            }
+            let batch = writes.min(slots.remaining_capacity());
+            if batch == 0 {
+                return Err("No upload capacity for streamed tiles".into());
+            }
+            stream.upload_batch = batch;
+            slots.extend(std::iter::repeat_n(largest as u64, batch));
         }
         self.device.reserve_frame_resources(2, self.draw.order.capacity(), &slots)
     }
@@ -2903,6 +3373,12 @@ impl Renderer {
     /// Returns how often a solid composition matched the displayed pixels.
     pub fn retained_solid_frames(&self) -> u64 { self.retained_solid_frames }
 
+    /// Frames updated from opaque sprite coverage on a prepared Metal background.
+    pub fn moving_plane_frames(&self) -> u64 { self.moving_frames }
+
+    /// Completed offscreen frames that reused identical pixels without a GPU submission.
+    pub fn retained_offscreen_frames(&self) -> u64 { self.retained_offscreen_frames }
+
     /// Metal 4 recordings using GPU projection in place of CPU pixel bounds.
     pub fn metal4_uncertain_coverage_frames(&self) -> u64 { self.metal4_uncertain_coverage_frames }
 
@@ -2942,6 +3418,18 @@ impl Renderer {
         unchanged: bool,
         retain_matching_pixels: bool,
     ) -> Result<(), String> {
+        self.try_present_game(scene, view, unchanged, retain_matching_pixels)
+            .map_err(FrameError::into_message)
+    }
+
+    /// Present a game frame with distinct errors for unavailable tile data.
+    pub fn try_present_game(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        unchanged: bool,
+        retain_matching_pixels: bool,
+    ) -> Result<(), FrameError> {
         if self.is_device_lost() {
             return Err("Graphics device lost".into());
         }
@@ -2976,11 +3464,14 @@ impl Renderer {
         self.surface_image_valid = false;
         self.presented_solid_frame = None;
         self.retained_solid_frames = 0;
+        self.retained_offscreen_frames = 0;
+        self.moving_frames = 0;
+        self.offscreen_draw = None;
         self.metal4_uncertain_coverage_frames = 0;
     }
     /// Saves the offscreen frame as a PNG at a path that must not already exist.
     pub fn save_offscreen(&self, path: &std::path::Path) -> Result<(), String> {
-        self.save_png(self.offscreen.as_ref().ok_or("No offscreen frame")?, path)
+        self.save_png(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, path)
     }
     fn save_png(&self, output: &wgpu::Texture, path: &std::path::Path) -> Result<(), String> {
         let rgba = self.read_pixels(output, false)?;
@@ -3015,11 +3506,11 @@ impl Renderer {
     }
     /// Reads back the offscreen frame as RGBA bytes.
     pub fn pixels(&self) -> Result<Vec<u8>, String> {
-        self.read_pixels(self.offscreen.as_ref().ok_or("No offscreen frame")?, false)
+        self.read_pixels(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, false)
     }
     /// GPUI's image atlas consumes BGRA bytes on all platforms.
     pub fn pixels_bgra(&self) -> Result<Vec<u8>, String> {
-        self.read_pixels(self.offscreen.as_ref().ok_or("No offscreen frame")?, true)
+        self.read_pixels(self.caption_output.as_ref().or(self.offscreen.as_ref()).ok_or("No offscreen frame")?, true)
     }
     /// Configures experimental distance-field shadows. Returns false if the adapter
     /// cannot support the requested mode; polar shadows remain active in that case.
@@ -3095,11 +3586,23 @@ impl Renderer {
         if self.config.width == w && self.config.height == h {
             return;
         }
-        self.reflection = None;
-        self.camera_targets.resize();
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        self.first_draws.clear();
+        self.offscreen_draw = None;
+        self.caption_frames.clear();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.motion = None; self.camera_targets.overlay = None; }
+        self.caption_output = None;
         self.surface_image_valid = false;
         self.config.width = w;
         self.config.height = h;
+        self.resize_camera_targets();
+        if let Some(reflection) = &mut self.reflection {
+            reflection.resize(&self.device, &self.config, &self.texture_layout);
+        }
+        if self.transport.is_some() {
+            self.prepare_transport();
+        }
         if self.distance_field.is_some() { self.rebuild_distance_field(); }
         if let Some(canvas) = &mut self.canvas_config {
             canvas.width = w;
@@ -3113,12 +3616,76 @@ impl Renderer {
             self.offscreen = Some(texture);
         }
         #[cfg(feature = "post-fx")]
-        {
-            self.filters = None;
+        if let Some(filters) = &mut self.filters {
+            filters.resize(&self.device, w, h);
         }
         self.depth = Self::make_depth(&self.device, &self.config);
         if self.frame_image.is_some() { self.create_frame_image(); }
     }
+
+    /// Resize a deployed game, including authored control rasters for the new viewport.
+    /// Rebuild rasters at the resize boundary and keep the same bounded cache budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resize_deployment(
+        &mut self,
+        width: u32,
+        height: u32,
+        runtime: &crate::runtime::Runtime,
+        view: &View,
+    ) {
+        let old_size = [self.config.width, self.config.height];
+        self.resize(width, height);
+        if old_size != [self.config.width, self.config.height] {
+            for textures in self.controls.values_mut() {
+                textures.start_preparation();
+            }
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            self.prepare_first_draws();
+            let uploaded = self.prepare_game_controls(runtime, view);
+            self.controls.retain(|_, textures| textures.finish_preparation());
+            if uploaded {
+                // Return the staging slots used by new control rasters to the
+                // bounded upload pool before the first draw at this size.
+                self.queue.submit([]);
+                self.wait_for_gpu();
+            }
+        }
+    }
+
+    #[cfg(feature = "post-fx")]
+    fn prepare_post_filters(&mut self, project: &crate::Project) -> Result<(), String> {
+        use crate::{effects::GraphicsEffect, package};
+
+        let bloom = package::any_toggleable_graphics_effect(project, GraphicsEffect::Bloom);
+        let fxaa = package::any_toggleable_graphics_effect(project, GraphicsEffect::Aa);
+        // Native scripts may move from neutral grading to the two-pass blur.
+        let camera = if package::uses_camera_effects(project) {
+            graph::CameraFilter::Blur
+        } else {
+            graph::CameraFilter::Neutral
+        };
+        let authored = project.scenes().map(|scene| scene.post_process.len()).max().unwrap_or(0);
+        if authored > crate::material::MAX_POST_EFFECTS {
+            return Err("A scene can run at most eight authored post-processing passes".into());
+        }
+        let (full, quarter, _steps) = graph::post_filter_slots(bloom, fxaa, camera, authored as u8)?;
+        // Streaming deliberately skips priming by drawing the scene. Budget
+        // world and filters plus the optional HUD and overlay before the
+        // allocator sizes every in-flight encoder, including pending writes.
+        #[cfg(all(windows, feature = "zero-alloc"))]
+        self.device.expect_frame_passes(_steps + 2);
+        if full == 0 && quarter == 0 {
+            return Ok(());
+        }
+        self.ensure_filters();
+        let filters = self.filters.as_mut().unwrap();
+        filters.prepare_targets(&self.device, full, quarter);
+        for scene in project.scenes() {
+            filters.prepare_authored(&self.device, &scene.post_process);
+        }
+        Ok(())
+    }
+
     /// Prepare bounded camera effects before changing a view's effects during play.
     /// No effect resources are needed for a game that never activates camera processing.
     #[cfg(feature = "post-fx")]
@@ -3139,6 +3706,43 @@ impl Renderer {
         }
     }
 
+    fn create_reflection(&self) -> reflection::Reflection {
+        let reflection = reflection::Reflection::new(&self.device, &self.config, &self.texture_layout);
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        let reflection = {
+            let mut reflection = reflection;
+            if let Some(pipeline) = self.shader_overrides.as_ref().and_then(|sources| sources.reflection.clone()) {
+                reflection.replace_downsample(pipeline);
+            }
+            reflection
+        };
+        reflection
+    }
+
+    fn prepare_transport(&mut self) {
+        #[cfg(test)]
+        let rows = self.transport_rows;
+        #[cfg(not(test))]
+        let rows = transport::AUTHORED_ROWS;
+        let (width, height) = transport::dimensions(self.config.width as f32 / self.config.height as f32, rows);
+        self.transport_scratch.reserve(width, height);
+        self.last_transport.reserve_exact((width * height * 4).saturating_sub(self.last_transport.len()));
+        let size = (width as u32, height as u32);
+        if self.transport.as_ref().is_none_or(|target| target.dimensions() != size) {
+            self.last_transport.clear();
+            self.transport = Some(Self::transport_target(&self.device, &self.texture_layout, &self.transport_sampler, size));
+        }
+    }
+
+    fn transport_target(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        (width, height): (u32, u32),
+    ) -> filters::Target {
+        filters::Target::new(device, "MIR indirect light transport", layout, sampler, width, height, wgpu::TextureFormat::Rgba8Unorm)
+    }
+
     /// Renders a game frame of `scene`; `selected` is an optional entity UUID string, and one that does not parse selects nothing.
     pub fn render(
         &mut self,
@@ -3151,7 +3755,7 @@ impl Renderer {
             view,
             selected.and_then(|id| id.parse().ok()),
             RenderMode::Game { quad_slot: None, retain_matching_pixels: false },
-        )
+        ).map_err(FrameError::into_message)
     }
 
     /// Draw authored geometry and materials. The editor composites its own guides after this pass.
@@ -3162,7 +3766,7 @@ impl Renderer {
         selected: Option<Uuid>,
         hidden: &[Uuid],
     ) -> Result<(), String> {
-        self.render_scene(scene, view, selected, RenderMode::Editor { hidden })
+        self.render_scene(scene, view, selected, RenderMode::Editor { hidden }).map_err(FrameError::into_message)
     }
 
     /// Allows comparison with the authored built-in material on the same device.
@@ -3191,35 +3795,52 @@ impl Renderer {
             .iter()
             .filter_map(|entity| entity.visual.as_ref()?.material_program.as_ref())
         {
-            match self
-                .material_pipelines
-                .binary_search_by(|slot| slot.program.cmp(program))
-            {
-                Ok(index) => self.material_pipelines[index].used = true,
-                Err(index) if self.material_programs_enabled && view.mode == "2d" => {
-                    let pipeline = self.compile_material(program);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Err(error) = &pipeline {
-                        eprintln!(
-                            "MIR material on {:?}: using the built-in material ({error})",
-                            self.adapter_backend
-                        );
-                    }
-                    self.material_pipelines.insert(
-                        index,
-                        MaterialSlot {
-                            program: program.clone(),
-                            pipeline,
-                            used: true,
-                            resident: false,
-                        },
-                    );
-                }
-                Err(_) => {}
-            }
+            self.prepare_material_program(program, self.material_programs_enabled && view.mode == "2d", false);
         }
         self.material_pipelines
             .retain(|slot| slot.used || slot.resident);
+    }
+
+    fn prepare_prefab_materials(&mut self, project: &crate::Project) -> Result<(), String> {
+        // Resolve the same precedence as scene material baking. An unreferenced
+        // catalog entry must not compile a pipeline during deployment.
+        for visual in project.prefabs.values().filter(|prefab| prefab.spawnable())
+            .flat_map(|prefab| &prefab.entities).filter_map(|entity| entity.visual.as_ref())
+        {
+            if let Some(program) = &visual.material_program {
+                self.prepare_material_program(program, true, true);
+            } else if let Some(id) = visual.material_asset {
+                let asset = project.settings.materials.get(&id).ok_or_else(|| format!("Missing material {id}"))?;
+                if let Some(program) = asset.program()? {
+                    self.prepare_material_program(&program, true, true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_material_program(&mut self, program: &crate::material::MaterialProgram, compile: bool, resident: bool) {
+        match self.material_pipelines.binary_search_by(|slot| slot.program.cmp(program)) {
+            Ok(index) => {
+                let slot = &mut self.material_pipelines[index];
+                slot.used |= !resident;
+                slot.resident |= resident;
+            }
+            Err(index) if compile => {
+                let pipeline = self.compile_material(program);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Err(error) = &pipeline {
+                    eprintln!("MIR material on {:?}: using the built-in material ({error})", self.adapter_backend);
+                }
+                self.material_pipelines.insert(index, MaterialSlot {
+                    program: program.clone(),
+                    pipeline,
+                    used: !resident,
+                    resident,
+                });
+            }
+            Err(_) => {}
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3323,7 +3944,9 @@ impl Renderer {
             &pixels.rgba,
             msdf,
         );
-        self.controls.entry(id).or_default().insert(control_texture::Raster { ui: ui.clone(), color, texture, size, msdf, minimum_height }, pin);
+        self.controls.entry(id).or_default().insert(control_texture::Raster {
+            ui: ui.clone(), color, texture, size, msdf, minimum_height, keep: pin,
+        }, pin);
     }
 
     fn render_scene(
@@ -3332,7 +3955,7 @@ impl Renderer {
         view: &View,
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
         if let Some(profiler) = &mut self.profiler {
             profiler.cpu = profiling::CpuRenderProfile {
@@ -3348,6 +3971,7 @@ impl Renderer {
             entity.visual.as_ref().is_some_and(|visual| visual.viewport_texture.is_some())
         }));
         let result = if composite {
+            self.offscreen_draw = None;
             self.render_composite(scene, view, selected, mode)
         } else {
             if self.camera_targets.active() {
@@ -3372,6 +3996,7 @@ impl Renderer {
         let pixels = u64::from(width) * u64::from(height);
         let color_bytes = u64::from(self.config.format.block_copy_size(None).unwrap_or(0));
         let mut color_pixels = self.camera_output_pixels()
+            + pixels * self.caption_frames.len() as u64
             + pixels * (u64::from(self.offscreen.is_some()) + u64::from(self.frame_image.is_some()));
         if let Some(reflection) = &self.reflection {
             for mip in 0..reflection.levels.len() {
@@ -3398,7 +4023,8 @@ impl Renderer {
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
         camera_output: Option<(&wgpu::Texture, &wgpu::TextureView)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
+        let previous_draw = self.offscreen_draw.take();
         // Camera textures alternate bind groups with each completed composition.
         // Reuse preloaded bundles or record directly for these views.
         let bundle_compilation = if self.bundle_compilation == draw_bundle::Compilation::Adaptive
@@ -3427,8 +4053,15 @@ impl Renderer {
             RenderMode::Game { quad_slot, retain_matching_pixels } => (true, quad_slot, retain_matching_pixels),
             RenderMode::Editor { .. } => (false, None, false),
         };
+        #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+        let mut first_draw = if game && camera_output.is_none() {
+            self.first_draws.activate(scene, view, false)
+        } else { None };
         #[cfg(not(target_arch = "wasm32"))]
-        let visible_tiles = self.prepare_streamed_tiles(scene, view)?;
+        let visible_tiles = self.stage_visible_tiles(scene, view,
+            #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+            (game && camera_output.is_none()).then_some(&mut first_draw),
+        )?;
         #[cfg(target_arch = "wasm32")]
         let visible_tiles: Option<Vec<bool>> = None;
         self.prepare_materials(scene, view);
@@ -3439,6 +4072,8 @@ impl Renderer {
             self.grid(view);
             self.draw.batch(0, DrawStyle::default());
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        let after_grid = self.draw.quads.len();
         for (layer_index, layer) in scene.layers.iter().enumerate().filter(|(_, l)| {
             l.visible && (view.mode != "2d" || view.framing.shows_layer(Some(l.id)))
         }) {
@@ -3634,14 +4269,8 @@ impl Renderer {
                 .is_none_or(|t| t.dimensions() != (w, h))
             {
                 self.last_transport.clear();
-                self.transport = Some(filters::Target::new(
-                    &self.device,
-                    "MIR indirect light transport",
-                    &self.texture_layout,
-                    &self.transport_sampler,
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba8Unorm,
+                self.transport = Some(Self::transport_target(
+                    &self.device, &self.texture_layout, &self.transport_sampler, (w, h),
                 ));
             }
             if self.last_transport != map {
@@ -3683,9 +4312,12 @@ impl Renderer {
             let route = if legacy && distance_active { 4 } else { plan.paths[i] as u8 };
             params[i * 3][3] *= f32::from(route + 1);
         }
-        if self.last_lamps != Some(params) {
-            self.queue
-                .write_buffer(&self.lamp_data, 0, bytemuck::cast_slice(&params));
+        let lamps_changed = self.last_lamps != Some(params);
+        if lamps_changed {
+            let bytes = bytemuck::cast_slice(&params);
+            if !self.try_shared_upload(&self.lamp_data, bytes) {
+                self.queue.write_buffer(&self.lamp_data, 0, bytes);
+            }
             self.last_lamps = Some(params);
         }
         let pass = draw_list::EntityPass {
@@ -3709,15 +4341,10 @@ impl Renderer {
         finish_region!(self, entity_geometry, geometry);
         let scan = game && scene.entities.iter().any(|entity| entity.scanlines);
         let grain = game && scene.entities.iter().any(|entity| entity.film_grain);
-        let solid_eligible = camera_output.is_none()
-            && self.solid_rasterizer_verified
-            && self.surface.is_some()
+        let flat_pass = camera_output.is_none()
             && game
             && view.mode == "2d"
             && !clipped
-            && !view.grid
-            && !has_hud_draws
-            && light_count == 0
             && !distance_active
             && flags.disabled()
             && scene.post_process.is_empty()
@@ -3725,6 +4352,79 @@ impl Renderer {
             && !scene.monochrome_materials
             && !scan
             && !grain;
+        let simple_pass = flat_pass && light_count == 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        if simple_pass && !self.caption_frames.is_empty() && self.capture_path.is_none()
+            && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
+            && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && let Some(draw) = OffscreenDraw::from_batches(&self.draw.batches, &self.controls, &self.textures, scene.smooth_sprites, self.draw.quads.len() as u32)
+            && let Some(cached) = self.caption_frames.iter().find(|item| {
+                item.draw == draw && item.camera == projection.to_cols_array() && item.lamps == params
+                    && bytemuck::cast_slice::<_, u8>(&item.geometry) == bytemuck::cast_slice::<_, u8>(&self.draw.quads)
+            })
+        {
+            let stats = cached.stats;
+            if let Some(surface) = &self.surface {
+                self.surface_image_valid = false;
+                let Some(frame) = self.acquire(surface)? else { return Ok(()) };
+                let mut encoder = self.frame_encoder("MIR prepared caption");
+                cached.image.copy_to(&mut encoder, &frame.texture);
+                let submission = self.submit_frame(encoder);
+                self.finish_frame(Some(frame), submission)?;
+            } else {
+                self.caption_output = Some(cached.image.texture.clone());
+                self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+                self.presented_frames = self.presented_frames.saturating_add(1);
+            }
+            self.frame_stats = stats;
+            self.presented_solid_frame = None;
+            self.last_camera_effects = view.effects;
+            return Ok(());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        if flat_pass && (light_count == 0 || (wall_count == 0 && params[mode][1] == 0.)) && self.capture_path.is_none() && self.frame_image.is_none()
+            && !view.has_overlays() && !self.camera_targets.active() && !self.is_device_lost()
+            && self.visibility.is_none() && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && self.bundle_compilation == draw_bundle::Compilation::Resident
+            && let Some((_, plane)) = self.motion.as_mut().and_then(|planes| planes.iter_mut().find(|(id, plane)| *id == scene.id && plane.matches_lamp(light_count, &params)))
+            && let Some((texture, changed)) = plane.draw(&self.queue, &self.draw, &self.controls, projection, view.grid, after_grid, || {
+                // The previous drawable copy may still own the shared source.
+                if let Some(pending) = &mut self.game_submissions
+                    && let Some(last) = pending[0].take()
+                {
+                    let _ = self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(last));
+                }
+            })
+        {
+            if let Some(surface) = &self.surface {
+                self.surface_image_valid = false;
+                let Some(frame) = self.acquire(surface)? else { return Ok(()) };
+                let mut encoder = self.frame_encoder("MIR moving sprites");
+                encoder.copy_texture_to_texture(texture.as_image_copy(), frame.texture.as_image_copy(), texture.size());
+                let submission = self.submit_frame(encoder);
+                self.finish_frame(Some(frame), submission)?;
+            } else {
+                if !changed && self.caption_output.as_ref() == Some(&texture) {
+                    self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+                }
+                self.caption_output = Some(texture);
+                self.presented_frames = self.presented_frames.saturating_add(1);
+            }
+            self.moving_frames = self.moving_frames.saturating_add(1);
+            self.frame_stats = FrameStats {
+                world_draws: draw_list::world_batches(&self.draw.batches, false, true).count() as u32,
+                hud_draws: draw_list::hud_batches(&self.draw.batches).count() as u32,
+                world_texture_bindings: 1,
+                quads: self.draw.quads.len() as u32, ..Default::default()
+            };
+            self.presented_solid_frame = None;
+            self.last_camera_effects = view.effects;
+            return Ok(());
+        }
+        let solid_eligible = simple_pass && !view.grid && self.solid_rasterizer_verified
+            && self.surface.is_some() && !has_hud_draws;
         let solid_frame = solid_eligible.then(|| {
             solid_frame::SolidFrame::new(&self.draw, projection, self.config.width, self.config.height)
         }).flatten();
@@ -3804,8 +4504,10 @@ impl Renderer {
         let camera = projection.to_cols_array();
         let camera_changed = self.last_camera != Some(camera);
         if camera_changed {
-            self.queue
-                .write_buffer(&self.camera, 0, bytemuck::cast_slice(&camera));
+            let bytes = bytemuck::cast_slice(&camera);
+            if !self.try_shared_upload(&self.camera, bytes) {
+                self.queue.write_buffer(&self.camera, 0, bytes);
+            }
             self.last_camera = Some(camera);
         }
         let mut quads_changed = false;
@@ -3835,7 +4537,9 @@ impl Renderer {
                 self.uploaded_quads.clear();
             } else if uploaded.get(..current.len()) != Some(current) {
                 quads_changed = true;
-                let bytes = if self.visibility.is_some() {
+                let bytes = if self.try_shared_upload(&self.quads, current) {
+                    current.len()
+                } else if self.visibility.is_some() {
                     visibility::upload_changed(&self.queue, &self.quads, &self.uploaded_quads, &self.draw.quads)
                 } else {
                     // Bounded chunks use the reserved upload pool.
@@ -3906,6 +4610,36 @@ impl Renderer {
             quads,
             ..Default::default()
         };
+        // Only reuse the private target for a complete, unprofiled game pass.
+        // The grid, if enabled, is part of the compared vertex data.
+        // Preparation renders into a different scratch target. Never retain it.
+        #[cfg(target_arch = "wasm32")]
+        let offscreen_draw = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let offscreen_draw = if simple_pass
+            && self.adapter_backend == wgpu::Backend::Metal
+            && self.surface.is_none() && self.offscreen.is_some()
+            && self.bundle_compilation == draw_bundle::Compilation::Resident
+            && self.capture_path.is_none() && self.visibility.is_none()
+            && self.bindless.is_none() && self.vector_cache.is_none()
+            && matches!(self.timing_mode, TimingMode::Disabled)
+            && !view.has_overlays() && !self.camera_targets.active()
+            && !self.is_device_lost()
+        {
+            OffscreenDraw::from_batches(batches, &self.controls, &self.textures, scene.smooth_sprites, quads)
+        } else {
+            None
+        };
+        if offscreen_draw.is_some() && previous_draw == offscreen_draw
+            && !camera_changed && !lamps_changed && !quads_changed
+        {
+            self.offscreen_draw = offscreen_draw;
+            self.retained_offscreen_frames = self.retained_offscreen_frames.saturating_add(1);
+            self.presented_frames = self.presented_frames.saturating_add(1);
+            // last_frame_stats describes the image still on the target. No
+            // replacement draw list was submitted, so keep its binding counts too.
+            return Ok(());
+        }
         let frame = if camera_output.is_none() && let Some(surface) = &self.surface {
             self.surface_image_valid = false;
             let Some(frame) = self.acquire(surface)? else { return Ok(()) };
@@ -3915,6 +4649,9 @@ impl Renderer {
         };
         // A frame the surface could not provide records nothing, so it keeps the previous counts.
         self.frame_stats = stats;
+        if reflect && self.reflection.is_none() {
+            self.reflection = Some(self.create_reflection());
+        }
         let output = camera_output.map(|(texture, _)| texture).or(frame.as_ref().map(|f| &f.texture))
             .or(self.offscreen.as_ref())
             .unwrap();
@@ -3923,18 +4660,6 @@ impl Renderer {
         }
         if !hud || !has_hud_draws {
             self.hud_draws.clear();
-        }
-        if reflect && self.reflection.is_none() {
-            let reflection = reflection::Reflection::new(&self.device, &self.config, &self.texture_layout);
-            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
-            let reflection = {
-                let mut reflection = reflection;
-                if let Some(pipeline) = self.shader_overrides.as_ref().and_then(|sources| sources.reflection.clone()) {
-                    reflection.replace_downsample(pipeline);
-                }
-                reflection
-            };
-            self.reflection = Some(reflection);
         }
         let surface_view = frame.as_ref().filter(|_| self.frame_image.is_none())
             .map(|frame| {
@@ -3953,12 +4678,7 @@ impl Renderer {
         let encode = profile_region!(self, "MIR encode render passes");
         let mut encoder = self.frame_encoder("MIR frame");
         if let Some(paths) = &self.vector_cache { paths.encode(&mut encoder); }
-        let clear = wgpu::Color {
-            r: if scene.monochrome_materials { 0.032 } else { 0.026 },
-            g: 0.032,
-            b: if scene.monochrome_materials { 0.032 } else { 0.045 },
-            a: 1.,
-        };
+        let clear = Self::world_clear(scene.monochrome_materials);
         #[cfg(all(feature = "zero-alloc", target_os = "macos"))]
         if self.frame_image.is_none() && let Some(acquired) = frame.as_ref() {
             let recorded = if let Some(solid) = solid_frame.as_ref() {
@@ -4146,7 +4866,10 @@ impl Renderer {
                             view: &self.depth,
                             depth_ops: Some(wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(1.),
-                                store: if !reflect_pass && hud_depth_reset.is_some() {
+                                // No later pass reads world depth. Keep the Vulkan pass
+                                // key stable when controls appear for the first time.
+                                store: if !reflect_pass && (hud_depth_reset.is_some()
+                                    || inline_desktop_controls(self.adapter_backend)) {
                                     wgpu::StoreOp::Discard
                                 } else {
                                     wgpu::StoreOp::Store
@@ -4254,7 +4977,7 @@ impl Renderer {
                     self.frame_stats.world_texture_bindings += draws.texture_changes();
                     draws.draw(&mut pass);
                     if !reflect_pass && let Some(reset) = hud_depth_reset {
-                        // Preserve the independent HUD depth test without another Metal pass.
+                        // Preserve the independent HUD depth test without another render pass.
                         pass.set_pipeline(reset);
                         pass.draw(0..3, 0..1);
                         self.hud_draws.draw(&mut pass);
@@ -4429,6 +5152,8 @@ impl Renderer {
             self.save_png(output, &path)?;
         }
         self.finish_frame(frame, submission)?;
+        self.caption_output = None;
+        self.offscreen_draw = offscreen_draw;
         self.presented_solid_frame = solid_frame;
         self.last_camera_effects = view.effects;
         Ok(())
@@ -4640,9 +5365,187 @@ pub(crate) fn rgb_error(reference: &[u8], candidate: &[u8]) -> (f64, usize, usiz
     )
 }
 
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "post-fx", feature = "render-allocation-audit"))]
+mod deployment_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "render-allocation-audit"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn prepared_script_caption_matches_fallback_and_restores_authored_pixels() {
+        use crate::{Entity, Project, UiKind, package::GamePackage, runtime::Runtime};
+        let mut project = Project::new("Captions".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let label = Entity::ui_control(UiKind::Label, [0.; 3]);
+        let id = label.id;
+        project.scene.entities.push(label);
+        let game = GamePackage::new(project);
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let view = runtime.play_camera().unwrap_or_default();
+        let original = runtime.presentation_snapshot_for(&view);
+        let mut changed = original.clone();
+        let caption = "점수 42";
+        changed.entities.iter_mut().find(|e| e.id == id).unwrap()
+            .ui.as_mut().unwrap().caption = caption.into();
+        let mut gpu = pollster::block_on(Renderer::offscreen(640, 360)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        gpu.caption_hints.insert(id, vec![caption.into()]);
+        gpu.prepare_deployment(&runtime, &view, false).unwrap();
+        gpu.render(&original, &view, None).unwrap();
+        let initial_stats = gpu.last_frame_stats();
+        let initial = gpu.pixels().unwrap();
+        let before = wgpu::hal::resource_audit::snapshot();
+        gpu.render(&changed, &view, None).unwrap();
+        let after = wgpu::hal::resource_audit::snapshot();
+        assert_eq!(&after[1..3], &before[1..3], "texture or view created");
+        let prepared = gpu.pixels().unwrap();
+        assert_ne!(initial, prepared);
+        if gpu.adapter_backend == wgpu::Backend::Metal && gpu.visibility.is_none() && gpu.bindless.is_none() {
+            let prepared_stats = gpu.last_frame_stats();
+            for (scene, pixels, stats, retained) in [
+                (&changed, &prepared, prepared_stats, 3),
+                (&original, &initial, initial_stats, 4),
+                (&changed, &prepared, prepared_stats, 5),
+            ] {
+                let before = wgpu::hal::resource_audit::snapshot();
+                gpu.render(scene, &view, None).unwrap();
+                gpu.wait_for_gpu();
+                assert_eq!(wgpu::hal::resource_audit::snapshot(), before);
+                assert_eq!(gpu.retained_offscreen_frames(), retained);
+                assert_eq!(gpu.last_frame_stats(), stats);
+                assert_eq!(gpu.pixels().unwrap().as_slice(), pixels.as_slice());
+            }
+            gpu.resize(320, 180);
+            gpu.resize(640, 360);
+            gpu.render(&changed, &view, None).unwrap();
+            assert_eq!(gpu.retained_offscreen_frames(), 5);
+            assert_eq!(gpu.pixels().unwrap(), prepared);
+        }
+        gpu.render(&original, &view, None).unwrap();
+        assert_eq!(initial, gpu.pixels().unwrap());
+        gpu.controls.remove(&id);
+        gpu.render(&changed, &view, None).unwrap();
+        assert_eq!(prepared, gpu.pixels().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn offscreen_preparation_preserves_output_and_primes_the_first_frame() {
+        use crate::{Project, package::GamePackage, runtime::Runtime};
+        let game = GamePackage::new(Project::new("Preparation".into(), "starter-2d").unwrap());
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let view = View::default();
+        let scene = runtime.presentation_snapshot_for(&view);
+        let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        gpu.load_textures(&game).unwrap();
+        let before = gpu.pixels().unwrap();
+        gpu.prepare_deployment(&runtime, &view, false).unwrap();
+        assert_eq!(gpu.presented_frames, 0);
+        assert_eq!(gpu.pixels().unwrap(), before);
+        gpu.render(&scene, &view, None).unwrap();
+        let first = gpu.pixels().unwrap();
+        assert_ne!(first, before);
+        gpu.render(&scene, &view, None).unwrap();
+        assert_eq!(gpu.pixels().unwrap(), first);
+    }
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "render-allocation-audit"))]
+    #[ignore = "requires a native GPU adapter"]
+    fn deployed_png_tiles_reuse_gpu_storage_and_preserve_frames_on_failure() {
+        use crate::{Project, package::{GamePackage, PLAYER_TILE_ARCHIVE, native_tile_data, read_native_game},
+            runtime::Runtime, texture::TextureAsset, tilemap::{Tile, Layer}};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        // One RGBA tile exceeds the 8 MiB decoded cache. The small tile
+        // exercises the same physical cameras on a V1 archive without planes.
+        let mut game = GamePackage::new(Project::new("PNG".into(), "empty").unwrap());
+        game.project.settings.two_dimensional = true;
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for (i, side) in [1536usize, 8].into_iter().enumerate() {
+            let mut png = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png, side as u32, side as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header().unwrap()
+                    .write_image_data(&[52, 98, 123 + i as u8 * 70, 255].repeat(side * side)).unwrap();
+            }
+            let id = ids[i];
+            game.project.textures.insert(id, TextureAsset::from_png(format!("tile{i}.png"), &png).unwrap());
+            game.textures.insert(id, STANDARD.encode(png));
+            game.project.scene.tiles.push(Tile {
+                cell: [i as i16 * 64, 0], layer: Layer::Ground, texture: Some(id), region: None,
+            });
+        }
+        game.validate().unwrap();
+        let mut runtime = Runtime::new(&game.project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let mut eager = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        eager.load_textures(&game).unwrap();
+        let camera = |i: usize| View {
+            center: [0.5 + i as f32 * 64., 0.5, 0.], zoom: 2., grid: false, ..Default::default()
+        };
+        let scene = &game.project.scene;
+        let mut archive = native_tile_data(PLAYER_TILE_ARCHIVE.as_bytes(), &game).unwrap().unwrap();
+        let path = std::env::temp_dir().join(format!("mir-v1-{}.mir", Uuid::new_v4()));
+        std::fs::write(&path, &archive).unwrap();
+        let open = || read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let disk = open();
+        for (mode, source) in [("inline", &game), ("v1", &disk)] {
+            let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+            gpu.load_streamed_textures(source).unwrap();
+            assert_eq!(source.archived_texture_reads().unwrap_or_default(), (0, 0));
+            gpu.prepare_deployment(&runtime, &camera(0), false).unwrap();
+            let reads = source.archived_texture_reads();
+            for i in [0, 1, 0] {
+                let view = camera(i);
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = gpu.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    gpu.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                let after = wgpu::hal::resource_audit::snapshot();
+                println!("png mode={mode} tile={i} calls={} bytes={} textures={}",
+                    sample.count_total, sample.bytes_total, after[1] - before[1]);
+                assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+                assert_eq!(before, after);
+                gpu.render(scene, &view, None).unwrap();
+                eager.render(scene, &view, None).unwrap();
+                assert_eq!(gpu.pixels().unwrap(), eager.pixels().unwrap());
+            }
+            assert_eq!(source.archived_texture_reads(), reads);
+            assert_eq!(gpu.shutdown_tile_prefetch(), Ok(false));
+        }
+        drop(disk);
+        let offset = if ids[1] < ids[0] { 0 } else { game.texture_bytes(ids[0]).unwrap().len() };
+        archive[offset] ^= 1;
+        std::fs::write(&path, archive).unwrap();
+        let damaged = open();
+        let mut gpu = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        gpu.load_streamed_textures(&damaged).unwrap();
+        gpu.prepare_deployment(&runtime, &camera(0), false).unwrap();
+        gpu.render(scene, &camera(0), None).unwrap();
+        let previous = gpu.pixels().unwrap();
+        let view = camera(1);
+        let failed = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                assert!(matches!(gpu.prepare_streamed_tiles(scene, &view),
+                    Err(FrameError::Tile(id, _)) if id == ids[1]));
+            }
+        });
+        assert_eq!((failed.count_total, failed.bytes_total), (0, 0));
+        assert_eq!(gpu.pixels().unwrap(), previous);
+        drop(gpu);
+        drop(damaged);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn mailbox_only_on_supported_windows_nvidia_vulkan_surfaces() {
@@ -5507,6 +6410,20 @@ mod tests {
         };
         gpu.render(&scene, &view, None).unwrap();
         let frame = gpu.pixels().unwrap();
+        if inline_desktop_controls(gpu.adapter_backend) {
+            // DX12 prepares only the pipelines reachable from a loaded package.
+            // Keep the standalone renderer below free to edit captions on demand.
+            let mut project = Project::new("Packaged controls".into(), "empty").unwrap();
+            project.scene = scene.clone();
+            let mut packaged = pollster::block_on(Renderer::offscreen(192, 108)).unwrap();
+            packaged.load_textures(&crate::package::GamePackage::new(project)).unwrap();
+            packaged.render(&scene, &view, None).unwrap();
+            let inline = packaged.pixels().unwrap();
+            let overlays = packaged.overlays.as_mut().expect("loaded HUD pipelines");
+            assert!(overlays.hud_depth_reset.take().is_some());
+            packaged.render(&scene, &view, None).unwrap();
+            assert_eq!(inline, packaged.pixels().unwrap(), "Inline HUD changed the composited image");
+        }
         gpu.create_frame_image();
         gpu.render(&scene, &view, None).unwrap();
         assert_eq!(frame, gpu.pixels().unwrap(), "The presentation copy changed the composited image");
@@ -6190,7 +7107,8 @@ mod tests {
             tilemap::{Layer, Tile},
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        const SIDE: usize = 128;
+        // Exercise the unaligned row and split-upload path under the allocation audit.
+        const SIDE: usize = if cfg!(feature = "render-allocation-audit") { 513 } else { 128 };
         let [left, near, far, shared] = std::array::from_fn(|_| Uuid::new_v4());
         let mut project = Project::new("Streamed tiles".into(), "empty").unwrap();
         project.settings.two_dimensional = true;
@@ -6242,7 +7160,7 @@ mod tests {
         let now = std::time::Instant::now();
         streamed.load_streamed_textures(&game).unwrap();
         let stream_load = now.elapsed();
-        assert_eq!(streamed.textures.len(), 1);
+        assert_eq!(streamed.textures.len(), 4);
         let camera = |x| View {
             center: [x, 0.5, 0.],
             zoom: 2.,
@@ -6263,18 +7181,31 @@ mod tests {
             let reference = eager.pixels().unwrap();
             eager_frames.push(now.elapsed());
             let now = std::time::Instant::now();
+            #[cfg(feature = "render-allocation-audit")]
+            {
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = streamed.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    streamed.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                let after = wgpu::hal::resource_audit::snapshot();
+                let requests = std::array::from_fn::<_, 19, _>(|i| after[i] - before[i]);
+                println!("inline_upload x={x} calls={} bytes={} hal={requests:?}", sample.count_total, sample.bytes_total);
+                assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+                assert_eq!(requests, [0; 19]);
+            }
             streamed.render(scene, &view, None).unwrap();
             let pixels = streamed.pixels().unwrap();
             streamed_frames.push(now.elapsed());
             assert_eq!(pixels, reference);
-            assert_eq!(streamed.textures.len(), 2);
+            assert_eq!(streamed.textures.len(), 4);
             assert!(
                 streamed.textures.contains_key(&texture) && streamed.textures.contains_key(&shared)
             );
         }
         let metrics = streamed.tile_stream_metrics().unwrap();
         assert_eq!(metrics.gpu_pixels, (SIDE * SIDE) as u64);
-        assert_eq!(metrics.peak_gpu_pixels, (2 * SIDE * SIDE) as u64);
+        assert_eq!(metrics.peak_gpu_pixels, (3 * SIDE * SIDE) as u64);
         println!(
             "{}: preload eager {eager_load:?}, streamed {stream_load:?}; frame/readback eager {eager_frames:?}, streamed {streamed_frames:?}; tile GPU {metrics:?}",
             streamed.adapter_name
@@ -6293,6 +7224,68 @@ mod tests {
         assert_eq!(recovery.tile_stream_metrics().unwrap().prepared_frames, 1);
         recovery.render(scene, &camera(-31.5), None).unwrap();
         assert_eq!(recovery.pixels().unwrap(), preserved);
+
+        // Version 2 loads the original sprite and reserves the three tile
+        // slots without reading a single plane. Camera reversals reuse them.
+        let mut data = crate::package::native_tile_data(
+            crate::package::PLAYER_TILE_PLANES.as_bytes(), &game,
+        ).unwrap().unwrap();
+        let path = std::env::temp_dir().join(format!("mir-stream-{}.mir", Uuid::new_v4()));
+        std::fs::write(&path, &data).unwrap();
+        let disk = crate::package::read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let mut planes = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        planes.load_streamed_textures(&disk).unwrap();
+        assert_eq!(disk.archived_texture_reads(), Some((0, 0)));
+        let slots = [left, near, far].map(|id| planes.textures[&id].storage.clone());
+        for x in [-31.5, 64.5, -7.5, -31.5, 64.5] {
+            let view = camera(x);
+            eager.render(scene, &view, None).unwrap();
+            #[cfg(feature = "render-allocation-audit")]
+            {
+                let before = wgpu::hal::resource_audit::snapshot();
+                let sample = allocation_counter::measure(|| {
+                    let visible = planes.prepare_streamed_tiles(scene, &view).unwrap().unwrap();
+                    planes.tile_stream.as_mut().unwrap().recycle_visibility(visible);
+                });
+                assert_eq!(sample.count_total, 0);
+                let after = wgpu::hal::resource_audit::snapshot();
+                let requests = std::array::from_fn::<_, 19, _>(|i| after[i] - before[i]);
+                println!("plane_upload x={x} calls={} bytes={} hal={requests:?}", sample.count_total, sample.bytes_total);
+            }
+            planes.render(scene, &view, None).unwrap();
+            assert_eq!(planes.pixels().unwrap(), eager.pixels().unwrap());
+            assert_eq!(slots, [left, near, far].map(|id| planes.textures[&id].storage.clone()));
+        }
+        assert_eq!(disk.archived_texture_reads(), Some((3, (3 * SIDE * SIDE * 4) as u64)));
+        drop(planes);
+        drop(disk);
+
+        let mut ids = [left, near, far];
+        ids.sort_unstable();
+        let start: usize = ids.iter().map(|&id| game.texture_bytes(id).unwrap().len()).sum();
+        data[start + ids.binary_search(&far).unwrap() * SIDE * SIDE * 4] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        let disk = crate::package::read_native_game(&mut std::fs::File::open(&path).unwrap()).unwrap().unwrap();
+        let mut planes = pollster::block_on(Renderer::offscreen(128, 128)).unwrap();
+        planes.load_streamed_textures(&disk).unwrap();
+        planes.render(scene, &camera(-31.5), None).unwrap();
+        let previous = planes.pixels().unwrap();
+        let broken_view = camera(64.5);
+        let failure = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                assert!(matches!(planes.prepare_streamed_tiles(scene, &broken_view),
+                    Err(FrameError::Tile(id, "Damaged tile plane")) if id == far));
+            }
+        });
+        assert_eq!(failure.count_total, 0);
+        assert!(planes.render(scene, &broken_view, None).is_err());
+        assert_eq!(planes.pixels().unwrap(), previous);
+        planes.render(scene, &camera(-31.5), None).unwrap();
+        assert_eq!(planes.pixels().unwrap(), previous);
+        drop(planes);
+        drop(disk);
+        std::fs::remove_file(path).unwrap();
+
     }
 
     #[test]

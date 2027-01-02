@@ -101,7 +101,7 @@ fn queue(
         .as_deref()
         .ok_or_else(|| host_error("mir_v2 calls need a running scene."))?;
     let (component, field, kind) = schema_field(scene, component, field)
-        .ok_or_else(|| host_error(format!("Unknown component field: {component}.{field}")))?;
+        .ok_or_else(|| host_error(format_args!("Unknown component field: {component}.{field}")))?;
     let kind =
         kind_at(kind, index).ok_or_else(|| host_error("The component field is not a list."))?;
     let value = value(&mut frame.field_text, kind, &scene.textures)?;

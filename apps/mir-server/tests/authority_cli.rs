@@ -14,7 +14,8 @@ fn authority_cli_releases_its_inputs_and_rejects_an_invalid_replay() {
         "../../../examples/pressure-plate-room/scenes/main.mirscene"
     ))
     .unwrap();
-    fs::write(&game, GamePackage::new(project).to_json().unwrap()).unwrap();
+    let mut source = GamePackage::new(project);
+    fs::write(&game, source.to_json().unwrap()).unwrap();
     let run = |verb: &str, first: &std::path::Path, second: &std::path::Path| {
         Command::new(env!("CARGO_BIN_EXE_mir-server"))
             .arg(verb)
@@ -23,6 +24,10 @@ fn authority_cli_releases_its_inputs_and_rejects_an_invalid_replay() {
             .output()
             .unwrap()
     };
+    assert!(!run("pack", &game, &authority).status.success());
+    assert!(!authority.exists());
+    source.record_pool_plan().unwrap();
+    fs::write(&game, source.to_json().unwrap()).unwrap();
     assert!(run("pack", &game, &authority).status.success());
     let packed = fs::read(&authority).unwrap();
     assert!(!run("pack", &game, &authority).status.success());

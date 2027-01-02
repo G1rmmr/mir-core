@@ -20,7 +20,8 @@ pub(super) struct Preview {
 
 impl Preview {
     pub(super) fn start(runtime: PathBuf) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("Cannot bind web preview to 127.0.0.1: {e}"))?;
         let host = listener
             .local_addr()
             .map_err(|e| e.to_string())?
@@ -48,7 +49,7 @@ impl Preview {
         session: &Path,
     ) -> Result<TempDir> {
         let dir = tempfile::tempdir_in(session).map_err(|e| e.to_string())?;
-        mir_project::export::web(project, root, &self.runtime, &dir.path().join("site"))?;
+        mir_project::export::web_preview(project, root, &self.runtime, &dir.path().join("site"))?;
         Ok(dir)
     }
 
@@ -63,11 +64,19 @@ impl Preview {
     }
 }
 
-fn serve(mut socket: TcpStream, host: &str, current: &Current) -> io::Result<()> {
-    use io::Read;
+fn serve(socket: TcpStream, host: &str, current: &Current) -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut lines = BufReader::new((&socket).take(16384)).lines();
+    respond(&socket, &socket, host, current)
+}
+
+fn respond<W: Write>(
+    input: impl io::Read,
+    mut socket: W,
+    host: &str,
+    current: &Current,
+) -> io::Result<()> {
+    let mut lines = BufReader::new(input.take(16384)).lines();
     let Some(line) = lines.next().transpose()? else {
         return Ok(());
     };
@@ -98,7 +107,7 @@ fn serve(mut socket: TcpStream, host: &str, current: &Current) -> io::Result<()>
     }
     let snapshot = current.lock().unwrap().clone();
     let generation = snapshot.as_ref().map_or(0, |s| s.0);
-    let reply = |socket: &mut TcpStream, status: &str, mime: &str, len: u64| {
+    let reply = |socket: &mut W, status: &str, mime: &str, len: u64| {
         write!(
             socket,
             "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
@@ -150,4 +159,71 @@ setTimeout(poll, 350);
         return Ok(());
     }
     reply(&mut socket, "404 Not Found", "text/plain", 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise real exports and the HTTP handler even when loopback is forbidden.
+    #[test]
+    fn stable_exports_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("game");
+        let mut session = mir_project::project::ProjectSession::create(
+            &root,
+            mir_engine::Project::new("Original".into(), "empty").unwrap(),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("mir_web_runtime.js"), "export default 0;").unwrap();
+        fs::write(
+            tmp.path().join("mir_web_runtime_bg.wasm"),
+            b"\0asm\x01\0\0\0",
+        )
+        .unwrap();
+        let preview = Preview {
+            runtime: tmp.path().to_owned(),
+            current: Current::default(),
+        };
+        let get = |path: &str| {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut output = Vec::new();
+            respond(
+                request.as_bytes(),
+                &mut output,
+                "localhost",
+                &preview.current,
+            )
+            .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let publish = |generation, project: &mir_engine::Project| {
+            let site = preview.build(project, &root, tmp.path()).unwrap();
+            preview.publish(generation, site);
+        };
+        publish(1, &session.editor.project);
+        assert!(get("/").contains("<base href=\"/1/\">"));
+        assert!(get("/1/wasm/mir_web_runtime_bg.wasm").contains("application/wasm"));
+        for path in [
+            "/mir.project.toml",
+            "/1/../dev.log",
+            "/1/%2e%2e/dev.log",
+            "/1/scripts/test.rs",
+        ] {
+            assert!(get(path).starts_with("HTTP/1.1 404"));
+        }
+        let manifest = root.join("mir.project.toml");
+        let saved = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, "[").unwrap();
+        assert!(session.refresh_saved_files().is_err());
+        assert!(get("/generation").ends_with("\r\n\r\n1"));
+        assert!(get("/1/game.json").contains("Original"));
+        fs::write(&manifest, saved.replace("Original", "Revised")).unwrap();
+        assert!(session.refresh_saved_files().unwrap());
+        publish(2, &session.editor.project);
+        assert!(get("/1/game.json").starts_with("HTTP/1.1 404"));
+        let updated = get("/2/game.json");
+        assert!(updated.contains("Cache-Control: no-store") && updated.contains("Revised"));
+        assert!(get("/generation").ends_with("\r\n\r\n2"));
+    }
 }

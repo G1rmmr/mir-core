@@ -306,7 +306,7 @@ pub(super) struct ViewKey {
 }
 
 impl ViewKey {
-    fn compile(self) -> Result<Plan, String> {
+    pub(super) fn compile(self) -> Result<Plan, String> {
         use PassKind::*;
         let full = Storage::Transient(Scale::Full);
         let quarter = Storage::Transient(Scale::Quarter);
@@ -392,6 +392,34 @@ impl ViewKey {
         }
         graph.compile(color)
     }
+}
+
+/// The effect chain uses the same temporary attachments with or without world
+/// visibility, reflection, HUD, or presentation passes.
+#[cfg(feature = "post-fx")]
+pub(super) fn post_filter_slots(
+    bloom: bool,
+    fxaa: bool,
+    camera: CameraFilter,
+    authored: u8,
+) -> Result<(usize, usize, usize), String> {
+    let plan = ViewKey {
+        visibility: Visibility::Direct,
+        distance_field: false,
+        distance_cached: false,
+        distance_debug: false,
+        radiance_cascades: false,
+        radiance_cached: false,
+        reflection_levels: 0,
+        bloom,
+        fxaa,
+        camera,
+        authored,
+        overlay: false,
+        hud: false,
+        copy_to_output: false,
+    }.compile()?;
+    Ok((plan.full_slots, plan.quarter_slots, plan.steps.len()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -486,6 +514,44 @@ mod tests {
             overlay: false,
             hud: false,
             copy_to_output: false,
+        }
+    }
+
+    #[cfg(feature = "post-fx")]
+    #[test]
+    fn deployment_filter_slots_cover_toggles_and_combinations() {
+        use CameraFilter::{Blur, Color, Neutral};
+        assert_eq!(post_filter_slots(false, false, Neutral, 0).unwrap(), (0, 0, 1));
+        assert_eq!(post_filter_slots(false, true, Neutral, 0).unwrap(), (1, 0, 2));
+        assert_eq!(post_filter_slots(true, false, Neutral, 0).unwrap(), (2, 2, 5));
+        let authored_limit = crate::material::MAX_POST_EFFECTS as u8;
+        let (full, quarter, steps) = post_filter_slots(true, true, Blur, authored_limit).unwrap();
+        for bloom in [false, true] {
+            for fxaa in [false, true] {
+                for camera in [Neutral, Color, Blur] {
+                    for authored in 0..=authored_limit {
+                        let plan = ViewKey {
+                            visibility: Visibility::Cull,
+                            distance_cached: true,
+                            radiance_cached: true,
+                            reflection_levels: 7,
+                            bloom,
+                            fxaa,
+                            camera,
+                            authored,
+                            overlay: true,
+                            hud: true,
+                            copy_to_output: true,
+                            ..view_key()
+                        }.compile().unwrap();
+                        let filters = plan.steps.iter()
+                            .filter(|step| matches!(step.kind, PassKind::Filter(_))).count();
+                        assert!(filters < steps); // Includes the world pass.
+                        assert!(plan.full_slots <= full);
+                        assert!(plan.quarter_slots <= quarter);
+                    }
+                }
+            }
         }
     }
 

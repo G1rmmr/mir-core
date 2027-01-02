@@ -48,6 +48,11 @@ This product includes modified copies of third-party software:
   Licensed under Apache-2.0
   Location: vendor/cpal, changes described in vendor/cpal/UPSTREAM.md
 
+- Wasmtime 51.0.2
+  The Wasmtime Project Developers, https://github.com/bytecodealliance/wasmtime
+  Licensed under Apache-2.0 WITH LLVM-exception
+  Location: vendor/wasmtime, changes described in vendor/wasmtime/UPSTREAM.md
+
 - winit 0.30.13
   The winit contributors, https://github.com/rust-windowing/winit
   Licensed under Apache-2.0

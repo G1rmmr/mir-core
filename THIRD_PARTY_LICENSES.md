@@ -465,14 +465,14 @@ with the texts of the crates linked into `mir-player` and `mir-web-runtime`
 | wasm-bindgen-macro-support | 0.2.129 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support |
 | wasm-bindgen-shared | 0.2.129 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared |
 | wasm-encoder | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-encoder |
-| wasmi | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
+| wasmi | 0.47.2 | MIT/Apache-2.0 | vendor/wasmi (vendored, modified) |
 | wasmi_collections | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
 | wasmi_core | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
 | wasmi_ir | 0.47.2 | MIT/Apache-2.0 | https://github.com/wasmi-labs/wasmi |
 | wasmparser | 0.228.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmparser | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | wasmprinter | 0.263.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmprinter |
-| wasmtime | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
+| wasmtime | 51.0.2 | Apache-2.0 WITH LLVM-exception | vendor/wasmtime (vendored, modified) |
 | wasmtime-environ | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | wasmtime-internal-component-util | 51.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | wasmtime-internal-core | 51.0.2 | Apache-2.0 WITH LLVM-exception | crates.io |

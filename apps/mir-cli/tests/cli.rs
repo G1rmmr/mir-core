@@ -155,6 +155,114 @@ fn new_check_build_and_headless_run_a_fresh_project() {
 }
 
 #[test]
+fn starter_2d_packages_only_effects_and_files_selected_by_the_author() {
+    use mir_editor_core::{Edit, Transaction};
+    use mir_engine::{
+        authoring::Material2D,
+        material::{MaterialProgram, PostEffect},
+        package::GamePackage,
+    };
+    use mir_project::{assets::stage_texture, project::ProjectSession};
+
+    const PNG: &[u8] = include_bytes!("../../../crates/mir-engine/tests/fixtures/sprite.png");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Starter Effects");
+    let output = temp.path().join("game.json");
+    ok(&[
+        os("new"),
+        root.as_os_str(),
+        os("--template"),
+        os("starter-2d"),
+    ]);
+    let build = || {
+        ok(&[os("build"), root.as_os_str(), os("-o"), output.as_os_str()]);
+        let game = GamePackage::from_json(&fs::read(&output).unwrap()).unwrap();
+        game.validate().unwrap();
+        game
+    };
+    let base = build();
+    assert!(base.project.settings.two_dimensional);
+    assert!(base.project.scene.graphics.disabled());
+    assert!(base.project.scene.post_process.is_empty());
+    assert!(base.project.textures.is_empty() && base.textures.is_empty());
+    assert!(!root.join("assets/.mir-textures").exists());
+    assert!(base.project.scene.entities.iter().all(|entity| {
+        entity
+            .visual
+            .as_ref()
+            .is_some_and(|visual| visual.material_program.is_none() && visual.material.is_none())
+    }));
+
+    let save = |mut session: ProjectSession, operations| {
+        let mut editor = session.editor.clone();
+        editor
+            .apply(&Transaction {
+                request_id: uuid::Uuid::new_v4(),
+                project_id: editor.project.id,
+                base_revision: editor.revision,
+                label: "Change starter effects".into(),
+                operations,
+            })
+            .unwrap();
+        session.commit_editor(editor).unwrap();
+        session.save().unwrap();
+    };
+    let session = ProjectSession::open(&root).unwrap();
+    let (id, texture) = stage_texture(&session, "Effect.png", PNG).unwrap();
+    let stored = root.join(texture.path());
+    let scene = session.editor.project.scene.clone();
+    let mut entity = scene.entities[0].clone();
+    let visual = entity.visual.as_mut().unwrap();
+    visual.material = Some(Material2D {
+        extra_texture: Some(id),
+        ..Default::default()
+    });
+    visual.material_program = Some(MaterialProgram::WgslV2 {
+        source: "fn user_material_v2(rgba: vec4<f32>, uv: vec2<f32>, time: f32, parameters: vec4<f32>, extra: vec4<f32>) -> vec4<f32> { return vec4<f32>(extra.rgb, rgba.a); }".into(),
+    });
+    save(
+        session,
+        vec![
+            Edit::RegisterTexture {
+                id,
+                texture: texture.clone(),
+            },
+            Edit::Update { entity },
+            Edit::SetSceneProduction {
+                scene: scene.id,
+                post_process: vec![PostEffect::Vignette],
+                audio_mix: scene.audio_mix.clone(),
+            },
+        ],
+    );
+    let active = build();
+    assert_eq!(active.project.scene.post_process, [PostEffect::Vignette]);
+    assert_eq!(active.project.textures.len(), 1);
+    assert_eq!(active.texture_bytes(id).unwrap(), PNG);
+
+    save(
+        ProjectSession::open(&root).unwrap(),
+        vec![
+            Edit::Update {
+                entity: scene.entities[0].clone(),
+            },
+            Edit::SetSceneProduction {
+                scene: scene.id,
+                post_process: vec![],
+                audio_mix: scene.audio_mix,
+            },
+        ],
+    );
+    let reopened = ProjectSession::open(&root).unwrap();
+    assert_eq!(reopened.editor.project.textures[&id], texture);
+    assert_eq!(fs::read(&stored).unwrap(), PNG);
+    drop(reopened);
+    let pruned = build();
+    assert_eq!(pruned.project, base.project);
+    assert!(pruned.textures.is_empty() && pruned.texture_bytes(id).is_err());
+}
+
+#[test]
 fn all_new_authoring_templates_default_to_physics_v2_and_round_trip() {
     use mir_engine::{package::GamePackage, runtime::checkpoint::game_id, PhysicsVersion};
     use mir_project::project::ProjectSession;
@@ -335,6 +443,139 @@ fn check_reports_script_errors_with_a_failing_exit_code() {
 
 fn uuid_like() -> uuid::Uuid {
     uuid::Uuid::from_u128(0x6d69_722d_636c_692d_7465_7374_0000_0001)
+}
+
+#[test]
+fn preview_never_publishes_until_both_spawn_risks_are_resolved() {
+    use mir_mcp_core::tools::execute;
+    use mir_engine::{
+        Entity, Project,
+        direction::{Action, Cue, Sequence, Trigger},
+        gameplay::Command as Gameplay,
+        package::GamePackage,
+    };
+    use mir_project::project::ProjectSession;
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Shots");
+    let mut project = Project::new("Shots".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    drop(ProjectSession::create(&root, project.clone()).unwrap());
+    let build = [os("build"), root.as_os_str(), os("--report"), os("--json")];
+    ok(&build);
+    let output = root.join(".mir/export/game.json");
+    let prior = fs::read(&output).unwrap();
+    let site = temp.path().join("site");
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+    fs::write(runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let export = [
+        os("export"),
+        root.as_os_str(),
+        os("--target"),
+        os("web"),
+        os("--runtime"),
+        runtime.as_os_str(),
+        os("-o"),
+        site.as_os_str(),
+    ];
+
+    for name in ["Primary", "Secondary"] {
+        let mut shot = Entity::sprite(name, [0.; 3], [1.; 3], [1.; 4]);
+        shot.gameplay.spawn_capacity = 1;
+        let command = Gameplay::Spawn {
+            prototype: shot.id,
+            offset: [0.; 2],
+            velocity: [1.; 2],
+        };
+        project.scene.entities.push(shot);
+        project.scene.sequences.push(Sequence {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            trigger: Trigger::ActionPressed {
+                action: "jump".into(),
+            },
+            repeat: true,
+            condition: None,
+            clock: Default::default(),
+            timing_constraints: vec![],
+            cues: vec![Cue {
+                id: Uuid::new_v4(),
+                tick: 0,
+                action: Action::Gameplay { command },
+            }],
+        });
+    }
+    for remaining in [2, 1, 0] {
+        if remaining < 2 {
+            project.scene.sequences[remaining].repeat = false;
+        }
+        {
+            let mut session = ProjectSession::open(&root).unwrap();
+            let mut next = session.editor.clone();
+            next.record_file_edit(Uuid::new_v4(), project.clone())
+                .unwrap();
+            session.commit_editor(next).unwrap();
+            session.save().unwrap();
+        }
+        let run = ok(&[
+            os("run"),
+            root.as_os_str(),
+            os("--headless"),
+            os("--ticks"),
+            os("3"),
+        ]);
+        assert!(run.contains("3 ticks"), "{run}");
+        assert_eq!(fs::read(&output).unwrap(), prior);
+        let mcp_site = temp.path().join("mcp-site");
+        let mut session = ProjectSession::open(&root).unwrap();
+        let mcp_build = execute(&mut session, "build", serde_json::json!({})).map(|o| o.value);
+        let mcp_export = execute(
+            &mut session,
+            "export",
+            serde_json::json!({"target":"web", "output":mcp_site, "runtime":runtime}),
+        ).map(|o| o.value);
+        drop(session);
+        if remaining == 0 {
+            mcp_build.unwrap();
+            mcp_export.unwrap();
+            let published = GamePackage::from_json(&fs::read(&output).unwrap()).unwrap();
+            mir_engine::spawn_analysis::check_repack(&published).unwrap();
+            let web = GamePackage::from_json(&fs::read(mcp_site.join("game.json")).unwrap()).unwrap();
+            assert_eq!(web.project.scene.sequences, project.scene.sequences);
+            ok(&build);
+            ok(&export);
+            break;
+        }
+        let expected = format!("risks={remaining} ");
+        for error in [mcp_build.unwrap_err(), mcp_export.unwrap_err()] {
+            assert!(error.contains(&expected), "{error}");
+        }
+        assert!(!mcp_site.exists());
+        assert_eq!(fs::read(&output).unwrap(), prior);
+        let result = mir(&build);
+        assert!(!result.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["error"].as_str().unwrap().contains(&expected),
+            "{report}"
+        );
+        let web = mir(&export);
+        assert!(!web.status.success());
+        let error = String::from_utf8_lossy(&web.stderr);
+        assert!(error.contains(&expected), "{error}");
+        assert!(!site.exists());
+        assert_eq!(fs::read(&output).unwrap(), prior);
+    }
+    let game = GamePackage::from_json(&fs::read(output).unwrap()).unwrap();
+    mir_engine::spawn_analysis::check_repack(&game).unwrap();
+    let web = GamePackage::from_json(&fs::read(site.join("game.json")).unwrap()).unwrap();
+    for package in [game, web] {
+        assert_eq!(package.project.scene.sequences, project.scene.sequences);
+    }
 }
 
 #[test]

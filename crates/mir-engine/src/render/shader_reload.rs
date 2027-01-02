@@ -835,6 +835,10 @@ impl Renderer {
             draws.invalidate_shaders();
         }
         self.hud_draws.invalidate_shaders();
+        self.offscreen_draw = None;
+        self.caption_frames.clear();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.motion = None; }
         self.bundle_compilation = super::draw_bundle::Compilation::Resident;
         Ok(())
     }

@@ -22,6 +22,8 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+mod first_draw;
+pub use first_draw::{DrawScope, FirstDraw, FirstDrawPool};
 mod layer_observer;
 mod metal4;
 pub use metal4::SolidRect;
@@ -391,6 +393,7 @@ impl Queue {
 }
 
 pub struct Device {
+    first_draws: Arc<FirstDrawPool>,
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
@@ -504,6 +507,41 @@ impl crate::Queue for Queue {
             });
             let refs = converted.iter().collect::<smallvec::SmallVec<[_; 4]>>();
             return unsafe { self.submit(&refs, surface_textures, (signal_fence, signal_value)) };
+        }
+
+        // A full copy between shared textures can present with the same CPU
+        // ordering as a direct solid upload. Mixed submissions stay on the
+        // normal recorded command path.
+        // wgpu may surround a single copy with empty barrier recordings.
+        let mut copies = command_buffers.iter().filter_map(|buffer| buffer.terminal_copy.as_ref());
+        let standalone = match (copies.next(), copies.next(), surface_textures) {
+            (Some(copy), None, [surface])
+                if !surface.present_with_transaction
+                    && surface.texture.raw.as_ptr() == copy.target.as_ptr()
+                    && command_buffers.iter().all(|buffer| buffer.raw.is_none()) =>
+            {
+                Some((copy, *surface))
+            }
+            _ => None,
+        };
+        if let (Some((copy, surface)), Some(event), Some(modern)) = (
+            standalone,
+            signal_fence.shared_event.as_ref(),
+            self.metal4.get().and_then(Option::as_ref),
+        ) {
+            let previous = signal_fence.pending_command_buffers.last()
+                .map_or(signal_fence.completed_value, |pending| pending.value);
+            let copied = objc::rc::autoreleasepool(|| {
+                modern.lock().submit_shared_copy(copy, surface, event, previous, signal_value)
+            })?;
+            if copied {
+                *surface.frame_ready.lock() = Some((event.clone(), signal_value));
+                signal_fence.pending_command_buffers.push(PendingSubmission {
+                    value: signal_value, classic: None, modern_event: Some(event.clone()),
+                    feedback: ArrayVec::new(),
+                });
+                return Ok(());
+            }
         }
 
         // An already recorded classic command buffer cannot prepend an event
@@ -695,6 +733,51 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Initialize a shared, single-layer MIR tile before its first submission.
+    ///
+    /// # Safety
+    /// The caller must own the texture initialization lock and exclude GPU use.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn initialize_shared_plane(&self, bytes: &[u8]) -> bool {
+        self.format == wgt::TextureFormat::Rgba8UnormSrgb
+            // SAFETY: inherited from this function's initialization contract.
+            && unsafe { self.replace_shared_plane(bytes) }
+    }
+
+    /// Replace an idle shared BGRA plane with a tightly packed full image.
+    ///
+    /// # Safety
+    /// The caller must exclude GPU use and queued writes for the entire call.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn write_shared_moving_plane(&self, bytes: &[u8]) -> bool {
+        self.format == wgt::TextureFormat::Bgra8UnormSrgb
+            // SAFETY: inherited from this function's exclusive access contract.
+            && unsafe { self.replace_shared_plane(bytes) }
+    }
+
+    // The two entry points above provide the exclusive access contract.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe fn replace_shared_plane(&self, bytes: &[u8]) -> bool {
+        if self.raw.storage_mode() != metal::MTLStorageMode::Shared
+            || self.raw_type != metal::MTLTextureType::D2
+            || self.array_layers != 1 || self.mip_levels != 1
+        {
+            return false;
+        }
+        let width = self.raw.width();
+        let height = self.raw.height();
+        if bytes.len() as u64 != width * height * 4 {
+            return false;
+        }
+        self.raw.replace_region(
+            metal::MTLRegion::new_2d(0, 0, width, height),
+            0,
+            bytes.as_ptr().cast(),
+            width * 4,
+        );
+        true
+    }
+
     /// # Safety
     ///
     /// - The texture handle must not be manually destroyed
@@ -1159,6 +1242,7 @@ struct CommandState {
 }
 
 pub struct CommandEncoder {
+    first_draws: Arc<FirstDrawPool>,
     shared: Arc<AdapterShared>,
     raw_queue: Arc<Mutex<metal::CommandQueue>>,
     modern_queue: Arc<std::sync::OnceLock<Option<Mutex<metal4::Queue>>>>,

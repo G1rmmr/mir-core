@@ -27,11 +27,12 @@ physics = {
 modes = {"warm": ("1", 4, 4), "broadcast": ("broadcast", 4, 0), "cold": ("0", 0, 0)}
 metrics = re.compile(
     r"^(scene load|deployment preparation|scene transition ticks|simulation|play camera|"
-    r"first reused frame|remaining reused frames): (\d+) samples, (\d+) calls, "
+    r"first reused frame|remaining reused frames|owned presentation): (\d+) samples, (\d+) calls, "
     r"(\d+) requested bytes$", re.MULTILINE)
 startup = ("scene load", "deployment preparation")
 allocation_errors = {
     "simulation": ("simulation",),
+    "owned presentation": ("owned presentation",),
     "display frame": ("remaining reused frames",),
     "scene change": ("scene transition ticks", "first reused frame"),
 }
@@ -70,8 +71,9 @@ def measure(case):
     except (OSError, subprocess.TimeoutExpired) as error:
         return {}, None, str(error)
     expected = {
-        "scene load": 1, "deployment preparation": 2, "scene transition ticks": changes,
+        "scene load": 1, "deployment preparation": 3, "scene transition ticks": changes,
         "simulation": ticks, "play camera": ticks + changes,
+        "owned presentation": ticks + changes,
         "first reused frame": changes + 1, "remaining reused frames": ticks - 1,
     }
     rows = metrics.findall(result.stdout)
@@ -84,7 +86,7 @@ def measure(case):
     # strict exit separately, and require the corresponding counter as proof.
     # The production path and every non-physics control must pass all phases.
     allocating = {group for group, pair in samples.items() if group not in startup and any(pair)}
-    verdict = re.search(r'^Error: "Expected zero (simulation|display frame|scene change) allocations:',
+    verdict = re.search(r'^Error: "Expected zero (simulation|display frame|owned presentation|scene change) allocations:',
                         result.stderr, re.MULTILINE)
     diagnostic = (result.returncode == 1 and verdict and (
         (mode == "cold" and any(group in allocating for group in allocation_errors[verdict[1]]))

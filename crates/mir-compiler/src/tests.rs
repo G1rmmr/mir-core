@@ -491,6 +491,8 @@ fn selected_native_player_must_support_the_document_features() {
     ]
     .join(" ");
     let (game, report, _) = build(markers.as_bytes()).unwrap();
+    let (_, changed_player, _) = build(format!("{markers} next").as_bytes()).unwrap();
+    assert_ne!(report.analysis.input_sha256, changed_player.analysis.input_sha256);
     // The released version 2 package, upgraded to the current package and schema.
     assert_eq!(game.to_json().unwrap(), inputs.legacy.to_json().unwrap());
     assert_eq!(
@@ -559,14 +561,29 @@ fn textures_selected_only_by_scripts_survive_compilation() {
     let (unused, report, cache) = build(&inputs, &PackageCache::default());
     assert!(!unused.project.textures.contains_key(&id));
     assert_eq!(report.unused_textures, [id]);
+    let initial = report.analysis;
+    assert!(initial.dynamic_textures.is_empty());
     inputs.guest = Some(wat::parse_str(r#"(module
         (import "mir_v2" "set_field_texture"
             (func (param i64 i64 i32 i32 i32 i32 i32 i64 i64)))
+        (import "mir_v2" "spawn"
+            (func (param i64 i64 f32 f32 f32 f32 f32) (result i32)))
         (func (export "mir_start") (param f32 f32 f32 i32 i32)))"#).unwrap());
     let (used, report, cache) = build(&inputs, &cache);
     assert!(report.unused_textures.is_empty());
     assert_eq!(used.texture_bytes(id).unwrap(), inputs.legacy.texture_bytes(id).unwrap());
-    assert_eq!(build(&inputs, &cache).0.to_json().unwrap(), used.to_json().unwrap());
+    let analysis = &report.analysis;
+    assert_ne!(initial.input_sha256, analysis.input_sha256);
+    assert_eq!(analysis.dynamic_textures, BTreeSet::from([id]));
+    assert!(analysis.features["host/set_field_texture"].contains(path));
+    let source = analysis.spawn_sources.iter().find(|s| s.operation == "spawn").unwrap();
+    assert_eq!(source.location, path);
+    assert_eq!(source.unresolved_reason_id, Some("dynamic_spawn_demand_unproven"));
+    let (warm, warm_report, _) = build(&inputs, &cache);
+    assert_eq!(warm.to_json().unwrap(), used.to_json().unwrap());
+    assert_eq!(analysis, &warm_report.analysis);
+    let (_, cold_report, _) = build(&inputs, &PackageCache::default());
+    assert_eq!(analysis, &cold_report.analysis);
 }
 
 #[test]
@@ -1087,4 +1104,128 @@ fn canonical_layout_applies_to_additional_scenes_without_erasing_routes() {
     let (routed, _, _) = build(&moved, &cache);
     assert_ne!(routed.to_json().unwrap(), base.to_json().unwrap());
     assert_eq!(Runtime::new(&routed.project).unwrap().active_scene().id, other_id);
+}
+
+#[test]
+fn analysis_preserves_scene_references_and_rechecks_the_target() {
+    use mir_engine::{
+        authoring::AdditiveSet,
+        direction::{Action, Cue, Sequence},
+        gameplay::{Command, SceneMode},
+        logic_graph::Operation,
+    };
+    let inputs = MemoryInputs::load();
+    let mut project = GamePackage::from_json(IDENTITY_BASELINE).unwrap().project;
+    let base = project.scene.id;
+    let overlay = Project::new("Overlay".into(), "empty").unwrap().scene;
+    let id = overlay.id;
+    project.flow.start = Some(base);
+    project.flow.start_loading = Some(id);
+    project.flow.scenes.push(overlay);
+    project.flow.additive.push(AdditiveSet { base, scenes: vec![id] });
+    let graph = &mut project.scene.logic_graphs[0];
+    let node = &mut graph.nodes[1];
+    node.operation = Operation::Command {
+        command: Command::EnterScene { scene: id, mode: SceneMode::Additive },
+    };
+    let node_path = format!("scenes/{base}/logic_graphs/{}/nodes/{}", graph.id, node.id);
+    let sequence = Uuid::new_v4();
+    let cue = Uuid::new_v4();
+    project.scene.sequences.push(Sequence {
+        id: sequence, name: "Dismiss".into(),
+        trigger: mir_engine::direction::Trigger::SceneStarted,
+        repeat: false, condition: None, clock: Default::default(), timing_constraints: vec![],
+        cues: vec![Cue {
+            id: cue, tick: 1,
+            action: Action::Gameplay { command: Command::UnloadScene { scene: id } },
+        }],
+    });
+    let run = |source: &Project, target, cache: &PackageCache| {
+        PackagePlan::new(source, target).unwrap()
+            .build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let target = Target::portable(Entry::Export);
+    let (_, first, cache) = run(&project, target, &PackageCache::default());
+    let key = format!("scene/{id}");
+    let base_refs = &first.analysis.features[&format!("scene/{base}")];
+    assert!(base_refs.contains("flow/start"));
+    assert!(base_refs.contains(&format!("flow/additive/{base}")));
+    assert_eq!(first.analysis.features[&key], BTreeSet::from([
+        "flow/start_loading".to_owned(), format!("flow/additive/{base}"), node_path,
+        format!("scenes/{base}/sequences/{sequence}/cues/{cue}"),
+    ]));
+    let (_, packed, _) = run(&project, target.with_atlas(), &cache);
+    assert_ne!(first.analysis.input_sha256, packed.analysis.input_sha256);
+    let (_, warm, _) = run(&project, target, &cache);
+    assert_eq!(first.analysis, warm.analysis);
+    project.flow.start_loading = None;
+    let (_, edited, _) = run(&project, target, &cache);
+    assert!(!edited.analysis.features[&key].contains("flow/start_loading"));
+    assert_ne!(first.analysis.input_sha256, edited.analysis.input_sha256);
+}
+
+#[test]
+fn analysis_tracks_ui_region_and_document_inputs_without_changing_game_data() {
+    let inputs = MemoryInputs::load();
+    let mut project = inputs.legacy.project.clone();
+    let run = |project: &Project, cache: &PackageCache, region: bool| {
+        let mut plan = PackagePlan::new(project, Target::portable(Entry::Play)).unwrap();
+        if region {
+            plan = plan.with_world_overlap(include_bytes!("../../../docs/world-overlap.json")).unwrap();
+        }
+        plan.build(&inputs, cache, &Cancellation::default()).unwrap()
+    };
+    let (game, initial, cache) = run(&project, &PackageCache::default(), false);
+    let (same, report, cache) = run(&project, &cache, true);
+    assert_eq!(game.to_json().unwrap(), same.to_json().unwrap());
+    assert_ne!(initial.analysis.input_sha256, report.analysis.input_sha256);
+    let analysis = report.analysis;
+    assert_eq!(analysis.version, 1);
+    assert!(analysis.features["bloom"].contains("regions/forest"));
+    assert_eq!(analysis.regions.as_ref().unwrap().peak_entities, 1);
+    assert_eq!(analysis.scene_rows.len(), project.scenes().count());
+    let link = &project.flow.links[0];
+    let Trigger::Button(button) = link.trigger else { panic!("expected title button") };
+    let at = format!("scenes/{}/entities/{button}/ui", link.from);
+    assert!(analysis.features[&format!("scene/{}", link.from)].contains(&at));
+    assert!(analysis.features[&format!("scene/{}", link.to)].contains(&at));
+    let (_, warm, _) = run(&project, &cache, true);
+    assert_eq!(serde_json::to_vec(&analysis).unwrap(), serde_json::to_vec(&warm.analysis).unwrap());
+    project.name.push('!');
+    let (_, edited, _) = run(&project, &cache, true);
+    assert_ne!(analysis.input_sha256, edited.analysis.input_sha256);
+}
+
+#[test]
+fn package_pools_reopen_at_the_limit_and_reject_stale_sizes() {
+    use mir_engine::Entity;
+    let inputs = MemoryInputs::load();
+    let mut project = Project::new("Slot limits".into(), "empty").unwrap();
+    project.settings.two_dimensional = true;
+    project.settings.max_entities = 4;
+    let mut prototype = Entity::sprite("Shot", [0.; 3], [1.; 3], [1.; 4]);
+    prototype.gameplay.spawn_capacity = 2;
+    project.scene.entities = vec![prototype];
+    for limit in [3, 4, 5] {
+        project.scene.entities[0].gameplay.spawn_capacity = limit - 1;
+        let plan = PackagePlan::new(&project, Target::portable(Entry::Export));
+        if limit == 5 {
+            assert!(plan.is_err());
+            continue;
+        }
+        let (mut game, report, _) = plan.unwrap()
+            .build(&inputs, &PackageCache::default(), &Cancellation::default()).unwrap();
+        assert!(game.pool_plan().is_none());
+        game.record_pool_plan().unwrap();
+        let bytes = game.to_json().unwrap();
+        let reopened = GamePackage::from_json(&bytes).unwrap();
+        assert_eq!(reopened.pool_plan(), Some(&report.analysis.pools));
+        assert_eq!(report.analysis.pools.peak_entity_slots, usize::from(limit));
+        assert_eq!(reopened.project.settings.max_entities, 4);
+        Runtime::new(&reopened.project).unwrap();
+        let mut edited: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        edited["pool_plan"]["peak_entity_slots"] = 1.into();
+        assert!(GamePackage::from_json(&serde_json::to_vec(&edited).unwrap())
+            .unwrap_err().contains("pool plan"));
+    }
 }

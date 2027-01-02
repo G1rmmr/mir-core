@@ -13,6 +13,12 @@ fn js_error(e: impl ToString) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
+/// The browser player can validate a serialized deployment pool plan.
+#[wasm_bindgen]
+pub fn pool_plan_profile() -> String {
+    mir_engine::package::PLAYER_POOL_PLAN.into()
+}
+
 /// Capability advertised to the exporter for sprite and tile texture regions.
 #[wasm_bindgen]
 pub fn texture_regions_profile() -> String {

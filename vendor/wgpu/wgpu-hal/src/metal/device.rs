@@ -319,6 +319,7 @@ impl super::Device {
 
     pub unsafe fn device_from_raw(raw: metal::Device, features: wgt::Features) -> super::Device {
         super::Device {
+            first_draws: Arc::default(),
             shared: Arc::new(super::AdapterShared::new(raw)),
             features,
             counters: Default::default(),
@@ -431,7 +432,14 @@ impl crate::Device for super::Device {
             descriptor.set_mipmap_level_count(desc.mip_level_count as u64);
             descriptor.set_pixel_format(mtl_format);
             descriptor.set_usage(conv::map_texture_usage(desc.format, desc.usage));
-            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            let shared_plane = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && desc.memory_flags.contains(crate::MemoryFlags::PREFER_COHERENT)
+                && self.shared.private_caps.has_unified_memory == Some(true);
+            descriptor.set_storage_mode(if shared_plane {
+                metal::MTLStorageMode::Shared
+            } else {
+                metal::MTLStorageMode::Private
+            });
 
             #[cfg(feature = "resource-audit")]
             crate::resource_audit::record(crate::resource_audit::Request::MetalTexture);
@@ -616,6 +624,7 @@ impl crate::Device for super::Device {
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
         self.counters.command_encoders.add(1);
         Ok(super::CommandEncoder {
+            first_draws: self.first_draws.clone(),
             shared: Arc::clone(&self.shared),
             raw_queue: Arc::clone(&desc.queue.raw),
             raw_cmd_buf: None,

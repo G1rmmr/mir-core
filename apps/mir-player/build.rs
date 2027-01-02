@@ -1,5 +1,18 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let target = match std::env::var("TARGET").unwrap().as_str() {
+        "aarch64-apple-darwin" => "macos-arm64",
+        "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu" => "windows-x64",
+        "x86_64-unknown-linux-gnu" => "linux-x64",
+        _ => "unsupported",
+    };
+    println!("cargo:rustc-env=MIR_PLAYER_TARGET={target}");
+    let variant = if std::env::var_os("CARGO_FEATURE_POST_FX").is_some() {
+        "effects"
+    } else {
+        "base"
+    };
+    println!("cargo:rustc-env=MIR_PLAYER_VARIANT={variant}");
     // Unoptimized window initialization with profiling can exceed the MSVC
     // default 1 MiB main stack before the first frame. Reserve address space
     // only, leaving the initial commit size and distribution builds alone.

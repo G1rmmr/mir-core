@@ -239,6 +239,7 @@ pub(super) const SYSTEMS: &[NativeSystem] = &[
     ),
     system("input_events", Input, &[], |rt, cx| {
         rt.events.begin(&cx.input);
+        rt.gameplay.expire_sprites(&mut rt.events);
         Continue
     }),
     system("spawn_boundary", Input, &[], |rt, _| {
@@ -521,28 +522,11 @@ impl Runtime {
     }
 
     pub(super) fn finish_event_budgets(&mut self) {
-        if let Some((limit, dropped)) = self.events.finish_gameplay() {
-            self.diagnostics.push(Diagnostic {
-                severity: super::DiagnosticSeverity::Notice,
-                entity: None,
-                file: "gameplay events".into(),
-                message: format!(
-                    "Gameplay event buffer full: events beyond {limit} per tick are dropped ({dropped} so far in this scene)."
-                ),
-            });
+        if let Some((_, dropped)) = self.events.finish_gameplay() {
+            self.overflow_notice(false, dropped);
         }
         if self.events.take_user_overflow() {
-            self.diagnostics.push(Diagnostic {
-                severity: super::DiagnosticSeverity::Notice,
-                entity: None,
-                file: "user events".into(),
-                message: format!(
-                    "User event buffer full: events beyond {} or {} payload bytes per tick are dropped ({} so far in this scene).",
-                    crate::MAX_USER_EVENTS_PER_TICK,
-                    crate::MAX_USER_PAYLOAD_BYTES_PER_TICK,
-                    self.events.dropped_user_events()
-                ),
-            });
+            self.overflow_notice(true, self.events.dropped_user_events());
         }
     }
 }

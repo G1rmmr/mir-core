@@ -43,6 +43,8 @@ pub(crate) mod session;
 #[cfg(test)]
 pub(crate) use gameplay::COMMAND_CAPACITY;
 pub mod schedule;
+mod pressure;
+pub use pressure::{CapacityFault, PoolPressure};
 use crate::script_vm::{Callback, ScriptCommand as Command, ScriptVm};
 use crate::{scene::*, storage::*};
 use crate::input::InputFrame;
@@ -311,6 +313,12 @@ fn restart_button() -> Entity {
 }
 
 impl PresentationFrame {
+    /// Last presented scene, independent of subsequent changes to the runtime.
+    /// A consumer can own the frame and return it for the next update.
+    pub fn scene(&self) -> Option<&Scene> {
+        self.scene.as_ref()
+    }
+
     /// Transient particle rows from the last refreshed presentation, or an empty slice.
     /// These rows are transported separately when the renderer is in another process.
     pub fn particle_draws(&self) -> &[ParticleDraw] {
@@ -360,6 +368,15 @@ impl PresentationFrame {
                 .can_restart(&runtime.goals)
                 .then(restart_button);
             let entities = &mut self.scene.as_mut().unwrap().entities;
+            // Cloning authored text drops the spare capacity needed by script overrides.
+            for ((handle, _), entity) in runtime.transforms.iter().zip(entities.iter_mut()) {
+                if let Some(ui) = &mut entity.ui
+                    && let Some((_, text)) = runtime.overrides.captions.get(handle)
+                {
+                    ui.caption
+                        .reserve_exact(text.capacity().saturating_sub(ui.caption.len()));
+                }
+            }
             self.extras.pooled_sprites = runtime.gameplay.prepare_presentation(entities);
             entities.reserve(
                 runtime.particle_ids.len()
@@ -514,6 +531,7 @@ pub struct Runtime {
     component_definitions: BTreeMap<String, ComponentDefinition>,
     /// Errors and notices reported since the scene started.
     pub diagnostics: Vec<Diagnostic>,
+    pressure: pressure::Pressure,
     elapsed: f32,
     /// Presentation values `mir_v2` scripts set.
     overrides: crate::script_vm::ScriptOverrides,
@@ -701,8 +719,21 @@ impl Runtime {
         if self.session.cached_scenes.is_some() {
             return Ok(());
         }
+        let mut stop_capacity = self.stop_capacity();
         let mut cached = Vec::new();
         if let Some(catalog) = self.session.router.as_deref() {
+            if catalog.flow.links.iter().any(|link| link.from == link.to) {
+                self.session.link_diagnostics.reserve_exact(
+                    pressure::REPORT_SLOTS + pressure::SCRIPT_REPORT_SLOTS,
+                );
+            }
+            let receives_script_reports = |id| {
+                !catalog.rust_modules.is_empty()
+                    && catalog.flow.links.iter().any(|link| link.loading.unwrap_or(link.to) == id)
+            };
+            if receives_script_reports(self.authored.id) {
+                self.pressure.prepare_link_scripts(&mut self.diagnostics);
+            }
             cached.reserve_exact(1 + catalog.flow.scenes.len());
             let mut source = catalog.clone();
             let mut loader = ScriptLoader::new(&catalog.settings.script_limits);
@@ -711,14 +742,23 @@ impl Runtime {
                     continue;
                 }
                 source.select_scene(scene.id)?;
-                let world = Self::build_scene_with(&source, &mut loader)?;
+                let mut world = Self::build_scene_with(&source, &mut loader)?;
+                stop_capacity = stop_capacity.max(world.stop_capacity());
                 if world.reusable {
+                    if receives_script_reports(scene.id) {
+                        world.pressure.prepare_link_scripts(&mut world.diagnostics);
+                    }
                     cached.push(CachedScene {
                         world,
                         visited: false,
                     });
                 }
             }
+        }
+        self.session.stop_reports.prepare(stop_capacity);
+        for world in std::iter::once(&mut *self).chain(cached.iter_mut().map(|entry| &mut entry.world)) {
+            let extra = world.diagnostics.capacity() - world.diagnostics.len() + stop_capacity;
+            world.diagnostics.reserve_exact(extra);
         }
         self.session.cached_scenes = Some(cached);
         self.session.carry_scratch = Some(Box::new((self.time.scratch(), Default::default())));
@@ -766,7 +806,8 @@ impl Runtime {
         if let Some(pads) = &mut self.player_pads {
             pads.reset();
         }
-        self.diagnostics.clear();
+        self.session.stop_reports.reclaim(&mut self.diagnostics, &mut self.tick_diagnostics);
+        self.pressure.reset(&mut self.diagnostics);
         self.tick_diagnostics = 0;
         self.scene_refusal_reported = false;
         self.events.reset();
@@ -960,7 +1001,7 @@ impl Runtime {
         {
             // The same world starts over in place, as a newly built one would.
             let visit = self.session.enter(index, restart);
-            let stopped = self.run_stop_pass(restart);
+            self.run_stop_pass(restart);
             self.finish_event_budgets();
             let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
@@ -983,10 +1024,13 @@ impl Runtime {
             } else {
                 self.diagnostics.len()
             };
-            let recorded: Vec<_> = self.diagnostics.drain(start..).collect();
+            let mut recorded = std::mem::take(&mut self.session.link_diagnostics);
+            recorded.extend(self.diagnostics.drain(start..));
             self.rewind();
-            self.diagnostics.extend(recorded);
-            self.diagnostics.extend(stopped);
+            self.pressure.replenish_scripts_after_self_link();
+            self.diagnostics.append(&mut recorded);
+            self.session.link_diagnostics = recorded;
+            self.deliver_stop_reports();
             if let Some(mut kept) = kept {
                 // The first carry already selected the surviving targets, and the rewind
                 // has cleared the spawned rows they will occupy after admission.
@@ -1018,10 +1062,19 @@ impl Runtime {
                     entry.world.rewind();
                     entry.world
                 }
-                _ => Self::build_scene(project)?,
+                _ => {
+                    let mut world = Self::build_scene(project)?;
+                    if self.session.cached_scenes.is_some()
+                        && !project.rust_modules.is_empty()
+                        && project.flow.links.iter().any(|link| link.loading.unwrap_or(link.to) == id)
+                    {
+                        world.pressure.prepare_link_scripts(&mut world.diagnostics);
+                    }
+                    world
+                }
             };
             let visit = self.session.enter(index, restart);
-            let stopped = self.run_stop_pass(restart);
+            self.run_stop_pass(restart);
             self.finish_event_budgets();
             let spawned = self.extract_persistent_spawns();
             let mut carried = std::mem::take(&mut self.session.persist);
@@ -1035,13 +1088,16 @@ impl Runtime {
             }
             if link {
                 let start = self.tick_diagnostics.min(self.diagnostics.len());
-                next.diagnostics.extend(self.diagnostics.drain(start..));
+                for row in self.diagnostics.drain(start..) {
+                    self.pressure.replace_carried(&mut next.pressure, &row);
+                    next.diagnostics.push(row);
+                }
             }
             std::mem::swap(&mut next.session, &mut self.session);
             std::mem::swap(&mut next.options, &mut self.options);
             std::mem::swap(&mut next.telemetry, &mut self.telemetry);
             self.gameplay.move_progress_to(&mut next.gameplay);
-            next.diagnostics.extend(stopped);
+            next.deliver_stop_reports();
             let old = std::mem::replace(self, next);
             if visit > 0 {
                 self.reseed_scripts(visit);
@@ -1104,7 +1160,16 @@ impl Runtime {
             .map_or_else(Vec::new, |spawner| spawner.template_rows(project));
         // Every row of the world: authored entities, then reserved spawn rows. Sparse
         // storage is sized for all of them so spawning never grows it.
-        let rows = authored_count + spawn_rows.len();
+        let pools = crate::scene_graph::ScenePools::calculate(project, &project.scene)?;
+        let rows = pools.world_rows();
+        let gameplay = gameplay::Gameplay::new(project);
+        if rows != authored_count + spawn_rows.len()
+            || rows + gameplay.sprite_rows() != pools.entity_slots()
+            || pools.entity_slots() > project.settings.max_entities
+        {
+            return Err(format!("{}: world and sprite pools require {} entity slots, configured {}",
+                project.scene.name, pools.entity_slots(), project.settings.max_entities));
+        }
         let all_entities: std::borrow::Cow<[Entity]> = if spawn_rows.is_empty() {
             std::borrow::Cow::Borrowed(&project.scene.entities)
         } else {
@@ -1126,7 +1191,7 @@ impl Runtime {
             },
             game_paused: false,
             scene_name: std::sync::Arc::from(project.scene.name.as_str()),
-            gameplay: gameplay::Gameplay::new(project),
+            gameplay,
             puzzle: Default::default(),
             options: crate::authoring::GameOptions::with_language(
                 project.settings.localization.default_language,
@@ -1253,9 +1318,10 @@ impl Runtime {
             victory_visibility: SparseSet::new(rows),
             jump_down: false,
             instances: Vec::new(),
-            systems: Vec::new(),
+            systems: Vec::with_capacity(project.systems.iter().filter(|s| s.enabled).count()),
             component_definitions: project.components.clone(),
-            diagnostics: vec![],
+            diagnostics: Vec::with_capacity(pressure::REPORT_SLOTS),
+            pressure: Default::default(),
             tick_diagnostics: 0,
             elapsed: 0.,
             overrides: Default::default(),
@@ -1577,12 +1643,20 @@ impl Runtime {
         let structured_writes = runtime.systems.iter().map(|system| &system.script)
             .chain(runtime.instances.iter().map(|(_, _, instance)| &instance.script))
             .any(|script| script.inputs().structured_field_writes);
-        runtime.components.prepare_columns(&project.components, &spawn_rows, writable || structured_writes);
+        runtime.components.prepare_columns(
+            &project.components,
+            &spawn_rows,
+            writable || structured_writes,
+            project.settings.save.as_ref().map(|schema| &schema.components),
+        );
         if writable {
             runtime.component_spares = runtime.components.prepare_maps(
                 &project.components,
                 runtime.component_drafts.iter_mut(),
             );
+        }
+        if !runtime.instances.is_empty() || !runtime.systems.is_empty() {
+            runtime.pressure.prepare_scripts(&mut runtime.diagnostics);
         }
         runtime.reusable = runtime.diagnostics.is_empty()
             && (runtime.physics == crate::PhysicsVersion::V1
@@ -1934,6 +2008,8 @@ impl Runtime {
         self.presentation_snapshot_for(&self.play_camera().unwrap_or_default())
     }
     /// Presentation copy of the current world for `view`.
+    /// This constructs a fresh document. For repeated ownership transfers, pass
+    /// a prepared [`PresentationFrame`] to the consumer and recycle it on return.
     pub fn presentation_snapshot_for(&self, view: &crate::camera::View) -> Scene {
         let mut scene = self.snapshot();
         self.present(&mut scene, view, None, &mut PresentationExtras::default());
@@ -2031,6 +2107,16 @@ impl Runtime {
             self.place_restart_control(&mut button, &crate::hud::Screen::new(view, aspect));
             button
         })
+    }
+
+    #[cfg(all(
+        feature = "render",
+        feature = "zero-alloc",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn reserved_render_entities(&self) -> &[Entity] {
+        &self.authored.entities[self.authored_count..]
     }
 
     fn place_restart_control(&self, button: &mut Entity, screen: &crate::hud::Screen<'_>) {

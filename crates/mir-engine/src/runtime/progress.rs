@@ -1,5 +1,8 @@
 //! Versioned progress snapshots. Constructing a snapshot or restoring one runs no script.
 
+pub(super) mod cursors;
+mod component_values;
+mod objects;
 use super::Runtime;
 use crate::{ComponentValues, Project, Transform, game_state::SavedRows, save::Schema};
 use serde::{Deserialize, Serialize};
@@ -8,25 +11,36 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Progress {
+pub(super) struct Progress<
+    V = BTreeMap<Uuid, f64>,
+    T = BTreeMap<Uuid, SavedRows>,
+    A = BTreeSet<Uuid>,
+    E = BTreeSet<Uuid>,
+    S = BTreeSet<String>,
+    R = BTreeMap<Uuid, Uuid>,
+    D = super::direction::SavedDirection,
+    L = super::logic_graph::SavedLogic,
+    K = BTreeSet<String>,
+    C = BTreeMap<Uuid, ComponentValues>,
+> {
     pub version: u32,
     pub generation: u64,
     project: Uuid,
     schema: u32,
     scene: Uuid,
-    variables: BTreeMap<Uuid, f64>,
-    tables: BTreeMap<Uuid, SavedRows>,
-    component_types: BTreeSet<String>,
-    components: BTreeMap<Uuid, ComponentValues>,
+    variables: V,
+    tables: T,
+    component_types: K,
+    components: C,
     visiting: Vec<Uuid>,
     spawns: Vec<Spawn>,
     next_spawn: u64,
-    started_entities: BTreeSet<Uuid>,
-    started_systems: BTreeSet<String>,
-    achievements: BTreeSet<Uuid>,
-    reached: BTreeMap<Uuid, Uuid>,
-    direction: super::direction::SavedDirection,
-    logic: super::logic_graph::SavedLogic,
+    started_entities: E,
+    started_systems: S,
+    achievements: A,
+    reached: R,
+    direction: D,
+    logic: L,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,19 +63,95 @@ struct Node {
     tint: Option<[f32; 4]>,
 }
 
+// The writer borrows the schema and the runtime. Keep the owned representation
+// for migration and the compatibility reader, with one shared wire layout.
+struct SelectedVariables<'a>(&'a Schema, &'a BTreeMap<Uuid, f64>);
+
+impl Serialize for SelectedVariables<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.variables.iter().map(|id| (id, self.1[id])))
+    }
+}
+
+struct SelectedComponents<'a> {
+    runtime: &'a Runtime,
+    names: &'a BTreeSet<String>,
+    rows: &'a [(Uuid, usize)],
+}
+
+impl Serialize for SelectedComponents<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.rows.iter().map(|&(id, row)| {
+            let handle = self.runtime.row_handles[row];
+            (id, self.runtime.components.selected(handle, self.names))
+        }))
+    }
+}
+
+// Match the sorted sets and maps of the owned reader without allocating
+// nodes or copying names during the save.
+#[derive(Default)]
+pub(super) struct Scratch {
+    pub(super) objects: objects::Scratch,
+    component_rows: Vec<(Uuid, usize)>,
+    entities: Vec<Uuid>,
+    systems: Vec<usize>,
+    reached: Vec<(Uuid, Uuid)>,
+    pub(super) direction: super::direction::SavedDirection,
+    pub(super) logic: super::logic_graph::SavedLogic,
+}
+
+impl Scratch {
+    pub(super) fn prepare(&mut self, runtime: &Runtime, schema: &Schema) {
+        self.objects.prepare(runtime, schema);
+        self.component_rows.clear();
+        self.entities.clear();
+        self.systems.clear();
+        self.reached.clear();
+        for world in runtime.prepared_worlds() {
+            if !schema.components.is_empty() {
+                self.component_rows.reserve_exact(world.authored.entities.len());
+            }
+            self.direction.reserve(world.authored.sequences.len());
+            self.logic.reserve(world.authored.logic_graphs.len());
+            self.entities.reserve_exact(world.instances.len());
+            self.systems.reserve_exact(world.systems.len());
+            self.reached.reserve_exact(world.goals.iter().count());
+        }
+    }
+}
+
+struct StartedSystems<'a>(&'a Runtime, &'a [usize]);
+
+impl Serialize for StartedSystems<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.1.iter().map(|&i| &self.0.systems[i].definition.name))
+    }
+}
+
+struct Reached<'a>(&'a [(Uuid, Uuid)]);
+
+impl Serialize for Reached<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().copied())
+    }
+}
+
 impl Progress {
-    pub(super) fn capture(
+    pub(super) fn capture<'a>(
         version: u32,
         generation: u64,
         project: Uuid,
-        schema: &Schema,
+        schema: &'a Schema,
         layouts: &BTreeMap<Uuid, Vec<Uuid>>,
-        runtime: &Runtime,
-    ) -> Self {
+        runtime: &'a Runtime,
+        scratch: &'a mut Scratch,
+    ) -> impl Serialize + 'a {
         let mut visiting = Vec::new();
-        let mut components = BTreeMap::new();
-        let mut started_entities = BTreeSet::new();
-        let mut spares = super::ComponentSpares::default();
+        scratch.component_rows.clear();
+        scratch.entities.clear();
+        scratch.systems.clear();
+        scratch.reached.clear();
         for (row, entity) in runtime.authored.entities.iter().enumerate() {
             if entity.id.is_nil()
                 || row >= runtime.authored_count && !runtime.is_persistent(entity.id)
@@ -75,20 +165,22 @@ impl Progress {
             if let Some(index) = runtime.row_script(row) {
                 let instance = &runtime.instances[index].2;
                 if instance.active && !instance.pending_start {
-                    started_entities.insert(entity.id);
+                    scratch.entities.push(entity.id);
                 }
             }
             if !schema.components.is_empty() {
-                let mut values = ComponentValues::new();
-                runtime.components.write_script_values(
-                    runtime.row_handles[row],
-                    &mut values,
-                    &mut spares,
-                );
-                values.retain(|name, _| schema.components.contains(name));
-                components.insert(entity.id, values);
+                scratch.component_rows.push((entity.id, row));
             }
         }
+        scratch.component_rows.sort_unstable();
+        // The previous map insertion kept the last row for a repeated ID.
+        scratch.component_rows.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 {
+                return false;
+            }
+            earlier.1 = later.1;
+            true
+        });
         let mut spawns = Vec::new();
         if let Some(spawner) = &runtime.spawner {
             for slot in spawner.persistent_slots() {
@@ -121,43 +213,52 @@ impl Progress {
                 });
             }
         }
-        Self {
+        scratch.entities.sort_unstable();
+        scratch.systems.extend(
+            runtime
+                .systems
+                .iter()
+                .enumerate()
+                .filter_map(|(i, system)| system.started.then_some(i)),
+        );
+        scratch
+            .systems
+            .sort_unstable_by_key(|&i| &runtime.systems[i].definition.name);
+        scratch.reached.extend(
+            runtime
+                .goals
+                .iter()
+                .filter(|(_, goal)| goal.reached)
+                .map(|(actor, goal)| (*runtime.entity_ids.get(actor).unwrap(), goal.id)),
+        );
+        scratch.reached.sort_unstable();
+        runtime
+            .direction
+            .save(&runtime.authored, &mut scratch.direction);
+        runtime.logic.save(&runtime.authored, &mut scratch.logic);
+        Progress {
             version,
             generation,
             project,
             schema: schema.version,
             scene: runtime.active_scene().id,
-            variables: schema
-                .variables
-                .iter()
-                .map(|&id| (id, runtime.gameplay.values[&id]))
-                .collect(),
-            tables: schema
-                .tables
-                .iter()
-                .map(|&id| (id, runtime.gameplay.states.save_table(id)))
-                .collect(),
-            component_types: schema.components.clone(),
-            components,
+            variables: SelectedVariables(schema, &runtime.gameplay.values),
+            tables: runtime.gameplay.states.selected_tables(schema),
+            component_types: &schema.components,
+            components: SelectedComponents {
+                runtime,
+                names: &schema.components,
+                rows: &scratch.component_rows,
+            },
             visiting,
             spawns,
             next_spawn: runtime.gameplay.next_id,
-            started_entities,
-            started_systems: runtime
-                .systems
-                .iter()
-                .filter(|system| system.started)
-                .map(|system| system.definition.name.clone())
-                .collect(),
-            achievements: runtime.events.achievements().clone(),
-            reached: runtime
-                .goals
-                .iter()
-                .filter(|(_, goal)| goal.reached)
-                .map(|(actor, goal)| (*runtime.entity_ids.get(actor).unwrap(), goal.id))
-                .collect(),
-            direction: runtime.direction.save(&runtime.authored),
-            logic: runtime.logic.save(&runtime.authored),
+            started_entities: &scratch.entities,
+            started_systems: StartedSystems(runtime, &scratch.systems),
+            achievements: runtime.events.achievement_ids(),
+            reached: Reached(&scratch.reached),
+            direction: &scratch.direction,
+            logic: &scratch.logic,
         }
     }
 
@@ -351,8 +452,10 @@ impl Progress {
                 == Some(&goal.id);
         }
         runtime.events.restore_achievements(self.achievements);
-        runtime.direction.restore(&runtime.authored, self.direction);
-        runtime.logic.restore(&runtime.authored, self.logic);
+        runtime
+            .direction
+            .restore(&runtime.authored, &self.direction);
+        runtime.logic.restore(&runtime.authored, &self.logic);
         Ok(runtime)
     }
 }
@@ -422,6 +525,56 @@ mod tests {
     use crate::runtime::{Input, checkpoint, events::Event, tests::install_module};
     use crate::{Entity, Prefab};
     use serde_json::json;
+
+    // The owned loader remains the compatibility oracle. Measure the player’s
+    // generation check and restore together after deployment, including reuse.
+    fn measured_restore(
+        case: &str,
+        project: &Project,
+        game: &str,
+        bytes: &[u8],
+    ) -> (u64, checkpoint::Trace, Runtime) {
+        let (generation, trace, reference) = checkpoint::restore(project, game, bytes).unwrap();
+        let mut live = Runtime::new(project).unwrap();
+        live.prepare_deployment().unwrap();
+        let mut spare = checkpoint::ReplayWorld::prepare(project).unwrap().unwrap();
+        let mut encoder = checkpoint::Encoder::new(project);
+        encoder.prepare_worlds(&live);
+        let expected = encoder
+            .encode(game, generation, &trace, &reference)
+            .unwrap()
+            .to_vec();
+        for attempt in 0..3 {
+            encoder.read_slot(bytes).unwrap();
+            let sample = allocation_counter::measure(|| {
+                assert_eq!(encoder.schema_generation(project), Some(generation));
+                assert!(spare.try_schema_progress(project, generation, &mut live, &mut encoder));
+            });
+            if attempt == 0 {
+                println!(
+                    "MIR allocation audit {case} samples=1 calls={} bytes={}",
+                    sample.count_total, sample.bytes_total
+                );
+            }
+            assert_eq!(
+                encoder.encode(game, generation, &trace, &live).unwrap(),
+                expected
+            );
+            assert_eq!(
+                sample.count_total, 0,
+                "{case} attempt {attempt}: {sample:?}"
+            );
+        }
+        // A generation mismatch is detected after decoding the entire save.
+        // Even a populated spare must leave the running world untouched.
+        let mut untouched = Runtime::new(project).unwrap();
+        untouched.prepare_deployment().unwrap();
+        let before = checkpoint::state_hash(&untouched).unwrap();
+        encoder.read_slot(bytes).unwrap();
+        assert!(!spare.try_schema_progress(project, generation + 1, &mut untouched, &mut encoder));
+        assert_eq!(checkpoint::state_hash(&untouched).unwrap(), before);
+        (generation, trace, live)
+    }
 
     #[test]
     fn progress_migrates_after_many_ticks_and_preserves_only_declared_data() {
@@ -502,7 +655,7 @@ mod tests {
         );
         let build = checkpoint::game_id(&later).unwrap();
         assert_ne!(build, checkpoint::game_id(&project).unwrap());
-        let (generation, _, restored) = checkpoint::restore(&later, &build, bytes).unwrap();
+        let (generation, _, restored) = measured_restore("migration", &later, &build, bytes);
         assert_eq!(generation, 3);
         assert_eq!(restored.game_variable(new), Some(7.));
         assert_eq!(restored.game_variable(transient), Some(0.));
@@ -514,6 +667,22 @@ mod tests {
             }),
             Some(Value::Integer(4))
         );
+        // Selecting an additional variable changes the layout. Keep the
+        // compatibility reader's default rather than consuming a partial row.
+        let mut expanded = later.clone();
+        expanded
+            .settings
+            .save
+            .as_mut()
+            .unwrap()
+            .variables
+            .insert(transient);
+        let mut reader = checkpoint::Encoder::new(&expanded);
+        reader.read_slot(bytes).unwrap();
+        assert_eq!(reader.schema_generation(&expanded), None);
+        let (_, _, fallback) = checkpoint::restore(&expanded, "", bytes).unwrap();
+        assert_eq!(fallback.game_variable(new), Some(7.));
+        assert_eq!(fallback.game_variable(transient), Some(0.));
         later.settings.save.as_mut().unwrap().migrations.clear();
         assert!(
             matches!(checkpoint::restore(&later, "", bytes), Err(error) if error.contains("No save migration"))
@@ -606,7 +775,7 @@ mod tests {
         let bytes = encoder
             .encode("", 1, &checkpoint::Trace::default(), &runtime)
             .unwrap();
-        let (_, _, mut restored) = checkpoint::restore(&project, "", bytes).unwrap();
+        let (_, _, mut restored) = measured_restore("prefab", &project, "", bytes);
         restored.prepare_deployment().unwrap();
         restored.step(1. / 60., Input::default());
         let handle = restored.resolve(root).unwrap();
@@ -764,7 +933,7 @@ mod tests {
         origin
             .components
             .insert("Inventory".into(), BTreeMap::new());
-        project.scene.entities.extend([destination, origin]);
+        project.scene.entities.extend([origin, destination]);
         let mut runtime = Runtime::new(&project).unwrap();
         let a = runtime.resolve(Uuid::from_u128(1)).unwrap();
         let b = runtime.resolve(Uuid::from_u128(2)).unwrap();
@@ -777,7 +946,13 @@ mod tests {
         let bytes = encoder
             .encode("", 1, &checkpoint::Trace::default(), &runtime)
             .unwrap();
-        let (_, _, restored) = checkpoint::restore(&project, "", bytes).unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let payload = envelope["payload"].as_str().unwrap();
+        let owned: Progress = serde_json::from_str(payload).unwrap();
+        assert_eq!(owned.components.len(), 2);
+        assert!(owned.components[&Uuid::from_u128(2)].is_empty());
+        assert_eq!(serde_json::to_string(&owned).unwrap(), payload);
+        let (_, _, restored) = measured_restore("component", &project, "", bytes);
         assert!(
             restored
                 .components

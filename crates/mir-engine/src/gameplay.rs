@@ -26,6 +26,13 @@ pub struct EntitySettings {
     /// runtime; 0 (the default) makes it not spawnable. Only static sprites qualify.
     #[serde(skip_serializing_if = "is_zero")]
     pub spawn_capacity: u16,
+    /// Host ticks before release at the next input boundary, including paused ticks.
+    /// Zero preserves explicit despawn only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub spawn_lifetime_ticks: u16,
+    /// Allow a full, visual-only sprite pool to recycle its oldest effect.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replace_oldest_effect: bool,
     /// Whether physical contacts involving this entity are reported to gameplay rules.
     /// Defaults to false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -47,6 +54,8 @@ impl Default for EntitySettings {
             layer: 0,
             sensor: None,
             spawn_capacity: 0,
+            spawn_lifetime_ticks: 0,
+            replace_oldest_effect: false,
             collision_mask: u32::MAX,
             report_contacts: false,
             persist: false,
@@ -222,6 +231,30 @@ pub enum Command {
         #[serde(default)]
         velocity: [f32; 2],
     },
+    /// Reserve the entire batch at the same location, then deduct the total cost once.
+    /// If funds or slots are insufficient, nothing is charged or spawned.
+    SpawnPaidBatch {
+        /// Prefab instantiated for every member of the batch.
+        prefab: Uuid,
+        /// Number of instances to reserve together.
+        count: u16,
+        /// Game variable holding the available balance.
+        variable: Uuid,
+        /// Total amount deducted once after all slots are secured.
+        cost: f64,
+        /// Optional entity used as the position reference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<Uuid>,
+        /// Root position relative to the selected reference.
+        #[serde(default)]
+        offset: [f32; 2],
+        /// Root rotation about Z in radians.
+        #[serde(default)]
+        rotation: f32,
+        /// Initial velocity of each root body.
+        #[serde(default)]
+        velocity: [f32; 2],
+    },
     /// Changes an entity's parent at the start of the next tick, keeping its local
     /// transform. Refused for entities with a body, cycles, unknown entities and non-root
     /// nodes of a spawned instance.
@@ -306,7 +339,7 @@ impl Command {
     /// The prefab this command spawns, if any.
     pub fn prefab(&self) -> Option<Uuid> {
         match self {
-            Self::SpawnPrefab { prefab, .. } => Some(*prefab),
+            Self::SpawnPrefab { prefab, .. } | Self::SpawnPaidBatch { prefab, .. } => Some(*prefab),
             _ => None,
         }
     }
@@ -371,6 +404,17 @@ pub(crate) fn validate_scene(scene: &Scene, max_entities: usize) -> Result<usize
                 "{}: the sensor needs a size and at least one layer",
                 entity.name
             ));
+        }
+        if settings.spawn_capacity == 0 && (settings.spawn_lifetime_ticks != 0 || settings.replace_oldest_effect) {
+            return Err(format!("{}: a spawn lifetime or replacement policy requires a pool", entity.name));
+        }
+        if settings.replace_oldest_effect && (entity.group || entity.body.is_some()
+            || entity.collider.is_some() || entity.script.is_some() || !entity.components.is_empty()
+            || settings.persist || settings.report_contacts || settings.sensor.is_some()
+            || scene.entities.iter().any(|other| other.gameplay.sensor
+                .is_some_and(|sensor| sensor.mask & settings.layer_bit() != 0)))
+        {
+            return Err(format!("{}: only independent visual effects outside sensor masks may replace the oldest instance", entity.name));
         }
         if settings.spawn_capacity > 0 && entity.group {
             let parts = crate::composition::subtree(scene, entity.id)?;
@@ -471,6 +515,11 @@ pub(crate) fn validate_command(command: Command, scene: &Scene, project: &Projec
             crate::scene_graph::additive_scenes(project, scene.id).contains(&target)
         }
         Command::SetPaused { .. } => true,
+        Command::SpawnPaidBatch { prefab, count, variable, cost, anchor, offset, rotation, velocity } => {
+            count > 0 && project.prefabs.get(&prefab).is_some_and(|p| count <= p.max_instances)
+                && valid_value(cost) && cost > 0. && project.settings.game_variables.contains_key(&variable)
+                && validate_command(Command::SpawnPrefab { prefab, anchor, offset, rotation, velocity }, scene, project)
+        }
         Command::SpawnPrefab {
             prefab,
             anchor,

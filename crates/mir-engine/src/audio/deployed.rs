@@ -463,6 +463,11 @@ impl GameAudio {
                 }
             }
         }
+        // A native mutex may allocate its backing storage on first lock.
+        // Initialize each format before either playback thread can use it.
+        for voices in buses.values() {
+            drop(voices.lock().unwrap());
+        }
         let mixed = Arc::new(AtomicU64::new(0));
         let epoch = Arc::new(AtomicU64::new(0));
         let output = (open_device && !buses.is_empty())
@@ -757,6 +762,34 @@ mod tests {
         assert!(audio.decoder_player.is_none());
         assert!(audio.enter(&project.scene, |_| unreachable!()).is_empty());
         assert!(audio.decoder_player.is_none());
+    }
+
+    #[test]
+    fn resident_first_play_and_restored_loops_do_not_allocate() {
+        let mut project = Project::new("Sample".into(), "starter-2d").unwrap();
+        let mut sound = crate::Sound2D { source: Some("test.wav".into()), ..Default::default() };
+        sound.clip.looping = true;
+        project.scene.entities[0].sound = Some(sound);
+        let mut reads = 0;
+        let mut audio = GameAudio::prepare(&project, |_| {
+            reads += 1;
+            // Two stereo frames at 48 kHz, with opposite channel signs.
+            Ok(b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data\x08\0\0\0\0\x20\0\xe0\0\x40\0\xc0".to_vec())
+        }, false);
+        assert_eq!(reads, 1);
+        let (&format, voices) = audio.mixer.buses.iter().next().unwrap();
+        let mut bus = Bus::new(format, voices.clone(), audio.mixer.mixed.clone(), audio.mixer.epoch.clone());
+        for resume in [false, true, true] {
+            let sample = allocation_counter::measure(|| {
+                let warnings = audio.enter_world(&project.scene, |_| unreachable!(), resume);
+                assert!(warnings.is_empty());
+                assert_eq!(audio.mixer.active, 1);
+                assert!(bus.next().unwrap() > 0.);
+                assert!(bus.next().unwrap() < 0.);
+            });
+            assert_eq!(sample.bytes_total, 0, "resume={resume}");
+            assert_eq!(sample.count_total, 0);
+        }
     }
 
     #[test]

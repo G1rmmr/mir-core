@@ -14,6 +14,8 @@
 //! world reserves rows for all of them. Persistent nodes and the entities of additive
 //! scenes enter worlds through reserved rows, like spawned prefab instances. These scene
 //! rows also support authored cameras, UI controls and lights.
+mod capacity;
+pub use capacity::{PoolPlan, ScenePools};
 use crate::{Project, Scene};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;

@@ -26,7 +26,10 @@ impl Image {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: renderer.config.format,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING
+                | if cfg!(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc")) {
+                    TextureUsages::COPY_SRC | TextureUsages::COPY_DST
+                } else { TextureUsages::empty() },
             view_formats: &[],
         });
         let view = texture.create_view(&TextureViewDescriptor::default());
@@ -58,6 +61,8 @@ struct Slot {
 
 #[derive(Default)]
 pub(super) struct CameraTargets {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+    pub(super) overlay: Option<super::motion::overlay::Overlay>,
     slots: Vec<Slot>,
     pipeline: Option<RenderPipeline>,
     /// Slots used by the current view list; reserved slots do not publish an asset.
@@ -66,16 +71,13 @@ pub(super) struct CameraTargets {
 
 impl CameraTargets {
     pub(super) fn clear(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        { self.overlay = None; }
         self.active = 0;
         for slot in &mut self.slots {
             slot.camera = None;
             slot.initialized = false;
         }
-    }
-
-    pub(super) fn resize(&mut self) {
-        self.clear();
-        self.slots.clear();
     }
 
     pub(super) fn active(&self) -> bool {
@@ -95,6 +97,15 @@ impl CameraTargets {
 }
 
 impl Renderer {
+    /// A resize invalidates the previous frame's images, but the next draw
+    /// still has the same bounded number of viewport slots.
+    pub(super) fn resize_camera_targets(&mut self) {
+        self.camera_targets.clear();
+        for index in 0..self.camera_targets.slots.len() {
+            self.camera_targets.slots[index].images = [Image::new(self), Image::new(self)];
+        }
+    }
+
     /// Allocated backing pixels of the bounded double-buffered camera outputs.
     /// Zero when no camera output resources have been prepared.
     pub fn camera_output_pixels(&self) -> u64 {
@@ -237,13 +248,48 @@ impl Renderer {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+    pub(super) fn prepare_overlay(&mut self, scene: &Scene, view: &View) -> Result<(),String> {
+        if self.camera_targets.active == 2 {
+            let slots = &self.camera_targets.slots;
+            let a = &slots[0];
+            let b = &slots[1];
+            self.camera_targets.overlay = super::motion::overlay::Overlay::prepare(self, scene, view,
+                &a.images[a.read].texture, &b.images[b.read].texture, &b.images[1-b.read].texture)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn render_composite(
         &mut self,
         scene: &Scene,
         primary: &View,
         selected: Option<Uuid>,
         mode: RenderMode<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::FrameError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "zero-alloc"))]
+        if self.camera_targets.overlay.is_some() {
+            if matches!(mode, RenderMode::Game { .. }) && selected.is_none() && self.surface.is_none()
+                && self.capture_path.is_none() && self.frame_image.is_none() && !self.is_device_lost()
+                && matches!(self.timing_mode, super::TimingMode::Disabled)
+                && self.bundle_compilation == super::draw_bundle::Compilation::Resident
+                && let Some(cache) = &mut self.camera_targets.overlay
+                && let Some((stats, output)) = cache.draw(scene, primary, &self.queue, &self.textures)
+            {
+                self.frame_stats = stats;
+                self.caption_output = Some(output);
+                self.presented_frames = self.presented_frames.saturating_add(1);
+                self.moving_frames = self.moving_frames.saturating_add(1);
+                return Ok(());
+            }
+            // A changed view or a missed particle can change capture history.
+            if let Some(cache) = self.camera_targets.overlay.take()
+                && let Some(slot) = self.camera_targets.slots.first()
+            {
+                cache.publish(&self.queue, &slot.images[slot.read].texture);
+            }
+            self.caption_output = None;
+        }
         let mut views: [Option<View>; MAX_SCREEN_CAMERAS] = std::array::from_fn(|_| None);
         let mut first = primary.clone();
         first.overlays.fill(None);

@@ -1,6 +1,6 @@
 mod publication;
 mod web;
-pub use web::web;
+pub use web::{web, web_preview};
 
 use crate::{
     compiler::{BuildReport, Cancellation, PackagePlan},
@@ -117,6 +117,42 @@ pub fn game_json_with_cancellation(
     game_json_with_runtime_layout(project, root, output, RuntimeLayout::Legacy, cancellation)
 }
 
+/// Apply the same checks before every publication. Older players reject unknown
+/// fields, so validate their reservations without changing their wire format.
+/// A package without a plan cannot be used as a patch or server input.
+pub(crate) fn prepare_distribution(
+    game: &mut GamePackage,
+    report: &BuildReport,
+    reads_plan: bool,
+) -> Result<(), String> {
+    report.analysis.check_distribution()?;
+    if reads_plan {
+        return game.record_pool_plan();
+    }
+    mir_engine::scene_graph::PoolPlan::for_deployment(&game.project)?;
+    // These commands and fields require the new player even if their demand is finite.
+    let uses_lifetime = |e: &mir_engine::Entity| {
+        e.gameplay.spawn_lifetime_ticks != 0 || e.gameplay.replace_oldest_effect
+    };
+    if game.project.scenes().flat_map(|s| &s.entities)
+        .chain(game.project.prefabs.values().flat_map(|p| &p.entities))
+        .any(uses_lifetime)
+        || report.analysis.spawn_sources.iter().any(|s| s.atomic_charge)
+    {
+        return Err("Player lacks spawn lifetime or paid batch support. Rebuild the player.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_native(
+    game: &mut GamePackage,
+    report: &BuildReport,
+    template: &[u8],
+) -> Result<(), String> {
+    let marker = mir_engine::package::PLAYER_POOL_PLAN.as_bytes();
+    prepare_distribution(game, report, template.windows(marker.len()).any(|s| s == marker))
+}
+
 pub(crate) fn game_json_with_runtime_layout(
     project: &Project,
     root: &Path,
@@ -130,8 +166,9 @@ pub(crate) fn game_json_with_runtime_layout(
     } else {
         publication::Publication::begin_new(output, project.id)?
     };
-    let (game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
+    let (mut game, mut report) = PackagePlan::for_distribution_with_runtime_layout(project, layout)?
         .build_with_cancellation(root, cancellation)?;
+    prepare_distribution(&mut game, &report, true)?;
     let bytes = game.to_json()?;
     report.record_portable_size(bytes.len());
     publication.publish(&bytes, cancellation)?;
@@ -177,7 +214,7 @@ pub fn patch_game_json(
         return Err("Patch payload digest does not match the verified release".into());
     }
     let game = GamePackage::from_json(&bytes)?;
-    game.validate()?;
+    mir_compiler::analysis::check_repack(&game)?;
     publication::Publication::begin_from(output, game.project.id, Some(base))?
         .publish(&bytes, cancellation)
 }
@@ -199,7 +236,8 @@ pub fn windows_to(
     if template.len() as u64 > MAX_PLAYER_BYTES {
         return Err("Player template exceeds the 256 MiB budget".into());
     }
-    let (game, _) = PackagePlan::for_native(project, template)?.build(root)?;
+    let (mut game, report) = PackagePlan::for_native(project, template)?.build(root)?;
+    prepare_native(&mut game, &report, template)?;
     let customized;
     let template = if !project.settings.game_icons.is_empty() {
         let frames = crate::icon::Frames::load(&game)?.ok_or("The game icon image is missing.")?;
@@ -278,6 +316,140 @@ mod tests {
     }
 
     #[test]
+    fn native_plan_requires_a_capable_player_and_legacy_still_checks_limits() {
+        use mir_engine::{ComponentDefinition, Entity, Prefab, package};
+        let root = tempfile::tempdir().unwrap();
+        let mut project = Project::new("Reservations".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        let mut native = template();
+        let publish = |template: &[u8]| {
+            let output = windows(&project, root.path(), Some(template)).unwrap();
+            let mut file = std::fs::File::open(output["executable"].as_str().unwrap()).unwrap();
+            package::read_game(&mut file).unwrap().unwrap()
+        };
+        assert!(publish(&native).pool_plan().is_none());
+        native.extend_from_slice(package::PLAYER_POOL_PLAN.as_bytes());
+        assert!(publish(&native).pool_plan().is_some());
+
+        project.components.insert("Health".into(), ComponentDefinition {
+            fields: Default::default(),
+        });
+        let mut entity = Entity::sprite("Unit", [0.; 3], [1.; 3], [1.; 4]);
+        entity.components.insert("Health".into(), Default::default());
+        let id = uuid::Uuid::from_u128(42);
+        project.prefabs.insert(id, Prefab {
+            id, name: "Unit".into(), max_instances: 3, entities: vec![entity],
+        });
+        project.settings.max_component_instances.insert("Health".into(), 2);
+        let (mut game, report) = PackagePlan::for_distribution(&project).unwrap()
+            .build(root.path()).unwrap();
+        for player in [template(), native] {
+            let error = prepare_native(&mut game, &report, &player).unwrap_err();
+            assert!(error.contains("Health needs 3 reserved instances"), "{error}");
+            assert!(game.pool_plan().is_none());
+        }
+        let runtime = root.path();
+        std::fs::write(runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+        std::fs::write(runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let site = runtime.join("site");
+        let error = web(&project, runtime, runtime, &site).unwrap_err();
+        assert!(error.contains("Health needs 3 reserved instances"), "{error}");
+        assert!(!site.exists());
+    }
+
+    #[test]
+    fn unresolved_pools_block_publication_until_the_last_risk_is_fixed() {
+        use mir_engine::{Entity, direction::{Action, Cue, Sequence, Trigger}, gameplay::Command};
+        use uuid::Uuid;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let output = root.join("game.json");
+        let mut project = Project::new("Shots".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        game_json_to(&project, root, &output).unwrap();
+        let prior = std::fs::read(&output).unwrap();
+        for name in ["Primary", "Secondary"] {
+            let mut shot = Entity::sprite(name, [0.; 3], [1.; 3], [1.; 4]);
+            shot.gameplay.spawn_capacity = 1;
+            let command = Command::Spawn { prototype: shot.id, offset: [0.; 2], velocity: [1.; 2] };
+            project.scene.entities.push(shot);
+            project.scene.sequences.push(Sequence {
+                id: Uuid::new_v4(), name: name.into(),
+                trigger: Trigger::ActionPressed { action: "jump".into() },
+                repeat: true, condition: None, clock: Default::default(), timing_constraints: vec![],
+                cues: vec![Cue { id: Uuid::new_v4(), tick: 0, action: Action::Gameplay { command }}],
+            });
+        }
+        let mut native = template();
+        native.extend_from_slice(mir_engine::package::PLAYER_GAMEPLAY_RULES.as_bytes());
+        native.extend_from_slice(mir_engine::package::PLAYER_AUTHORING.as_bytes());
+        native.extend_from_slice(mir_engine::package::PLAYER_DIRECTOR_SEQUENCES.as_bytes());
+        let web_runtime = root.join("runtime");
+        std::fs::create_dir(&web_runtime).unwrap();
+        std::fs::write(web_runtime.join("mir_web_runtime.js"), b"export default 0;").unwrap();
+        std::fs::write(web_runtime.join("mir_web_runtime_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        use crate::platform::{self, Platform};
+        use sha2::{Digest, Sha256};
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let candidate = root.join("candidate.json");
+        let publish = |project: &Project, platform| {
+            let mut template = platform::tests::header(platform);
+            template.extend_from_slice(&native);
+            platform::publish(project, root, platform, root, &template, false)
+        };
+        for count in [2, 1] {
+            let expected = format!("risks={count} ");
+            // mir dev --web may preview the current source, but its package
+            // must not replace the last distributable build or serve as a patch.
+            let site = web_preview(&project, root, &web_runtime, &root.join(format!("dev-{count}"))).unwrap();
+            let draft = std::fs::read(site.join("game.json")).unwrap();
+            let diagnostic = GamePackage::from_json(&draft).unwrap();
+            assert_eq!(diagnostic.project.scene.sequences, project.scene.sequences);
+            assert!(diagnostic.pool_plan().is_none());
+            std::fs::write(&candidate, &draft).unwrap();
+            let error = patch_game_json(&output, &candidate, &sha(&prior), &sha(&draft), &Cancellation::default()).unwrap_err();
+            assert!(error.contains("Rebuild"), "{error}");
+            assert_eq!(std::fs::read(&output).unwrap(), prior);
+            let (mut preview, _) = PackagePlan::new(&project, crate::compiler::Entry::Play).unwrap().build(root).unwrap();
+            assert!(mir_compiler::analysis::check_repack(&preview).unwrap_err().contains("Rebuild"));
+            preview.record_pool_plan().unwrap();
+            let bytes = preview.to_json().unwrap();
+            std::fs::write(&candidate, &bytes).unwrap();
+            for error in [
+                patch_game_json(&output, &candidate, &sha(&prior), &sha(&bytes), &Cancellation::default()).unwrap_err(),
+                publish(&project, Platform::Mac).unwrap_err(),
+                publish(&project, Platform::Linux).unwrap_err(),
+                mir_compiler::analysis::check_repack(&preview).unwrap_err(),
+                game_json_to(&project, root, &output).unwrap_err(),
+                windows(&project, root, Some(&native)).unwrap_err(),
+                web(&project, root, &web_runtime, &root.join("site")).unwrap_err(),
+            ] {
+                assert!(error.contains(&expected), "{error}");
+            }
+            assert!(!root.join("site").exists());
+            assert_eq!(std::fs::read(&output).unwrap(), prior);
+            project.scene.sequences[count - 1].repeat = false;
+        }
+        game_json_to(&project, root, &candidate).unwrap();
+        let cleared = std::fs::read(&candidate).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), prior);
+        patch_game_json(&output, &candidate, &sha(&prior), &sha(&cleared), &Cancellation::default()).unwrap();
+        let reopened = std::fs::read(&output).unwrap();
+        assert_eq!(reopened, cleared);
+        let game = GamePackage::from_json(&reopened).unwrap();
+        assert_eq!(game.project.scene.sequences, project.scene.sequences);
+        mir_compiler::analysis::check_repack(&game).unwrap();
+        game_json_to(&project, root, &output).unwrap();
+        windows(&project, root, Some(&native)).unwrap();
+        publish(&project, Platform::Mac).unwrap();
+        publish(&project, Platform::Linux).unwrap();
+        web(&project, root, &web_runtime, &root.join("site")).unwrap();
+        let after = std::fs::read(&output).unwrap();
+        assert_ne!(after, prior);
+        mir_compiler::analysis::check_repack(&GamePackage::from_json(&after).unwrap()).unwrap();
+    }
+
+    #[test]
     fn patch_rejects_corruption_wrong_base_and_interruption_before_replacing_a_game() {
         use sha2::{Digest, Sha256};
         let folder = tempfile::tempdir().unwrap();
@@ -286,7 +458,9 @@ mod tests {
         let mut document = Project::new("First".into(), "empty").unwrap();
         let original = GamePackage::new(document.clone()).to_json().unwrap();
         document.name = "Second".into();
-        let updated = GamePackage::new(document).to_json().unwrap();
+        let mut candidate_game = GamePackage::new(document);
+        candidate_game.record_pool_plan().unwrap();
+        let updated = candidate_game.to_json().unwrap();
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         std::fs::write(&output, &original).unwrap();
         std::fs::write(&candidate, &updated[..updated.len() / 2]).unwrap();

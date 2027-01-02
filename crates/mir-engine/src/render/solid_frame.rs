@@ -79,21 +79,24 @@ impl SolidFrame {
     }
 }
 
-fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
-    // Only the stock solid shader with opaque input has position-independent color.
-    if quad.disc != 0.
-        || quad.emission_or_relief != 0
-        || quad.surface[0] != 0.
-        || quad.color[3] != 1.
-        || !quad
-            .bounce_albedo
-            .iter()
-            .all(|component| component.is_finite())
-        || !quad
-            .color
-            .iter()
-            .all(|&component| component == 0. || component == 1.)
-    {
+pub(super) fn geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
+    if !quad.color.iter().all(|&v| v == 0. || v == 1.) {
+        return None;
+    }
+    opaque_geometry(quad)
+}
+
+pub(super) fn opaque_color(quad: &Quad) -> bool {
+    quad.disc == 0.
+        && quad.emission_or_relief == 0
+        && quad.surface[0] == 0.
+        && quad.color[3] == 1.
+        && quad.bounce_albedo.iter().all(|v| v.is_finite())
+        && quad.color.iter().all(|v| (0.0..=1.0).contains(v))
+}
+
+pub(super) fn opaque_geometry(quad: &Quad) -> Option<([f32; 4], f32)> {
+    if !opaque_color(quad) {
         return None;
     }
     let [
@@ -172,7 +175,7 @@ fn coverage(quad: &Quad, matrix: Mat4, width: u32, height: u32) -> Option<Rect> 
 
 /// Keep a margin both around floating-point projection and between the two
 /// sample positions whose behavior was checked on the active GPU.
-fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i32> {
+pub(super) fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i32> {
     let half = extent as f32 * 0.5;
     // Each projected axis is scale * value + offset. Bound both ways the
     // shader can round it, then allow either order of the viewport transform.
@@ -218,10 +221,6 @@ fn edge(value: f32, scale: f32, offset: f32, extent: u32) -> Option<i32> {
 /// device's rasterizer before comparing any window frames. Any other behavior
 /// leaves regular rendering active.
 pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-    use wgpu::util::DeviceExt as _;
-
-    const EXTENT: u32 = 32;
-    const STRIDE: u32 = 256;
     let mut vertices = Vec::<[f32; 2]>::with_capacity(96);
     let mut samples = Vec::with_capacity(16);
     for side in 0..4 {
@@ -255,10 +254,27 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
             samples.push((x, y, covered));
         }
     }
+    sample_grid(device, queue, 32, 32, &vertices, |data, stride| {
+        samples.into_iter().all(|(x, y, covered)| {
+            data[y as usize * stride + x as usize * 4] == if covered { 255 } else { 0 }
+        })
+    })
+}
+
+pub(super) fn sample_grid(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    vertices: &[[f32; 2]],
+    inspect: impl FnOnce(&[u8], usize) -> bool,
+) -> bool {
+    use wgpu::util::DeviceExt as _;
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let extent = wgpu::Extent3d {
-        width: EXTENT,
-        height: EXTENT,
+        width,
+        height,
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -306,18 +322,21 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
     });
     let geometry = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: bytemuck::cast_slice(&vertices),
+        contents: bytemuck::cast_slice(vertices),
         usage: wgpu::BufferUsages::VERTEX,
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: u64::from(STRIDE * EXTENT),
+        size: u64::from(stride * height),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            // An unlabeled pass drops the pooled label storage. Keep enough
+            // space for the next world pass, even after many CPU-only frames.
+            label: Some("MIR viewport coverage calibration"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
@@ -338,7 +357,7 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
             buffer: &readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(STRIDE),
+                bytes_per_row: Some(stride),
                 rows_per_image: None,
             },
         },
@@ -355,9 +374,7 @@ pub(super) fn verify_rasterizer(device: &wgpu::Device, queue: &wgpu::Queue) -> b
         return false;
     }
     let data = slice.get_mapped_range();
-    samples
-        .into_iter()
-        .all(|(x, y, covered)| data[(y * STRIDE + x * 4) as usize] == if covered { 255 } else { 0 })
+    inspect(&data, stride as usize)
 }
 
 #[cfg(test)]

@@ -392,6 +392,12 @@ pub enum PostEffect {
 }
 
 impl PostEffect {
+    /// Stock passes available for explicit selection in authoring tools.
+    ///
+    /// These passes require no imported files. A scene's `post_process` list
+    /// contains only the passes selected for that scene.
+    pub const BUILT_INS: [Self; 3] = [Self::Grayscale, Self::Invert, Self::Vignette];
+
     #[cfg(feature = "post-fx")]
     pub(crate) fn wgsl(&self) -> &str {
         match self {

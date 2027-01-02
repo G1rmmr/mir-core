@@ -29,6 +29,8 @@ impl SavePath {
 pub(super) struct Publication {
     staging: SavePath,
     slots: [SavePath; 2],
+    backup_directory: PathBuf,
+    backup_file: PathBuf,
     #[cfg(unix)]
     directory: File,
 }
@@ -37,6 +39,8 @@ impl Publication {
     pub fn new(directory: &Path) -> io::Result<Self> {
         let directory = directory.canonicalize()?;
         Ok(Self {
+            backup_directory: PathBuf::with_capacity(directory.as_os_str().len() + 48),
+            backup_file: PathBuf::with_capacity(directory.as_os_str().len() + 80),
             staging: SavePath::new(
                 directory.join(format!(".checkpoint-{}.tmp", uuid::Uuid::new_v4())),
             ),
@@ -51,20 +55,64 @@ impl Publication {
         &self.slots[index].path
     }
 
-    pub fn backup(&self, indices: &[usize]) -> io::Result<PathBuf> {
-        let directory = self.path(0).parent().expect("absolute slot path");
-        let backup = directory.join(format!("damaged-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&backup)?;
+    #[cfg(not(windows))]
+    pub fn open_slot(&self, index: usize) -> io::Result<File> {
+        File::open(self.path(index))
+    }
+
+    #[cfg(windows)]
+    pub fn open_slot(&self, index: usize) -> io::Result<File> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, OPEN_EXISTING,
+            },
+        };
+        // Same sharing as File::open. The directory lock remains held by Slot.
+        // The absolute path is already NUL-terminated and ready for Win32.
+        let handle = unsafe {
+            CreateFileW(
+                self.slots[index].wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            // File now owns the only handle returned by CreateFileW.
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    }
+
+    pub fn backup(&mut self, indices: &[usize]) -> io::Result<&Path> {
+        let directory = self.slots[0].path.parent().expect("absolute slot path");
+        let backup = &mut self.backup_directory;
+        backup.clear();
+        backup.push(directory);
+        backup.push("damaged-");
+        let mut uuid = uuid::Uuid::encode_buffer();
+        backup.as_mut_os_string().push(uuid::Uuid::new_v4().hyphenated().encode_lower(&mut uuid));
+        fs::create_dir(&*backup)?;
         for &index in indices {
-            let path = self.path(index);
-            fs::rename(path, backup.join(path.file_name().expect("slot filename")))?;
+            let path = &self.slots[index].path;
+            self.backup_file.clear();
+            self.backup_file.push(&*backup);
+            self.backup_file.push(path.file_name().expect("slot filename"));
+            fs::rename(path, &self.backup_file)?;
         }
         #[cfg(unix)]
         {
-            File::open(&backup)?.sync_all()?;
+            File::open(&*backup)?.sync_all()?;
             self.directory.sync_all()?;
         }
-        Ok(backup)
+        Ok(backup.as_path())
     }
 
     pub fn publish(
@@ -76,7 +124,14 @@ impl Publication {
         let result = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = result.and_then(|()| self.replace(index)) {
+            #[cfg(not(windows))]
             let _ = fs::remove_file(&self.staging.path);
+            #[cfg(windows)]
+            {
+                // Reuse the absolute, NUL-terminated path used by CreateFileW.
+                // remove_file would convert the path to a new UTF-16 buffer.
+                unsafe { windows_sys::Win32::Storage::FileSystem::DeleteFileW(self.staging.wide.as_ptr()) };
+            }
             return Err(error);
         }
         #[cfg(unix)]

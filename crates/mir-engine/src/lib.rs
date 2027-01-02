@@ -49,7 +49,7 @@
 //! | Feature | Default | Effect |
 //! | --- | --- | --- |
 //! | `post-fx` | yes | Authored full-screen post effects in the renderer. |
-//! | `zero-alloc` | yes | Calls the storage-reserving entry points MIR adds to its vendored wgpu and Rapier, so a loaded game does not allocate per frame or per tick. It needs the `[patch.crates-io]` of the MIR workspace. Turn default features off to build against the crates.io releases of wgpu and Rapier. The game rules are the same, but the first frames and ticks may allocate, a lost GPU device during presentation panics inside wgpu instead of returning an error, and the vendored Rapier schedules its broad-phase tree optimization differently, so physics-heavy scenes can produce a different state hash. Compare replay hashes only between builds with the same setting. |
+//! | `zero-alloc` | yes | Uses MIR's vendored wgpu and Rapier to reserve runtime storage and Wasmtime to return native guest trap codes without building an error object. Requires the MIR workspace's `[patch.crates-io]` entries. Turn default features off to build against the crates.io releases of wgpu, Rapier and Wasmtime. The game rules are the same, but the first frames and ticks may allocate, a lost GPU device during presentation panics inside wgpu instead of returning an error, and the vendored Rapier schedules its broad-phase tree optimization differently, so physics-heavy scenes can produce a different state hash. Compare replay hashes only between builds with the same setting. |
 //! | `render` | no | The wgpu renderer and the text rasterizer it needs (`ui-raster`). |
 //! | `ui-raster` | no | Text and control rasterization used by `render`; it has no API of its own. |
 //! | `native-audio` | no | Native audio output with rodio and oddio. Not available on `wasm32`. |
@@ -69,6 +69,9 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod acoustics;
+/// Whether this build uses the preallocated runtime. Used for native SDK capability reporting.
+pub const ZERO_ALLOC_ENABLED: bool = cfg!(feature = "zero-alloc");
+
 pub mod animation;
 pub mod authoring;
 pub mod camera;
@@ -100,8 +103,11 @@ pub mod game_state;
 pub mod logic_graph;
 pub mod scene;
 pub mod scene_graph;
+/// Compare authored spawn demand with the reservations available for distribution.
+pub mod spawn_analysis;
 pub(crate) mod script_vm;
 #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+/// Instrument native script execution for the player allocation audit.
 pub mod wasm_allocation_audit;
 pub mod storage;
 pub mod texture;

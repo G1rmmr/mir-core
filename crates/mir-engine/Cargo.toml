@@ -15,9 +15,9 @@ post-fx = ["mir-fxc?/post-fx"]
 render-allocation-audit = ["render", "zero-alloc", "wgpu/resource-audit"]
 render-profiling = ["render", "dep:tracy-client"]
 shader-hot-reload = ["render", "dep:mir-native-io"]
-# Calls the allocation-reserving entry points that MIR adds to its vendored wgpu and
-# Rapier (vendor/). Requires the workspace's [patch.crates-io]; without it the engine
-# builds against the crates.io releases and may allocate during the first frames.
+# Uses reserved storage in MIR's wgpu and Rapier and compact guest trap codes in
+# native Wasmtime. Requires all corresponding workspace [patch.crates-io] entries.
+# Without this feature, downstream workspaces may use the crates.io releases.
 zero-alloc = ["mir-fxc?/vendored"]
 native-audio = ["dep:rodio", "dep:oddio"]
 render = ["dep:mir-fxc", "dep:arrayvec", "dep:wgpu", "dep:bytemuck", "dep:pollster", "ui-raster"]
@@ -32,7 +32,7 @@ hecs = "0.11"
 web-time = "1.1"
 cosmic-text = { version = "0.15", optional = true }
 serde = { workspace = true, features = ["rc"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 glam.workspace = true
 thiserror.workspace = true

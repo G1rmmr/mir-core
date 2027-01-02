@@ -11,14 +11,28 @@ use crate::{
     logic_graph::{LOCALS, Math, Operand, Operation, Program},
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SavedLogic {
     tick: u64,
     real_tick: u64,
-    graphs: BTreeMap<Uuid, Option<SavedCursor>>,
+    graphs: super::progress::cursors::Cursors<Option<SavedCursor>>,
+}
+
+impl SavedLogic {
+    pub(super) fn reserve(&mut self, count: usize) {
+        self.graphs.reserve(count);
+    }
+
+    pub(super) fn seed<'de>(&mut self) -> impl serde::de::DeserializeSeed<'de, Value = bool> + '_ {
+        super::progress::cursors::Clock {
+            tick: &mut self.tick,
+            real_tick: &mut self.real_tick,
+            key: "graphs",
+            entries: &mut self.graphs,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -53,8 +67,10 @@ pub(super) struct Logic {
 }
 
 impl Logic {
-    pub(super) fn save(&self, scene: &crate::Scene) -> SavedLogic {
-        let graphs = scene
+    pub(super) fn save(&self, scene: &crate::Scene, saved: &mut SavedLogic) {
+        saved.tick = self.tick;
+        saved.real_tick = self.real_tick;
+        saved.graphs.replace(scene
             .logic_graphs
             .iter()
             .zip(&self.runners)
@@ -73,16 +89,10 @@ impl Logic {
                         }),
                     )
                 })
-            })
-            .collect();
-        SavedLogic {
-            tick: self.tick,
-            real_tick: self.real_tick,
-            graphs,
-        }
+            }));
     }
 
-    pub(super) fn restore(&mut self, scene: &crate::Scene, saved: SavedLogic) {
+    pub(super) fn restore(&mut self, scene: &crate::Scene, saved: &SavedLogic) {
         self.tick = saved.tick;
         self.real_tick = saved.real_tick;
         for (graph, runner) in scene.logic_graphs.iter().zip(&mut self.runners) {

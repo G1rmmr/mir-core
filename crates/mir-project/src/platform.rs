@@ -37,7 +37,17 @@ impl Platform {
             Self::Mac => "mir-player-macos-arm64",
         }
     }
-    fn bundled_path(self) -> Option<PathBuf> {
+    pub fn target_id(self) -> &'static str {
+        match self {
+            Self::Windows => "windows-x64",
+            Self::Linux => "linux-x64",
+            Self::Mac => "macos-arm64",
+        }
+    }
+    pub fn profile_manifest_name(self) -> String {
+        format!("player-profiles-{}.json", self.target_id())
+    }
+    fn bundled_templates() -> Option<PathBuf> {
         let bin = std::env::current_exe().ok()?;
         let dir = bin.parent()?;
         let resources = if cfg!(target_os = "macos") && dir.ends_with("Contents/MacOS") {
@@ -45,11 +55,19 @@ impl Platform {
         } else {
             dir.to_owned()
         };
-        Some(
-            resources
-                .join("player-templates")
-                .join(self.template_name()),
-        )
+        Some(resources.join("player-templates"))
+    }
+    fn bundled_path(self) -> Option<PathBuf> {
+        Some(Self::bundled_templates()?.join(self.template_name()))
+    }
+    /// The installed SDK profile catalog, preferring the executable's resources.
+    pub fn profile_manifest_path(self, user_data: &Path) -> Option<PathBuf> {
+        let name = self.profile_manifest_name();
+        Self::bundled_templates()
+            .into_iter()
+            .chain(std::iter::once(user_data.join("player-templates")))
+            .map(|dir| dir.join(&name))
+            .find(|path| fs::symlink_metadata(path).is_ok())
     }
     pub fn template_path(self, user_data: &Path) -> PathBuf {
         self.bundled_path()
@@ -61,13 +79,14 @@ impl Platform {
             })
     }
     pub fn available(self, user_data: &Path, embedded_windows: bool) -> bool {
-        (self == Self::Windows
+        self.profile_manifest_path(user_data).is_some()
+            || (self == Self::Windows
             && (embedded_windows || super::export::template_path().is_ok_and(|p| p.is_file())))
             || self.template_path(user_data).is_file()
     }
 }
 
-fn verify(platform: Platform, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn verify(platform: Platform, bytes: &[u8]) -> Result<(), String> {
     let matches = match platform {
         Platform::Linux => {
             bytes.get(..6) == Some(b"\x7fELF\x02\x01")
@@ -188,7 +207,8 @@ pub fn publish(
     if launch && Platform::host() != Some(platform) {
         return Err("Run a game for this platform on its target OS.".into());
     }
-    let (game, _) = crate::compiler::PackagePlan::for_native(project, template)?.build(root)?;
+    let (mut game, report) = crate::compiler::PackagePlan::for_native(project, template)?.build(root)?;
+    crate::export::prepare_native(&mut game, &report, template)?;
     let metadata = bundle_metadata(&game, platform)?;
     let (game, data_name) = match mir_engine::package::native_tile_data(template, &game)? {
         Some(bytes) => (bytes, "game.mir"),
@@ -289,10 +309,10 @@ pub fn template(platform: Platform, data: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Read;
-    fn header(platform: Platform) -> Vec<u8> {
+    pub(crate) fn header(platform: Platform) -> Vec<u8> {
         let mut bytes = vec![0; 64];
         match platform {
             Platform::Linux => {
@@ -433,7 +453,7 @@ mod tests {
     #[test]
     fn native_bundles_store_tile_resources_on_disk_with_capable_templates() {
         use mir_engine::{
-            package::{PLAYER_MAP_FX_CAPABILITY, PLAYER_TILE_ARCHIVE, read_native_game},
+            package::{PLAYER_MAP_FX_CAPABILITY, PLAYER_TILE_ARCHIVE, PLAYER_TILE_PLANES, read_native_game},
             texture::TextureAsset,
             tilemap::{Layer, Tile},
         };
@@ -454,14 +474,15 @@ mod tests {
             texture: Some(id),
             region: None,
         });
-        for (platform, path) in [
-            (Platform::Linux, "Game/game.mir"),
-            (Platform::Mac, "Game.app/Contents/Resources/game.mir"),
+        for (platform, path, capability) in [
+            (Platform::Linux, "Game/game.mir", PLAYER_TILE_ARCHIVE),
+            (Platform::Linux, "Game/game.mir", PLAYER_TILE_PLANES),
+            (Platform::Mac, "Game.app/Contents/Resources/game.mir", PLAYER_TILE_PLANES),
         ] {
             let destination = tempfile::tempdir().unwrap();
             let mut player = header(platform);
             player.extend_from_slice(PLAYER_MAP_FX_CAPABILITY.as_bytes());
-            player.extend_from_slice(PLAYER_TILE_ARCHIVE.as_bytes());
+            player.extend_from_slice(capability.as_bytes());
             let output = publish(
                 &project,
                 source.path(),

@@ -1,11 +1,15 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::ptr;
+use std::sync::OnceLock;
 
+use objc2::encode::{EncodeArguments, EncodeReturn};
 use objc2::rc::{Retained, WeakId};
-use objc2::runtime::{AnyObject, Sel};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::runtime::{AnyClass, AnyObject, Method, Sel};
+use objc2::{declare_class, ffi, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
     NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
@@ -42,6 +46,83 @@ struct CursorState {
 impl Default for CursorState {
     fn default() -> Self {
         Self { visible: true, cursor: default_cursor() }
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedMethod<A, R> {
+    selector: Sel,
+    method: &'static Method,
+    signature: PhantomData<fn(A) -> R>,
+}
+
+impl<A: EncodeArguments, R: EncodeReturn> VerifiedMethod<A, R> {
+    fn prepare(class: &'static AnyClass, selector: Sel) -> Self {
+        // Parsing a geometry method's signature allocates in objc2's debug checks.
+        class
+            .verify_sel::<A, R>(selector)
+            .expect("AppKit geometry method signature");
+        let method = class
+            .instance_method(selector)
+            .expect("verified geometry method");
+        Self { selector, method, signature: PhantomData }
+    }
+
+    /// The receiver and arguments must satisfy the AppKit method's contract.
+    unsafe fn call(&self, receiver: &AnyObject, args: A) -> Option<R> {
+        let method = receiver.class().instance_method(self.selector)?;
+        if !ptr::eq(method, self.method) {
+            // NSEvent can use private subclasses. Reuse the check for an override
+            // only if its full Objective-C type encoding matches byte for byte.
+            let types = |method: &Method| {
+                // SAFETY: objc2's repr(C) Method wraps the runtime's objc_method.
+                unsafe { ffi::method_getTypeEncoding((method as *const Method).cast()) }
+            };
+            let current = types(method);
+            let verified = types(self.method);
+            if current.is_null() || verified.is_null() {
+                return None;
+            }
+            // SAFETY: The Objective-C runtime returns NUL-terminated type encodings.
+            if unsafe { CStr::from_ptr(current) != CStr::from_ptr(verified) } {
+                return None;
+            }
+        }
+        // SAFETY: The lookup resolved to a method with the verified ABI. Read its
+        // current implementation so implementation replacements remain observable.
+        Some(unsafe {
+            A::__invoke(
+                method.implementation(),
+                (receiver as *const AnyObject).cast_mut(),
+                self.selector,
+                args,
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+struct GeometryMethods {
+    bounds: VerifiedMethod<(), NSRect>,
+    add_cursor_rect: VerifiedMethod<(NSRect, *const NSCursor), ()>,
+    frame: VerifiedMethod<(), NSRect>,
+    convert_point: VerifiedMethod<(NSPoint, *const NSView), NSPoint>,
+    event_location: VerifiedMethod<(), NSPoint>,
+}
+
+impl GeometryMethods {
+    fn prepare() -> &'static Self {
+        static METHODS: OnceLock<GeometryMethods> = OnceLock::new();
+        METHODS.get_or_init(|| {
+            let class = WinitView::class();
+            Self {
+                bounds: VerifiedMethod::prepare(class, sel!(bounds)),
+                add_cursor_rect: VerifiedMethod::prepare(class, sel!(addCursorRect:cursor:)),
+                frame: VerifiedMethod::prepare(class, sel!(frame)),
+                convert_point: VerifiedMethod::prepare(class, sel!(convertPoint:fromView:)),
+                event_location: VerifiedMethod::prepare(NSEvent::class(), sel!(locationInWindow)),
+            }
+        })
     }
 }
 
@@ -115,6 +196,7 @@ pub struct ViewState {
     app_delegate: Retained<ApplicationDelegate>,
 
     cursor_state: RefCell<CursorState>,
+    geometry: &'static GeometryMethods,
     ime_position: Cell<NSPoint>,
     ime_size: Cell<NSSize>,
     modifiers: Cell<Modifiers>,
@@ -231,13 +313,16 @@ declare_class!(
         #[method(resetCursorRects)]
         fn reset_cursor_rects(&self) {
             trace_scope!("resetCursorRects");
-            let bounds = self.bounds();
+            let receiver: &AnyObject = self;
+            let methods = self.ivars().geometry;
+            // SAFETY: The receiver is an initialized NSView on the main thread.
+            let bounds = unsafe { methods.bounds.call(receiver, ()) }.unwrap_or_else(|| self.bounds());
             let cursor_state = self.ivars().cursor_state.borrow();
-            // We correctly invoke `addCursorRect` only from inside `resetCursorRects`
-            if cursor_state.visible {
-                self.addCursorRect_cursor(bounds, &cursor_state.cursor);
-            } else {
-                self.addCursorRect_cursor(bounds, &invisible_cursor());
+            let cursor: &NSCursor =
+                if cursor_state.visible { &cursor_state.cursor } else { &invisible_cursor() };
+            // SAFETY: AppKit requires this call inside resetCursorRects, and cursor is live.
+            if unsafe { methods.add_cursor_rect.call(receiver, (bounds, cursor)) }.is_none() {
+                self.addCursorRect_cursor(bounds, cursor);
             }
         }
     }
@@ -831,9 +916,13 @@ impl WinitView {
         option_as_alt: OptionAsAlt,
     ) -> Retained<Self> {
         let mtm = MainThreadMarker::from(window);
+        let geometry = GeometryMethods::prepare();
+        // Construct the hidden cursor before AppKit can ask for cursor rectangles.
+        let _ = invisible_cursor();
         let this = mtm.alloc().set_ivars(ViewState {
             app_delegate: app_delegate.retain(),
             cursor_state: Default::default(),
+            geometry,
             ime_position: Default::default(),
             ime_size: Default::default(),
             modifiers: Default::default(),
@@ -1104,9 +1193,16 @@ impl WinitView {
     }
 
     fn mouse_motion(&self, event: &NSEvent) {
-        let window_point = unsafe { event.locationInWindow() };
-        let view_point = self.convertPoint_fromView(window_point, None);
-        let frame = self.frame();
+        let geometry = self.ivars().geometry;
+        // SAFETY: The motion callbacks supply an NSEvent with a window location.
+        let window_point = unsafe {
+            geometry.event_location.call(event, ()).unwrap_or_else(|| event.locationInWindow())
+        };
+        // SAFETY: The view is initialized and nil selects the window's coordinate system.
+        let view_point = unsafe { geometry.convert_point.call(self, (window_point, ptr::null())) }
+            .unwrap_or_else(|| self.convertPoint_fromView(window_point, None));
+        // SAFETY: The receiver is an initialized NSView on the main thread.
+        let frame = unsafe { geometry.frame.call(self, ()) }.unwrap_or_else(|| self.frame());
 
         if view_point.x.is_sign_negative()
             || view_point.y.is_sign_negative()

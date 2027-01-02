@@ -2,7 +2,7 @@ use crate::{
     Scene,
     camera::View,
     package::{GamePackage, TileArchive},
-    texture::{DecodedTexture, TextureAsset},
+    texture::{DecodedTexture, MAX_TEXTURE_PIXELS, MAX_TEXTURES, TextureAsset},
     tilemap::{
         Cell, Layer, LayerInfo,
         chunks::{ChunkId, SIDE},
@@ -24,7 +24,7 @@ struct Source {
 }
 
 enum Png {
-    Encoded(String),
+    Encoded(Result<Vec<u8>, String>),
     Archived(TileArchive, Uuid),
 }
 
@@ -46,8 +46,20 @@ pub(super) struct TileStream {
     indices: Vec<(Uuid, TileIndex)>,
     spare: FramePlan,
     cache: DecodedCache,
+    png_bytes: Vec<u8>,
+    planes: Option<PlaneSlots>,
+    resident_pngs: bool,
+    pub(super) upload_batch: usize,
     prefetch: Option<Prefetch>,
     pub(super) metrics: TileStreamMetrics,
+}
+
+// V2 archives and inline tiles within the decoded cache budget reserve
+// immutable-size GPU slots. A loaded tile never needs a second upload.
+struct PlaneSlots {
+    loaded: BTreeMap<Uuid, bool>,
+    inline_outlines: BTreeMap<Uuid, Vec<[f32; 2]>>,
+    scratch: Vec<u8>,
 }
 
 impl TileStream {
@@ -63,12 +75,9 @@ impl TileStream {
                 let png = if let Some(archive) = game.archived_texture(id) {
                     Png::Archived(archive.clone(), id)
                 } else {
-                    Png::Encoded(
-                        game.textures
-                            .get(&id)
-                            .ok_or("Missing tile texture data")?
-                            .clone(),
-                    )
+                    Png::Encoded(GamePackage::decode_texture_bytes(
+                        game.textures.get(&id).ok_or("Missing tile texture data")?,
+                    ))
                 };
                 Ok((
                     id,
@@ -79,11 +88,55 @@ impl TileStream {
                 ))
             })
             .collect::<Result<_, String>>()?;
+        // Inline tiles that fit the existing cache can prepare their pixels
+        // before the first frame. Disk archives must retain lazy reads. A bad
+        // offscreen tile must never prevent rendering a working camera view.
+        let mut cache = DecodedCache {
+            textures: VecDeque::with_capacity(sources.len()), bytes: 0,
+        };
+        let fits = sources.values().try_fold(CACHE_BYTES, |room, source| {
+            if !matches!(source.png, Png::Encoded(_)) {
+                return None;
+            }
+            let pixels = (source.asset.width as usize).checked_mul(source.asset.height as usize)?;
+            room.checked_sub(pixels.checked_mul(4)?)
+        });
+        let mut inline_outlines = BTreeMap::new();
+        if fits.is_some() {
+            for (&id, source) in &sources {
+                if let Png::Encoded(Ok(bytes)) = &source.png
+                    && let Ok(texture) = source.asset.decode(bytes)
+                {
+                    let outline = crate::effects::alpha_outline(texture.width, texture.height, &texture.rgba);
+                    inline_outlines.insert(id, outline.into_iter().map(|p| p.to_array()).collect());
+                    cache.insert(id, Arc::new(texture));
+                }
+            }
+        }
+        let archived = sources.iter().all(|(&id, source)| {
+            matches!(&source.png, Png::Archived(archive, _) if archive.outline(id).is_some())
+        });
+        let planes = (!sources.is_empty() && (archived || fits.is_some())).then(|| {
+            // Corrupt inline tiles have no slot. Fail only if a view requires one.
+            let loaded: BTreeMap<_, _> = sources.keys()
+                .filter(|id| archived || inline_outlines.contains_key(*id))
+                .map(|&id| (id, false)).collect();
+            let largest = loaded.keys().map(|id| {
+                let asset = &sources[id].asset;
+                asset.width as usize * asset.height as usize * 4
+            }).max().unwrap_or(0);
+            PlaneSlots { loaded, inline_outlines, scratch: vec![0; largest] }
+        });
         let sources = Arc::new(sources);
-        let prefetch = (!sources.is_empty())
+        let prefetch = (planes.is_none() && !sources.is_empty())
             .then(|| Prefetch::start(sources.clone()))
             .flatten();
         Ok(Self {
+            png_bytes: if planes.is_some() { Vec::new() } else { png_buffer(&sources) },
+            planes,
+            resident_pngs: false,
+            upload_batch: usize::MAX,
+            cache,
             sources,
             indices: game
                 .project
@@ -95,17 +148,124 @@ impl TileStream {
                 })
                 .collect(),
             spare: FramePlan::with_capacity(game),
-            cache: Default::default(),
             prefetch,
             metrics: Default::default(),
         })
+    }
+
+    pub(super) fn plane_slots(&self) -> impl Iterator<Item = (Uuid, [u32; 2], &[[f32; 2]])> {
+        self.planes.iter().flat_map(move |slots| slots.loaded.keys().map(move |&id| {
+            let source = &self.sources[&id];
+            let outline = match &source.png {
+                Png::Archived(archive, _) => archive.outline(id).unwrap(),
+                Png::Encoded(_) => slots.inline_outlines[&id].as_slice(),
+            };
+            (id, [source.asset.width, source.asset.height], outline)
+        }))
+    }
+
+    pub(super) fn validate_plane_budget(
+        &self,
+        resident_count: usize,
+        resident_pixels: u64,
+        max_dimension: u32,
+        resident: impl Fn(Uuid) -> bool,
+    ) -> Result<(), String> {
+        let mut count = resident_count;
+        let mut pixels = resident_pixels;
+        for (id, [width, height], _) in self.plane_slots() {
+            if width == 0 || height == 0 || width.max(height) > max_dimension {
+                return Err(format!(
+                    "Tile slot {id} dimensions {width}x{height} are outside the GPU limit 1..={max_dimension}"
+                ));
+            }
+            if !resident(id) {
+                count = count.saturating_add(1);
+                pixels = pixels.saturating_add(u64::from(width) * u64::from(height));
+            }
+        }
+        if count > MAX_TEXTURES || pixels > MAX_TEXTURE_PIXELS {
+            return Err("GPU texture budget exceeded while reserving tile slots".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "zero-alloc"))]
+    pub(super) fn has_unloaded_plane(&self, required: &[Uuid]) -> bool {
+        self.planes
+            .as_ref()
+            .is_some_and(|slots| required.iter().any(|id| slots.loaded.get(id) == Some(&false)))
+    }
+
+    pub(super) fn zero_plane(&self, len: usize) -> &[u8] {
+        &self.planes.as_ref().expect("prepared tile slots").scratch[..len]
+    }
+
+    pub(super) fn uses_planes(&self) -> bool {
+        self.planes.is_some()
+    }
+
+    pub(super) fn fill_planes(
+        &mut self, required: &[Uuid], mut upload: impl FnMut(Uuid, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), (Uuid, &'static str)> {
+        let slots = self.planes.as_mut().expect("prepared tile slots");
+        for id in required {
+            let loaded = slots.loaded.get_mut(id).ok_or((*id, "Unreserved tile slot"))?;
+            if *loaded { continue; }
+            let source = &self.sources[id];
+            let result = match &source.png {
+                Png::Archived(archive, _) => {
+                    let len = source.asset.width as usize * source.asset.height as usize * 4;
+                    let rgba = &mut slots.scratch[..len];
+                    archive.read_plane(*id, rgba).map_err(|error| (*id, error))?;
+                    upload(*id, rgba)
+                }
+                Png::Encoded(_) => {
+                    let image = self.cache.get(*id).expect("prepared inline tile");
+                    upload(*id, &image.rgba)
+                }
+            };
+            result.map_err(|error| (*id, error))?;
+            *loaded = true;
+        }
+        Ok(())
+    }
+
+    // V1 archives have no raw planes and large inline PNGs cannot stay in
+    // the decoded cache. Only deployment pins these images. Other consumers
+    // can still use the bounded LRU and speculative reads.
+    pub(super) fn prepare_pngs(
+        &mut self, mut install: impl FnMut(Uuid, &DecodedTexture) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.sources.is_empty() || self.uses_planes() || self.resident_pngs {
+            return Ok(());
+        }
+        self.shutdown_prefetch()?;
+        self.cache = DecodedCache::default();
+        for (&id, source) in self.sources.iter() {
+            // A corrupt offscreen tile must not prevent starting the game.
+            // Only successfully verified images get a GPU slot.
+            if let Ok(image) = decode(source, &mut self.png_bytes) {
+                install(id, &image)?;
+            }
+        }
+        self.png_bytes = Vec::new();
+        self.resident_pngs = true;
+        Ok(())
+    }
+
+    pub(super) fn resident_pngs(&self) -> bool {
+        self.resident_pngs
+    }
+
+    pub(super) fn cancel_plan(&mut self, plan: FramePlan) {
+        self.spare = plan;
     }
 
     pub(super) fn has_streamed_images(&self) -> bool {
         !self.sources.is_empty()
     }
 
-    #[cfg(feature = "render-allocation-audit")]
     pub(super) fn shutdown_prefetch(&mut self) -> Result<bool, &'static str> {
         match self.prefetch.take() {
             Some(mut worker) => worker.shutdown(),
@@ -163,7 +323,7 @@ impl TileStream {
         }
         let decoded = match self.prefetch.as_ref().and_then(|worker| worker.take(id)) {
             Some(decoded) => decoded,
-            None => decode(&self.sources[&id])?,
+            None => decode(&self.sources[&id], &mut self.png_bytes)?,
         };
         let decoded = Arc::new(decoded);
         self.cache.insert(id, decoded.clone());
@@ -237,12 +397,23 @@ impl DecodedCache {
     }
 }
 
-fn decode(source: &Source) -> Result<DecodedTexture, String> {
+fn png_buffer(sources: &Sources) -> Vec<u8> {
+    let largest = sources.values().filter_map(|source| match &source.png {
+        Png::Archived(archive, id) => Some(archive.encoded_len(*id)),
+        Png::Encoded(_) => None,
+    }).max().unwrap_or(0);
+    Vec::with_capacity(largest)
+}
+
+fn decode(source: &Source, scratch: &mut Vec<u8>) -> Result<DecodedTexture, String> {
     let bytes = match &source.png {
-        Png::Encoded(png) => GamePackage::decode_texture_bytes(png)?,
-        Png::Archived(archive, id) => archive.read(*id)?,
+        Png::Encoded(png) => png.as_deref().map_err(Clone::clone)?,
+        Png::Archived(archive, id) => {
+            archive.read_into(*id, scratch)?;
+            scratch.as_slice()
+        }
     };
-    source.asset.decode(&bytes)
+    source.asset.decode(bytes)
 }
 
 #[derive(Default)]
@@ -347,7 +518,7 @@ struct Queue {
     generation: u64,
     closed: bool,
     busy: bool,
-    pending: Option<Vec<Uuid>>,
+    pending: Vec<Uuid>,
     ready: BTreeMap<Uuid, DecodedTexture>,
 }
 
@@ -361,7 +532,6 @@ impl Queue {
 
 struct Prefetch {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    #[cfg(feature = "render-allocation-audit")]
     thread: Option<std::thread::JoinHandle<()>>,
     wanted: Vec<Uuid>,
     spare: Vec<Uuid>,
@@ -369,7 +539,11 @@ struct Prefetch {
 
 impl Prefetch {
     fn start(sources: Arc<Sources>) -> Option<Self> {
-        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let mut scratch = png_buffer(&sources);
+        let mut wanted = Vec::with_capacity(sources.len());
+        let queue = Arc::new((Mutex::new(Queue {
+            pending: Vec::with_capacity(sources.len()), ..Queue::default()
+        }), Condvar::new()));
         let shared = queue.clone();
         let capacity = sources.len();
         let thread = std::thread::Builder::new()
@@ -379,24 +553,24 @@ impl Prefetch {
                 loop {
                     let mut state = wake
                         .wait_while(lock.lock().unwrap(), |state| {
-                            !state.closed && state.pending.is_none()
+                            !state.closed && state.pending.is_empty()
                         })
                         .unwrap();
                     if state.closed {
                         return;
                     }
-                    let wanted = state.pending.take().unwrap();
+                    std::mem::swap(&mut wanted, &mut state.pending);
                     let generation = state.generation;
                     state.busy = true;
                     drop(state);
-                    for id in wanted {
+                    for id in wanted.drain(..) {
                         {
                             let state = lock.lock().unwrap();
                             if state.closed || state.generation != generation {
                                 break;
                             }
                         }
-                        if let Ok(texture) = decode(&sources[&id]) {
+                        if let Ok(texture) = decode(&sources[&id], &mut scratch) {
                             lock.lock().unwrap().put(generation, id, texture);
                         }
                     }
@@ -404,11 +578,8 @@ impl Prefetch {
                 }
             })
             .ok()?;
-        #[cfg(not(feature = "render-allocation-audit"))]
-        drop(thread);
         Some(Self {
             queue,
-            #[cfg(feature = "render-allocation-audit")]
             thread: Some(thread),
             wanted: Vec::with_capacity(capacity),
             spare: Vec::with_capacity(capacity),
@@ -422,7 +593,6 @@ impl Prefetch {
         self.queue.1.notify_one();
     }
 
-    #[cfg(feature = "render-allocation-audit")]
     fn shutdown(&mut self) -> Result<bool, &'static str> {
         let Some(thread) = self.thread.take() else {
             return Ok(false);
@@ -442,15 +612,12 @@ impl Prefetch {
             return false;
         }
         let mut queue = self.queue.0.lock().unwrap();
-        let cancelled = queue.busy || queue.pending.is_some();
+        let cancelled = queue.busy || !queue.pending.is_empty();
         queue.generation = queue.generation.wrapping_add(1);
         queue.ready.retain(|id, _| wanted.contains(id));
-        let pending: Vec<_> = wanted
-            .iter()
-            .copied()
-            .filter(|id| !queue.ready.contains_key(id))
-            .collect();
-        queue.pending = (!pending.is_empty()).then_some(pending);
+        let Queue { pending, ready, .. } = &mut *queue;
+        pending.clear();
+        pending.extend(wanted.iter().copied().filter(|id| !ready.contains_key(id)));
         std::mem::swap(&mut self.wanted, &mut wanted);
         self.spare = wanted;
         self.queue.1.notify_one();
@@ -460,11 +627,9 @@ impl Prefetch {
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
-        // Audit builds must also join workers replaced during renderer recovery.
-        #[cfg(feature = "render-allocation-audit")]
+        // Renderer replacement must release the old sources before returning.
+        // shutdown takes the handle once and joins outside the queue lock.
         let _ = self.shutdown();
-        #[cfg(not(feature = "render-allocation-audit"))]
-        self.close();
     }
 }
 
@@ -472,6 +637,44 @@ impl Drop for Prefetch {
 mod tests {
     use super::*;
     use crate::{Project, tilemap::Tile};
+
+    #[test]
+    fn plane_budget_enforces_device_dimensions_and_resident_totals() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let mut game = GamePackage::new(Project::new("Tiles".into(), "empty").unwrap());
+        let png = crate::texture::test_png();
+        let id = Uuid::new_v4();
+        let asset = TextureAsset::from_png("tile.png".into(), &png).unwrap();
+        game.project.textures.insert(id, asset);
+        game.textures.insert(id, STANDARD.encode(png));
+        let stream = TileStream::new(&game, BTreeSet::from([id])).unwrap();
+        assert_eq!(stream.plane_slots().count(), 1);
+
+        let full_pixels = MAX_TEXTURE_PIXELS;
+        let full_count = MAX_TEXTURES;
+        let absent = |_| false;
+        assert_eq!(
+            stream.validate_plane_budget(full_count - 1, full_pixels - 2, 2, absent),
+            Ok(())
+        );
+        assert_eq!(
+            stream.validate_plane_budget(full_count, full_pixels, 2, |slot| slot == id),
+            Ok(())
+        );
+        assert!(
+            stream
+                .validate_plane_budget(full_count - 1, full_pixels - 2, 1, absent)
+                .unwrap_err()
+                .contains("dimensions 2x1")
+        );
+        for (count, pixels) in [(full_count, full_pixels - 2), (full_count - 1, full_pixels - 1)] {
+            assert_eq!(
+                stream.validate_plane_budget(count, pixels, 2, absent),
+                Err("GPU texture budget exceeded while reserving tile slots".into())
+            );
+        }
+    }
 
     #[cfg(feature = "render-allocation-audit")]
     #[test]
@@ -486,6 +689,45 @@ mod tests {
     }
 
     #[cfg(feature = "render-allocation-audit")]
+    #[test]
+    fn inline_tile_errors_are_deferred_and_first_valid_decode_reuses_pixels() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut game = GamePackage::new(Project::new("Tiles".into(), "empty").unwrap());
+        let png = crate::texture::test_png();
+        let good = Uuid::new_v4();
+        let bad = Uuid::new_v4();
+        for id in [good, bad] {
+            game.project.textures.insert(id, TextureAsset::from_png(format!("{id}.png"), &png).unwrap());
+        }
+        game.textures.insert(good, STANDARD.encode(&png));
+        game.textures.insert(bad, "corrupt".into());
+        let mut stream = TileStream::new(&game, BTreeSet::from([good, bad])).unwrap();
+        let allocations = allocation_counter::measure(|| {
+            let image = stream.decode(good).unwrap();
+            assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+        });
+        assert_eq!(allocations.count_total, 0);
+        assert!(stream.prefetch.is_none());
+        let mut uploads = 0;
+        let sample = allocation_counter::measure(|| {
+            for _ in 0..2 {
+                stream.fill_planes(&[good], |id, bytes| {
+                    assert_eq!(id, good);
+                    assert_eq!(&bytes[..4], &[255, 0, 0, 255]);
+                    uploads += 1;
+                    Ok(())
+                }).unwrap();
+                assert_eq!(stream.fill_planes(&[bad], |_, _| unreachable!()),
+                    Err((bad, "Unreserved tile slot")));
+            }
+        });
+        assert_eq!(uploads, 1);
+        assert_eq!((sample.count_total, sample.bytes_total), (0, 0));
+        let last = stream.decode(good).unwrap();
+        assert!(stream.decode(bad).is_err());
+        assert!(Arc::ptr_eq(&last, &stream.decode(good).unwrap()));
+    }
+
     #[test]
     fn dropping_replaced_prefetch_joins_the_worker() {
         let sources = Arc::new(Sources::new());
@@ -535,7 +777,6 @@ mod tests {
     fn reversing_the_request_retains_wanted_results_and_discards_late_decodes() {
         let mut worker = Prefetch {
             queue: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-            #[cfg(feature = "render-allocation-audit")]
             thread: None,
             wanted: Vec::new(),
             spare: Vec::new(),
@@ -557,7 +798,7 @@ mod tests {
         assert!(worker.replace(vec![right, shared]));
         {
             let mut state = worker.queue.0.lock().unwrap();
-            assert_eq!(state.pending.as_deref(), Some(&[right][..]));
+            assert_eq!(state.pending, [right]);
             state.put(left_generation, left, pixels());
             let right_generation = state.generation;
             state.put(right_generation, right, pixels());

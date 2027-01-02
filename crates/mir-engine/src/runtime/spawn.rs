@@ -89,6 +89,9 @@ impl InstanceSlot {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(crate) struct PendingSpawn {
+    // Rollback must restore the free slot's previous replay hash as well as its state.
+    #[serde(skip)]
+    prior_serial: u64,
     pub slot: u32,
     pub position: [f32; 2],
     pub rotation: f32,
@@ -110,6 +113,7 @@ pub(crate) struct SpawnPrefab {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SpawnMark {
     spawns: usize,
+    last_reserved: Option<Uuid>,
     despawns: usize,
     next_id: u64,
     /// Request and generation of each additive scene; additive sets come first in
@@ -123,6 +127,7 @@ pub(crate) struct Spawner {
     pub slots: Vec<InstanceSlot>,
     /// Free slots of each prefab; the last is reused first.
     free: Vec<Vec<u32>>,
+    usage: Vec<(usize, usize, u64)>, // declared slots, high water, refused requests
     pub pending_spawn: Vec<PendingSpawn>,
     pub pending_despawn: Vec<u32>,
     /// Reserved, live and despawning slots by root serial; serials only grow, so new
@@ -304,6 +309,7 @@ impl Spawner {
         Some(Self {
             prefabs,
             slots,
+            usage: free.iter().map(|stack| (stack.len(), 0, 0)).collect(),
             free,
             pending_spawn: Vec::with_capacity(total),
             pending_despawn: Vec::with_capacity(total),
@@ -462,7 +468,9 @@ impl Spawner {
             .free
             .get_mut(usize::from(prefab))
             .ok_or(SpawnRejection::UnknownPrefab)?;
+        let (limit, peak, refused) = &mut self.usage[usize::from(prefab)];
         let Some(&slot) = stack.last() else {
+            *refused = refused.saturating_add(1);
             return Err(SpawnRejection::Capacity);
         };
         let rows = u64::from(self.prefabs[usize::from(prefab)].nodes);
@@ -481,11 +489,14 @@ impl Spawner {
             }
         };
         stack.pop();
+        *peak = (*peak).max(*limit - stack.len());
         let entry = &mut self.slots[slot as usize];
+        let prior_serial = entry.serial;
         entry.state = SlotState::Reserved;
         entry.serial = serial;
         self.index.push((serial, slot));
         self.pending_spawn.push(PendingSpawn {
+            prior_serial,
             slot,
             position,
             rotation,
@@ -504,6 +515,7 @@ impl Spawner {
         }
         SpawnMark {
             spawns: self.pending_spawn.len(),
+            last_reserved: self.last_reserved,
             despawns: self.pending_despawn.len(),
             next_id,
             additive,
@@ -517,6 +529,7 @@ impl Spawner {
             let pending = self.pending_spawn.pop().expect("longer than the mark");
             let slot = &mut self.slots[pending.slot as usize];
             slot.state = SlotState::Free;
+            slot.serial = pending.prior_serial;
             if let Some(at) = self.index.iter().rposition(|&(_, s)| s == pending.slot) {
                 self.index.remove(at);
             }
@@ -526,9 +539,15 @@ impl Spawner {
             let slot = self.pending_despawn.pop().expect("longer than the mark");
             let entry = &mut self.slots[slot as usize];
             if entry.state == SlotState::Despawning {
-                entry.state = SlotState::Live;
+                // A previous callback may have reserved this slot earlier in this tick.
+                entry.state = if self.pending_spawn.iter().any(|request| request.slot == slot) {
+                    SlotState::Reserved
+                } else {
+                    SlotState::Live
+                };
             }
         }
+        self.last_reserved = mark.last_reserved;
         for (set, &(pending, generation)) in self.fixed.iter_mut().zip(&mark.additive) {
             if set.kind == FixedKind::Additive {
                 set.pending = pending;
@@ -595,6 +614,8 @@ impl Spawner {
         let slot = self.free[usize::from(index)]
             .pop()
             .ok_or("Saved prefab exceeds its capacity")?;
+        let (limit, peak, _) = &mut self.usage[usize::from(index)];
+        *peak = (*peak).max(*limit - self.free[usize::from(index)].len());
         self.slots[slot as usize].serial = serial;
         self.index.push((serial, slot));
         Ok(slot)
@@ -631,6 +652,10 @@ impl Spawner {
 
     /// Frees every slot and request, as a restarted world starts.
     pub fn reset(&mut self) {
+        for (_, peak, rejected) in &mut self.usage {
+            *peak = 0;
+            *rejected = 0;
+        }
         for (prefab, stack) in self.free.iter_mut().enumerate() {
             stack.clear();
             for (index, slot) in self.slots.iter_mut().enumerate().rev() {
@@ -797,6 +822,25 @@ impl Runtime {
         self.spawner.as_ref()?.live_handle(id)
     }
 
+    /// Snapshot for tooling. Occupied slots include rows waiting for boundary cleanup.
+    pub fn prefab_pressure(&self, prefab: Uuid) -> Option<PoolPressure> {
+        let spawner = self.spawner.as_ref()?;
+        let index = spawner.prefab_index(prefab)?;
+        let (limit, peak, rejections) = spawner.usage[usize::from(index)];
+        let occupied = limit - spawner.free[usize::from(index)].len();
+        let mut reserved = 0;
+        let mut active = 0;
+        for slot in spawner.slots.iter().filter(|s| s.prefab == index) {
+            match slot.state {
+                SlotState::Live => active += 1,
+                SlotState::Reserved => reserved += 1,
+                _ => {}
+            }
+        }
+        Some(PoolPressure { prefab, reserved, active, returning: occupied - reserved - active,
+            peak, rejections })
+    }
+
     /// Number of spawn slots the world reserves.
     pub(super) fn spawn_slots(&self) -> usize {
         self.spawner
@@ -831,6 +875,14 @@ impl Runtime {
         match result {
             Ok(id) => Some(id),
             Err(reason) => {
+                if reason == SpawnRejection::Capacity {
+                    self.pressure.record(CapacityFault {
+                        tick: self.telemetry.tick,
+                        reason_id: "prefab_capacity",
+                        pool: self.prefab_pressure(prefab),
+                        dropped: 1,
+                    });
+                }
                 self.events
                     .gameplay(Event::SpawnRejected { prefab, reason });
                 None
@@ -1065,6 +1117,7 @@ impl Runtime {
         let slot = spawner.reserve_restored(prefab, serial, rows)?;
         self.activate(
             PendingSpawn {
+                prior_serial: 0,
                 slot,
                 position: [0.; 2],
                 rotation: 0.,
@@ -1260,12 +1313,14 @@ impl Runtime {
         }
         self.scene_refusal_reported = true;
         let base = self.authored.id;
-        self.diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity: None,
-            file: "scene graph".into(),
-            message: format!("Scene {scene} is not declared additive for base scene {base}; the request was ignored."),
-        });
+        self.pressure.world_report(
+            &mut self.diagnostics,
+            self.telemetry.tick,
+            "undeclared_additive_scene",
+            "scene graph",
+            None,
+            format_args!("Scene {scene} is not declared additive for base scene {base}; the request was ignored."),
+        );
     }
 
     /// Queues a parent change for the next tick boundary. A full queue drops it and the
@@ -1275,15 +1330,17 @@ impl Runtime {
             self.pending_parent.push((entity, parent));
         } else if !self.parent_overflow {
             self.parent_overflow = true;
-            self.diagnostics.push(Diagnostic {
-                severity: crate::runtime::DiagnosticSeverity::Notice,
-                entity: Some(entity),
-                file: "set_parent".into(),
-                message: format!(
+            self.pressure.world_report(
+                &mut self.diagnostics,
+                self.telemetry.tick,
+                "parent_change_capacity",
+                "set_parent",
+                Some(entity),
+                format_args!(
                     "More than {} parent changes were requested in one tick; the rest were ignored.",
                     self.pending_parent.capacity()
                 ),
-            });
+            );
         }
     }
 
@@ -1552,6 +1609,109 @@ mod tests {
         for result in [game.validate(), game.validate_playback()] {
             assert!(result.unwrap_err().contains("protected RGBA pixels changed"));
         }
+    }
+
+    #[test]
+    fn paid_batch_charges_only_after_all_reservations_and_preserves_prior_slots() {
+        let (mut project, prefab, anchor) = shooter();
+        let variable = Uuid::new_v4();
+        project.settings.game_variables.insert(variable, crate::gameplay::Variable {
+            name: "credits".into(), initial: 4.,
+        });
+        let batch = Command::SpawnPaidBatch {
+            prefab, count: 2, variable, cost: 3., anchor: Some(anchor),
+            offset: [0.; 2], rotation: 0., velocity: [1., 0.],
+        };
+        project.scene.sequences[0].cues[0].action = Action::Gameplay { command: batch };
+        let package = crate::package::GamePackage::new(project);
+        let reopened = crate::package::GamePackage::from_json(&package.to_json().unwrap()).unwrap();
+        let mut rt = Runtime::new(&reopened.project).unwrap();
+        let old = rt.request_spawn(prefab, [0.; 2], 0., None).unwrap();
+        let serial = rt.gameplay.next_id;
+        let count = allocation_counter::measure(|| rt.apply_gameplay_command(batch));
+        assert_eq!(count.count_total, 0);
+        assert_eq!(rt.game_variable(variable), Some(4.));
+        assert_eq!(rt.gameplay.next_id, serial);
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().reserved, 1);
+        assert_eq!(rt.spawner.as_ref().unwrap().last_reserved, Some(old));
+        rt.spawn_boundary();
+        assert!(rt.spawner.as_mut().unwrap().request_despawn(old));
+        rt.spawn_boundary();
+        press(&mut rt, true);
+        assert_eq!(rt.game_variable(variable), Some(1.));
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().reserved, 2);
+        press(&mut rt, false);
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().active, 2);
+        let rejected = rt.prefab_pressure(prefab).unwrap().rejections;
+        rt.apply_gameplay_command(batch);
+        assert_eq!(rt.game_variable(variable), Some(1.));
+        assert_eq!(rt.prefab_pressure(prefab).unwrap().rejections, rejected);
+    }
+
+    #[test]
+    fn saturated_pool_keeps_first_fault_and_never_grows() {
+        let (mut project, prefab, _) = shooter();
+        project.prefabs.get_mut(&prefab).unwrap().max_instances = 1;
+        let mut runtime = Runtime::new(&project).unwrap();
+        let request = |r: &mut Runtime| r.request_spawn(prefab, [0.; 2], 0., None);
+        let first = request(&mut runtime).unwrap();
+        assert_eq!(runtime.prefab_pressure(prefab).unwrap().reserved, 1);
+        runtime.spawn_boundary();
+        assert_eq!(runtime.prefab_pressure(prefab).unwrap().active, 1);
+        assert!(runtime.spawner.as_mut().unwrap().request_despawn(first));
+        let count = allocation_counter::measure(|| {
+            for tick in 1..=1000 {
+                runtime.telemetry.tick = tick;
+                assert!(request(&mut runtime).is_none());
+            }
+        });
+        assert_eq!(count.count_total, 0);
+        let (faults, missed) = runtime.capacity_faults();
+        assert_eq!((faults.len(), missed), (32, 968));
+        for (index, fault) in faults.iter().enumerate() {
+            let tick = index as u64 + 1;
+            assert_eq!(
+                *fault,
+                CapacityFault {
+                    tick,
+                    reason_id: "prefab_capacity",
+                    pool: Some(PoolPressure {
+                        prefab,
+                        reserved: 0,
+                        active: 0,
+                        returning: 1,
+                        peak: 1,
+                        rejections: tick,
+                    }),
+                    dropped: 1,
+                }
+            );
+        }
+        assert_eq!(runtime.prefab_pressure(prefab).unwrap().rejections, 1000);
+        runtime.spawn_boundary();
+        let next = request(&mut runtime).unwrap();
+        assert_ne!(first, next);
+        assert!(!runtime.spawner.as_mut().unwrap().request_despawn(first));
+    }
+
+    #[test]
+    fn rejected_callback_preserves_earlier_reservation_and_replay_state() {
+        let (project, prefab, _) = shooter();
+        let mut runtime = Runtime::new(&project).unwrap();
+        let earlier = runtime.request_spawn(prefab, [0.; 2], 0., None).unwrap();
+        let before = checkpoint::state_hash(&runtime).unwrap();
+        let spawner = runtime.spawner.as_mut().unwrap();
+        let next = runtime.gameplay.next_id_mut();
+        let mark = spawner.mark(*next);
+        assert!(spawner.request_despawn(earlier));
+        let second = spawner.reserve(0, [0.; 2], 0., None, next).unwrap();
+        assert!(spawner.reserve(0, [0.; 2], 0., None, next).is_err());
+        spawner.rollback(mark, next);
+        assert_eq!(spawner.last_reserved, Some(earlier));
+        assert!(spawner.find(second).is_none());
+        assert_eq!(checkpoint::state_hash(&runtime).unwrap(), before);
+        runtime.spawn_boundary();
+        assert!(spawned(&runtime).iter().any(|e| e.id == earlier));
     }
 
     #[test]

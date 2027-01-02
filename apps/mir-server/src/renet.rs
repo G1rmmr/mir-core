@@ -399,7 +399,9 @@ mod tests {
             "../../../examples/pressure-plate-room-network/scenes/main.mirscene"
         ))
         .unwrap();
-        let authority = AuthorityPackage::from_game(GamePackage::new(project)).unwrap();
+        let mut game = GamePackage::new(project);
+        game.record_pool_plan().unwrap();
+        let authority = AuthorityPackage::from_game(game).unwrap();
         let keys = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
         let mut room = Room::new(&authority, keys).unwrap();
         let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();

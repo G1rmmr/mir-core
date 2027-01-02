@@ -635,7 +635,7 @@ impl Tick<'_> {
         entity: Uuid,
         remaining: usize,
         sinks: &mut Sinks,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::script_vm::CallError> {
         let inputs = vm.inputs();
         let v2 = vm.is_v2();
         self.user_mark = self.events.user.mark();
@@ -772,21 +772,29 @@ struct Failure<'a> {
     system: Option<&'a str>,
 }
 
-impl Failure<'_> {
-    fn prefix(&self) -> String {
-        self.system
-            .map_or_else(String::new, |system| format!("System {system}: "))
-    }
+struct Prefix<'a>(Option<&'a str>);
+struct OnEntity<'a>(Option<(&'a str, Uuid)>);
 
-    fn on(&self) -> String {
-        self.entity.map_or_else(String::new, |(name, id)| {
-            format!(" on entity {name} ({id})")
-        })
+impl std::fmt::Display for Prefix<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(name) = self.0 {
+            write!(out, "System {name}: ")?;
+        }
+        Ok(())
     }
 }
 
-/// Most per-call trap diagnostics one script records in a world; the disabling diagnostic is
-/// always recorded.
+impl std::fmt::Display for OnEntity<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((name, id)) = self.0 {
+            write!(out, " on entity {name} ({id})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Most per-call trap diagnostics one script submits in a world. The disabling
+/// diagnostic is submitted separately. World-level saturation is recorded by Pressure.
 const TRAP_REPORTS: u32 = MAX_CONSECUTIVE_TRAPS;
 
 /// Failed calls of a `mir_v2` script. Each callback (the update callback, `on_start`,
@@ -826,6 +834,7 @@ impl Traps {
 /// diagnostic and the script's disabling.
 #[allow(clippy::too_many_arguments)]
 fn record_trap(
+    pressure: &mut pressure::Pressure,
     diagnostics: &mut Vec<Diagnostic>,
     traps: &mut Traps,
     slot: usize,
@@ -833,7 +842,7 @@ fn record_trap(
     enabled: &mut bool,
     limit: u32,
     failure: Failure,
-    error: String,
+    error: crate::script_vm::CallError,
 ) {
     let count = &mut traps.consecutive[slot];
     *count += 1;
@@ -847,33 +856,29 @@ fn record_trap(
         } else {
             ""
         };
-        diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity,
-            file: failure.path.to_owned(),
-            message: format!(
+        pressure.script_error(
+            diagnostics, tick, entity, failure.path,
+            format_args!(
                 "{}{} trapped{} in {}: {error}{} Its commands from this call were discarded ({count} of {limit} consecutive traps).{more}",
-                failure.prefix(),
+                Prefix(failure.system),
                 failure.callback,
-                failure.on(),
+                OnEntity(failure.entity),
                 failure.path,
                 sentence_end(&error),
             ),
-        });
+        );
     }
     if count >= limit {
         *enabled = false;
-        diagnostics.push(Diagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            entity,
-            file: failure.path.to_owned(),
-            message: format!(
+        pressure.script_error(
+            diagnostics, tick, entity, failure.path,
+            format_args!(
                 "{}Script {}{} was disabled after {limit} consecutive traps.",
-                failure.prefix(),
+                Prefix(failure.system),
                 failure.path,
-                failure.on(),
+                OnEntity(failure.entity),
             ),
-        });
+        );
     }
 }
 
@@ -1323,6 +1328,7 @@ impl Runtime {
                 instance.traps.succeeded(invoke.slot(), self.telemetry.tick);
             }
             Err(message) if instance.script.is_v2() => record_trap(
+                &mut self.pressure,
                 &mut self.diagnostics,
                 &mut instance.traps,
                 invoke.slot(),
@@ -1339,12 +1345,10 @@ impl Runtime {
             ),
             Err(message) => {
                 instance.enabled = false;
-                self.diagnostics.push(Diagnostic {
-                    severity: crate::runtime::DiagnosticSeverity::Error,
-                    entity: Some(*id),
-                    file: instance.path.clone(),
-                    message,
-                });
+                self.pressure.script_error(
+                    &mut self.diagnostics, self.telemetry.tick, Some(*id), &instance.path,
+                    format_args!("{message}"),
+                );
             }
         }
     }
@@ -1388,6 +1392,7 @@ impl Runtime {
                 system.traps.succeeded(invoke.slot(), self.telemetry.tick);
             }
             Err(message) => record_trap(
+                &mut self.pressure,
                 &mut self.diagnostics,
                 &mut system.traps,
                 invoke.slot(),
@@ -1405,17 +1410,30 @@ impl Runtime {
         }
     }
 
+    pub(super) fn stop_capacity(&self) -> usize {
+        self.systems
+            .iter()
+            .map(|system| &system.script)
+            .chain(self.instances.iter().map(|(_, _, instance)| &instance.script))
+            .filter(|vm| vm.has_lifecycle(Lifecycle::Stop))
+            .take(pressure::SCRIPT_REPORT_SLOTS)
+            .count()
+    }
+
     /// Runs every `mir_stop` export before the world is replaced: systems in declaration
     /// order, then entity scripts in scene order, then live spawned instances in row order.
     /// Persistent entities' scripts are skipped because they move to the next world: all of
     /// them at a replacing change, and at a `restart` those in reserved rows, which entered
     /// from another scene and stay. Only gameplay commands that change state the session keeps are applied;
     /// user events go to the next world; everything else the callbacks queue is dropped.
-    /// Returns the diagnostics of failed calls for the next world.
-    pub(super) fn run_stop_pass(&mut self, restart: bool) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
+    /// Stages the diagnostics of failed calls for the next world.
+    pub(super) fn run_stop_pass(&mut self, restart: bool) {
+        self.session.stop_reports.reclaim(&mut self.diagnostics, &mut self.tick_diagnostics);
         if self.script_scene.is_none() {
-            return diagnostics;
+            return;
+        }
+        if self.session.cached_scenes.is_none() {
+            self.session.stop_reports.prepare(self.stop_capacity());
         }
         let input = InputFrame::default();
         let systems = self.systems.len();
@@ -1485,18 +1503,17 @@ impl Runtime {
                 }),
                 Err(error) => {
                     commands.clear();
-                    diagnostics.push(Diagnostic {
-                        severity: crate::runtime::DiagnosticSeverity::Error,
-                        entity: failure.entity.map(|(_, id)| id),
-                        file: failure.path.to_owned(),
-                        message: format!(
+                    self.session.stop_reports.report(
+                        failure.entity.map(|(_, id)| id),
+                        failure.path,
+                        format_args!(
                             "{}on_stop trapped{} in {}: {error}{} Its commands were discarded.",
-                            failure.prefix(),
-                            failure.on(),
+                            Prefix(failure.system),
+                            OnEntity(failure.entity),
                             failure.path,
                             sentence_end(&error),
                         ),
-                    });
+                    );
                 }
             }
             let mut slot = 0;
@@ -1516,7 +1533,6 @@ impl Runtime {
                 }
             }
         }
-        diagnostics
     }
 
     /// Loads the script of every reserved spawn row that has one, after the authored entity
@@ -1732,7 +1748,7 @@ impl Runtime {
                 let committed = result.and_then(|()| {
                     if inputs.component_writes {
                         validate_component_values(draft, &self.component_definitions)?;
-                        self.components.replace(handle, draft).map_err(|error| error.to_string())
+                        self.components.replace(handle, draft).map_err(|error| error.to_string().into())
                     } else {
                         Ok(false)
                     }
@@ -1752,6 +1768,7 @@ impl Runtime {
                         tick.reject_user_events();
                         if vm.is_v2() {
                             record_trap(
+                                &mut self.pressure,
                                 &mut self.diagnostics,
                                 &mut system.traps,
                                 Invoke::Update(Callback::System).slot(),
@@ -1772,12 +1789,10 @@ impl Runtime {
                             break;
                         }
                         system.enabled = false;
-                        self.diagnostics.push(Diagnostic {
-                            severity: crate::runtime::DiagnosticSeverity::Error,
-                            entity: Some(id),
-                            file: system.definition.script.clone(),
-                            message: format!("System {}: {message}", system.definition.name),
-                        });
+                        self.pressure.script_error(
+                            &mut self.diagnostics, self.telemetry.tick, Some(id), &system.definition.script,
+                            format_args!("System {}: {message}", system.definition.name),
+                        );
                         break;
                     }
                 }
@@ -2576,8 +2591,9 @@ pub(super) mod tests {
         let mut world = paused_world();
         assert_eq!(logged(&world, log), 1.);
         // A system that never started does not stop.
-        let diagnostics = world.run_stop_pass(false);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        world.run_stop_pass(false);
+        world.deliver_stop_reports();
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(world.game_variable(stopped[0]), Some(1.));
         assert_eq!(world.game_variable(stopped[1]), Some(0.));
         // The other system starts in the first tick after the resume.
@@ -2628,8 +2644,9 @@ pub(super) mod tests {
         project.flow.scenes.push(next);
         let mut world = Runtime::new(&project).unwrap();
         world.step(1. / 60., Input::default());
-        let diagnostics = world.run_stop_pass(false);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        world.run_stop_pass(false);
+        world.deliver_stop_reports();
+        assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(world.game_variable(score), Some(5.));
         assert_eq!(logged(&world, log), 0.);
         assert!(world.gameplay.commands.is_empty());
@@ -3578,7 +3595,7 @@ pub(super) mod tests {
     fn presentation_overrides_reach_the_snapshot_and_unused_imports_keep_the_hash() {
         let (mut project, log) = log_project("Presentation");
         let mut label = Entity::ui_control(crate::UiKind::Label, [0.; 3]);
-        label.ui.as_mut().unwrap().caption = "Authored".into();
+        label.ui.as_mut().unwrap().caption = "A".into();
         let label_id = label.id;
         let sprite = Entity::sprite("Sprite", [0.; 3], [1.; 3], [1.; 4]);
         let sprite_id = sprite.id;
@@ -3624,7 +3641,16 @@ pub(super) mod tests {
                 checkpoint::state_hash(&plain).unwrap()
             );
         }
+        let mut frame = crate::runtime::PresentationFrame::default();
+        let view = world.play_camera().unwrap_or_default();
+        frame.update(&world, &view);
         world.step(1. / 60., jump());
+        let measured = allocation_counter::measure(|| {
+            let scene = frame.update(&world, &view);
+            let label = scene.entities.iter().find(|e| e.id == label_id).unwrap();
+            assert_eq!(label.ui.as_ref().unwrap().caption, "Hello");
+        });
+        assert_eq!(measured.count_total, 0);
         assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
         assert_eq!(
             entity_in(&world, sprite_id).visual.unwrap().color,
@@ -3639,7 +3665,7 @@ pub(super) mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(entity_in(&world, label_id).ui.unwrap().caption, "Authored");
+        assert_eq!(entity_in(&world, label_id).ui.unwrap().caption, "A");
     }
 
     fn install_module_text(project: &mut Project, path: &str, module: &str) {

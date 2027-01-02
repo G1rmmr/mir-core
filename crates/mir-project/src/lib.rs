@@ -11,6 +11,7 @@ pub mod compiler;
 pub mod export;
 pub mod icon;
 pub mod platform;
+pub mod player_profiles;
 pub mod project;
 pub mod rust_scripts;
 pub mod script_templates;

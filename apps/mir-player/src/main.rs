@@ -72,6 +72,7 @@ struct Player {
     shader_watch: Option<mir_engine::render::shader_reload::ShaderWatch>,
     graphics_api: Option<graphics::GraphicsApi>,
     renderer_recovery_attempted: bool,
+    failed_tile: Option<uuid::Uuid>,
     graphics_preferences: graphics::GraphicsPreferences,
     graphics_baseline: bool,
     redraw_dirty: bool,
@@ -433,20 +434,31 @@ impl Player {
             return;
         };
         let _allocations = AllocationScope::enter(AllocationStage::Restore);
-        let mut restored = match slot.load(&self.project) {
-            Ok(Some(runtime)) => runtime,
-            Ok(None) => {
-                if self.report_damaged_saves() {
+        if !slot.restore_published(&self.project, &mut self.runtime) {
+            let mut restored = match slot.load(&self.project) {
+                Ok(Some(runtime)) => runtime,
+                Ok(None) => {
+                    if self.report_damaged_saves() {
+                        return;
+                    }
+                    self.checkpoint_notice(self.runtime.options.language.text(
+                        "저장된 체크포인트 없음",
+                        "No checkpoint saved",
+                        "保存したチェックポイントはありません",
+                    ));
                     return;
                 }
-                self.checkpoint_notice(self.runtime.options.language.text(
-                    "저장된 체크포인트 없음",
-                    "No checkpoint saved",
-                    "保存したチェックポイントはありません",
-                ));
-                return;
-            }
-            Err(error) => {
+                Err(error) => {
+                    eprintln!("Load checkpoint: {error}");
+                    self.checkpoint_notice(self.runtime.options.language.text(
+                        "체크포인트 복원 실패",
+                        "Checkpoint restore failed",
+                        "チェックポイントの復元に失敗",
+                    ));
+                    return;
+                }
+            };
+            if let Err(error) = restored.prepare_deployment() {
                 eprintln!("Load checkpoint: {error}");
                 self.checkpoint_notice(self.runtime.options.language.text(
                     "체크포인트 복원 실패",
@@ -455,27 +467,18 @@ impl Player {
                 ));
                 return;
             }
-        };
-        if let Err(error) = restored.prepare_deployment() {
-            eprintln!("Load checkpoint: {error}");
-            self.checkpoint_notice(self.runtime.options.language.text(
-                "체크포인트 복원 실패",
-                "Checkpoint restore failed",
-                "チェックポイントの復元に失敗",
-            ));
-            return;
+            self.runtime = restored;
         }
-        restored
+        self.runtime
             .options
             .set_audio_available(cfg!(feature = "audio"));
         #[cfg(feature = "audio")]
         {
             let warnings = self
                 .audio
-                .enter_restored(restored.active_scene(), |path| self.game.sound_bytes(path));
-            restored.diagnostics.extend(warnings);
+                .enter_restored(self.runtime.active_scene(), |path| self.game.sound_bytes(path));
+            self.runtime.diagnostics.extend(warnings);
         }
-        self.runtime = restored;
         self.prepare_scene_frame();
         self.last = Instant::now();
         self.controls.reset();
@@ -1004,7 +1007,7 @@ impl ApplicationHandler for Player {
                     let size = self.window_size;
                     if size.width > 0 && size.height > 0 {
                         self.runtime.record_presentation(0., 0, size.width as f32 / size.height as f32);
-                        renderer.resize(size.width, size.height);
+                        renderer.resize_deployment(size.width, size.height, &self.runtime, &self.view);
                     }
                 }
                 let now = Instant::now();
@@ -1216,7 +1219,7 @@ impl ApplicationHandler for Player {
                             // Core Animation keeps the last presented image visible.
                             return Ok(());
                         }
-                        let result = renderer.present_game_with_retention(scene, &view, unchanged, retain_matching_pixels);
+                        let result = renderer.try_present_game(scene, &view, unchanged, retain_matching_pixels);
                         #[cfg(feature = "render-profiling")]
                         renderer.poll_render_profile(|_| {});
                         result
@@ -1234,7 +1237,15 @@ impl ApplicationHandler for Player {
                 } else if self.text_entry.field.is_some() {
                     self.set_ui_focus(None);
                 }
-                if let Err(error) = result {
+                if let Err(mir_engine::render::FrameError::Tile(id, message)) = &result {
+                    if self.failed_tile != Some(*id) {
+                        eprintln!("Tile {id}: {message}");
+                        self.failed_tile = Some(*id);
+                    }
+                    return;
+                }
+                self.failed_tile = None;
+                if let Err(mir_engine::render::FrameError::Renderer(error)) = result {
                     if let Err(error) = self.recover_renderer(error) {
                         eprintln!("Render failed: {error}");
                         self.failure = Some(error);
@@ -1331,8 +1342,24 @@ impl ApplicationHandler for Player {
             _ => {}
         }
     }
-    #[cfg(feature = "allocation-audit")]
-    fn exiting(&mut self, _: &ActiveEventLoop) {
+    #[cfg(any(target_os = "macos", feature = "allocation-audit"))]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // AppKit Quit delivers LoopExiting but can terminate the process
+        // without returning from run_app. Keep ordinary window closes on the
+        // post-loop path, where the event loop result is available.
+        #[cfg(target_os = "macos")]
+        if !_event_loop.exiting()
+            && !std::thread::panicking()
+            && self.failure.is_none()
+            && self.capture.is_empty()
+            && self.save_replay_tick.is_none()
+            && let Some(recording) = self.recording.take()
+            && let Err(error) = recording.finish()
+        {
+            eprintln!("{error}");
+            self.failure = Some(error);
+        }
+        #[cfg(feature = "allocation-audit")]
         if self.verify_no_allocations
             && let Some(renderer) = &self.renderer
         {
@@ -2011,6 +2038,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.capabilities {
         println!("{}", env!("MIR_TEMPLATE_LIMITS"));
+        #[cfg(feature = "audio")]
+        {
+            const _: () = assert!(mir_engine::ZERO_ALLOC_ENABLED);
+            const PROFILE: &str = concat!(
+                "MIR_PLAYER_PROFILE_V1(",
+                env!("CARGO_PKG_VERSION"),
+                ",",
+                env!("MIR_PLAYER_TARGET"),
+                ",audio,zero-alloc,",
+                env!("MIR_PLAYER_VARIANT"),
+                ")",
+            );
+            println!("{PROFILE}");
+        }
         #[cfg(not(feature = "post-fx"))]
         println!("{}", mir_engine::package::PLAYER_WITHOUT_POST_FILTERS);
         #[cfg(not(feature = "audio"))]
@@ -2030,6 +2071,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_TOUCH_INPUT,
                 mir_engine::package::PLAYER_LOCAL_PAD_SLOTS,
                 mir_engine::package::PLAYER_SIZED_CAPACITY,
+                mir_engine::package::PLAYER_POOL_PLAN,
                 mir_engine::package::PLAYER_GAME_ICON_SLOTS,
                 mir_engine::package::PLAYER_ANIMATION_VOLUMES,
                 mir_engine::package::PLAYER_AUTHORING,
@@ -2059,6 +2101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mir_engine::package::PLAYER_PLANAR_SHAPES,
                 mir_engine::package::PLAYER_VECTOR_PATHS,
                 mir_engine::package::PLAYER_TILE_ARCHIVE,
+                mir_engine::package::PLAYER_TILE_PLANES,
                 mir_engine::package::PLAYER_EXPOSURE_TIMING,
                 mir_engine::package::PLAYER_EXPOSURE_GEOMETRY,
                 mir_engine::package::PLAYER_EXPOSURE_EVENTS,
@@ -2160,7 +2203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.save_slot.is_some() && project.settings.save.is_none() {
         return Err("--save-slot requires a project save schema".into());
     }
-    let (checkpoint, restored) = match options.checkpoint_dir {
+    let (mut checkpoint, restored) = match options.checkpoint_dir {
         // A game-input replay always starts from the authored state. Never
         // open a save slot or enable F6/F9 during recording.
         _ if options.dev_session.is_some() || recording.is_some() || (options.profile_inputs.is_some() && options.save_replay_tick.is_none() && options.checkpoint_dir.is_none()) => (None, None),
@@ -2189,6 +2232,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Runtime::new(&project)?,
     };
     runtime.prepare_deployment()?;
+    if let Some(slot) = &mut checkpoint {
+        slot.prepare_replay(&project, &runtime)?;
+    }
     runtime.options.set_audio_available(cfg!(feature = "audio"));
     #[cfg(feature = "audio")]
     let mut audio = mir_engine::audio::GameAudio::new(&project, |path| game.sound_bytes(path));
@@ -2263,6 +2309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shader_watch,
         graphics_api: options.graphics_api,
         renderer_recovery_attempted: false,
+        failed_tile: None,
         graphics_baseline: options.graphics_baseline,
         redraw_dirty: true,
         scheduled_redraw: false,

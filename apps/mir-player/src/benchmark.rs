@@ -23,10 +23,13 @@ pub(super) fn run_budget(
         .filter(|&frames| frames > 30)
         .ok_or("Benchmark requires more than 30 frames")? as usize;
     let dimensions = [640, 360];
+    let setup = Instant::now();
     let mut gpu = pollster::block_on(Renderer::offscreen_profiled(dimensions[0], dimensions[1]))?;
     let loading = Instant::now();
     gpu.load_textures(game)?;
     let load_ms = loading.elapsed().as_secs_f64() * 1000.;
+    gpu.wait_for_gpu();
+    println!("MIR renderer ready ms={:.3}", setup.elapsed().as_secs_f64() * 1000.);
     let default_camera = View {
         grid: false,
         ..Default::default()
@@ -98,6 +101,10 @@ pub(super) fn run_budget(
             })
         };
         let mode = if adaptive { "adaptive" } else { "fixed" };
+        // Read back once, outside the frame samples. Compare profiles built by the same toolchain.
+        let mut pixels = DefaultHasher::new();
+        gpu.pixels()?.hash(&mut pixels);
+        println!("MIR {mode} last frame rgba={:016x}", pixels.finish());
         let (worst_tick, max_ms, worst_submission_ms) = worst_frame;
         println!(
             "{mode}: {} samples, p50/p95/p99/p99.9 in ms, simulation {:?}, submission {:?}, viewport GPU {:?}, completed {:?}, over budget {over_budget}, GI frames {full_quality}, switches {switches}, max {max_ms:.3} ms at tick {worst_tick} (submission {worst_submission_ms:.3} ms), last frame draws {}",

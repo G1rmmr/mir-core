@@ -400,6 +400,59 @@ impl Queue {
         }
     }
 
+    pub fn submit_shared_copy(
+        &mut self,
+        copy: &Copy,
+        surface: &SurfaceTexture,
+        event: &metal::SharedEventRef,
+        previous: u64,
+        signal: u64,
+    ) -> Result<bool, crate::DeviceError> {
+        let width = copy.target.width();
+        let height = copy.target.height();
+        let format = copy.target.pixel_format();
+        let textures: [&metal::TextureRef; 2] = [&copy.source, &copy.target];
+        if !matches!(
+            format,
+            metal::MTLPixelFormat::BGRA8Unorm | metal::MTLPixelFormat::BGRA8Unorm_sRGB
+        ) || copy.source.pixel_format() != format
+            || copy.source.as_ptr() == copy.target.as_ptr()
+            || width == 0
+            || height == 0
+            || width > u64::from(pixels::MAX_EXTENT)
+            || height > u64::from(pixels::MAX_EXTENT)
+            || copy.size.width != width
+            || copy.size.height != height
+            || copy.size.depth != 1
+            || copy.source.storage_mode() != metal::MTLStorageMode::Shared
+            || !matches!(copy.target.storage_mode(),
+                metal::MTLStorageMode::Shared | metal::MTLStorageMode::Managed)
+            || textures.iter().any(|texture| {
+                texture.texture_type() != metal::MTLTextureType::D2
+                    || texture.width() != width
+                    || texture.height() != height
+                    || texture.sample_count() != 1
+                    || texture.framebuffer_only()
+            })
+            || self.solid_pixels.len() < (width * height) as usize
+        {
+            return Ok(false);
+        }
+
+        super::heap_scope!(ModernSubmit, {
+            self.wait_for_drawable_on_cpu(surface, event, previous)?;
+            let region = metal::MTLRegion::new_2d(0, 0, width, height);
+            // Only read shared memory after the producer fence. A managed
+            // drawable is write-only here: replace the entire image, never
+            // read a potentially stale CPU copy of its previous contents.
+            copy.source.get_bytes(self.solid_pixels.as_mut_ptr().cast(), width * 4, region, 0);
+            copy.target.replace_region(region, 0, self.solid_pixels.as_ptr().cast(), width * 4);
+            let _: () = unsafe { msg_send![self.raw.ptr(), signalEvent: event.as_ptr() value: signal] };
+            Ok::<(), crate::DeviceError>(())
+        })?;
+        Ok(true)
+    }
+
     /// Reserve a free allocator before adding GPU waits to the legacy command.
     /// If all allocators are busy the caller can record the copy using Metal 3.
     pub fn encode_copy(
@@ -533,6 +586,25 @@ impl Queue {
     ) -> Result<(), crate::DeviceError> {
         let width = draw.target.width();
         let height = draw.target.height();
+        self.wait_for_drawable_on_cpu(surface, event, previous)?;
+        // replaceRegion consumes the full BGRA image synchronously. There is
+        // no command buffer to retire, but the normal fence still orders present.
+        draw.target.replace_region(
+            metal::MTLRegion::new_2d(0, 0, width, height),
+            0,
+            self.solid_pixels.as_ptr().cast(),
+            width * 4,
+        );
+        let _: () = unsafe { msg_send![self.raw.ptr(), signalEvent: event.as_ptr() value: signal] };
+        Ok(())
+    }
+
+    fn wait_for_drawable_on_cpu(
+        &mut self,
+        surface: &SurfaceTexture,
+        event: &metal::SharedEventRef,
+        previous: u64,
+    ) -> Result<(), crate::DeviceError> {
         // waitForDrawable orders the GPU queue only. Bridge it to the CPU
         // before overwriting the drawable, including any earlier submission.
         self.sequence += 1;
@@ -550,15 +622,6 @@ impl Queue {
                 return Err(crate::DeviceError::Lost);
             }
         }
-        // replaceRegion consumes the full BGRA image synchronously. There is
-        // no command buffer to retire, but the normal fence still orders present.
-        draw.target.replace_region(
-            metal::MTLRegion::new_2d(0, 0, width, height),
-            0,
-            self.solid_pixels.as_ptr().cast(),
-            width * 4,
-        );
-        let _: () = unsafe { msg_send![queue, signalEvent: event.as_ptr() value: signal] };
         Ok(())
     }
 

@@ -46,6 +46,16 @@ impl Device {
         self.inner.poll(maintain)
     }
 
+    /// Account for not-yet-active DX12 passes in the next frame reservation.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn expect_frame_passes(&self, passes: usize) {
+        #[cfg(wgpu_core)]
+        if let Some(device) = self.inner.as_core_opt() {
+            device.expect_frame_passes(passes);
+        }
+    }
+
     /// Prepare native recording and upload storage for a bounded render loop.
     /// Each upload size describes one write per frame. Browser devices manage their own storage.
     pub fn reserve_frame_resources(
@@ -409,6 +419,14 @@ impl Device {
         } else {
             hal_device_callback(None)
         }
+    }
+
+    /// Access the device's bounded queue of single-use Metal passes.
+    #[cfg(metal)]
+    #[doc(hidden)]
+    pub fn metal_first_draw_pool(&self) -> Option<Arc<crate::hal::metal::FirstDrawPool>> {
+        // SAFETY: no native device handle escapes or is destroyed by this callback.
+        unsafe { self.as_hal::<wgc::api::Metal, _, _>(|d| d.map(|d| d.first_draw_pool())) }
     }
 
     /// Whether the active backend is DX12 and its shader compiler is FXC.

@@ -453,6 +453,13 @@ pub struct CoreDevice {
     features: Features,
 }
 
+#[cfg(windows)]
+impl CoreDevice {
+    pub(crate) fn expect_frame_passes(&self, passes: usize) {
+        self.context.0.device_expect_frame_passes(self.id, passes);
+    }
+}
+
 #[derive(Debug)]
 pub struct CoreBuffer {
     pub(crate) context: ContextWgpuCore,

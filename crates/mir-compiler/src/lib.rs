@@ -1,5 +1,6 @@
 //! Plans and assembles game data from an immutable snapshot and explicit input providers.
 #![forbid(unsafe_code)]
+pub mod analysis;
 mod scenes;
 mod budgets;
 
@@ -181,7 +182,6 @@ enum TextureUse {
     /// A spawnable prefab draws the texture.
     Prefab(Uuid),
     /// A script can select any project texture at runtime.
-    #[cfg(not(target_arch = "wasm32"))]
     ComponentScript,
 }
 
@@ -226,6 +226,8 @@ struct GuestRecord {
 
 #[derive(Serialize)]
 pub struct BuildReport {
+    /// Build-time evidence only. Never serialized into the game or replay state.
+    pub analysis: analysis::ProjectAnalysis,
     budgets: budgets::BuildBudgets,
     #[serde(skip)]
     portable_json_limit: usize,
@@ -289,6 +291,7 @@ fn bake_prefabs(document: &Project) -> Result<BTreeMap<Uuid, mir_engine::Prefab>
 }
 
 pub struct PackagePlan<'a> {
+    regions: Option<analysis::regions::RegionAnalysis>,
     document: &'a Project,
     target: Target<'a>,
     start_scene: Uuid,
@@ -308,11 +311,18 @@ impl<'a> PackagePlan<'a> {
             }
         };
         Ok(Self {
+            regions: None,
             document,
             target,
             start_scene,
             first_scene,
         })
+    }
+
+    /// Include world-overlap v1 evidence without changing the project schema.
+    pub fn with_world_overlap(mut self, json: &[u8]) -> Result<Self, String> {
+        self.regions = Some(analysis::regions::from_json(json)?);
+        Ok(self)
     }
 
     /// Return the package, its deterministic content hashes and the cache for the next build.
@@ -364,6 +374,7 @@ impl<'a> PackagePlan<'a> {
                     .insert(TextureUse::Prefab(id));
             }
         }
+        let mut imports = BTreeMap::<String, BTreeSet<String>>::new();
         let mut guests = BTreeMap::new();
         let mut rust_modules = BTreeMap::new();
         let mut rust_build = None;
@@ -377,12 +388,14 @@ impl<'a> PackagePlan<'a> {
                 if bytes.is_empty() || bytes.len() > mir_engine::MAX_RUST_MODULE_BYTES {
                     return Err(format!("Invalid compiled Rust script: {path}"));
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                if mir_engine::package::script_writes_texture_fields(&bytes) {
+                let names = mir_engine::package::script_host_imports(&bytes)
+                    .map_err(|error| format!("{path}: {error}"))?;
+                if names.contains("set_field_texture") {
                     for &texture in document.textures.keys() {
                         scene_build.textures.entry(texture).or_default().insert(TextureUse::ComponentScript);
                     }
                 }
+                imports.insert(path.clone(), names);
                 guests.insert(
                     path.clone(),
                     GuestRecord {
@@ -556,7 +569,18 @@ impl<'a> PackagePlan<'a> {
         }
         cancellation.checkpoint()?;
         let project_json = serde_json::to_vec(&game.project).map_err(|error| error.to_string())?;
+        let source_hash = hash_value(self.document)?;
+        // Include external inputs, but never cache hits or worker scheduling.
+        let input_sha256 = hash_value(&(
+            "mir.project-analysis.v1", &source_hash, self.target.entry, self.target.layout,
+            self.target.atlas, self.target.template.map(sha256),
+            guests.iter().map(|(path, record)| (path, &record.sha256)).collect::<BTreeMap<_, _>>(),
+            sounds.iter().map(|(path, record)| (path, &record.sha256)).collect::<BTreeMap<_, _>>(),
+            &game.ui_fonts, self.regions.as_ref().map(|r| &r.input_sha256),
+        ))?;
+        let analysis = analysis::collect(document, self.regions, &imports, input_sha256, cancellation)?;
         let report = BuildReport {
+            analysis,
             budgets: budgets::BuildBudgets::new(document, &game, project_json.len()),
             portable_json_limit: game.portable_json_size_limit(),
             portable_package_bytes: None,
@@ -574,7 +598,7 @@ impl<'a> PackagePlan<'a> {
             project_sha256: sha256(&project_json),
             runtime_layout: (self.target.layout != RuntimeLayout::Legacy).then_some(self.target.layout),
             source_project_sha256: if self.target.layout != RuntimeLayout::Legacy {
-                Some(hash_value(self.document)?)
+                Some(source_hash)
             } else {
                 None
             },
@@ -711,8 +735,9 @@ fn atlas_over_budget(game: &GamePackage, saved: &[(Uuid, String)]) -> Option<Str
 }
 
 fn hash_value(value: &impl Serialize) -> Result<String, String> {
-    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
-    Ok(sha256(&bytes))
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn sha256(bytes: &[u8]) -> String {

@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 /// Number of local value slots each logic graph owns.
 pub const LOCALS: usize = 8;
+
+/// A valid cycle includes a wait. One initial execution plus each resumed wait.
+pub const MAX_NODE_VISITS_PER_TICK: usize = crate::runtime::time::MAX_CROSSINGS as usize + 1;
 pub(crate) const MAX_GRAPHS: usize = 32;
 pub(crate) const MAX_SCENE_NODES: usize = 1024;
 const MAX_NODES: usize = 256;

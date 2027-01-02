@@ -1420,14 +1420,16 @@ impl Runtime {
         };
         if physics.dropped_hits && !physics.reported_hits {
             physics.reported_hits = true;
-            self.diagnostics.push(crate::runtime::Diagnostic {
-                severity: crate::runtime::DiagnosticSeverity::Notice,
-                entity: None,
-                file: "physics".into(),
-                message: format!(
+            self.pressure.world_report(
+                &mut self.diagnostics,
+                self.telemetry.tick,
+                "character_hit_capacity",
+                "physics",
+                None,
+                format_args!(
                     "A character collided with more than {CHARACTER_HITS} colliders in one move; the rest were ignored."
                 ),
-            });
+            );
         }
         let world = physics.world.as_deref_mut().expect("physics v2 world is available");
         for character in &mut physics.characters {
@@ -1635,6 +1637,54 @@ mod tests {
 
     fn position(runtime: &Runtime, index: usize) -> [f32; 3] {
         runtime.snapshot().entities[index].transform.position
+    }
+
+    #[cfg(feature = "zero-alloc")]
+    #[test]
+    fn bounded_world_warnings_do_not_allocate_on_first_use_or_rewind() {
+        let project = room();
+        let mut runtime = Runtime::new(&project).unwrap();
+        runtime.prepare_deployment().unwrap();
+        let entity = project.scene.entities[0].id;
+        let unknown = uuid::Uuid::new_v4();
+        for _ in 0..2 {
+            for _ in 0..runtime.pending_parent.capacity() {
+                runtime.request_parent(entity, None);
+            }
+            runtime.physics_v2.as_mut().unwrap().dropped_hits = true;
+            let measured = allocation_counter::measure(|| {
+                for _ in 0..2 {
+                    runtime.request_parent(entity, None);
+                    runtime.report_undeclared_scene(unknown);
+                    runtime.time.refuse();
+                    runtime.expire_timers();
+                    runtime.step_physics_v2(TICK);
+                }
+            });
+            assert_eq!(runtime.diagnostics.len(), 4);
+            let (faults, missed) = runtime.capacity_faults();
+            assert_eq!((faults.len(), missed), (4, 0));
+            assert_eq!(faults[0].reason_id, "parent_change_capacity");
+            assert_eq!(faults[1].reason_id, "undeclared_additive_scene");
+            assert_eq!(faults[2].reason_id, "time_capacity");
+            assert_eq!(faults[3].reason_id, "character_hit_capacity");
+            assert_eq!(runtime.diagnostics[0].entity, Some(entity));
+            let error = runtime.first_error().unwrap();
+            assert!(error.message.contains(&unknown.to_string()));
+            assert!(error.message.contains(&project.scene.id.to_string()));
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+            let first = faults[0];
+            let flood = allocation_counter::measure(|| {
+                for _ in 0..40 {
+                    runtime.overflow_notice(false, 1);
+                }
+            });
+            assert_eq!(flood.count_total, 0);
+            let (faults, missed) = runtime.capacity_faults();
+            assert_eq!(faults[0], first);
+            assert_eq!((faults.len(), missed), (32, 12));
+            runtime.rewind();
+        }
     }
 
     #[test]

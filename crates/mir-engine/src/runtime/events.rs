@@ -502,6 +502,14 @@ pub(crate) struct UserEmitter {
     callback_emits: usize,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EmitError {
+    #[error("A callback may emit at most {MAX_USER_EMITS_PER_CALLBACK} user events")]
+    Limit,
+    #[error("User event buffers were not prepared")]
+    Unprepared,
+}
+
 impl UserEmitter {
     /// Takes a restore point and starts a callback's emit count.
     pub(crate) fn mark(&mut self) -> UserMark {
@@ -534,15 +542,13 @@ impl UserEmitter {
         schema: &UserSchema,
         event: u16,
         target: Option<Uuid>,
-    ) -> Result<(), String> {
+    ) -> Result<(), EmitError> {
         if self.callback_emits == MAX_USER_EMITS_PER_CALLBACK {
-            return Err(format!(
-                "A callback may emit at most {MAX_USER_EMITS_PER_CALLBACK} user events"
-            ));
+            return Err(EmitError::Limit);
         }
         let (_, fields) = &schema.events[usize::from(event)];
         if self.staged.len() < schema.staged_slots {
-            return Err("User event buffers were not prepared".into());
+            return Err(EmitError::Unprepared);
         }
         self.callback_emits += 1;
         let mut items = crate::MAX_EVENT_FIELDS;
@@ -626,7 +632,7 @@ impl UserEmitter {
 
     /// Queues the pending event from `sender`. Returns `false` and counts a drop when the
     /// tick's event or payload budget is full.
-    pub(crate) fn send(&mut self, sender: Uuid) -> Result<bool, String> {
+    pub(crate) fn send(&mut self, sender: Uuid) -> Result<bool, &'static str> {
         let pending = self.pending.take().ok_or("No user event was started")?;
         let staged = &self.staged[..pending.fields];
         let slot_bytes = std::mem::size_of::<UserValue>();
@@ -910,6 +916,18 @@ impl TickEvents {
         &self.achieved
     }
 
+    // The prepared reader supplies the sorted set in wire order after reset.
+    pub(super) fn restore_achievement(&mut self, id: Uuid) -> bool {
+        if self.achieved.len() == self.achieved.capacity()
+            || self.achieved.last().is_some_and(|&last| last >= id)
+        {
+            return false;
+        }
+        self.achieved.push(id);
+        self.achievement_set.take();
+        true
+    }
+
     pub(super) fn restore_achievements(&mut self, goals: BTreeSet<Uuid>) {
         self.achieved.clear();
         self.achieved.extend(goals);
@@ -1030,6 +1048,153 @@ fn carried_by_link(event: &Event) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_capacity_matches_each_prepared_world() {
+        use crate::runtime::{Runtime, tests::install_module};
+        use crate::{
+            Entity, Prefab, Project, SystemDefinition, authoring::AdditiveSet, package::GamePackage,
+        };
+
+        let mut project = Project::new("Reservations".into(), "empty").unwrap();
+        project.settings.two_dimensional = true;
+        project.components.insert(
+            "Health".into(),
+            crate::ComponentDefinition {
+                fields: Default::default(),
+            },
+        );
+        project
+            .events
+            .insert("pulse".into(), crate::EventDefinition::default());
+        let path = "scripts/idle.rs";
+        install_module(
+            &mut project,
+            path,
+            r#"(module
+            (memory (export "memory") 1)
+            (func (export "mir_update") (param f32 f32 f32 i32))
+            (func (export "mir_fixed_update") (param f32 f32 f32 i32))
+        )"#,
+        );
+        for (name, enabled) in [("Enabled", true), ("Disabled", false)] {
+            project.systems.push(SystemDefinition {
+                name: name.into(),
+                script: path.into(),
+                query: vec!["Health".into()],
+                enabled,
+                while_paused: false,
+            });
+        }
+        let mut sprite = Entity::sprite("Independent", [0.; 3], [1.; 3], [1.; 4]);
+        sprite.gameplay.spawn_capacity = 3;
+        project.scene.entities.push(sprite);
+        let mut node = Entity::empty("Unit", [0.; 3]);
+        node.components.insert("Health".into(), Default::default());
+        node.script = Some(path.into());
+        let prefab = Uuid::new_v4();
+        project.prefabs.insert(
+            prefab,
+            Prefab {
+                id: prefab,
+                name: "Unit".into(),
+                max_instances: 2,
+                entities: vec![node],
+            },
+        );
+        let mut layer = Project::new("Layer".into(), "empty").unwrap().scene;
+        let mut marker = Entity::empty("Marker", [0.; 3]);
+        marker
+            .components
+            .insert("Health".into(), Default::default());
+        layer.entities.push(marker);
+        let base = project.scene.id;
+        let layer_id = layer.id;
+        project.flow.scenes.push(layer);
+        project.flow.additive.push(AdditiveSet {
+            base,
+            scenes: vec![layer_id],
+        });
+
+        for limit in [None, Some(3)] {
+            project.settings.max_component_instances = limit
+                .into_iter()
+                .map(|cap| ("Health".into(), cap))
+                .collect();
+            let mut game = GamePackage::new(project.clone());
+            game.record_pool_plan().unwrap();
+            let game = GamePackage::from_json(&game.to_json().unwrap()).unwrap();
+            let plan = game.pool_plan().unwrap();
+            assert_eq!(
+                (plan.peak_entity_slots, plan.peak_component_attachments),
+                (7, 3)
+            );
+            assert_eq!(
+                (
+                    plan.component_definitions,
+                    plan.system_definitions,
+                    plan.system_instances_per_world
+                ),
+                (1, 2, 1)
+            );
+            assert_eq!(plan.scenes[&base].additive_rows, 1);
+            assert_eq!(plan.scenes[&base].prefab_rows[&prefab], 2);
+            assert_eq!(plan.scenes[&layer_id].world_rows(), 3);
+
+            let mut runtime = Runtime::new(&game.project).unwrap();
+            runtime.prepare_deployment().unwrap();
+            assert_eq!(
+                runtime.prepared_worlds().count(),
+                2,
+                "{:?}",
+                runtime.diagnostics
+            );
+            for world in runtime.prepared_worlds() {
+                let pools = &plan.scenes[&world.active_scene().id];
+                let spawner = world.spawner.as_ref().unwrap();
+                assert_eq!(world.row_handles.len(), pools.world_rows());
+                assert_eq!(
+                    world.gameplay.sprite_rows() + world.row_handles.len(),
+                    pools.entity_slots()
+                );
+                assert_eq!(
+                    spawner.row_slot.len(),
+                    pools.world_rows() - pools.authored_rows
+                );
+                assert_eq!(spawner.pending_spawn.capacity(), spawner.slots.len());
+                assert_eq!(spawner.pending_despawn.capacity(), spawner.slots.len());
+                // The plan counts authored and reserved attachments. Enabled
+                // systems can add components at runtime, so the dense table
+                // reserves all world rows unless a project limit is lower.
+                assert_eq!(pools.component_attachments["Health"], 3);
+                let dense_capacity = limit.unwrap_or(pools.world_rows());
+                assert_eq!(
+                    world.components.saved_capacity("Health"),
+                    Some((dense_capacity, 0))
+                );
+                assert_eq!(world.instances.len(), pools.entity_scripts);
+                assert_eq!(world.systems.len(), plan.system_instances_per_world);
+                assert_eq!(world.systems.capacity(), plan.system_instances_per_world);
+                assert_eq!(
+                    world.component_definitions.len(),
+                    plan.component_definitions
+                );
+                assert!(world.diagnostics.is_empty(), "{:?}", world.diagnostics);
+                let events = &world.events;
+                assert_eq!(events.user.events.capacity(), plan.user_events_per_tick);
+                for payload in [&events.user.payload, &events.user_delivered] {
+                    assert_eq!(payload.text.capacity(), plan.user_payload_bytes_per_tick);
+                    assert_eq!(
+                        payload.values.capacity(),
+                        plan.user_payload_bytes_per_tick / std::mem::size_of::<UserValue>()
+                    );
+                }
+                assert!(events.batch.capacity() >= plan.user_events_per_tick);
+                assert!(events.dispatch.capacity() >= plan.user_events_per_tick);
+            }
+        }
+    }
 
     fn authored_events() -> (crate::Project, Uuid, Uuid) {
         let mut project = crate::Project::new("Authored events".into(), "empty").unwrap();
@@ -1236,6 +1401,40 @@ mod tests {
         assert_eq!(runtime.events.dropped_user_events(), 1);
         assert_eq!(runtime.diagnostics.len(), 1);
         assert!(!runtime.diagnostics[0].is_error());
+    }
+
+    #[test]
+    fn first_overflow_notices_and_full_diagnostic_buffer_do_not_allocate() {
+        use crate::runtime::CapacityFault;
+
+        let project = crate::Project::new("Pressure".into(), "empty").unwrap();
+        let mut runtime = crate::runtime::Runtime::new(&project).unwrap();
+        let allocation = allocation_counter::measure(|| {
+            for tick in 1..=100 {
+                runtime.telemetry.tick = tick;
+                runtime.events.gameplay_dropped = 3;
+                runtime.events.user.dropped = 7;
+                runtime.finish_event_budgets();
+                runtime.events.reset();
+            }
+        });
+        assert_eq!(allocation.count_total, 0);
+        let (records, missed) = runtime.capacity_faults();
+        assert_eq!((records.len(), missed), (32, 168));
+        for (index, pair) in records.chunks_exact(2).enumerate() {
+            let tick = index as u64 + 1;
+            assert_eq!(
+                pair,
+                [
+                    CapacityFault { tick, reason_id: "gameplay_event_overflow", pool: None, dropped: 3 },
+                    CapacityFault { tick, reason_id: "user_event_overflow", pool: None, dropped: 7 },
+                ]
+            );
+        }
+        for file in ["gameplay events", "user events"] {
+            assert!(runtime.diagnostics.iter().any(|diagnostic| diagnostic.file == file));
+        }
+        assert!(runtime.diagnostics.iter().all(|d| !d.is_error()));
     }
 
     #[test]

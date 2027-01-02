@@ -1,6 +1,29 @@
 //! A bounded WebAssembly VM for game scripts. Programs share compiled code, while each
 //! instance keeps its own linear memory, state slots and reusable callback frame.
 mod component_fields;
+
+mod failure;
+pub(crate) use failure::CallError;
+use failure::{callback_error, host_error};
+
+// Preserve Wasmtime's own trap wording without formatting in the game loop.
+// Wasmtime encodes all guest trap discriminants in a byte.
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+static TRAP_MESSAGES: std::sync::LazyLock<[String; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        wasmtime::Trap::from_u8(index as u8).map(|trap| trap.to_string()).unwrap_or_default()
+    })
+});
+
+#[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+fn callback_result(result: Result<Result<(), wasmtime::Trap>, Error>) -> Result<(), CallError> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(code)) => Err(CallError::Borrowed(&TRAP_MESSAGES[code as u8 as usize])),
+        Err(error) => Err(callback_error(error)),
+    }
+}
+
 pub(crate) mod input;
 
 use crate::{
@@ -34,13 +57,6 @@ fn global_value(value: &Val) -> Val {
     {
         value.clone()
     }
-}
-
-fn host_error(message: impl Into<String>) -> Error {
-    #[cfg(target_arch = "wasm32")]
-    { Error::new(message.into()) }
-    #[cfg(not(target_arch = "wasm32"))]
-    { Error::msg(message.into()) }
 }
 
 const IMPORT_MODULE: &str = "mir_v1";
@@ -163,7 +179,7 @@ pub(crate) fn plays_sounds(bytes: &[u8]) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn imports_host(bytes: &[u8], uses: impl Fn(&str) -> bool) -> bool {
+fn imports_host(bytes: &[u8], mut uses: impl FnMut(&str) -> bool) -> bool {
     use wasmtime::wasmparser::{Parser, Payload};
 
     Parser::new(0).parse_all(bytes).any(|part| {
@@ -174,6 +190,27 @@ fn imports_host(bytes: &[u8], uses: impl Fn(&str) -> bool) -> bool {
             is_host_module(import.module) && uses(import.name)
         })
     })
+}
+
+/// Host operations referenced by a compiled guest. The compiler records these
+/// before asset selection. No exports need to run to discover indirect calls.
+pub fn script_host_imports(bytes: &[u8]) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    imports_host(bytes, |name| {
+        names.insert(name.to_owned());
+        false
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut config = Config::default();
+        config.enforced_limits(EnforcedLimits::strict());
+        let module = Module::new(&Engine::new(&config), bytes).map_err(|e| e.to_string())?;
+        for import in module.imports().filter(|i| is_host_module(i.module())) {
+            names.insert(import.name().to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// Checks that a module can be reset in place for reuse on a spawnable prefab: it must
@@ -872,6 +909,8 @@ impl VmEngine {
             );
         #[cfg(target_arch = "wasm32")]
         let engine = Engine::new(&config);
+        #[cfg(all(feature = "zero-alloc", target_arch = "wasm32"))]
+        engine.prepare_stack();
         #[cfg(not(target_arch = "wasm32"))]
         let engine = Engine::new(config
             .consume_fuel(true)
@@ -913,6 +952,10 @@ impl VmEngine {
                 return Err("Wasm start functions are forbidden in MIR scripts.".into());
             }
         }
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        std::sync::LazyLock::force(&TRAP_MESSAGES);
+        #[cfg(feature = "zero-alloc")]
+        failure::prepare();
         let module = Module::new(&self.engine, bytes).map_err(|e| e.to_string())?;
         let is_v2 = module
             .imports()
@@ -1327,7 +1370,7 @@ impl ScriptVm {
         }
     }
 
-    fn end_call(&mut self, result: Result<(), Error>) -> Result<(), String> {
+    fn end_call(&mut self, result: Result<(), CallError>) -> Result<(), CallError> {
         #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
         self.audit.end(self.memory.map(|m| m.data_size(&self.store)));
         if let Err(error) = result {
@@ -1337,7 +1380,7 @@ impl ScriptVm {
                     .set(&mut self.store, global_value(saved))
                     .map_err(|e| format!("{e:#}"))?;
             }
-            return Err(format!("{error:#}"));
+            return Err(error);
         }
         Ok(())
     }
@@ -1349,13 +1392,17 @@ impl ScriptVm {
         y: f32,
         dt: f32,
         flags: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         let entry = self
             .entry(role)
             .cloned()
             .ok_or_else(|| format!("Missing export {}", role.export()))?;
         self.begin_call(role)?;
-        let result = entry.call(&mut self.store, (x, y, dt, flags));
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        let result = callback_result(entry.call_compact(&mut self.store, (x, y, dt, flags)));
+        #[cfg(any(not(feature = "zero-alloc"), target_arch = "wasm32"))]
+        let result = entry.call(&mut self.store, (x, y, dt, flags))
+            .map_err(callback_error);
         self.end_call(result)
     }
 
@@ -1370,12 +1417,16 @@ impl ScriptVm {
         dt: f32,
         flags: i32,
         index: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         let entry = self.lifecycle[lifecycle as usize]
             .clone()
             .ok_or_else(|| format!("Missing export {}", lifecycle.export()))?;
         self.begin_call(role)?;
-        let result = entry.call(&mut self.store, (x, y, dt, flags, index));
+        #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+        let result = callback_result(entry.call_compact(&mut self.store, (x, y, dt, flags, index)));
+        #[cfg(any(not(feature = "zero-alloc"), target_arch = "wasm32"))]
+        let result = entry.call(&mut self.store, (x, y, dt, flags, index))
+            .map_err(callback_error);
         self.end_call(result)
     }
 }
@@ -1736,7 +1787,7 @@ fn register_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 let defaults = frame
                     .component_defaults
                     .get(name)
-                    .ok_or_else(|| host_error(format!("Unknown component: {name}")))?;
+                    .ok_or_else(|| host_error(format_args!("Unknown component: {name}")))?;
                 if attach {
                     if !frame.components.contains_key(name) {
                         let (name, fields) = match frame.component_spares.take(name) {
@@ -2102,7 +2153,7 @@ fn staged_field<'a>(
         .enumerate()
         .find(|(_, field)| field.name == name)
         .map(|(index, field)| (index, &field.kind))
-        .ok_or_else(|| host_error(format!("The user event has no field {name}.")))
+        .ok_or_else(|| host_error(format_args!("The user event has no field {name}.")))
 }
 
 fn field_type_error() -> Error {
@@ -2152,10 +2203,10 @@ fn event_text_value(kind: &FieldType, text: &str) -> Result<Option<UserValue>, E
     match kind {
         FieldType::Enum(options) => options.iter().position(|option| option == text)
             .map(|option| Some(UserValue::Option(option as u8)))
-            .ok_or_else(|| host_error(format!("{text} is not an option of this enum field."))),
+            .ok_or_else(|| host_error(format_args!("{text} is not an option of this enum field."))),
         FieldType::Asset(AssetKind::Sound) => {
             if !text.is_empty() {
-                crate::validate_sound_path(text).map_err(host_error)?;
+                crate::scene::validate_sound_path_ref(text).map_err(host_error)?;
             }
             Ok(None)
         }
@@ -2204,7 +2255,7 @@ fn register_user_event_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 .user_schema
                 .names
                 .get(name)
-                .ok_or_else(|| host_error(format!("Unknown user event: {name}")))?;
+                .ok_or_else(|| host_error(format_args!("Unknown user event: {name}")))?;
             let target = Some(id(lo, hi)).filter(|target| !target.is_nil());
             let frame = &mut host.frame;
             frame
@@ -2612,7 +2663,7 @@ fn target(frame: &Frame, low: u64, high: u64) -> Result<EntityId, Error> {
         if id.is_nil() {
             host_error("This callback has no entity of its own; pass an entity ID.")
         } else {
-            host_error(format!("Entity {id} is not in this scene."))
+            host_error(format_args!("Entity {id} is not in this scene."))
         }
     })
 }
@@ -2621,7 +2672,7 @@ fn check_transform(values: &[f32], max: f32) -> Result<(), Error> {
     if values.iter().all(|v| v.is_finite() && v.abs() <= max) {
         Ok(())
     } else {
-        Err(host_error(format!(
+        Err(host_error(format_args!(
             "Transform values must be finite and within ±{max}."
         )))
     }
@@ -2678,7 +2729,7 @@ fn queue_field(
     let entity = target(&host.frame, low, high)?;
     let scene = script_scene(&host.frame)?;
     let (component, field, kind) = schema_field(scene, component, field)
-        .ok_or_else(|| host_error(format!("Unknown component field: {component}.{field}")))?;
+        .ok_or_else(|| host_error(format_args!("Unknown component field: {component}.{field}")))?;
     let matches = matches!(
         (kind, value),
         (FieldType::Number, FieldValue::Number(_))
@@ -3081,7 +3132,7 @@ fn register_v2_transform_imports(linker: &mut Linker<Host>) -> Result<(), Error>
                 .iter()
                 .all(|v| v.is_finite() && *v > 0. && *v <= MAX_SCALE)
             {
-                return Err(host_error(format!(
+                return Err(host_error(format_args!(
                     "Scale must be finite, above 0 and at most {MAX_SCALE}."
                 )));
             }
@@ -3101,7 +3152,7 @@ fn register_v2_physics_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
             move |mut c: Caller<Host>, low: u64, high: u64, x: f32, y: f32| -> Result<(), Error> {
                 let value = [x, y];
                 if !crate::runtime::valid_force(value) {
-                    return Err(host_error(format!(
+                    return Err(host_error(format_args!(
                         "{name} requires finite components within ±1000000."
                     )));
                 }
@@ -3257,7 +3308,7 @@ fn register_v2_entity_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
             let name = guest_text(memory, p, n, COMPONENT_NAME_BYTES)?;
             let scene = script_scene(&host.frame)?;
             if !scene.definitions.contains_key(name) {
-                return Err(host_error(format!("Unknown component: {name}")));
+                return Err(host_error(format_args!("Unknown component: {name}")));
             }
             host.query.clear();
             if host.query.capacity() > 0 {
@@ -3467,7 +3518,7 @@ fn timer_def(memory: &[u8], frame: &Frame, p: u32, n: u32) -> Result<u16, Error>
         .lent
         .time
         .def_by_name(name)
-        .ok_or_else(|| host_error(format!("Unknown timer: {name}")))
+        .ok_or_else(|| host_error(format_args!("Unknown timer: {name}")))
 }
 
 fn register_v2_timer_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
@@ -3499,7 +3550,7 @@ fn register_v2_timer_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
             let (memory, host) = parts(&mut caller)?;
             let def = timer_def(memory, &host.frame, p, n)?;
             if ticks > crate::time::MAX_TIME_TICKS {
-                return Err(host_error(format!(
+                return Err(host_error(format_args!(
                     "Timer ticks must be at most {}.",
                     crate::time::MAX_TIME_TICKS
                 )));
@@ -3603,15 +3654,15 @@ fn tween_field_names(
 ) -> Result<(crate::time::Ident, crate::time::Ident), Error> {
     let (component, field) = field_names(memory, c, n, f, m)?;
     Ok((
-        crate::time::Ident::new(component).map_err(host_error)?,
-        crate::time::Ident::new(field).map_err(host_error)?,
+        crate::time::Ident::try_name(component).map_err(host_error)?,
+        crate::time::Ident::try_name(field).map_err(host_error)?,
     ))
 }
 
 /// Queues a tween start or stop in the lent time state.
 fn queue_tween(host: &mut Host, spec: crate::time::TweenSpec, stop: bool) -> Result<bool, Error> {
     if host.frame.tweens_queued == MAX_TWEENS_PER_CALLBACK {
-        return Err(host_error(format!(
+        return Err(host_error(format_args!(
             "A callback may start or stop at most {MAX_TWEENS_PER_CALLBACK} tweens."
         )));
     }
@@ -3641,7 +3692,7 @@ fn register_v2_tween_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 return Err(host_error("Unknown tween property."));
             }
             if !(1..=crate::time::MAX_TIME_TICKS).contains(&ticks) {
-                return Err(host_error(format!(
+                return Err(host_error(format_args!(
                     "Tween length must be 1 to {} ticks.",
                     crate::time::MAX_TIME_TICKS
                 )));
@@ -3741,10 +3792,10 @@ fn register_v2_tween_imports(linker: &mut Linker<Host>) -> Result<(), Error> {
                 if let Some((component, field)) = draft.field.filter(|_| draft.property == 5) {
                     let (_, _, declared) = schema_field(scene, component.as_str(), field.as_str())
                         .ok_or_else(|| {
-                            host_error(format!("Unknown component field: {component}.{field}"))
+                            host_error(format_args!("Unknown component field: {component}.{field}"))
                         })?;
                     if !host.frame.lent.store.has(handle, component.as_str()) {
-                        return Err(host_error(format!(
+                        return Err(host_error(format_args!(
                             "The entity has no component {component} to tween."
                         )));
                     }
@@ -4119,6 +4170,54 @@ mod tests {
             .unwrap()
             .instantiate()
             .unwrap()
+    }
+
+    #[cfg(all(feature = "zero-alloc", not(target_arch = "wasm32")))]
+    #[test]
+    fn compact_traps_unwind_nested_calls_and_restore_the_stack() {
+        let mut vm = fixture(r#"(module
+            (import "mir_v2" "tick" (func (result i64)))
+            (global $sp (export "__stack_pointer") (mut i32) (i32.const 8))
+            (func $actor (export "mir_fixed_update") (param f32 f32 f32 i32)
+                (if (local.get 3) (then
+                    (global.set $sp (i32.const 4))
+                    unreachable)))
+            (func (export "mir_update") (param f32 f32 f32 i32)
+                (call $actor (f32.const 0) (f32.const 0) (f32.const 0) (i32.const 1))
+                (global.set $sp (i32.const 0))))"#);
+        assert_eq!(vm.globals.len(), 1);
+        for _ in 0..2 {
+            let error = vm.call(Callback::Entity, 0., 0., 0., 1).unwrap_err();
+            assert!(matches!(error, CallError::Borrowed(_)));
+            assert!(error.contains("unreachable"));
+            assert!(matches!(vm.globals[0].get(&mut vm.store), Val::I32(8)));
+            vm.call(Callback::Entity, 0., 0., 0., 0).unwrap();
+            // A nested call cannot simply return to guest code after a trap.
+            let nested = vm.call(Callback::System, 0., 0., 0., 0).unwrap_err();
+            assert!(matches!(nested, CallError::Borrowed(_)));
+            assert!(nested.contains("unreachable"));
+            assert!(matches!(vm.globals[0].get(&mut vm.store), Val::I32(8)));
+        }
+    }
+
+    #[test]
+    fn nested_host_rejections_restore_state_and_keep_diagnostics_independent() {
+        let mut vm = fixture(r#"(module
+            (import "mir_v2" "tick" (func (result i64)))
+            (import "mir_v1" "set_state" (func $write (param i32 f64)))
+            (import "mir_v1" "state" (func $read (param i32) (result f64)))
+            (func $reject (param i32)
+                (call $write (i32.const 0) (f64.const 42))
+                (if (local.get 0) (then (drop (call $read (i32.const 32)))))
+                (call $write (i32.const 1) (f64.const nan)))
+            (func (export "mir_fixed_update") (param f32 f32 f32 i32)
+                (call $reject (local.get 3))))"#);
+        let first = vm.call(Callback::Entity, 0., 0., 0., 1).unwrap_err();
+        assert_eq!(vm.state_slots()[0], 0.);
+        let second = vm.call(Callback::Entity, 0., 0., 0., 0).unwrap_err();
+        assert_eq!(vm.state_slots()[0], 0.);
+        assert!(first.contains("Script state slots range from 0 to 31."));
+        assert!(second.contains("Script state must be finite."));
     }
 
     #[test]

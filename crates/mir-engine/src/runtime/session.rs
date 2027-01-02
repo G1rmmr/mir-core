@@ -43,6 +43,9 @@ pub(crate) struct Session {
     /// filled between leaving one world and entering the next. [`Runtime::prepare_deployment`]
     /// sizes them, so carrying reuses their buffers.
     pub persist: Vec<CarriedEntity>,
+    pub(super) stop_reports: super::pressure::StopReports,
+    /// Diagnostics held across an in-place link back to the same world.
+    pub link_diagnostics: Vec<super::Diagnostic>,
     /// Time and user events kept while a world restarts in place with carrying (see
     /// [`Runtime::prepare_deployment`]).
     pub carry_scratch: Option<Box<(super::time::Time, super::events::TickEvents)>>,
@@ -62,6 +65,8 @@ impl Default for Session {
             visits: [0; MAX_SCENES],
             persist: Vec::new(),
             carry_scratch: None,
+            link_diagnostics: Vec::new(),
+            stop_reports: Default::default(),
             paused: false,
             pause_touched: false,
         }
@@ -109,6 +114,12 @@ pub(super) struct CarriedSpawn {
 }
 
 impl Session {
+    // The selected scene occupies the first position of the restored catalog.
+    pub(super) fn restart_visits(&mut self) {
+        self.visits.fill(0);
+        self.visits[0] = 1;
+    }
+
     /// Counts an entry into the scene at `index` in [`Project::scenes`] and returns the
     /// visit number (0 for the first). A restart repeats the current visit's number.
     pub fn enter(&mut self, index: Option<usize>, restart: bool) -> u32 {
@@ -1200,6 +1211,177 @@ mod tests {
         // A fresh world and one restarted in place report and deliver the same events.
         assert_eq!(carried[0], carried[1]);
         assert_eq!(carried[2], carried[3]);
+    }
+
+    #[test]
+    fn bounded_world_warnings_follow_links_without_losing_slots() {
+        use crate::authoring::{SceneLink, Trigger};
+        let mut project = Project::new("Room".into(), "empty").unwrap();
+        let lobby = Project::new("Lobby".into(), "empty").unwrap().scene;
+        let (a, b) = (project.scene.id, lobby.id);
+        project.flow.start = Some(a);
+        project.flow.scenes.push(lobby);
+        project.flow.links.push(SceneLink {
+            from: a, to: a, trigger: Trigger::Goal, loading: None,
+        });
+        let mut world = Runtime::new(&project).unwrap();
+        world.prepare_deployment().unwrap();
+        let unknown = Uuid::new_v4();
+        for target in [a, b, a, b, a, b, a, a] {
+            world.tick_diagnostics = world.diagnostics.len();
+            let from = world.active_scene().id;
+            let measured = allocation_counter::measure(|| {
+                world.report_undeclared_scene(unknown);
+                world.follow_link(target, None).unwrap();
+            });
+            assert_eq!(world.diagnostics.len(), 1);
+            assert!(world.first_error().unwrap().message.contains(&from.to_string()));
+            assert_eq!(measured.count_total, 0, "{from} -> {target}: {measured:?}");
+        }
+    }
+
+    #[test]
+    fn linked_script_reports_preserve_both_scenes_budgets() {
+        use crate::authoring::{SceneLink, Trigger};
+        use crate::runtime::pressure::SCRIPT_REPORT_SLOTS;
+
+        let (mut project, log) = log_project("Room");
+        let module = v2_module(log, "", "", &[("mir_fixed_update", "(unreachable)")]);
+        super::super::scripts::tests::scripted(&mut project, "Trap", "scripts/trap.rs", &module);
+        let button = Entity::ui_control(crate::UiKind::Button, [0., 0., 0.2]);
+        let button_id = button.id;
+        project.scene.entities.push(button);
+        let lobby = Project::new("Lobby".into(), "empty").unwrap().scene;
+        let (room, destination) = (project.scene.id, lobby.id);
+        project.flow.start = Some(room);
+        project.flow.scenes.push(lobby);
+        project.flow.links.extend([
+            SceneLink { from: room, to: destination, trigger: Trigger::Button(button_id), loading: None },
+            SceneLink { from: room, to: room, trigger: Trigger::Goal, loading: None },
+        ]);
+        let mut world = Runtime::new(&project).unwrap();
+        world.prepare_deployment().unwrap();
+
+        for (visit, target) in [room, room, destination, destination, room].into_iter().enumerate() {
+            world.tick_diagnostics = world.diagnostics.len();
+            let measured = allocation_counter::measure(|| {
+                for report in 0..SCRIPT_REPORT_SLOTS {
+                    world.pressure.script_error(
+                        &mut world.diagnostics,
+                        world.telemetry.tick,
+                        Some(log),
+                        "scripts/trap.rs",
+                        format_args!("Visit {visit}, trap {report}"),
+                    );
+                }
+                world.follow_link(target, None).unwrap();
+            });
+            assert_eq!(world.diagnostics.len(), SCRIPT_REPORT_SLOTS);
+            for (report, diagnostic) in world.diagnostics.iter().enumerate() {
+                assert_eq!(diagnostic.file, "scripts/trap.rs");
+                assert_eq!(diagnostic.message, format!("Visit {visit}, trap {report}"));
+            }
+            assert_eq!(measured.count_total, 0, "{room} -> {target}: {measured:?}");
+            if target != room {
+                world.enter_scene(room, None).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn on_stop_traps_keep_diagnostics_without_allocating_across_links() {
+        use crate::authoring::{SceneLink, Trigger};
+
+        let (mut project, log) = log_project("Room");
+        let score = Uuid::from_u128(77);
+        project.settings.game_variables.insert(
+            score,
+            crate::gameplay::Variable {
+                name: "score".into(),
+                initial: 0.,
+            },
+        );
+        let (lo, hi) = halves(score);
+        let module = v2_module(
+            log,
+            r#"(import "mir_v1" "game_set_variable" (func $var (param i64 i64 f64)))"#,
+            "",
+            &[(
+                "mir_stop",
+                &format!("(call $var (i64.const {lo}) (i64.const {hi}) (f64.const 5)) (unreachable)"),
+            )],
+        );
+        let path = "scripts/trap.rs";
+        let actor = super::super::scripts::tests::scripted(&mut project, "Trap", path, &module);
+        let room = project.scene.id;
+        let lobby = Project::new("Lobby".into(), "empty").unwrap().scene;
+        let destination = lobby.id;
+        let button = Entity::ui_control(crate::UiKind::Button, [0., 0., 0.2]);
+        let button_id = button.id;
+        project.scene.entities.push(button);
+        project.flow.start = Some(room);
+        project.flow.scenes.push(lobby);
+        project.flow.links.extend([
+            SceneLink {
+                from: room,
+                to: room,
+                trigger: Trigger::Goal,
+                loading: None,
+            },
+            SceneLink {
+                from: room,
+                to: destination,
+                trigger: Trigger::Button(button_id),
+                loading: None,
+            },
+        ]);
+        let mut world = Runtime::new(&project).unwrap();
+        world.prepare_deployment().unwrap();
+        let unknown_scene = Uuid::new_v4();
+
+        for target in [room, destination, room, destination, room] {
+            world.step(TICK, Input::default());
+            world.tick_diagnostics = world.diagnostics.len();
+            let measured = allocation_counter::measure(|| {
+                world.report_undeclared_scene(unknown_scene);
+                world.follow_link(target, None).unwrap();
+            });
+            assert_eq!(world.active_scene().id, target);
+            assert_eq!(world.game_variable(score), Some(0.));
+            let [tick, stop] = world.diagnostics.as_slice() else {
+                panic!("Expected a link tick diagnostic followed by a stop trap: {:?}", world.diagnostics);
+            };
+            assert_eq!(tick.file, "scene graph");
+            assert!(tick.message.contains(&unknown_scene.to_string()));
+            assert_eq!(stop.file, path);
+            assert_eq!(stop.entity, Some(actor));
+            assert!(stop.is_error());
+            assert!(stop.message.contains("on_stop trapped on entity Trap"), "{stop:?}");
+            assert!(stop.message.contains("unreachable"), "{stop:?}");
+            assert!(stop.message.ends_with("Its commands were discarded."), "{stop:?}");
+            assert_eq!(
+                (measured.count_total, measured.bytes_total),
+                (0, 0),
+                "{room} -> {target}: {measured:?}"
+            );
+            if target != room {
+                world.enter_scene(room, None).unwrap();
+            }
+        }
+        for restart in [true, false] {
+            world.step(TICK, Input::default());
+            let measured = allocation_counter::measure(|| {
+                if restart {
+                    world.restart_puzzle().unwrap();
+                } else {
+                    world.enter_scene(destination, None).unwrap();
+                }
+            });
+            assert_eq!(world.diagnostics.len(), 1);
+            assert_eq!(world.first_error().unwrap().entity, Some(actor));
+            assert_eq!(world.game_variable(score), Some(0.));
+            assert_eq!((measured.count_total, measured.bytes_total), (0, 0));
+        }
     }
 
     #[test]

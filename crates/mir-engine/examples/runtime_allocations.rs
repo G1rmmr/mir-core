@@ -165,8 +165,12 @@ fn rapier_fixture(speed: f32) -> Result<(GamePackage, Vec<Replay>), Box<dyn std:
 fn particle_fixture() -> Result<(GamePackage, Vec<Replay>), Box<dyn std::error::Error>> {
     use mir_engine::{Emitter, ParticleBurst, ParticleShape2D, ParticleSystem2D};
     let mut project = Project::new("Particle pool allocation fixture".into(), "empty")?;
+    // Keep the emitter seed and replay identity stable across GPU runs.
+    project.id = uuid::Uuid::from_u128(0x2f00);
+    project.scene.id = uuid::Uuid::from_u128(0x2f01);
     project.settings.two_dimensional = true;
     let mut source = Entity::sprite("Emitter", [0.; 3], [0.25, 0.25, 1.], [1.; 4]);
+    source.id = uuid::Uuid::from_u128(0x2f02);
     source.emitter = Some(Emitter {
         speed: 1.,
         lifetime: 0.5,
@@ -565,6 +569,9 @@ fn script_v2_fixture(
     use std::collections::BTreeMap;
     use uuid::Uuid;
     let mut project = Project::new("Script ABI v2 allocation fixture".into(), "empty")?;
+    // Compare the same game and replay hashes across render backends.
+    project.id = Uuid::from_u128(0x2f10);
+    project.scene.id = Uuid::from_u128(0x2f11);
     project.settings.two_dimensional = true;
     project.settings.script_limits.consecutive_traps = 3;
     project.events.insert(
@@ -3503,18 +3510,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (false, false, false);
     #[cfg(feature = "render")]
     let mut require_zero_render = false;
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let mut require_zero_postload = false;
     #[cfg(feature = "render")]
     let mut require_dynamic_shadow = false;
     let (mut tick_timings, mut print_hash, mut hash_trace) = (false, false, false);
+    let mut compare_snapshot = false;
     for option in &options {
         match option.to_str() {
             Some("--tick-timings") => tick_timings = true,
             Some("--print-hash") => print_hash = true,
+            Some("--compare-snapshot") => compare_snapshot = true,
             Some("--hash-trace") => hash_trace = true,
             Some("--render") if cfg!(feature = "render") => {}
             Some("--profile-render") if cfg!(all(feature = "render-profiling", not(target_arch = "wasm32"))) => {}
             #[cfg(feature = "render")]
             Some("--require-zero-render") => require_zero_render = true,
+            #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+            Some("--require-zero-render-from-load") => {
+                require_zero_render = true;
+                require_zero_postload = true;
+            }
             #[cfg(feature = "render")]
             Some("--require-dynamic-shadow") => require_dynamic_shadow = true,
             Some("--audio") if cfg!(feature = "native-audio") => {}
@@ -3530,21 +3546,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     preparation.record(|| world.prepare_deployment())?;
     let mut frame_scene = world.active_scene().id;
     let mut frame = PresentationFrame::default();
-    let mut spare_frames: Vec<_> = game
-        .project
-        .scenes()
-        .filter(|scene| scene.id != frame_scene)
-        .map(|scene| (scene.id, PresentationFrame::default()))
-        .collect();
+    // Keep the transferred frame independent of the borrowed display frame.
+    // A single owner returns its storage before the next presentation.
+    let (mut transfer, mut spare_frames) = preparation.record(|| {
+        let spares: Vec<_> = game
+            .project
+            .scenes()
+            .filter(|scene| scene.id != frame_scene)
+            .map(|scene| (scene.id, PresentationFrame::default(), Box::<PresentationFrame>::default()))
+            .collect();
+        (Box::<PresentationFrame>::default(), spares)
+    });
     preparation.record(|| {
         for prepared in world.prepared_worlds() {
             let view = prepared.play_camera().unwrap_or_default();
             let id = prepared.active_scene().id;
             if id == frame_scene {
                 black_box(frame.update(prepared, &view));
-            } else if let Some((_, spare)) = spare_frames.iter_mut().find(|(scene, _)| *scene == id)
+                black_box(transfer.update(prepared, &view));
+            } else if let Some((_, spare, other)) =
+                spare_frames.iter_mut().find(|(scene, ..)| *scene == id)
             {
                 black_box(spare.update(prepared, &view));
+                black_box(other.update(prepared, &view));
             }
         }
     });
@@ -3614,6 +3638,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let gpu_startup = require_zero_render.then(wgpu::hal::resource_audit::snapshot);
+    #[cfg(feature = "render")]
+    let mut early_render = Sample::default();
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let (mut gpu_audit_frames, mut gpu_after_first_30_frames) = (0, None);
     #[cfg(feature = "render")]
     let (mut submission, mut completion, mut timings) =
         (Sample::default(), Sample::default(), Vec::new());
@@ -3826,11 +3856,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scene_frames = 0;
                 let next = world.active_scene().id;
                 if next != frame_scene
-                    && let Some((id, spare)) =
-                        spare_frames.iter_mut().find(|(scene, _)| *scene == next)
+                    && let Some((id, spare, other)) =
+                        spare_frames.iter_mut().find(|(scene, ..)| *scene == next)
                 {
                     std::mem::swap(&mut frame_scene, id);
                     std::mem::swap(&mut frame, spare);
+                    std::mem::swap(&mut transfer, other);
                 }
                 #[cfg(feature = "native-audio")]
                 if audio.is_some() {
@@ -3849,7 +3880,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 view
             });
-            owned.record(|| world.presentation_snapshot_for(&view));
+            transfer = owned.record(|| {
+                transfer.update(&world, &view);
+                transfer
+            });
+            let presented = transfer.scene().expect("updated presentation");
+            black_box(presented);
+            if compare_snapshot {
+                // Explicit, allocating reference outside the measured path.
+                // Reusable frames keep dormant spawn slots. Documents omit them.
+                let mut document = presented.clone();
+                document.entities.retain(|entity| !entity.id.is_nil());
+                if document != world.presentation_snapshot_for(&view) {
+                    return Err(format!("Presentation mismatch at tick {}", owned.count).into());
+                }
+            }
             let mut sample = Sample::default();
             let scene = sample.record(|| frame.update(&world, &view));
             black_box(&*scene);
@@ -3966,10 +4011,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     completion.record(|| renderer.wait_for_gpu());
                     timings.push(started.elapsed());
                 } else {
-                    renderer.render(scene, &view, None)?;
-                    renderer.wait_for_gpu();
+                    if trace_render {
+                        TRACE_TICK.store(ticks.count + transitions.count, Ordering::Relaxed);
+                    }
+                    let result = early_render.record(|| {
+                        let result = renderer.render(scene, &view, None);
+                        if result.is_ok() {
+                            renderer.wait_for_gpu();
+                        }
+                        result
+                    });
+                    TRACE_TICK.store(0, Ordering::Relaxed);
+                    result?;
+                }
+                #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+                if gpu_startup.is_some() {
+                    gpu_audit_frames += 1;
+                    if gpu_audit_frames == 30 {
+                        gpu_after_first_30_frames = Some(wgpu::hal::resource_audit::snapshot());
+                    }
                 }
             }
+        }
+    }
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    let mut gpu_postload_requests = 0;
+    #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+    if let Some(startup) = gpu_startup {
+        let current = wgpu::hal::resource_audit::snapshot();
+        let after_first_30 = gpu_after_first_30_frames.unwrap_or(current);
+        println!("MIR GPU resource audit rendered_frames={gpu_audit_frames}");
+        if let Some(renderer) = &renderer {
+            println!("Moving plane frames: {}", renderer.moving_plane_frames());
+            println!("Retained offscreen frames: {}", renderer.retained_offscreen_frames());
+        }
+        for (index, name) in wgpu::hal::resource_audit::NAMES.into_iter().enumerate() {
+            let startup = startup[index];
+            let first_30 = after_first_30[index] - startup;
+            let after_30 = current[index] - after_first_30[index];
+            let postload = first_30 + after_30;
+            println!(
+                "MIR GPU resource audit {name} startup={startup} postload={postload} first_30_frames={first_30} after_30_frames={after_30}"
+            );
+            gpu_postload_requests += postload;
         }
     }
     #[cfg(all(feature = "render-profiling", not(target_arch = "wasm32")))]
@@ -4040,6 +4124,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(renderer) = &renderer {
             println!("Particle pool final frame: {:?}", renderer.last_frame_stats());
         }
+    }
+    #[cfg(feature = "render")]
+    if early_render.count != 0 {
+        println!("render warmup incl. GPU fence: {} frames, {} calls, {} requested bytes",
+            early_render.count, early_render.calls, early_render.bytes);
     }
     #[cfg(feature = "render")]
     if !timings.is_empty() {
@@ -4654,6 +4743,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if require_zero_display {
+        if owned.count == 0 || owned.calls != 0 {
+            return Err(format!(
+                "Expected zero owned presentation allocations: {} requests across {} frames",
+                owned.calls, owned.count
+            ).into());
+        }
         if warm.count == 0 {
             return Err("The replay did not measure any reused display frames".into());
         }
@@ -4679,6 +4774,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "render")]
     if require_zero_render {
+        #[cfg(all(feature = "render-allocation-audit", not(target_arch = "wasm32")))]
+        if require_zero_postload && (gpu_postload_requests != 0 || early_render.calls != 0) {
+            return Err(format!(
+                "After deployment preparation: {gpu_postload_requests} GPU resource requests, {} warmup render allocations",
+                early_render.calls
+            )
+            .into());
+        }
         if submission.count == 0 {
             return Err("The replay did not measure any render frames after warmup".into());
         }

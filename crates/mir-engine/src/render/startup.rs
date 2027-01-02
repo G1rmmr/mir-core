@@ -10,6 +10,7 @@ pub(super) struct PipelineNeeds {
     pub(super) lighting: bool,
     pub(super) water: bool,
     pub(super) overlays: bool,
+    pub(super) controls: bool,
 }
 
 impl PipelineNeeds {
@@ -19,6 +20,7 @@ impl PipelineNeeds {
         lighting: true,
         water: true,
         overlays: true,
+        controls: true,
     };
 
     pub(super) fn package(project: &Project) -> Self {
@@ -40,6 +42,7 @@ impl PipelineNeeds {
         );
         for entity in entities {
             needs.lighting |= entity.light.is_some();
+            needs.controls |= entity.ui.is_some();
             needs.overlays |= entity.scanlines || entity.film_grain;
             needs.water |= entity.water.is_some();
             if entity.emitter.is_some() || entity.water.is_some() {
@@ -166,6 +169,7 @@ mod tests {
         project.scene.entities = vec![Entity::ui_control(UiKind::Label, [0.; 3])];
         let needs = PipelineNeeds::package(&project);
         assert_eq!((needs.sprites, needs.msdf), (0, 0));
+        assert!(needs.controls);
         assert!(!needs.water && !needs.lighting && !needs.overlays);
     }
 

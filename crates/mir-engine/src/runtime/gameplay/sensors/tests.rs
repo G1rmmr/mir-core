@@ -61,7 +61,7 @@ fn bodyless_controller_and_pooled_sprite_cross_between_samples_without_repeating
     for _ in 0..2 {
         let spawned = rt
             .gameplay
-            .spawn(prototype, [1., 0.], [-120., 0.], &rt.authored)
+            .spawn(prototype, [1., 0.], [-120., 0.], &rt.authored, &mut rt.events)
             .unwrap();
         rt.step(
             DT,

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod checkpoint;
+pub(crate) use checkpoint::{read_records, read_selected_tables};
+
 const MAX_CELLS: usize = 16_384;
 const MAX_FIELDS: usize = 32;
 const MAX_TABLES: usize = 64;
@@ -234,6 +237,18 @@ impl State {
         Some(())
     }
 
+    pub(crate) fn reset_initial_rows(&mut self) {
+        for table in self.0.values_mut() {
+            table.rows.keys.fill(Uuid::nil());
+            for (slot, &initial) in table.rows.keys.iter_mut().zip(&table.schema.initial_rows) {
+                *slot = initial;
+            }
+            for row in 0..table.rows.keys.len() {
+                table.reset(row);
+            }
+        }
+    }
+
     pub(crate) fn copy_cells_from(&mut self, source: &Self) {
         for (id, destination) in &mut self.0 {
             let source = &source.0[id];
@@ -271,6 +286,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn save_table(&self, id: Uuid) -> SavedRows {
         let table = &self.0[&id];
         table

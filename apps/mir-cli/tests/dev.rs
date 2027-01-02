@@ -212,7 +212,7 @@ fn web_publishes_only_stable_exports() {
         b"\0asm\x01\0\0\0",
     )
     .unwrap();
-    let _process = Process(
+    let mut process = Process(
         Command::new(exe)
             .arg("dev")
             .arg(&project)
@@ -222,7 +222,37 @@ fn web_publishes_only_stable_exports() {
             .spawn()
             .unwrap(),
     );
-    wait_for(|| read(&log).contains("web generation 1;"));
+    // A sandbox can prohibit even loopback. In that case require the CLI to
+    // reject startup explicitly. The socket-free handler test still runs.
+    let denied = matches!(
+        std::net::TcpListener::bind(("127.0.0.1", 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    let mut wait_web = |message: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = process.0.try_wait().unwrap();
+            let output = read(&log);
+            if let Some(status) = status {
+                assert!(
+                    denied
+                        && !status.success()
+                        && output.contains("Cannot bind web preview to 127.0.0.1:"),
+                    "web preview exited ({status}) waiting for {message}: {output}"
+                );
+                return;
+            }
+            if !denied && output.contains(message) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "waiting for {message}: {output}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_web("web generation 1;");
+    if denied {
+        return;
+    }
     let host = read(&log)
         .split("http://")
         .nth(1)
@@ -254,11 +284,11 @@ fn web_publishes_only_stable_exports() {
     let manifest = project.join("mir.project.toml");
     let saved = read(&manifest);
     fs::write(&manifest, "[").unwrap();
-    wait_for(|| read(&log).contains("retaining last successful game"));
+    wait_web("retaining last successful game");
     assert!(get("/generation").ends_with("\r\n\r\n1"));
     assert!(get("/1/game.json").contains("Original"));
     fs::write(&manifest, saved.replace("Original", "Revised")).unwrap();
-    wait_for(|| read(&log).contains("web generation 2;"));
+    wait_web("web generation 2;");
     assert!(get("/1/game.json").starts_with("HTTP/1.1 404"));
     let updated = get("/2/game.json");
     assert!(updated.contains("Cache-Control: no-store") && updated.contains("Revised"));
